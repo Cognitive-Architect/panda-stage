@@ -126,7 +126,7 @@ describe('Issue #402 integration/source contracts', () => {
   const snapshot = readFileSync('src/renderer/fla-import/FlaStaticSnapshotReview.tsx', 'utf8');
   const sequence = readFileSync('src/renderer/fla-import/FlaFrameSequenceReview.tsx', 'utf8');
   const unified = readFileSync('src/renderer/fla-import/FlaUnifiedWorkbench.tsx', 'utf8');
-  const c03Styles = readFileSync('src/renderer/styles/features/fla-import/c03-unified-workbench.css', 'utf8');
+  const c03Styles = readFileSync('src/renderer/styles/features/fla-import/unified-import-workbench.css', 'utf8');
   const builder = readFileSync('src/main/services/fla-static-snapshot-svg-builder.ts', 'utf8');
   const styles = readOrderedStylesheetSource();
 

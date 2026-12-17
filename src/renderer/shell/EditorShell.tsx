@@ -1120,7 +1120,7 @@ export function EditorShell(): React.JSX.Element {
   const productPreviewSessionId = productPreviewSessionRef.current;
   // Preview Camera is an editor-session mode, not Project or Preview state.
   const [autoCameraEnabled, setAutoCameraEnabled] = useState(false);
-  const issue816FlowActive = useRef(false);
+  const exportAcceptanceFlowActive = useRef(false);
   const adaptivePartsActionsRef = useRef<AdaptivePartsAssemblyActionsRef['current']>(null);
   const [productPreviewSurfaceActive, setProductPreviewSurfaceActive] =
     useState(false);
@@ -1801,7 +1801,7 @@ export function EditorShell(): React.JSX.Element {
         return acceptanceApi.inspect();
       },
       prepare: async () => {
-        if (issue816FlowActive.current) {
+        if (exportAcceptanceFlowActive.current) {
           return { status: 'PREPARATION_BUSY' };
         }
         const initial = editorProjectStore.getSnapshot();
@@ -1810,7 +1810,7 @@ export function EditorShell(): React.JSX.Element {
           return { status: 'NO_PROJECT' };
         }
 
-        issue816FlowActive.current = true;
+        exportAcceptanceFlowActive.current = true;
         try {
           const selection =
             await window.pandaStage.exportPreparation.selectOutput({
@@ -1893,7 +1893,7 @@ export function EditorShell(): React.JSX.Element {
           }
           return result;
         } finally {
-          issue816FlowActive.current = false;
+          exportAcceptanceFlowActive.current = false;
         }
       },
     };

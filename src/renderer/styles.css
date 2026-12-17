@@ -19,15 +19,15 @@
 @import './styles/shell/right-workspace/right-workspace.css';
 @import './styles/features/dialogue/workspace/right-workspace-queue-authoring.css';
 @import './styles/features/fla-import/status/import-terminal-states.css';
-@import './styles/features/fla-import/status/fla-stage-g-importing.css';
+@import './styles/features/fla-import/status/fla-import-progress.css';
 @import './styles/features/fla-import/review/inspection-loading.css';
 @import './styles/features/fla-import/raster/raster-selection-and-counts.css';
 @import './styles/features/fla-import/status/unsupported-and-failed-states.css';
 @import './styles/features/fla-import/render/render-bounded-workbench.css';
 @import './styles/shell/project-entry/launcher-bounded-layout.css';
 @import './styles/features/fla-import/sequence/sequence-targets-and-filmstrip-scroll.css';
-@import './styles/features/fla-import/sequence/am02-animation-import-mode.css';
-@import './styles/features/fla-import/sequence/g008-playback-navigation.css';
+@import './styles/features/fla-import/sequence/sequence-animation-import-mode.css';
+@import './styles/features/fla-import/sequence/sequence-playback-navigation.css';
 @import './styles/features/fla-import/render/render-shell-and-snapshot.css';
 @import './styles/base/native-foundation/sr-only.css';
 @import './styles/features/fla-import/render/render-responsive-controls.css';
@@ -65,7 +65,7 @@
 @import './styles/features/properties/landscape-layer-controls.css';
 @import './styles/features/fla-import/render/render-workbench-spacing.css';
 @import './styles/features/fla-import/render/render-snapshot-candidates.css';
-@import './styles/features/fla-import/c03-unified-workbench.css';
+@import './styles/features/fla-import/unified-import-workbench.css';
 @import './styles/compat/mixed-conditions/render-dialogue-audio-media900.css';
 @import './styles/features/dialogue/batch/batch-paste-controls.css';
 @import './styles/features/dialogue/properties/dialogue-identity-editor.css';
@@ -109,7 +109,7 @@
 @import './styles/features/dialogue/workspace/voice01-narrator.css';
 @import './styles/features/fla-import/render/fla-snapshot-preview-fit.css';
 @import './styles/shell/quick-actions/export-task.css';
-@import './styles/features/fla-import/review/fla-stage-a-compact-preparation.css';
+@import './styles/features/fla-import/review/fla-compact-preparation.css';
 @import './styles/features/canvas/fla-group-edit-context.css';
 
 @import './styles/features/canvas/character-motion.css';
@@ -118,4 +118,4 @@
 @import './styles/shell/project-entry/launcher-compact-desktop-layout.css';
 @import './styles/features/dialogue/batch/wf01-auto-subtitle-audio.css';
 @import './styles/features/shots/compact-shot-list.css';
-@import './styles/features/dialogue/workspace/p63-dialogue-list.css';
+@import './styles/features/dialogue/workspace/dialogue-list.css';
