@@ -139,6 +139,8 @@ async function point(selector) {
   })()`);
 }
 async function gesture(selector, dx, end = 'mouseUp') {
+  win.focus();
+  win.webContents.focus();
   const start = await point(selector);
   await js(`(() => {
     window.__audioGestureTrace?.controller.abort();
@@ -164,15 +166,22 @@ async function gesture(selector, dx, end = 'mouseUp') {
     await send('mousePressed', start.x, 1);
     if (end === 'zoom') {
       const beforeDraft = await state();
-      await send('mouseMoved', start.x + 20, 1);
-      await wait(`window.__audioGestureTrace.events.some(event => event.type === 'gotpointercapture' &&
-        event.target === 'standalone-audio-clip')`);
-      const activeDraft = await state();
-      const movedDraft = activeDraft.clips.find(clip => clip.audioClipId === beforeDraft.selected);
       const originalClip = beforeDraft.clips.find(clip => clip.audioClipId === beforeDraft.selected);
-      assert(movedDraft?.startMs !== originalClip?.startMs &&
+      assert(originalClip, 'Zoom scenario did not begin on the selected clip.');
+      let activeDraft;
+      let movedDraft;
+      for (const offset of [8, 16, 24]) {
+        await pause(50);
+        await send('mouseMoved', start.x + offset, 1);
+        await pause(30);
+        activeDraft = await state();
+        movedDraft = activeDraft.clips.find(clip => clip.audioClipId === beforeDraft.selected);
+        if (movedDraft && movedDraft.startMs !== originalClip.startMs) break;
+      }
+      assert(movedDraft && movedDraft.startMs !== originalClip.startMs &&
         activeDraft.revision === beforeDraft.revision && activeDraft.undo === beforeDraft.undo,
-      'Zoom scenario did not begin with a live, uncommitted audio draft.');
+      'Zoom scenario did not begin with a live, uncommitted audio draft: ' +
+        JSON.stringify(await js('window.__audioGestureTrace.events')));
       const readScale = () => js(`Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs)`);
       const before = await readScale();
       await input.sendCommand('Input.dispatchMouseEvent', {
@@ -227,6 +236,14 @@ async function run() {
     let clip = authored.shots[0].audioClips.find(candidate => candidate.role === 'sfx');
     assert(clip.startMs === expectedSfxStart, 'Drop time disagrees with the quantized Timeline pointer');
     const selected = '[data-testid="standalone-audio-clip"][data-selected="true"]';
+    const beforeZoomProject = JSON.stringify(authored);
+    const beforeZoom = await state();
+    await gesture(selected, 60, 'zoom');
+    result.states.zoomCancelledGesture = await state();
+    assert(JSON.stringify(authored) === beforeZoomProject &&
+      result.states.zoomCancelledGesture.revision === beforeZoom.revision &&
+      result.states.zoomCancelledGesture.undo === beforeZoom.undo,
+    'Scale change during the gesture must cancel without Project/History writes.');
     const movedDraft = await gesture(selected, 60);
     assert(movedDraft.revision === 1 && movedDraft.undo === 1, 'Pointer draft created Project/History writes');
     result.states.moveDraft = movedDraft;
@@ -236,13 +253,6 @@ async function run() {
     const beforeCancel = JSON.stringify(authored);
     await gesture(selected, -30, 'escape');
     assert(JSON.stringify(authored) === beforeCancel && (await state()).revision === 2, 'Escape did not discard draft');
-    const beforeZoom = await state();
-    await gesture(selected, 60, 'zoom');
-    result.states.zoomCancelledGesture = await state();
-    assert(JSON.stringify(authored) === beforeCancel &&
-      result.states.zoomCancelledGesture.revision === beforeZoom.revision &&
-      result.states.zoomCancelledGesture.undo === beforeZoom.undo,
-    'Scale change during the gesture must cancel without Project/History writes.');
     const startDraft = await gesture('[data-testid="standalone-audio-trim-start"]', 25);
     assert(startDraft.revision === 2 && (await state()).revision === 3, 'Trim-start commit count incorrect');
     clip = authored.shots[0].audioClips.find(candidate => candidate.role === 'sfx');
