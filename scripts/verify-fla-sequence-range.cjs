@@ -11,6 +11,7 @@
 
 'use strict';
 
+const { visibleFlaImportActions } = require('./lib/verification-fla-actions.cjs');
 const { app, BrowserWindow } = require('electron');
 const { createHash } = require('node:crypto');
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
@@ -456,7 +457,8 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         action.click();
       };
       const reviewState = () => document.querySelector('[data-testid="fla-frame-sequence-review"]')?.getAttribute('data-preview-state') ?? '';
-      const importButtonCount = () => document.querySelectorAll(gridSelector + ' ' + sequenceRowSelector + ' input[type=checkbox]:checked').length;
+      const importActionCount = () => ${visibleFlaImportActions}.length;
+      const checkedSequenceCount = () => document.querySelectorAll(gridSelector + ' ' + sequenceRowSelector + ' input[type=checkbox]:checked').length;
       const readRangeState = () => {
         const startInput = document.querySelector('[data-testid="fla-frame-sequence-start"]');
         const endInput = document.querySelector('[data-testid="fla-frame-sequence-end"]');
@@ -618,7 +620,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       const overCapRange = {
         valid: false,
         renderDisabled: document.querySelector('[data-testid="fla-frame-sequence-render"]')?.disabled === true,
-        importAbsent: importButtonCount() === 0,
+        importAbsent: importActionCount() === 0,
         errorVisible: document.querySelector('[data-testid="fla-frame-sequence-range-error"]') !== null,
       };
 
@@ -631,7 +633,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       const outOfRange = {
         valid: false,
         renderDisabled: document.querySelector('[data-testid="fla-frame-sequence-render"]')?.disabled === true,
-        importAbsent: importButtonCount() === 0,
+        importAbsent: importActionCount() === 0,
         errorVisible: document.querySelector('[data-testid="fla-frame-sequence-range-error"]') !== null,
       };
 
@@ -641,7 +643,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       const reversedRange = {
         valid: false,
         renderDisabled: document.querySelector('[data-testid="fla-frame-sequence-render"]')?.disabled === true,
-        importAbsent: importButtonCount() === 0,
+        importAbsent: importActionCount() === 0,
         errorVisible: document.querySelector('[data-testid="fla-frame-sequence-range-error"]') !== null,
       };
 
@@ -664,17 +666,17 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         }));
       }
       const beforePreview = readProjectState();
-      const previewAbsentBefore = reviewState() === 'needs-preview' && importButtonCount() === 0 &&
+      const previewAbsentBefore = reviewState() === 'needs-preview' && importActionCount() === 0 &&
         document.querySelector('[data-testid="fla-frame-sequence-filmstrip-empty"]') !== null;
 
       renderButton.click();
       const progress = await waitFor('[data-testid="fla-frame-sequence-central-progress"]');
       const progressVisibleDuringRender = Boolean(progress.textContent?.includes('/'));
-      const renderingPrimaryAction = readLayout().primaryActionCount === 1 && importButtonCount() === 0;
+      const renderingPrimaryAction = readLayout().primaryActionCount === 1 && importActionCount() === 0;
       const cancel = await waitFor('[data-testid="fla-frame-sequence-cancel"]');
       cancel.click();
       await waitFor('[data-testid="fla-frame-sequence-preview-status"]', node => node.textContent.trim() === '已取消');
-      const cancelWorks = reviewState() === 'needs-preview' && importButtonCount() === 0 &&
+      const cancelWorks = reviewState() === 'needs-preview' && importActionCount() === 0 &&
         !document.querySelector('[data-testid="fla-frame-sequence-import-single"]:enabled') &&
         readProjectState().assetCount === beforePreview.assetCount;
 
@@ -728,13 +730,19 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         sequenceCandidateSelectable() && !importButtonEnabled() &&
         (document.querySelector('[data-testid="fla-frame-sequence-preview-image"]')?.getAttribute('alt') ?? '').includes('24');
 
+      const firstSequenceCheck = await waitFor(gridSelector + ' ' + sequenceRowSelector + '.is-focused input[type=checkbox]', element =>
+        element instanceof HTMLInputElement && !element.disabled && !element.checked,
+      );
+      firstSequenceCheck.click();
+      await waitFor('[data-testid="fla-unified-import"]', () => importActionCount() > 0);
+      const validImportActionDetected = checkedSequenceCount() === 1 && importActionCount() > 0;
       await setControlledInput('[data-testid="fla-frame-sequence-end"]', '22');
       await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
         element.getAttribute('data-preview-state') === 'needs-preview',
       );
       const rangeInvalidation = {
         state: reviewState(),
-        importAbsent: importButtonCount() === 0,
+        importAbsent: importActionCount() === 0,
         filmstripCleared: document.querySelector('[data-testid="fla-frame-sequence-filmstrip-empty"]') !== null,
         projectUnchanged: readProjectState().assetCount === beforePreview.assetCount,
       };
@@ -765,7 +773,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         targetInvalidation = {
           applicable: true,
           state: reviewState(),
-          importAbsent: importButtonCount() === 0,
+          importAbsent: importActionCount() === 0,
           projectUnchanged: readProjectState().assetCount === beforePreview.assetCount,
           changedTarget: activeTarget()?.dataset.candidateIdentity === otherId,
         };
@@ -792,7 +800,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       await delay(25);
       const rerenderInvalidation = {
         phaseImmediatelyAfterClick: reviewState(),
-        importAbsent: importButtonCount() === 0,
+        importAbsent: importActionCount() === 0,
         primaryActionDuringRerender: readLayout().primaryActionCount === 1,
       };
       await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
@@ -813,7 +821,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       if (imagesOption.getAttribute('aria-pressed') !== 'true') imagesOption.click();
       await waitFor('[data-testid="fla-frame-sequence-format-images"][aria-pressed="true"]');
       const finalSequenceReady = reviewState() === 'valid' && importButtonEnabled() &&
-        importButtonCount() === 1 &&
+        checkedSequenceCount() === 1 && importActionCount() > 0 &&
         document.querySelectorAll('[data-testid^="fla-frame-sequence-filmstrip-item-"]').length === 24;
       click('[data-testid="fla-unified-import"]');
       const importReceipt = await waitFor('[data-testid="fla-unified-import-receipt"]', node =>
@@ -853,7 +861,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         renderingPrimaryAction,
         cancelWorks,
         validRender: validRender.state === 'valid' && validRender.previewVisible && validRender.filmstripCount === 24 &&
-          validRender.ordered && !validRender.importEnabled && validRender.candidateSelectable && validRender.onePrimaryAction,
+          validRender.ordered && validImportActionDetected && !validRender.importEnabled && validRender.candidateSelectable && validRender.onePrimaryAction,
         filmstripBounded,
         firstFilmstripFrameReachable: firstFrameVisible,
         lastFilmstripFrameReachable: lastFrameVisible,

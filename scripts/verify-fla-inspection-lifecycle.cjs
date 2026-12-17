@@ -11,6 +11,8 @@
 
 'use strict';
 
+const { unifiedReview, candidate, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
+const { visibleFlaImportActions } = require('./lib/verification-fla-actions.cjs');
 const { app, BrowserWindow, dialog } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
@@ -432,29 +434,8 @@ async function readChooserOpenSurface(window) {
   })()`);
 }
 
-const unifiedReview = '[data-testid="fla-review-session"][data-workbench-route="unified"]';
-const candidate = kind => `${unifiedReview} [data-testid="fla-review-assets-panel"]:not([hidden]) [data-candidate-kind="${kind}"]`;
-
-const importAction = [
-  '[data-testid="fla-unified-import"]',
-  '[data-testid="fla-single-import"]',
-  '[data-testid="fla-frame-sequence-import-single"]',
-].map(selector => selector + ':enabled').join(', ');
-const hasVisibleImportAction = `[...document.querySelectorAll(${JSON.stringify(importAction)})]
-  .some(button => button.checkVisibility({ visibilityProperty: true }) &&
-    button.getAttribute('aria-disabled') !== 'true' && !button.closest('[inert]'))`;
-
-async function readReviewHandoff(window) {
-  await waitForSelector(window, `${unifiedReview} [data-testid="fla-c03-catalog-progress"][data-phase="ready"]`, 60_000);
-  return evaluate(window, `(() => ({
-    integratedReviewVisible: document.querySelector(${JSON.stringify(unifiedReview)})?.checkVisibility({ visibilityProperty: true }),
-    stageAPresent: Boolean(document.querySelector('[data-stage-a-state="inspecting"]')),
-    f3Present: Boolean(document.querySelector('[data-testid="fla-stage-f3-blocked"]')),
-    rasterCount: document.querySelectorAll(${JSON.stringify(candidate('raster'))}).length,
-    snapshotCount: document.querySelectorAll(${JSON.stringify(candidate('snapshot'))}).length,
-    successInterstitialPresent: Boolean(document.querySelector('[data-testid="fla-stage-a-success"], [data-testid="fla-review-success"]')),
-  }))()`);
-}
+const hasVisibleImportAction = `${visibleFlaImportActions}.length > 0`;
+const readReviewHandoff = window => readUnifiedFlaHandoff(window, waitForSelector);
 
 function readProjectState(projectRoot) {
   const filePath = join(projectRoot, 'project.json');

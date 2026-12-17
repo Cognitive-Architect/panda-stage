@@ -17,7 +17,6 @@ const CONTROLS = [
     id: 'strict-raster',
     basename: '\u6587\u4ef6.fla',
     sha256: '84682edcd49b8fcc072ae740188677bae9d7d0fd603b8bed51a7ac4ddeb3119f',
-    expectedRoute: 'v1-raster-review',
     expectedMediaCount: 158,
     recovered: false,
   },
@@ -25,7 +24,6 @@ const CONTROLS = [
     id: 'recovered-raster',
     basename: '\u6c99\u96d5\u8868\u60c5\u5927\u5168\uff08\u514d\u8d39\u5206\u4eab\uff0c\u77ed\u5267\u614e\u7528\uff09.fla',
     sha256: 'd7d92d3f38eaf3fbac812f991b1a9e7239480afaafb4bddf7e62a374355ebc59',
-    expectedRoute: 'v1-raster-review',
     expectedMediaCount: 128,
     recovered: true,
   },
@@ -33,7 +31,6 @@ const CONTROLS = [
     id: 'recovered-structure-first',
     basename: '\u5411\u53f3\u8d70.fla',
     sha256: '79f2cf9895997226512e3f2d59c288f183bcd7497a9c4d96112b03fdd7e98098',
-    expectedRoute: 'v2r-target-discovery',
     expectedMediaCount: 0,
     recovered: true,
   },
@@ -110,6 +107,7 @@ function bounded(control, probe) {
     recoveryApplied: response?.trace?.recoveryApplied ?? false,
     ingestMode: response?.trace?.ingestMode ?? null,
     catalog: response?.catalog ?? null,
+    workbench: response?.workbench ?? null,
     releaseAccepted: response?.releaseAccepted ?? false,
     projectMutation: response?.projectMutation ?? 'UNKNOWN',
     error: response?.error,
@@ -126,6 +124,15 @@ async function makeNoTargetFla(outPath) {
   const bytes = await zip.generateAsync({ type: 'nodebuffer' });
   writeFileSync(outPath, bytes);
   return sha256(bytes);
+}
+
+function unifiedControlPassed(control, expectedMediaCount, recovered) {
+  if (control?.processExitCode !== 0 || control.route !== 'unified' || control.mediaCount !== expectedMediaCount ||
+      control.recoveryApplied !== recovered || !control.catalog?.ok || !Number.isInteger(control.catalog.targetCount) ||
+      control.projectMutation !== 'NONE' || control.sourceHashInvariance !== 'PASS' || !control.releaseAccepted ||
+      !control.workbench?.integratedReviewVisible || control.workbench.f3Present || control.workbench.stageAPresent || control.workbench.successInterstitialPresent) return false;
+  return (control.workbench.rasterCount > 0) === (expectedMediaCount > 0) &&
+    (control.workbench.snapshotCount + control.workbench.sequenceCount > 0) === (control.catalog.targetCount > 0);
 }
 
 async function main() {
@@ -183,9 +190,13 @@ async function main() {
       id: control.id,
       firstRoute: first?.route,
       secondRoute: repeated.route,
-      deterministicRoute: first?.route === repeated.route,
+      deterministicRoute: first?.route === repeated.route &&
+        first?.catalog?.targetCount === repeated.catalog?.targetCount &&
+        first?.mediaCount === repeated.mediaCount &&
+        first?.recoveryApplied === repeated.recoveryApplied,
       sourceHashInvariance: repeated.sourceHashInvariance,
       releaseAccepted: repeated.releaseAccepted,
+      passed: unifiedControlPassed(repeated, control.expectedMediaCount, control.recovered),
     });
   }
 
@@ -212,23 +223,23 @@ async function main() {
   const recoveredRaster = results.find((item) => item.id === 'recovered-raster');
   const structureFirst = results.find((item) => item.id === 'recovered-structure-first');
   const receipt = {
-    schemaVersion: 'fla-v1.5-c4-electron-acceptance/1',
+    schemaVersion: 'fla-v1.5-c4-electron-acceptance/2',
     execution: {
       approvedCorpusPolicy: 'D:\\\u8868\u60c5\u5408\u96c6 only; three exact-hash top-level controls',
       sourceRootRecorded: false,
       privateVisualBytesRecorded: false,
-      parserPath: 'real Electron product inspection and existing V2-R catalog APIs',
+      parserPath: 'real Electron unified FLA workbench, production inspection and target directory',
       projectMutation: 'NONE: no V1, snapshot, or sequence commit API called',
     },
     controls: results,
     repeats,
     syntheticNoTarget: noTarget,
     summary: {
-      gateA: strictRaster?.route === 'v1-raster-review' && strictRaster.mediaCount === 158 && !strictRaster.recoveryApplied ? 'PASS' : 'FAIL',
-      gateB: recoveredRaster?.route === 'v1-raster-review' && recoveredRaster.mediaCount === 128 && recoveredRaster.recoveryApplied ? 'PASS' : 'FAIL',
-      gateC: structureFirst?.route === 'v2r-target-discovery' && structureFirst.mediaCount === 0 && structureFirst.recoveryApplied && structureFirst.catalog?.ok && structureFirst.catalog.targetCount > 0 ? 'PASS' : 'FAIL',
-      gateD: noTarget.route === 'v2r-target-discovery' && noTarget.catalog?.ok && noTarget.catalog.targetCount === 0 ? 'PASS' : 'FAIL',
-      gateE: repeats.every((item) => item.deterministicRoute && item.sourceHashInvariance === 'PASS' && item.releaseAccepted) && JSON.stringify(namesBefore) === JSON.stringify(namesAfter) ? 'PASS' : 'FAIL',
+      gateA: unifiedControlPassed(strictRaster, 158, false) ? 'PASS' : 'FAIL',
+      gateB: unifiedControlPassed(recoveredRaster, 128, true) ? 'PASS' : 'FAIL',
+      gateC: unifiedControlPassed(structureFirst, 0, true) && structureFirst.catalog.targetCount > 0 ? 'PASS' : 'FAIL',
+      gateD: unifiedControlPassed(noTarget, 0, false) && noTarget.catalog.targetCount === 0 ? 'PASS' : 'FAIL',
+      gateE: repeats.every((item) => item.deterministicRoute && item.passed) && JSON.stringify(namesBefore) === JSON.stringify(namesAfter) ? 'PASS' : 'FAIL',
       sourceHashInvariance: results.every((item) => item.sourceHashInvariance === 'PASS') ? 'PASS' : 'FAIL',
       sourceDirectoryArtifacts: JSON.stringify(namesBefore) === JSON.stringify(namesAfter) ? 'NONE' : 'CHANGED',
       projectMutationBeforeConfirm: 'NONE',
