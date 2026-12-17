@@ -826,9 +826,9 @@ async function main() {
         architectureChanged: false,
       },
       regressions: {
-        stageD: 'covered by verify:issue396-stage-d',
-        stageE: 'covered by verify:issue399-stage-e',
-        stageG: 'covered by verify:fla:unified-import',
+        stageD: 'separate verifier: verify:fla:snapshot-workbench',
+        stageE: 'separate verifier: verify:fla:sequence-range',
+        stageG: 'separate verifier: verify:fla:unified-import',
       },
       response,
     };

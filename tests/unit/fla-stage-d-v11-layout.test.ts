@@ -15,7 +15,7 @@ const session = readFileSync(
   'utf8',
 );
 const styles = readOrderedStylesheetSource();
-const verifier = readFileSync('scripts/verify-issue396-stage-d.cjs', 'utf8');
+const verifier = readFileSync('scripts/verify-fla-snapshot-workbench.cjs', 'utf8');
 
 describe('Issue #775 C03 preserves the Stage D render runners in one workbench', () => {
   it('replaces persistent route tabs while keeping the shared snapshot and sequence previews', () => {
