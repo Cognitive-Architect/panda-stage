@@ -3,6 +3,8 @@ import {
   applyUniversalMotionRetarget, createCharacterPartAnimationClip, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
   ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
+import { applyEnsembleRecipe } from '../../src/domain/actions/ensemble-recipe';
+import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 const pelvis = 'df37e1c2-0000-4000-8000-000000000001';
@@ -44,6 +46,31 @@ describe('Expansion #1777 axis retargeting', () => {
     const output = applyUniversalMotionRetarget(project, motionId, { shotId, layerId, startMs: 0 });
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(output.project)));
     expect(read(reopened)).toMatchObject({ offsetX: 0, offsetY: 5 });
+  });
+
+  it('applies a shared action to an ensemble actor with different proportions and no local action', () => {
+    const { project, characterId, shotId, layerId, read } = rig();
+    const character = project.characters.find(row => row.id === characterId);
+    if (character?.mode !== 'adaptive-parts') throw new Error('Missing target rig.');
+    const resized = withBones(project, characterId, character.bones!.map(bone => bone.id === torso ? { ...bone, length: 40 } : bone));
+    const registered = saveActionRecipe(resized, { name: '递件', steps: [], ensemble: {
+      roles: [{ id: 'sender', label: '递件演员', kind: 'actor' }, { id: 'prop', label: '包裹', kind: 'prop' }],
+      markers: [{ id: 'hand-off', label: '交接', offsetMs: 0 }],
+      steps: [{ id: crypto.randomUUID(), kind: 'action', slot: 'sender', preferredName: '不同轴的递件动作', offsetMs: 0,
+        syncId: 'hand-off', durationMs: 1000 }],
+    } });
+    const plainActionCount = character.actions?.length ?? 0;
+    const result = applyEnsembleRecipe(registered, { shotId, recipeId: registered.actionRecipes!.at(-1)!.id,
+      startMs: 0, tempo: 1, strength: 1, spacing: 1, slotBindings: { sender: layerId } });
+    expect(result.steps[0]).toMatchObject({ status: 'applied', timeMs: 0 });
+    expect(registered.shots[0]?.timelineEvents).toEqual(project.shots[0]?.timelineEvents);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+    const actor = reopened.characters.find(row => row.id === characterId);
+    expect(actor?.actions).toHaveLength(plainActionCount + 1);
+    const plan = planUniversalMotionRetarget(resized, motionId, characterId);
+    const expectedOffset = evaluateAnimationTrackAtTime(plan.boneTracks.find(row => row.property === 'transform.offsetY')!, 500);
+    expect(expectedOffset).toBeCloseTo(10);
+    expect(read(reopened).offsetY).toBeCloseTo(expectedOffset);
   });
 
   it('does not guess between duplicate slots and keeps a manual target after reopening', () => {

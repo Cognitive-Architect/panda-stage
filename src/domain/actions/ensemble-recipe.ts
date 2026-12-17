@@ -1,5 +1,7 @@
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
 import { applyCharacterActionEventSourceMapping } from '../services/CharacterActionCopyService';
+import { applyUniversalMotionRetarget } from '../services/UniversalMotionService';
+import { listAllUniversalMotions } from '../universal-motion-library';
 import { LayerSchema } from '../models/layer';
 import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
 import { ACTION_PRESET_BY_ID } from './ActionPreset';
@@ -75,6 +77,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     markers.set(marker.id, { id: added.marker.id, label: marker.label });
   }
   const receipts = new Map<string, Receipt>();
+  const retargetWarnings: string[] = [];
   const cameraKeysByStep = new Map<string, number[]>();
   const parentKeysByStep = new Map<string, Array<{ layerId: string; timeMs: number }>>();
   const originLayerId = slots.find(row => row.kind === 'actor' && row.layerId)?.layerId;
@@ -123,6 +126,29 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
           const requested = options.stepBindings?.[step.id];
           const match = requested ? available.find(row => row.id === requested) :
             available.find(row => row.name.trim().toLocaleLowerCase() === step.preferredName.trim().toLocaleLowerCase());
+          if (!match && step.kind === 'action') {
+            const candidates = listAllUniversalMotions(draft.universalMotions).filter(motion => requested
+              ? motion.id === requested : motion.name.trim().toLocaleLowerCase() === step.preferredName.trim().toLocaleLowerCase());
+            if (candidates.length > 1 && !step.fallback) throw new Error(`有多个通用动作叫“${step.preferredName}”；请指定动作。`);
+            if (candidates.length === 1) {
+              try {
+                const retargeted = applyUniversalMotionRetarget(draft, candidates[0]!.id, {
+                  ...target, endMs, amplitudeScale: strength, loop: step.loop,
+                  playbackRate: Math.max(CHARACTER_ACTION_SOURCE_MIN_RATE, Math.min(CHARACTER_ACTION_SOURCE_MAX_RATE, tempo * (step.sourceRate ?? 1))),
+                });
+                if (retargeted.plan.ambiguousSlots.length) throw new Error('通用动作有多义骨骼，请先保存明确映射。');
+                if (!retargeted.eventId) throw new Error('通用动作没有生成可编辑事件。');
+                next = step.sourceStartMs !== undefined || step.sourceEndMs !== undefined || step.reverse
+                  ? applyCharacterActionEventSourceMapping(retargeted.project, { shotId, layerId: slot.layerId, eventId: retargeted.eventId }, {
+                    sourceStartMs: step.sourceStartMs, sourceEndMs: step.sourceEndMs, reverse: step.reverse, loop: step.loop,
+                  }) : retargeted.project;
+                retargetWarnings.push(...retargeted.plan.warnings.map(warning => `${slot.label}：${warning}`));
+                break;
+              } catch (error) {
+                if (!step.fallback || requested) throw error;
+              }
+            }
+          }
           if (!match && step.kind === 'action' && step.fallback) {
             const fallback = { ...legacy, kind: 'preset' as const, presetId: step.fallback };
             if (!ACTION_PRESET_BY_ID[fallback.presetId]) throw new Error('找不到该角色的备用动作。');
@@ -242,7 +268,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   for (const step of cyclic) receipts.set(step.id, { stepId: step.id, slot: step.slot, kind: step.kind, timeMs: timeFor(step),
     status: 'skipped', reason: '依赖关系成环。' });
   const applied = [...receipts.values()].filter(row => row.status === 'applied');
-  const warnings: string[] = [];
+  const warnings: string[] = [...retargetWarnings];
   for (const [markerId, marker] of markers) {
     const group = ensemble.steps.filter(step => step.syncId === markerId && receipts.get(step.id)?.status === 'applied');
     const eventIds = group.flatMap(row => receipts.get(row.id)?.eventIds ?? []);
