@@ -10,7 +10,7 @@
 All three production decoders now compute a signed integer component plus an unsigned fractional magnitude, then apply the existing twips-to-pixels scale:
 
 - [Main static snapshot decoder](../../src/main/services/fla-static-snapshot-svg-builder.ts)
-- [Renderer Edge decoder](../../src/renderer/fla-import/parser-core/edge-decoder.ts)
+- [Shared Edge decoder](../../src/shared/fla-edge-decoder.ts), used by the parser and Main snapshot path
 - MorphShape coordinate decoding in [FLAParser](../../src/renderer/fla-import/parser-core/fla-parser.ts)
 
 The patch changes no edge grouping, fill ownership, contour reconstruction, path assembly, endpoint tolerance, snapping, or connector geometry. No source FLA was modified.
