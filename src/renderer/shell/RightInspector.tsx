@@ -189,6 +189,7 @@ export function getRightInspectorLayerSummary(
       ) ?? null;
     return { asset, typeLabel: '内嵌视频图层' };
   }
+  if (source.kind === 'particle') return { asset: null, typeLabel: '几何粒子发射器' };
 
   const character =
     snapshot.project.characters?.find(

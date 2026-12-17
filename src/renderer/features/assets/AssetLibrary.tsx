@@ -332,6 +332,10 @@ export function AssetLibrary({
     useState<FlaInspectionOperation | null>(null);
   const [localLibraryOpen, setLocalLibraryOpen] = useState(false);
   const [libraryUpdates, setLibraryUpdates] = useState<number>(0);
+  const linkedVersionKey = [
+    ...(liveSnapshot?.project.characters.flatMap(character => character.importProvenance?.library ? [character.importProvenance.library] : []) ?? []),
+    ...(liveSnapshot?.project.libraryInstallations ?? []),
+  ].filter(link => link.mode === 'follow').map(link => `${link.entryId}:${link.versionId}`).join('|');
   useEffect(() => {
     let alive = true;
     const current = editorProjectStore.getSnapshot();
@@ -352,7 +356,7 @@ export function AssetLibrary({
       }).length);
     }).catch(() => undefined);
     return () => { alive = false; };
-  }, [liveSnapshot?.project.id, liveSnapshot?.projectRoot]);
+  }, [liveSnapshot?.project.id, liveSnapshot?.projectRoot, linkedVersionKey]);
   const lastLocalLibraryRequest = useRef(localResourceLibraryRequestToken ?? 0);
   useEffect(() => {
     if (localResourceLibraryRequestToken === undefined || localResourceLibraryRequestToken === lastLocalLibraryRequest.current) return;

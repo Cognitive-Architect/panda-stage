@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 const IdSchema = z.string().uuid();
 export const ResourceLibraryModeSchema = z.enum(['follow', 'frozen', 'independent']);
+export const DEFAULT_RESOURCE_LIBRARY_MODE = 'follow' as const;
 export const ResourceLibraryBindingSchema = z.strictObject({
   entryId: IdSchema, versionId: IdSchema, mode: ResourceLibraryModeSchema,
   /** Only slots that could not advance retain their older comparison baseline. */

@@ -5,7 +5,8 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
 import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
-import type { ResourceLibraryMode } from '../../../domain/models/importProvenance';
+import { DEFAULT_RESOURCE_LIBRARY_MODE, type ResourceLibraryMode } from '../../../domain/models/importProvenance';
+import { LIBRARY_RELEASE_PUBLISHED } from './autoFollowLibrary';
 import { Button, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
@@ -141,7 +142,10 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         setTag('');
       }
       if (response.status === 'entry') {
-        if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
+        if (request.kind === 'publish-resource' || request.kind === 'publish') {
+          pendingPublication.current = null;
+          window.dispatchEvent(new Event(LIBRARY_RELEASE_PUBLISHED));
+        }
         const updated = response.entry;
         setCatalog(previous => previous ? {
           ...previous,
@@ -302,12 +306,12 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
               {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
             </select></label>
-            <label>导入关系<select value={importMode || (entry.kind === 'character' ? 'follow' : 'independent')} disabled={busy || !!entry.retired}
+            <label>导入关系<select value={importMode || DEFAULT_RESOURCE_LIBRARY_MODE} disabled={busy || !!entry.retired}
               onChange={event => setImportMode(event.target.value as ResourceLibraryMode)}>
               <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
             </select></label>
             <Button disabled={busy || !!entry.retired} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
-              scope: scope(), entryId: entry.id, mode: importMode || (entry.kind === 'character' ? 'follow' : 'independent'), ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
+              scope: scope(), entryId: entry.id, mode: importMode || DEFAULT_RESOURCE_LIBRARY_MODE, ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
             <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
               entryId: entry.id, patch: { favorite: !entry.favorite } }))}>{entry.favorite ? '取消收藏' : '收藏'}</Button>
             <Button variant="secondary" disabled={busy} onClick={() => {

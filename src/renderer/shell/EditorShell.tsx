@@ -1,5 +1,6 @@
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
+import { autoFollowLibrary, LIBRARY_RELEASE_PUBLISHED } from '../features/assets/autoFollowLibrary';
 import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
@@ -1994,6 +1995,44 @@ export function EditorShell(): React.JSX.Element {
         );
       });
   }, [projectSnapshot, session]);
+
+  useEffect(() => {
+    if (openInstanceId === null || !projectSnapshot?.projectRoot || recoveryCandidate) return;
+    const api = window.pandaStage.projectResourceImport;
+    if (!api?.library) return;
+    const library = api.library;
+    const root = projectSnapshot.projectRoot;
+    let active = true, running = false;
+    let timer: number;
+    const stillOpen = () => active && editorProjectStore.getProjectInstanceId() === openInstanceId &&
+      editorProjectStore.getSnapshot()?.projectRoot === root;
+    const follow = async () => {
+      if (!stillOpen() || running) return;
+      running = true;
+      try {
+        const result = await autoFollowLibrary({ store: editorProjectStore, library, api, stillOpen, synchronize: async snapshot => {
+          const synced = await session.syncAutosave(snapshot);
+          return !synced || synced.ok;
+        } });
+        if (!stillOpen()) return;
+        if (result.uncertain) setStatus('资源自动同步结果待核对，请先重开项目，不要重试。');
+        else if (result.updated) setStatus(`已自动跟随 ${result.updated} 项兼容资源；有覆盖或差异的内容保持本地版本。`);
+      } catch {
+        // An unmounted/unavailable local library does not prevent opening a Project.
+      } finally { running = false; }
+    };
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void follow(), 500);
+    };
+    schedule();
+    window.addEventListener(LIBRARY_RELEASE_PUBLISHED, schedule);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      window.removeEventListener(LIBRARY_RELEASE_PUBLISHED, schedule);
+    };
+  }, [openInstanceId, projectSnapshot?.projectRoot, recoveryCandidate, session]);
 
   useEffect(() => {
     return window.pandaStage.nativeClose.onSyncRequest(({ requestId }) => {

@@ -1,6 +1,7 @@
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import type { ResourceLibraryMode, ResourceLibraryResourceKind } from '../../domain/models/importProvenance';
+import { DEFAULT_RESOURCE_LIBRARY_MODE } from '../../domain/models/importProvenance';
 import { installNativeLibraryDefinition, upgradeNativeLibraryDefinition } from './NativeLibraryInstallationService';
 import type { BorrowedRig } from '../../domain/models/character';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
@@ -158,7 +159,7 @@ function canShareAssetIdentity(project: Project, publication: SelectionSession['
   // Identical bytes only qualify for the same installed relationship. In
   // particular, a following A and a frozen B must not share an editable asset ID.
   return installed?.entryId === publication.entryId && installed.versionId === publication.versionId &&
-    installed.sourceId === source.id && installed.mode === (publication.mode ?? 'independent');
+    installed.sourceId === source.id && installed.mode === (publication.mode ?? DEFAULT_RESOURCE_LIBRARY_MODE);
 }
 
 interface PreflightSourceAsset {
@@ -910,7 +911,7 @@ export class ProjectResourceImportService {
           } else if (session.library && candidate.importedCharacters.length) {
             const { entryId, versionId, characterId, mode } = session.library;
             const installed = candidate.importedCharacters.map(character => character.importProvenance?.sourceDefinitionId === characterId
-              ? { ...character, importProvenance: { ...character.importProvenance, library: { entryId, versionId, mode: mode ?? 'follow' as const } } }
+              ? { ...character, importProvenance: { ...character.importProvenance, library: { entryId, versionId, mode: mode ?? DEFAULT_RESOURCE_LIBRARY_MODE } } }
               : character);
             candidate.importedCharacters = installed;
             candidate.project = ProjectSchema.parse({ ...candidate.project, characters: candidate.project.characters.map(character =>

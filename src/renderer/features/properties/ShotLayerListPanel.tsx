@@ -92,6 +92,7 @@ const LAYER_TYPES = {
   animation: { icon: Layers2, label: '动画' },
   graphic: { icon: Layers2, label: 'Graphic' },
   composition: { icon: Layers2, label: '合成' },
+  particle: { icon: Crosshair, label: '几何粒子' },
   video: { icon: Film, label: '视频' },
 } as const;
 

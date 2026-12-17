@@ -3,6 +3,7 @@ import { isFlaGraphicDefinition } from '../../domain/models/animation';
 import { materializeSharedSceneIntoShot } from '../../domain/services/SharedSceneService';
 import { ProjectSchema, type Project } from '../../domain/models/project';
 import type { NativeResourceLibraryKind, NativeResourceLibraryInstallation, ResourceLibraryMode } from '../../domain/models/importProvenance';
+import { DEFAULT_RESOURCE_LIBRARY_MODE } from '../../domain/models/importProvenance';
 import { nativeLibraryDefinitions, type NativeLibraryDefinition } from '../../domain/services/NativeResourceLibraryInstallation';
 import { collectProjectResourceClosure, type BuiltProjectResourceImportCandidate } from '../../domain/services/ProjectResourceImportPlanner';
 import type { ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
@@ -43,7 +44,7 @@ export function installNativeLibraryDefinition(before: Project, candidate: Built
   const previous = rows.find(row => row.kind === kind && row.targetId === target.id && row.actorId === actorId);
   if (previous) {
     if (previous.entryId !== publication.entryId || previous.versionId !== publication.versionId ||
-        previous.sourceId !== selection.id || previous.mode !== (publication.mode ?? 'independent'))
+        previous.sourceId !== selection.id || previous.mode !== (publication.mode ?? DEFAULT_RESOURCE_LIBRARY_MODE))
       throw new Error('该资源身份已绑定不同来源、版本或关系；请作为独立目标导入。');
     return candidate.project;
   }
@@ -52,7 +53,7 @@ export function installNativeLibraryDefinition(before: Project, candidate: Built
     : undefined;
   const installed: NativeResourceLibraryInstallation = {
     id: randomUUID(), kind, sourceId: selection.id, targetId: target.id, entryId: publication.entryId,
-    versionId: publication.versionId, mode: publication.mode ?? 'independent', installedSignature: libraryDefinitionDigest(candidate.project, kind, target),
+    versionId: publication.versionId, mode: publication.mode ?? DEFAULT_RESOURCE_LIBRARY_MODE, installedSignature: libraryDefinitionDigest(candidate.project, kind, target),
     ...(actorId ? { actorId } : {}),
     ...(sourceMemberIds ? { sourceMemberIds } : {}),
     ...(selection.actionTarget ? { actorBinding: selection.actionTarget } : {}),

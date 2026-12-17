@@ -102,6 +102,7 @@ export async function commitCrossProjectResourceImport(options: {
   expectedSourceProjectId?: string;
   expectedSourceRoot?: string;
   expectedSourceUpdatedAt?: string;
+  historyLabel?: string;
   api?: ProjectResourceImportApi;
   store?: EditorProjectStore;
 }): Promise<CrossProjectResourceImportCommitResult> {
@@ -170,9 +171,9 @@ export async function commitCrossProjectResourceImport(options: {
         lease,
         response.project,
         response.savedRevision,
-        (response.createdShotIds?.length ?? 0) > 0
+        options.historyLabel ?? ((response.createdShotIds?.length ?? 0) > 0
           ? '从其他工程导入镜头模板'
-          : '从其他工程导入素材',
+          : '从其他工程导入素材'),
       );
     }
     const reusedCharacterIds = new Set(response.reusedCharacterIds ?? []);

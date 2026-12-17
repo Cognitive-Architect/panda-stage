@@ -556,7 +556,8 @@ describe('ProjectResourceImportService integration', () => {
     const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
     for (const { entry } of [sound!, frozenSound, graphic, firstImage, secondImage]) {
       const result = await runLibraryOperation({ library, resources: importer, readSnapshot },
-        libraryDirectory, { kind: 'select', entryId: entry.id, mode: entry.id === sound!.entry.id ? 'follow' : entry.kind === 'audio' || entry.kind === 'image' ? 'frozen' : 'independent' }, scope);
+        libraryDirectory, { kind: 'select', entryId: entry.id, ...(entry.id === sound!.entry.id ? {} :
+          { mode: entry.kind === 'audio' || entry.kind === 'image' ? 'frozen' : 'independent' }) }, scope);
       if (!result.selection?.ok || result.selection.status !== 'selected') throw new Error('No selected package.');
       expect(result.selection.items).toMatchObject([{ id: entry.definitionId, kind: entry.kind }]);
       expect(result.selection.items).toHaveLength(1);
