@@ -16,10 +16,14 @@ const { createHash } = require('node:crypto');
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const JSZip = require('jszip');
+const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
+const { openFlaImport } = require('./lib/verification-menus.cjs');
 
 const DEFAULT_ACCEPTANCE_ROOT = 'D:\\PandaStage-Acceptance\\issue399-stage-e';
+const { FLA_FRAME_SEQUENCE_LIMITS } = require('../dist-electron/shared/fla-frame-sequence-api.js');
+const MAX_SEQUENCE_FRAMES = FLA_FRAME_SEQUENCE_LIMITS.MAX_SEQUENCE_FRAMES;
 const SYNTHETIC_TARGET_COUNT = 25;
-const RANGE_TARGET_FRAME_COUNT = 30;
+const RANGE_TARGET_FRAME_COUNT = MAX_SEQUENCE_FRAMES + 4;
 const SIMPLE_RECT_CUBICS = '!0 0|100 0|100 100|0 100|0 0';
 
 function parseArgs(argv) {
@@ -53,6 +57,10 @@ function delay(ms) {
 }
 
 function buildSymbolXml(symbolName, color, offset, frameCount) {
+  const baseColor = Number.parseInt(color.slice(1), 16);
+  // Translations alone can disappear when each frame is cropped. Keep this
+  // 24-image import fixture visibly distinct after production cropping.
+  const frameColor = index => '#' + ((baseColor + index * 0x101) & 0xffffff).toString(16).padStart(6, '0');
   const frames = Array.from({ length: frameCount }, (_, frameIndex) => `
             <DOMFrame index="${frameIndex}">
               <DOMGroup>
@@ -61,7 +69,7 @@ function buildSymbolXml(symbolName, color, offset, frameCount) {
                   <DOMShape>
                     <matrix><Matrix a="1" d="1" tx="0" ty="0"/></matrix>
                     <fills>
-                      <FillStyle index="1"><SolidColor color="${color}" alpha="1"/></FillStyle>
+                      <FillStyle index="1"><SolidColor color="${frameColor(frameIndex)}" alpha="1"/></FillStyle>
                     </fills>
                     <strokes/>
                     <edges><Edge fillStyle1="1" cubics="${SIMPLE_RECT_CUBICS}"/></edges>
@@ -213,7 +221,7 @@ async function pumpRealInputRequests(mainWindow, pathState) {
           ? 'rangeStart'
           : 'rangeEnd';
         return input instanceof HTMLInputElement && input.value === ${JSON.stringify(request.value)} &&
-          range instanceof HTMLElement && range.dataset[stateKey] === ${JSON.stringify(request.value)};
+          range instanceof HTMLElement && range.dataset[stateKey] === ${JSON.stringify(request.frameIndex)};
       })()`);
       if (applied) {
         await mainWindow.webContents.executeJavaScript(
@@ -227,12 +235,20 @@ async function pumpRealInputRequests(mainWindow, pathState) {
 }
 
 async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAcceptance = false } = {}) {
+  const { projectRoot } = await openEmptyFlaProject(mainWindow, acceptanceRoot, projectName, async (window, selector) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (await window.webContents.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)) return;
+      await delay(50);
+    }
+    throw new Error('Timed out waiting for ' + selector);
+  });
+  await openFlaImport(mainWindow);
   return mainWindow.webContents.executeJavaScript(`
     (async () => {
-      const acceptanceRoot = ${JSON.stringify(acceptanceRoot)};
+      const projectRoot = ${JSON.stringify(projectRoot)};
       const projectName = ${JSON.stringify(projectName)};
       const isManualAcceptance = ${manualAcceptance ? 'true' : 'false'};
-      const maxSequenceFrames = ${MAX_SEQUENCE_FRAMES_PLACEHOLDER};
+      const maxSequenceFrames = ${MAX_SEQUENCE_FRAMES};
       const delay = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
       const waitFor = async (selector, predicate = () => true, timeoutMs = 60_000) => {
@@ -266,13 +282,17 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       const setControlledInput = async (selector, value) => {
         const input = document.querySelector(selector);
         if (!(input instanceof HTMLInputElement)) throw new Error('Missing input ' + selector);
-        if (input.value === value) return;
         if (selector.includes('fla-frame-sequence-start') || selector.includes('fla-frame-sequence-end')) {
+          // Test cases use zero-based indices; enter the same positions as a
+          // user would and compare the renderer's actual persisted indices.
+          const oneBased = String(Number(value) + 1);
+          if (input.value === oneBased) return;
           const requestId = String(++inputRequestId);
           document.documentElement.dataset.issue399InputRequest = JSON.stringify({
             id: requestId,
             selector,
-            value,
+            frameIndex: value,
+            value: oneBased,
           });
           const deadline = Date.now() + 10_000;
           while (document.documentElement.dataset.issue399InputAck !== requestId) {
@@ -291,6 +311,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           delete document.documentElement.dataset.issue399InputAck;
           return;
         }
+        if (input.value === value) return;
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
         if (!setter) throw new Error('Input value setter is unavailable');
         input.focus();
@@ -341,48 +362,25 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         delete document.documentElement.dataset.issue399CaptureDone;
       };
 
-      const createProjectThroughUi = async () => {
-        await waitFor('[data-testid="new-project-button"]');
-        click('[data-testid="new-project-button"]');
-        await waitFor('[data-testid="new-project-dialog"]');
-        await setControlledInput('[data-testid="new-project-parent-directory"]', acceptanceRoot);
-        await setControlledInput('[data-testid="new-project-name"]', projectName);
-        await waitFor('[data-testid="new-project-confirm"]', (element) => !element.disabled);
-        click('[data-testid="new-project-confirm"]');
-        await waitFor('[data-testid="editor-layout"]');
-        await waitFor('[data-activity="assets"]');
-        click('[data-activity="assets"]');
-        await waitFor('[data-testid="asset-library"]');
-        await waitFor('[data-testid="asset-browser-view"]');
-      };
-
-      const openSequenceReview = async () => {
-        await waitFor(
-          '[data-testid="asset-import-fla"], [data-testid="resource-asset-import-fla"]',
-          () => {
-            const direct = document.querySelector('[data-testid="asset-import-fla"]');
-            const resource = document.querySelector('[data-testid="resource-asset-import-fla"]');
-            return Boolean(
-              (direct instanceof HTMLButtonElement && !direct.disabled) ||
-              (resource instanceof HTMLButtonElement && !resource.disabled),
-            );
-          },
-        );
-        const direct = document.querySelector('[data-testid="asset-import-fla"]');
-        const resource = document.querySelector('[data-testid="resource-asset-import-fla"]');
-        const action = direct instanceof HTMLButtonElement && !direct.disabled ? direct : resource;
-        if (!(action instanceof HTMLButtonElement) || action.disabled) {
-          throw new Error('No enabled FLA import action is available');
-        }
+      const workbenchSelector = '[data-testid="fla-c03-workbench"]';
+      const gridSelector = '[data-testid="fla-c03-candidate-grid"]';
+      const sequenceRowSelector = 'li[data-candidate-kind="sequence"]';
+      const sequenceRows = () => [...document.querySelectorAll(gridSelector + ' ' + sequenceRowSelector)];
+      const supportedTargets = () => sequenceRows().filter(row => row.querySelector('.fla-c03-candidate-focus:enabled'));
+      const sequenceLabel = row => row?.querySelector('.fla-c03-candidate-copy strong')?.textContent?.trim() ?? '';
+      const activeTarget = () => sequenceRows().find(row =>
+        row.dataset.candidateIdentity === document.querySelector('[data-testid="fla-c03-preview"]')?.dataset.previewCandidateIdentity);
+      const focusTarget = row => {
+        const action = row?.querySelector('.fla-c03-candidate-focus');
+        if (!(action instanceof HTMLButtonElement) || action.disabled) throw new Error('Sequence target cannot be focused.');
         action.click();
-        await waitFor('[data-testid="fla-review-zero-raster"]');
-        await waitFor('[data-testid="fla-render-workbench"]');
-        click('[data-testid="fla-render-mode-sequence"]');
-        await waitFor('[data-testid="fla-frame-sequence-review"]');
-        await waitFor('[data-testid="fla-frame-sequence-range"]');
-        await waitFor('[data-testid="fla-frame-sequence-targets"]', (element) =>
-          element.querySelectorAll('input[type="radio"][data-testid^="fla-frame-sequence-target-"]').length > 0,
-        );
+      };
+      const openSequenceReview = async () => {
+        await waitFor(workbenchSelector + ' [data-testid="fla-c03-catalog-progress"][data-phase="ready"]');
+        await waitFor(gridSelector + ' ' + sequenceRowSelector);
+        const rows = supportedTargets();
+        focusTarget(rows.find(row => sequenceLabel(row).includes('range-cap')) ?? rows[0]);
+        await waitFor('[data-testid="fla-frame-sequence-range"]', element => element.checkVisibility());
       };
 
       const readLayout = () => {
@@ -398,22 +396,20 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
             height: rect.height,
           };
         };
-        const targetList = document.querySelector('[data-testid="fla-frame-sequence-targets"]');
-        const targetRows = targetList ? [...targetList.querySelectorAll('li')].filter(
-          (row) => row.querySelector('input[data-testid^="fla-frame-sequence-target-"]'),
-        ) : [];
+        const targetList = document.querySelector(gridSelector);
+        const targetRows = sequenceRows();
         const filmstrip = document.querySelector('[data-testid="fla-frame-sequence-filmstrip"]');
-        const reviewBody = document.querySelector('[data-testid="fla-review-body"]');
+        const reviewBody = document.querySelector('.fla-c03-workbench-content');
         const listStyle = targetList ? getComputedStyle(targetList) : null;
         const bodyStyle = reviewBody ? getComputedStyle(reviewBody) : null;
         return {
           viewport: { width: window.innerWidth, height: window.innerHeight },
           session: rectData(document.querySelector('[data-testid="fla-review-session"]')),
-          workbench: rectData(document.querySelector('[data-testid="fla-render-workbench"]')),
-          header: rectData(document.querySelector('[data-testid="fla-render-workbench-header"]')),
+          workbench: rectData(document.querySelector(workbenchSelector)),
+          header: rectData(document.querySelector('[data-testid="fla-review-header"]')),
           range: rectData(document.querySelector('[data-testid="fla-frame-sequence-range"]')),
-          preview: rectData(document.querySelector('[data-testid="fla-frame-sequence-preview-area"]')),
-          actionBar: rectData(document.querySelector('[data-testid="fla-frame-sequence-action-bar"]')),
+          preview: rectData(document.querySelector('[data-testid="fla-c03-preview"]')),
+          actionBar: rectData(document.querySelector('.fla-c03-sequence-actions')),
           targetList: {
             rect: rectData(targetList),
             scrollHeight: targetList?.scrollHeight ?? 0,
@@ -436,33 +432,41 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           reviewBody: {
             rect: rectData(reviewBody),
             scrollHeight: reviewBody?.scrollHeight ?? 0,
+            scrollTop: reviewBody?.scrollTop ?? 0,
             clientHeight: reviewBody?.clientHeight ?? 0,
             overflowY: bodyStyle?.overflowY ?? '',
           },
           documentScrollHeight: document.documentElement.scrollHeight,
           documentClientHeight: document.documentElement.clientHeight,
           primaryActionCount: document.querySelectorAll(
-            '.fla-frame-sequence-action-bar .fla-render-primary-action',
+            '[data-testid="fla-frame-sequence-render"]:enabled, [data-testid="fla-frame-sequence-cancel"]:enabled, ' +
+            (document.querySelector('[data-testid="fla-frame-sequence-import-single"]:enabled')
+              ? '[data-testid="fla-frame-sequence-import-single"]:enabled'
+              : '[data-testid="fla-frame-sequence-rerender"]:enabled'),
           ).length,
         };
       };
 
+      const requestSequenceRender = async () => {
+        const action = await waitFor(
+          '[data-testid="fla-frame-sequence-render"]:enabled, [data-testid="fla-frame-sequence-rerender"]:enabled',
+          node => node.checkVisibility(),
+        );
+        action.click();
+      };
       const reviewState = () => document.querySelector('[data-testid="fla-frame-sequence-review"]')?.getAttribute('data-preview-state') ?? '';
-      const importButtonCount = () => document.querySelectorAll('[data-testid^="fla-frame-sequence-candidate-check-"]:checked').length;
+      const importButtonCount = () => document.querySelectorAll(gridSelector + ' ' + sequenceRowSelector + ' input[type=checkbox]:checked').length;
       const readRangeState = () => {
         const startInput = document.querySelector('[data-testid="fla-frame-sequence-start"]');
         const endInput = document.querySelector('[data-testid="fla-frame-sequence-end"]');
         const range = document.querySelector('[data-testid="fla-frame-sequence-range"]');
         const rangeError = document.querySelector('[data-testid="fla-frame-sequence-range-error"]');
         const renderButton = document.querySelector('[data-testid="fla-frame-sequence-render"]');
-        const selectedRadio = document.querySelector('[data-testid^="fla-frame-sequence-target-"]:checked');
-        const selectedRow = selectedRadio?.closest('li');
-        const frameCountText = selectedRow?.querySelector('.fla-frame-sequence-target-copy small')?.textContent ?? '';
-        const targetFrameCount = Number(frameCountText.match(/\\d+/u)?.[0] ?? NaN);
+        const targetFrameCount = startInput instanceof HTMLInputElement ? Number(startInput.max) : NaN;
         const startValue = startInput instanceof HTMLInputElement ? startInput.value : '';
         const endValue = endInput instanceof HTMLInputElement ? endInput.value : '';
-        const startFrameIndex = Number(startValue);
-        const endFrameIndex = Number(endValue);
+        const startFrameIndex = Number(startValue) - 1;
+        const endFrameIndex = Number(endValue) - 1;
         const rangeValid = Number.isInteger(startFrameIndex) && Number.isInteger(endFrameIndex) &&
           startFrameIndex >= 0 && endFrameIndex >= startFrameIndex && endFrameIndex < targetFrameCount &&
           endFrameIndex - startFrameIndex + 1 <= maxSequenceFrames && rangeError === null;
@@ -484,7 +488,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         return button instanceof HTMLButtonElement && !button.disabled;
       };
       const sequenceCandidateSelectable = () => {
-        const checkbox = document.querySelector('[data-testid^="fla-frame-sequence-candidate-check-"]');
+        const checkbox = document.querySelector(gridSelector + ' ' + sequenceRowSelector + '.is-focused input[type=checkbox]');
         return checkbox instanceof HTMLInputElement && !checkbox.disabled && !checkbox.checked;
       };
       const isViewportVisible = (rect) => Boolean(
@@ -496,7 +500,6 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         child.left >= parent.left - 1 && child.right <= parent.right + 1,
       );
 
-      await createProjectThroughUi();
       const initial = readProjectState();
       await openSequenceReview();
       await delay(100);
@@ -508,52 +511,45 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           10_000,
         );
         const manualInitialRange = readRangeState();
-        const selectedRadio = document.querySelector('[data-testid^="fla-frame-sequence-target-"]:checked');
-        const selectedRow = selectedRadio?.closest('li');
+        const selectedRow = activeTarget();
         return {
           ok: manualInitialRange.rangeValid && manualInitialRange.renderButtonEnabled,
           acceptanceKind: 'maintainer-manual-acceptance',
-          selectedTargetId: selectedRadio?.getAttribute('data-testid') ?? null,
-          selectedTargetLabel: selectedRow?.querySelector('strong')?.textContent?.trim() ?? null,
+          selectedTargetId: selectedRow?.dataset.candidateIdentity ?? null,
+          selectedTargetLabel: sequenceLabel(selectedRow) || null,
           targetFrameCount: manualInitialRange.targetFrameCount,
           initialRange: manualInitialRange,
           projectName,
-          projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
+          projectRoot,
           projectMutation: 'NO_PREVIEW; NO_IMPORT; MANUAL_ACCEPTANCE_WINDOW_LEFT_OPEN',
         };
       }
 
-      const targetCount = Number((document.querySelector('[data-testid="fla-frame-sequence-target-count"]')?.textContent ?? '').match(/\\d+/u)?.[0] ?? 0);
-      const targetLabels = [...document.querySelectorAll('[data-testid="fla-frame-sequence-targets"] li strong')]
-        .map((element) => element.textContent?.trim() ?? '')
-        .filter(Boolean);
-      const supportedRadios = () => [...document.querySelectorAll('input[type="radio"][data-testid^="fla-frame-sequence-target-"]')]
-        .filter((radio) => !radio.disabled);
-      const supportedTargetCount = supportedRadios().length;
-
-      const targetSearch = document.querySelector('[data-testid="fla-frame-sequence-target-search"]');
-      const searchQuery = targetLabels[targetLabels.length - 1] ?? '';
+      const targetCount = sequenceRows().length;
+      const targetLabels = sequenceRows().map(sequenceLabel).filter(Boolean);
+      const supportedTargetCount = supportedTargets().length;
+      const searchSelector = '[data-testid="fla-c03-search"]';
+      const searchQuery = targetLabels.at(-1) ?? '';
       let searchMatches = false;
-      if (targetSearch instanceof HTMLInputElement && searchQuery) {
-        await setControlledInput('[data-testid="fla-frame-sequence-target-search"]', searchQuery);
-        await waitFor('[data-testid="fla-frame-sequence-targets"]', (element) =>
-          element.querySelectorAll('input[data-testid^="fla-frame-sequence-target-"]').length === 1,
-        );
-        searchMatches = document.querySelectorAll(
-          '[data-testid="fla-frame-sequence-targets"] input[data-testid^="fla-frame-sequence-target-"]',
-        ).length === 1;
-        await setControlledInput('[data-testid="fla-frame-sequence-target-search"]', '');
-        await waitFor('[data-testid="fla-frame-sequence-targets"]', (element) =>
-          element.querySelectorAll('input[data-testid^="fla-frame-sequence-target-"]').length === targetCount,
-        );
+      if (document.querySelector(searchSelector) instanceof HTMLInputElement && searchQuery) {
+        await setControlledInput(searchSelector, searchQuery);
+        await waitFor(gridSelector, () => sequenceRows().length === 1);
+        searchMatches = sequenceLabel(sequenceRows()[0]) === searchQuery;
+        await setControlledInput(searchSelector, '');
+        await waitFor(gridSelector, () => sequenceRows().length === targetCount);
       }
 
       const topLayout = readLayout();
       document.documentElement.dataset.issue399CaptureMarker = 'top';
       await waitForCapture('top');
-      const targetList = document.querySelector('[data-testid="fla-frame-sequence-targets"]');
+      const targetList = document.querySelector(gridSelector);
       if (!(targetList instanceof HTMLElement)) throw new Error('Stage E target list is not scrollable');
-      targetList.scrollTop = targetList.scrollHeight;
+      const lastSequence = sequenceRows().at(-1);
+      if (!(lastSequence instanceof HTMLElement)) throw new Error('Stage E sequence list is empty.');
+      // Other candidate kinds share this scroll owner; its absolute bottom
+      // is not necessarily the last sequence target.
+      const bottomDelta = lastSequence.getBoundingClientRect().bottom - targetList.getBoundingClientRect().bottom;
+      targetList.scrollTop += Math.max(0, Math.ceil(bottomDelta));
       targetList.dispatchEvent(new Event('scroll', { bubbles: true }));
       await delay(100);
       const bottomLayout = readLayout();
@@ -568,9 +564,13 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           topLayout.workbench.height <= topLayout.session.height + 1 &&
           topLayout.workbench.bottom <= topLayout.session.bottom + 1,
         ),
+        // The hidden container can report the height of clipped content;
+        // measure its actual viewport boundary and whether the page moves.
         pageNotStretched: topLayout.reviewBody.overflowY === 'hidden' &&
-          topLayout.reviewBody.scrollHeight <= topLayout.reviewBody.clientHeight + 1 &&
-          topLayout.documentScrollHeight <= topLayout.documentClientHeight + 1,
+          isViewportVisible(topLayout.reviewBody.rect) && isViewportVisible(bottomLayout.reviewBody.rect) &&
+          topLayout.reviewBody.scrollTop === 0 && bottomLayout.reviewBody.scrollTop === 0 &&
+          topLayout.documentScrollHeight <= topLayout.documentClientHeight + 1 &&
+          bottomLayout.documentScrollHeight <= bottomLayout.documentClientHeight + 1,
         targetListOwnsScroll: topLayout.targetList.overflowY === 'auto' &&
           topLayout.targetList.scrollHeight > topLayout.targetList.clientHeight + 1,
         rangeVisibleWithoutListScroll: isViewportVisible(topLayout.range),
@@ -592,30 +592,27 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         targetSearchWorks: searchMatches,
       };
 
-      const modeBefore = document.querySelector('[data-testid="fla-render-workbench"]')?.getAttribute('data-render-mode') ?? '';
-      click('[data-testid="fla-render-mode-snapshot"]');
-      await waitFor('[data-testid="fla-snapshot-review"]');
-      click('[data-testid="fla-render-mode-sequence"]');
-      await waitFor('[data-testid="fla-frame-sequence-range"]');
-      await delay(1_000);
-      const modeSwitchPassed = modeBefore === 'sequence' &&
-        document.querySelector('[data-testid="fla-unified-snapshot-panel"]')?.hidden === true &&
-        document.querySelector('[data-testid="fla-unified-sequence-panel"]')?.hidden === false &&
-        document.querySelector('[data-testid="fla-render-mode-sequence"]')?.getAttribute('aria-selected') === 'true';
-
-      const firstRadio = supportedRadios()[0];
-      if (!(firstRadio instanceof HTMLInputElement)) throw new Error('No supported Stage E target was exposed');
-      const firstTargetId = firstRadio.getAttribute('data-testid');
-      const firstTargetLabel = firstRadio.closest('li')?.querySelector('strong')?.textContent?.trim() ?? null;
-      firstRadio.click();
+      const previewSelector = '[data-testid="fla-c03-preview"]';
+      const modeBefore = document.querySelector(previewSelector)?.dataset.candidateKind;
+      const originalTargetId = activeTarget()?.dataset.candidateIdentity;
+      focusTarget(document.querySelector(gridSelector + ' li[data-candidate-kind="snapshot"][data-selectable="true"]'));
+      await waitFor(previewSelector, node => node.dataset.candidateKind === 'snapshot');
+      const snapshotDisplayed = await waitFor('[data-testid="fla-snapshot-preview-image"]', node => node.checkVisibility());
+      const firstTarget = supportedTargets().find(row => row.dataset.candidateIdentity === originalTargetId);
+      focusTarget(firstTarget);
+      await waitFor('[data-testid="fla-frame-sequence-range"]', node => node.checkVisibility());
+      const modeSwitchPassed = modeBefore === 'sequence' && Boolean(snapshotDisplayed) &&
+        document.querySelector(previewSelector)?.dataset.candidateKind === 'sequence';
+      const firstTargetId = firstTarget?.dataset.candidateIdentity;
+      const firstTargetLabel = sequenceLabel(firstTarget);
       await delay(100);
-      const endInput = await waitFor('[data-testid="fla-frame-sequence-end"]');
-      if (!(endInput instanceof HTMLInputElement) || Number(endInput.max) < ${RANGE_TARGET_FRAME_COUNT} - 1) {
+      const sourceCount = readRangeState().targetFrameCount;
+      if (sourceCount !== ${RANGE_TARGET_FRAME_COUNT}) {
         throw new Error('Synthetic range-cap target did not expose the expected frame count');
       }
 
       await setControlledInput('[data-testid="fla-frame-sequence-start"]', '0');
-      await setControlledInput('[data-testid="fla-frame-sequence-end"]', String(${MAX_SEQUENCE_FRAMES_PLACEHOLDER}));
+      await setControlledInput('[data-testid="fla-frame-sequence-end"]', String(${MAX_SEQUENCE_FRAMES}));
       await waitFor('[data-testid="fla-frame-sequence-range-error"]');
       const overCapRange = {
         valid: false,
@@ -624,17 +621,11 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         errorVisible: document.querySelector('[data-testid="fla-frame-sequence-range-error"]') !== null,
       };
 
+      // 30 frames used to exceed the historic limit of 24. The current
+      // production limit must accept 30 without granting import before render.
       await setControlledInput('[data-testid="fla-frame-sequence-end"]', '29');
-      await waitFor('[data-testid="fla-frame-sequence-range-error"]');
-      const explicitThirtyFrameOverCapRange = {
-        valid: false,
-        requestedEndFrameIndex: 29,
-        renderDisabled: document.querySelector('[data-testid="fla-frame-sequence-render"]')?.disabled === true,
-        importAbsent: importButtonCount() === 0,
-        errorVisible: document.querySelector('[data-testid="fla-frame-sequence-range-error"]') !== null,
-      };
-
-      await setControlledInput('[data-testid="fla-frame-sequence-end"]', '30');
+      const explicitThirtyFrameRange = readRangeState();
+      await setControlledInput('[data-testid="fla-frame-sequence-end"]', String(sourceCount));
       await waitFor('[data-testid="fla-frame-sequence-range-error"]');
       const outOfRange = {
         valid: false,
@@ -676,20 +667,19 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         document.querySelector('[data-testid="fla-frame-sequence-filmstrip-empty"]') !== null;
 
       renderButton.click();
-      const progress = await waitFor('[data-testid="fla-frame-sequence-progress"]');
+      const progress = await waitFor('[data-testid="fla-frame-sequence-central-progress"]');
       const progressVisibleDuringRender = Boolean(progress.textContent?.includes('/'));
       const renderingPrimaryAction = readLayout().primaryActionCount === 1 && importButtonCount() === 0;
       const cancel = await waitFor('[data-testid="fla-frame-sequence-cancel"]');
       cancel.click();
-      await waitFor('[data-testid="fla-frame-sequence-cancelled"]');
+      await waitFor('[data-testid="fla-frame-sequence-preview-status"]', node => node.textContent.trim() === '已取消');
       const cancelWorks = reviewState() === 'needs-preview' && importButtonCount() === 0 &&
-        document.querySelector('[data-testid="fla-frame-sequence-cancelled"]') !== null &&
+        !document.querySelector('[data-testid="fla-frame-sequence-import-single"]:enabled') &&
         readProjectState().assetCount === beforePreview.assetCount;
 
       await setControlledInput('[data-testid="fla-frame-sequence-start"]', '0');
       await setControlledInput('[data-testid="fla-frame-sequence-end"]', '23');
-      await waitFor('[data-testid="fla-frame-sequence-render"]', (element) => !element.disabled);
-      click('[data-testid="fla-frame-sequence-render"]');
+      await requestSequenceRender();
       await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
         element.getAttribute('data-preview-state') === 'valid',
       );
@@ -706,7 +696,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         ordered: orderedIndices.every((value, index) => value === index),
         importEnabled: importButtonEnabled(),
         candidateSelectable: sequenceCandidateSelectable(),
-        onePrimaryAction: document.querySelectorAll('[data-testid="fla-unified-import"]').length === 1,
+        onePrimaryAction: readLayout().primaryActionCount === 1,
       };
 
       const filmstrip = document.querySelector('[data-testid="fla-frame-sequence-filmstrip"]');
@@ -749,16 +739,15 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       };
 
       await setControlledInput('[data-testid="fla-frame-sequence-end"]', '23');
-      await waitFor('[data-testid="fla-frame-sequence-render"]', (element) => !element.disabled);
-      click('[data-testid="fla-frame-sequence-render"]');
+      await requestSequenceRender();
       await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
         element.getAttribute('data-preview-state') === 'valid',
       );
       await waitFor('[data-testid="fla-frame-sequence-filmstrip-item-23"]');
 
-      const otherRadio = supportedRadios().find((radio) => radio.getAttribute('data-testid') !== firstTargetId);
+      const otherTarget = supportedTargets().find(row => row.dataset.candidateIdentity !== firstTargetId);
       let targetInvalidation = {
-        applicable: Boolean(otherRadio),
+        applicable: Boolean(otherTarget),
         state: 'not-applicable',
         importAbsent: true,
         projectUnchanged: true,
@@ -766,9 +755,9 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         targetFrameCount: null,
         defaultRange: null,
       };
-      if (otherRadio) {
-        const otherId = otherRadio.getAttribute('data-testid');
-        otherRadio.click();
+      if (otherTarget) {
+        const otherId = otherTarget.dataset.candidateIdentity;
+        focusTarget(otherTarget);
         await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
           element.getAttribute('data-preview-state') === 'needs-preview',
         );
@@ -777,7 +766,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           state: reviewState(),
           importAbsent: importButtonCount() === 0,
           projectUnchanged: readProjectState().assetCount === beforePreview.assetCount,
-          changedTarget: document.querySelector('[data-testid="fla-frame-sequence-targets"] input:checked')?.getAttribute('data-testid') === otherId,
+          changedTarget: activeTarget()?.dataset.candidateIdentity === otherId,
         };
         const switchedTargetRange = readRangeState();
         targetInvalidation.targetFrameCount = switchedTargetRange.targetFrameCount;
@@ -787,13 +776,11 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           rangeValid: switchedTargetRange.rangeValid,
           renderButtonEnabled: switchedTargetRange.renderButtonEnabled,
         };
-        const originalRadio = document.querySelector('[data-testid="' + firstTargetId + '"]');
-        if (!(originalRadio instanceof HTMLInputElement)) throw new Error('Original Stage E target could not be restored');
-        originalRadio.click();
+        const originalTarget = supportedTargets().find(row => row.dataset.candidateIdentity === firstTargetId);
+        focusTarget(originalTarget);
         await setControlledInput('[data-testid="fla-frame-sequence-start"]', '0');
         await setControlledInput('[data-testid="fla-frame-sequence-end"]', '23');
-        await waitFor('[data-testid="fla-frame-sequence-render"]', (element) => !element.disabled);
-        click('[data-testid="fla-frame-sequence-render"]');
+        await requestSequenceRender();
         await waitFor('[data-testid="fla-frame-sequence-review"]', (element) =>
           element.getAttribute('data-preview-state') === 'valid',
         );
@@ -813,29 +800,36 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       await waitFor('[data-testid="fla-frame-sequence-filmstrip-item-23"]');
 
       const beforeImport = readProjectState();
-      const sequenceCheck = await waitFor('[data-testid^="fla-frame-sequence-candidate-check-"]', (element) =>
+      const sequenceCheck = await waitFor(gridSelector + ' ' + sequenceRowSelector + '.is-focused input[type=checkbox]', (element) =>
         element instanceof HTMLInputElement && !element.disabled && !element.checked,
       );
       sequenceCheck.click();
       await waitFor('[data-testid="fla-unified-import"]', (element) =>
         element instanceof HTMLButtonElement && !element.disabled,
       );
+      const imagesOption = await waitFor('[data-testid="fla-frame-sequence-format-images"]:enabled',
+        node => node.checkVisibility());
+      if (imagesOption.getAttribute('aria-pressed') !== 'true') imagesOption.click();
+      await waitFor('[data-testid="fla-frame-sequence-format-images"][aria-pressed="true"]');
       const finalSequenceReady = reviewState() === 'valid' && importButtonEnabled() &&
         importButtonCount() === 1 &&
         document.querySelectorAll('[data-testid^="fla-frame-sequence-filmstrip-item-"]').length === 24;
       click('[data-testid="fla-unified-import"]');
-      await waitFor('[data-testid="fla-unified-import-counts"]');
+      const importReceipt = await waitFor('[data-testid="fla-unified-import-receipt"]', node =>
+        node.checkVisibility() && Boolean(node.textContent?.trim()));
+      const committedText = importReceipt.textContent?.trim() ?? '';
       await delay(500);
       const afterImport = readProjectState();
-      const zeroRasterSequenceRoute = document.querySelector('[data-testid="fla-review-zero-raster"]') !== null;
+      const zeroRasterSequenceRoute = Boolean(document.querySelector('[data-testid="fla-review-session"][data-workbench-route="unified"]')) &&
+        !document.querySelector(gridSelector + ' li[data-candidate-kind="raster"]');
       const addedAssets = beforeImport.assetCount !== null && afterImport.assetCount !== null
         ? afterImport.assetCount - beforeImport.assetCount
         : null;
       const revisionAdvanced = afterImport.maxRevision !== null &&
         (beforeImport.maxRevision === null || afterImport.maxRevision > beforeImport.maxRevision);
-      const committedText = document.querySelector('[data-testid="fla-unified-import-counts"]')?.textContent?.trim() ?? '';
       click('[data-testid="fla-review-cancel"]');
-      await waitFor('[data-testid="asset-browser-view"]');
+      await waitFor('[data-testid="asset-browser-view"]', node => node.checkVisibility() &&
+        !document.querySelector('[data-testid="fla-review-session"]'));
       const libraryAfterClose = readProjectState();
 
       const checks = {
@@ -843,14 +837,14 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         stageESharedMode: modeSwitchPassed,
         initialDefaultRange: initialDefaultRange.rangeValid &&
           initialDefaultRange.startFrameIndex === 0 &&
-          initialDefaultRange.endFrameIndex === ${MAX_SEQUENCE_FRAMES_PLACEHOLDER - 1} &&
+          initialDefaultRange.endFrameIndex === ${MAX_SEQUENCE_FRAMES - 1} &&
           initialDefaultRange.targetFrameCount === ${RANGE_TARGET_FRAME_COUNT} &&
           initialDefaultRange.renderButtonEnabled,
         targetSelectionWorks: targetInvalidation.applicable && targetInvalidation.changedTarget,
         stageELayout: Object.values(layoutChecks).every(Boolean),
         rangeValidation: overCapRange.valid === false && overCapRange.renderDisabled && overCapRange.importAbsent && overCapRange.errorVisible &&
-          explicitThirtyFrameOverCapRange.valid === false && explicitThirtyFrameOverCapRange.renderDisabled &&
-          explicitThirtyFrameOverCapRange.importAbsent && explicitThirtyFrameOverCapRange.errorVisible &&
+          explicitThirtyFrameRange.rangeValid && explicitThirtyFrameRange.endFrameIndex === 29 &&
+          explicitThirtyFrameRange.renderButtonEnabled &&
           outOfRange.valid === false && outOfRange.renderDisabled && outOfRange.importAbsent && outOfRange.errorVisible &&
           reversedRange.valid === false && reversedRange.renderDisabled && reversedRange.importAbsent && reversedRange.errorVisible,
         previewAbsentBefore,
@@ -880,8 +874,8 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
       return {
         ok: Object.values(checks).every(Boolean),
         projectName,
-        projectRoot: acceptanceRoot + '\\\\' + projectName + '.pandastage',
-        route: 'v2r-target-discovery',
+        projectRoot,
+        route: 'unified',
         mode: 'sequence',
         targetCount,
         supportedTargetCount,
@@ -898,7 +892,7 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
           filmstrip: filmstripLayout,
           searchQuery,
         },
-        rangeValidation: { overCapRange, explicitThirtyFrameOverCapRange, outOfRange, reversedRange },
+        rangeValidation: { overCapRange, explicitThirtyFrameRange, outOfRange, reversedRange },
         validRender,
         progress: { visibleDuringRender: progressVisibleDuringRender, renderingPrimaryAction },
         cancel: { works: cancelWorks },
@@ -913,7 +907,9 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
         addedAssets,
         revisionAdvanced,
         committedText,
-        projectMutation: 'PREVIEW_NONE; CANCELLED_SEQUENCE_NONE; COMMIT_ONE_EXPLICIT_24_FRAME_IMAGE_ASSET_SEQUENCE',
+        projectMutation: checks.explicitImportOnly
+          ? 'PREVIEW_NONE; CANCELLED_SEQUENCE_NONE; COMMIT_ONE_EXPLICIT_24_FRAME_IMAGE_ASSET_SEQUENCE'
+          : 'COMMIT_DID_NOT_MATCH_EXPECTED_IMAGE_SEQUENCE',
       };
     })()
   `);
@@ -922,7 +918,6 @@ async function runStageEPath(mainWindow, acceptanceRoot, projectName, { manualAc
 // Kept as a named constant in the host source so the embedded UI script has
 // no dependency on Node variables. The value is replaced below before the
 // JavaScript string is evaluated.
-const MAX_SEQUENCE_FRAMES_PLACEHOLDER = 24;
 
 async function main() {
   const args = parseArgs(process.argv.slice(1));
