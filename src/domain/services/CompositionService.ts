@@ -382,9 +382,11 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     let replacementIds: string[] = [];
     if (targetIds.includes(layerId)) {
       const renderable = outside.effectStack?.filter(effect => !isTemporalLayerEffect(effect.settings)) ?? [];
+      // The evaluator can sample the closed terminal point, including when a
+      // parent composition holds and rounds its last continuous sample.
       const active = outside.adjustment?.enabled && outside.visible ? renderable.filter(effect =>
         effect.enabled && (effectEnabledAt(effect, 0) ||
-          effect.keys?.some(key => key.property === 'enabled' && key.value === true && key.timeMs < shot.durationMs))) : [];
+          effect.keys?.some(key => key.property === 'enabled' && key.value === true && key.timeMs <= shot.durationMs))) : [];
       const spatial = (effect: (typeof renderable)[number]) => effect.settings.kind !== 'grade' && effect.settings.kind !== 'silhouette';
       if (!redirectGrade && active.length) {
         blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);

@@ -510,7 +510,7 @@ it('preserves detached particle position and keeps a same-z grade off the unwrap
   expect(passes(flat, IDS.layerBg)).toEqual([grade.layer.id]);
 });
 
-it('rejects moving an outside spatial shadow from composition space into a rotated layer', async () => {
+it.each([false, true])('rejects moving a spatial shadow into a rotated layer (terminal key: %s)', async terminal => {
   const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
   const sealed = sealComposition(buildProject(), IDS.shot, { name: '旋转图块', layerIds: [IDS.layerAsset] });
   const aimed = saveCompositionContent(sealed.project, sealed.definition.id, { ...sealed.definition.content,
@@ -518,7 +518,10 @@ it('rejects moving an outside spatial shadow from composition space into a rotat
   });
   const effect = setAdjustmentLayer(aimed, IDS.shot, { title: '右侧红影',
     adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } },
-    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'shadow', radius: 0, color: '#ff0000', x: 8, y: 0, strength: 1 } }],
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'shadow', radius: 0, color: '#ff0000', x: 8, y: 0, strength: 1 },
+      ...(terminal ? { keys: [
+        { property: 'enabled', timeMs: 0, value: false }, { property: 'enabled', timeMs: aimed.shots[0]!.durationMs, value: true },
+      ] } : {}) }],
   });
   expect(planCompositionUnwrap(effect.project, IDS.shot, sealed.instance.id).blockers)
     .toContainEqual(expect.stringContaining('右侧红影'));
