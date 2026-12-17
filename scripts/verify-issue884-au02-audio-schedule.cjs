@@ -1,3 +1,4 @@
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 const { app, ipcMain, dialog } = require('electron');
 const {
   existsSync,
@@ -423,13 +424,7 @@ async function seek(window, timeMs) {
 }
 
 async function openPreview(window, expectedShotId) {
-  await evaluate(window, `(() => {
-    const drawer = document.querySelector('[data-testid="quick-action-drawer"]');
-    if (drawer?.dataset.expanded !== 'true') drawer?.querySelector('[data-testid="quick-action-drawer-handle"]')?.click();
-  })()`);
-  await waitFor(window, `document.querySelector('[data-testid="quick-action-drawer"]')?.dataset.expanded === 'true'`,
-    'Quick Action Drawer did not open.');
-  await click(window, '[data-testid="quick-action-play"]');
+  await openProductPreview(window);
   await waitFor(window, `Boolean(document.querySelector('[data-testid="product-preview-overlay"]'))`,
     'Product Preview overlay did not mount.');
   await waitFor(window,

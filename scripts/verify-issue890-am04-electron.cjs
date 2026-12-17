@@ -1,3 +1,4 @@
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 const { app, ipcMain, dialog } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -1012,21 +1013,9 @@ async function measureIssue925Preview(window, scenario, layerStartTimes, boundar
   const prefix = 'issue925-' + scenario;
   const readOffset = canvasImageReadEvidence.length;
   issue925Phase = prefix + '-setup';
-  const drawerWasExpanded = await window.webContents.executeJavaScript(
-    'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded==="true"',
-  );
   await setIssue925Phase(window, prefix + '-setup');
   setPhase('Issue 925 ' + scenario + ' open Preview');
-  await window.webContents.executeJavaScript(
-    '(() => { const drawer=document.querySelector(\'[data-testid="quick-action-drawer"]\');' +
-      'if(drawer?.dataset.expanded!=="true") drawer?.querySelector(\'[data-testid="quick-action-drawer-handle"]\')?.click(); })()',
-  );
-  await waitFor(
-    window,
-    'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded==="true"',
-    'Issue 925 ' + scenario + ' could not open Quick Actions.',
-  );
-  await click(window, '[data-testid="quick-action-play"]');
+  await openProductPreview(window);
   await waitFor(
     window,
     'document.querySelector(\'[data-testid="product-preview-overlay"]\')?.dataset.previewSurface==="active"&&' +
@@ -1131,18 +1120,6 @@ async function measureIssue925Preview(window, scenario, layerStartTimes, boundar
   await click(window, '[data-testid="product-preview-close"]');
   await waitFor(window, '!document.querySelector(\'[data-testid="product-preview-overlay"]\')',
     'Issue 925 ' + scenario + ' Preview did not close.');
-  const drawerExpandedAfter = await window.webContents.executeJavaScript(
-    'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded==="true"',
-  );
-  if (drawerExpandedAfter !== drawerWasExpanded) {
-    await click(window, '[data-testid="quick-action-drawer-handle"]');
-    await waitFor(
-      window,
-      'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded===' +
-        JSON.stringify(String(drawerWasExpanded)),
-      'Issue 925 ' + scenario + ' did not restore the Quick Actions drawer state.',
-    );
-  }
   const result = { scenario, environment, layerStartTimes, boundaries, endTimeMs, stall: stallEvidence, summary, raw: capture };
   issue925Measurements.push(result);
   writeFileSync(
@@ -1619,23 +1596,20 @@ async function run() {
         '.filter(x=>x.source?.kind==="animation").length===2',
       'Deleting the duplicate removed the wrong animation instance.',
     );
-    await click(window, '[data-testid="quick-action-drawer-handle"]');
-    await waitFor(
-      window,
-      'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded==="true"&&document.querySelector(\'[data-testid="history-controls"]\')',
-      'History controls did not open.',
-    );
+    await waitFor(window,
+      `Boolean(document.querySelector('[data-testid="history-controls"] [aria-label="撤销"]:enabled'))`,
+      'Project Undo did not become available.');
     const historyBeforeUndo = await historyState(window);
     assert(historyBeforeUndo && historyBeforeUndo.undoCount > 0,
       'Animation operations did not enter History.');
-    await click(window, '[data-testid="history-controls"] button:first-of-type');
+    await click(window, '[data-testid="history-controls"] [aria-label="撤销"]');
     await waitFor(
       window,
       'JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
         '.filter(x=>x.source?.kind==="animation").length===3',
       'Undo did not restore the deleted duplicate.',
     );
-    await click(window, '[data-testid="history-controls"] button:last-of-type');
+    await click(window, '[data-testid="history-controls"] [aria-label="重做"]');
     await waitFor(
       window,
       'JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
@@ -1727,7 +1701,7 @@ async function run() {
     const historyBeforePreview = await historyState(window);
 
     setPhase('Product Preview open and readiness');
-    await click(window, '[data-testid="quick-action-play"]');
+    await openProductPreview(window);
     await waitFor(
       window,
       'document.querySelector(\'[data-testid="product-preview-overlay"]\')?.dataset.previewSurface==="active"&&' +

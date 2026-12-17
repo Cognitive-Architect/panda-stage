@@ -612,14 +612,13 @@ async function run() {
     const scaled = await state(window);
     assert(Math.abs(scaled.layer.scaleX - current.layer.scaleX * 1.1) < 0.002,
       'Inspector scale action did not change animation base scale.');
-    await click(window, '[data-testid="quick-action-drawer-handle"]');
     await waitFor(window,
-      'document.querySelector(\'[data-testid="quick-action-drawer"]\')?.dataset.expanded === "true" && document.querySelector(\'[data-testid="history-controls"]\')',
-      'Project history controls did not open.');
+      `Boolean(document.querySelector('[data-testid="history-controls"] [aria-label="撤销"]:enabled'))`,
+      'Project Undo did not become available.');
     const historyBeforeUndo = await historyState(window);
     assert(historyBeforeUndo && historyBeforeUndo.undoCount > 0,
       'Canvas/Inspector edits did not enter project history: ' + JSON.stringify(historyBeforeUndo));
-    await click(window, '[data-testid="history-controls"] button:first-of-type');
+    await click(window, '[data-testid="history-controls"] [aria-label="撤销"]');
     await waitFor(window,
       'Number(document.querySelector(\'[data-testid="history-controls"]\')?.dataset.redoCount) > ' + historyBeforeUndo.redoCount,
       'Undo did not create a redo entry.');
@@ -629,7 +628,7 @@ async function run() {
       Math.abs(undone.layer.scaleX - moved.layer.scaleX) < 0.002 &&
       Math.abs(undone.layer.scaleY - moved.layer.scaleY) < 0.002,
     'Undo did not restore the prior animation transform: ' + JSON.stringify(undone.layer));
-    await click(window, '[data-testid="history-controls"] button:last-of-type');
+    await click(window, '[data-testid="history-controls"] [aria-label="重做"]');
     await waitFor(window,
       'Number(document.querySelector(\'[data-testid="history-controls"]\')?.dataset.redoCount) === ' + historyBeforeUndo.redoCount,
       'Redo did not clear its history entry.');

@@ -1,3 +1,4 @@
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 const { app, BrowserWindow, ipcMain, screen, dialog } = require('electron');
 const {
   existsSync,
@@ -284,22 +285,7 @@ async function installPreviewClockProbe(window) {
 }
 
 async function openPreview(window, expectedShotId) {
-  await evaluate(window, `(() => {
-    const drawer = document.querySelector('[data-testid="quick-action-drawer"]');
-    if (drawer?.dataset.expanded !== 'true') {
-      drawer?.querySelector('[data-testid="quick-action-drawer-handle"]')?.click();
-    }
-  })()`);
-  await waitFor(
-    window,
-    `document.querySelector('[data-testid="quick-action-drawer"]')?.dataset.expanded === 'true'`,
-    'Quick Action Drawer did not open.',
-  );
-  await evaluate(window, `(() => {
-    const trigger = document.querySelector('[data-testid="quick-action-play"]');
-    trigger?.focus({ preventScroll: true });
-    trigger?.click();
-  })()`);
+  await openProductPreview(window);
   await waitFor(
     window,
     `Boolean(document.querySelector('[data-testid="product-preview-overlay"]'))`,

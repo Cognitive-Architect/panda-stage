@@ -1,5 +1,6 @@
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { createMainWindow } = require('../dist-electron/main/windows/main-window.js');
@@ -7,8 +8,9 @@ const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
 // Native Web Audio + real sandboxed renderer/Preload. Isolated, not human listening acceptance.
-const root = 'D:\\PandaStage-Acceptance\\issue659-preview-mixer';
-mkdirSync(root, { recursive: true });
+const parent = path.resolve(process.env.PANDA_STAGE_PREVIEW_MIXER_ROOT ?? 'D:/PandaStage-Acceptance/preview-mixer');
+mkdirSync(parent, { recursive: true });
+const root = mkdtempSync(path.join(parent, 'run-'));
 app.setPath('userData', path.join(root, 'user-data'));
 process.env.VITE_DEV_SERVER_URL = '';
 app.on('window-all-closed', () => {});
@@ -158,9 +160,10 @@ async function run() {
         }
       };
     })()`);
-    await click('[data-testid="quick-action-drawer-handle"]'); await click('[data-testid="quick-action-play"]');
-    await wait(`document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewSurface === 'active'`);
-    await seek(1000); await click('[data-testid="product-preview-play"]');
+    await openProductPreview(win);
+    await wait(`document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewSurface === 'active' &&
+      document.querySelector('[data-testid="product-preview-play-pause"]:enabled')`);
+    await seek(1000); await click('[data-testid="product-preview-play-pause"][aria-label="播放"]');
     await wait(`window.__mixerProbe.sources.filter(source => !source.stopped).length === 4`); await pause(120);
     result.states.overlap = await audioState();
     assert(result.states.overlap.contexts === 1 && result.states.overlap.active === 4, 'Not one graph with four overlapping sources');
@@ -171,11 +174,11 @@ async function run() {
     writeFileSync(path.join(root,'overlap-preview.png'), (await win.webContents.capturePage()).toPNG());
     await seek(100);
     result.states.pausedSeek = await audioState(); assert(result.states.pausedSeek.active === 0, 'Seek left obsolete sources audible');
-    await click('[data-testid="product-preview-play"]'); await pause(100);
+    await click('[data-testid="product-preview-play-pause"][aria-label="播放"]'); await pause(100);
     result.states.bgmOnly = await audioState(); assert(result.states.bgmOnly.active === 1, 'BGM depends on active Dialogue');
-    await click('[data-testid="product-preview-pause"]');
+    await click('[data-testid="product-preview-play-pause"][aria-label="暂停"]');
     assert((await audioState()).active === 0, 'Pause retained source');
-    await seek(1000); await click('[data-testid="product-preview-play"]');
+    await seek(1000); await click('[data-testid="product-preview-play-pause"][aria-label="播放"]');
     await wait(`window.__mixerProbe.sources.filter(source => !source.stopped).length === 4`);
     result.states.resumed = await audioState();
     await click('[data-testid="product-preview-stop"]'); assert((await audioState()).active === 0, 'Stop retained sources');

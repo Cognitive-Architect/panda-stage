@@ -1,3 +1,4 @@
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 /* Bounded production Electron persistence/Preview/MP4 evidence. OWNER UAT remains separate. */
 const { app, BrowserWindow, nativeImage, dialog } = require('electron');
 const fs = require('node:fs/promises');
@@ -23,9 +24,6 @@ async function click(selector) {
   await page(`document.querySelector(${JSON.stringify(selector)}).click()`);
 }
 async function screenshot(name) { await fs.writeFile(path.join(root, name + '.png'), (await window.webContents.capturePage()).toPNG()); }
-async function actions() {
-  await page(`(() => { const d=document.querySelector('[data-testid="quick-action-drawer"]'); if(d?.dataset.expanded!=='true') d?.querySelector('[data-testid="quick-action-drawer-handle"]')?.click(); })()`);
-}
 async function seek(time) {
   // Existing Timeline handler and store own seek; this merely supplies its pointer position.
   await page(`(() => { const el=document.querySelector('[data-testid="timeline-ruler-track"]'); const key=Object.keys(el).find(k=>k.startsWith('__reactProps$')); const rect=el.getBoundingClientRect(); const lane=Number(document.querySelector('[data-testid="timeline-dock"]').dataset.laneLabelWidth); el[key].onPointerDown({button:0,pointerId:1,clientX:rect.left+${time}*(rect.width-lane)/Number(el.dataset.duration),currentTarget:{setPointerCapture(){}},preventDefault(){}}); })()`);
@@ -87,7 +85,7 @@ async function makeProject(fixture, directory) {
   assert.deepEqual(reopened.project,before.project,'Actual Main/Preload/session save-close-reopen equality');
   assert.notEqual(reopened.openInstanceId,before.openInstanceId,'Reopen creates a fresh session');
   for(const time of [0,250,500]) { await seek(time); await screenshot(`stage-${time}`); }
-  await actions(); await click('[data-testid="quick-action-play"]');
+  await openProductPreview(window);
   await wait(`document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewReadiness==='ready'`);
   if(await page(`document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying==='true'`)) await click('[data-testid="product-preview-play-pause"]');
   for(const time of [0,250,500]) {
