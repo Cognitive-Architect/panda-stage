@@ -164,13 +164,14 @@ describe('instance-scoped editable action copy (#1449)', () => {
       .find(row => row.id === COPY_ID)?.tracks[0]?.keys.at(-1)).toMatchObject({ timeMs: 1000, value: 90 });
   });
 
-  it.each(['weight', 'part mask', 'channel mask', 'fade', 'contributing'] as const)(
+  it.each(['weight', 'part mask', 'channel mask', 'fade', 'contributing', 'override', 'override reversed'] as const)(
     'auto-keys the live channel owner, not a silent overlapping copy (%s)',
     (kind) => {
       const rig = instanceRig();
+      const override = kind === 'override' || kind === 'override reversed';
       const released = copyForA(rig, ProjectSchema.parse({
         ...rig.project, shots: rig.project.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
-          event.id === EVENT_A ? { ...event, endMs: 1500, sourceEndMs: 1000, sourceEndBehavior: 'release' } : event) })),
+          event.id === EVENT_A ? { ...event, endMs: 1500, sourceEndMs: 1000, sourceEndBehavior: override ? 'hold' : 'release' } : event) })),
       })).project;
       const eventId = '71000000-0000-4000-8000-000000000051';
       const secondId = '71000000-0000-4000-8000-000000000052';
@@ -181,10 +182,12 @@ describe('instance-scoped editable action copy (#1449)', () => {
         shotId: IDS.shot, layerId: rig.layerA, eventId,
       }, () => secondId);
       const project = ProjectSchema.parse({
-        ...copy.project, shots: copy.project.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+        ...copy.project, shots: copy.project.shots.map(shot => ({ ...shot, timelineEvents: (kind === 'override reversed'
+          ? [...shot.timelineEvents].reverse() : shot.timelineEvents).map(event =>
           event.id !== eventId ? event : {
             ...event,
             ...(kind === 'weight' ? { weight: 0 } : {}),
+            ...(override ? { priority: 1 } : {}),
             ...(kind === 'part mask' ? { mask: { partIds: [rig.foreArmId] } } : {}),
             ...(kind === 'channel mask' ? { mask: { properties: ['transform.offsetY'] } } : {}),
             ...(kind === 'fade' ? { fadeInMs: 250 } : {}),
@@ -194,7 +197,8 @@ describe('instance-scoped editable action copy (#1449)', () => {
       const before = layeredActions(project, rig.characterId);
       const changed = new CharacterMotionService().apply(project, input, { 'transform.rotationDeg': 90 });
       const after = layeredActions(changed, rig.characterId);
-      if (kind === 'contributing') {
+      if (kind === 'contributing' || override) {
+        expect(after.find(row => row.id === COPY_ID)).toEqual(before.find(row => row.id === COPY_ID));
         expect(after.find(row => row.id === secondId)?.tracks[0]?.keys)
           .toContainEqual(expect.objectContaining({ timeMs: 500, value: 90 }));
       } else {
@@ -522,7 +526,7 @@ describe('instance-scoped editable action copy (#1449)', () => {
     expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(partVisual(project, rig.layerB, rig.armId, 500));
   });
 
-  it('actually reaches the solved wrist position while writing a half-speed source channel', () => {
+  it.each([false, true])('reaches the solved wrist while writing half-speed source channels (both joints: %s)', both => {
     const rig = instanceRig();
     const address = { shotId: IDS.shot, layerId: rig.layerA, timeMs: 42 };
     const chain = {
@@ -533,10 +537,15 @@ describe('instance-scoped editable action copy (#1449)', () => {
       tip: { x: 120, y: 0 },
     };
     const copied = copyForA(rig, saveCharacterArmChain(rig.project, address, chain)).project;
-    const half = ProjectSchema.parse({ ...copied, shots: copied.shots.map(shot => ({
+    const half = ProjectSchema.parse({ ...copied, characters: copied.characters.map(character =>
+      character.id !== rig.characterId || character.mode !== 'adaptive-parts' || !both ? character : { ...character,
+        actions: character.actions?.map(action => action.id !== COPY_ID || !('kind' in action) ? action : { ...action,
+          tracks: [...action.tracks, { ...action.tracks[0]!, partId: rig.foreArmId }],
+        }),
+      }), shots: copied.shots.map(shot => ({
       ...shot, timelineEvents: shot.timelineEvents.map(event => event.id !== EVENT_A ? event : {
         ...event, playbackRate: 0.5, sourceEndMs: 1000,
-        mask: { partIds: [rig.armId], properties: ['transform.rotationDeg'] },
+        mask: { partIds: both ? [rig.armId, rig.foreArmId] : [rig.armId], properties: ['transform.rotationDeg'] },
       }),
     })) });
     const from = characterArmTipOnStage(half, address);
@@ -546,6 +555,9 @@ describe('instance-scoped editable action copy (#1449)', () => {
     const rotation = displayed.layeredCharacterAction?.mixedPartValues?.find(row =>
       row.target.kind === 'character-part' && row.target.partId === rig.armId && row.property === 'transform.rotationDeg');
     expect(rotation?.value).toBeCloseTo(plan.jointAnglesDeg[0]!, 6);
+    if (both) expect(displayed.layeredCharacterAction?.mixedPartValues?.find(row =>
+      row.target.kind === 'character-part' && row.target.partId === rig.foreArmId && row.property === 'transform.rotationDeg')?.value)
+      .toBeCloseTo(plan.jointAnglesDeg[0]! + plan.jointAnglesDeg[1]!, 6);
     const actual = characterArmTipOnStage(plan.project, address);
     expect(Math.hypot(actual.x - plan.tip.x, actual.y - plan.tip.y)).toBeLessThan(0.01);
     expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);

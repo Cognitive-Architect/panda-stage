@@ -325,7 +325,11 @@ export function planCharacterArmIk(
     for (const [i, property] of IK_PROPERTIES.entries()) {
       const edit = targets[index]![i];
       if (edit && Math.abs(edit.sourceTimeMs - edit.sourceFrameTimeMs) > 1e-8) {
-        next = writeInBetweenIkValue(next, edit, instance.character.id, segment.partId, property, planned[i]!);
+        // Earlier writes in this same transaction may have changed the tracks.
+        // Refresh only the original event/action on our own staged snapshot.
+        const current = resolveCharacterActionInstanceEditForInput(next, { ...address, eventId: edit.event.id, actionEdit: edit });
+        if (!current) throw new Error('动作段编辑目标已失效，请重新选择后再操作。');
+        next = writeInBetweenIkValue(next, current, instance.character.id, segment.partId, property, planned[i]!);
         inverted = true;
       } else next = service.apply(next, { ...address, partId: segment.partId, autoKey: true, actionEdit: edit ?? null },
         { [property]: planned[i]! });

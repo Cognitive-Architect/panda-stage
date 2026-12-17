@@ -13,6 +13,7 @@ import {
 } from '../animation-track-ops';
 import { characterBoneTargetRef } from '../character-bone-pose';
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -368,7 +369,7 @@ export function resolveCharacterActionInstanceEditForInput(
   );
   if (character?.mode !== 'adaptive-parts') return undefined;
   const wantedEventId = input.actionEdit?.eventId ?? input.eventId;
-  const event = shot.timelineEvents.find((candidate): candidate is CharacterActionEvent => {
+  const candidates = shot.timelineEvents.filter((candidate): candidate is CharacterActionEvent => {
     if (candidate.type !== 'character-action' || candidate.layerId !== layer.id ||
       (wantedEventId !== undefined && candidate.id !== wantedEventId) ||
       (wantedEventId === undefined && input.actionEdit?.actionId !== undefined && candidate.actionId !== input.actionEdit.actionId) ||
@@ -385,6 +386,21 @@ export function resolveCharacterActionInstanceEditForInput(
     return isCharacterActionInstanceCopyForLayer(candidateAction, layer.id) &&
       !resolveCharacterActionSourceSample(candidate, candidateAction, input.timeMs)?.released;
   });
+  let event = candidates[0];
+  if (input.partId && wantedEventId === undefined && input.actionEdit === undefined && candidates.length) {
+    const observation = evaluateShotAtTime(shot, input.timeMs, project, { observeActionMix: true })
+      .layers.find(row => row.id === layer.id)?.layeredCharacterAction;
+    const channels = observation?.channelMix?.filter(channel => channel.target.kind === 'character-part' &&
+      channel.target.partId === input.partId && (input.property === undefined || channel.property === input.property)) ?? [];
+    const owners = new Set(channels.flatMap(channel => channel.contributors.map(contributor => contributor.eventId)));
+    if (owners.size) {
+      // Only an unambiguous visible owner can receive an implicit source write.
+      event = owners.size === 1 ? candidates.find(candidate => owners.has(candidate.id)) : undefined;
+    } else if (candidates.length !== 1 || (observation?.mix?.length ?? 0) > 1) {
+      // A lone private copy may still acquire an as-yet unauthored channel.
+      event = undefined;
+    }
+  }
   if (!event) return undefined;
   const action = character.actions?.find((candidate) => candidate.id === event.actionId);
   if (!isCharacterActionInstanceCopyForLayer(action, layer.id)) return undefined;
