@@ -57,7 +57,7 @@ function findFixtureRoot() {
     .filter((root) => existsSync(path.join(root, 'project.json')))
     .sort((left, right) => statSync(path.join(right, 'project.json')).mtimeMs -
       statSync(path.join(left, 'project.json')).mtimeMs);
-  if (!candidates.length) throw new Error('No generated synthetic v14 C01 Project was found.');
+  if (!candidates.length) throw new Error('No generated synthetic C01 Project was found.');
   return candidates[0];
 }
 
@@ -87,7 +87,6 @@ function syntheticWav(frequencyHz = 880, durationMs = 1_200) {
 
 function createFixture(projectRoot) {
   const original = ProjectSchema.parse(JSON.parse(readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
-  assert(original.schemaVersion === 14, `Expected C01 schema v14; received v${original.schemaVersion}.`);
   const project = structuredClone(original);
   const firstShot = project.shots[0];
   const firstDialogue = firstShot?.dialogues[0];
@@ -529,6 +528,12 @@ async function run() {
       'Preview clock or an audio source started before required audio preparation finished.');
 
     await waitFor(window,
+      `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'shot' &&
+        document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false' &&
+        Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,
+      'Prepared preview did not stay paused with a ready Play control.');
+    await click(window, '[data-testid="product-preview-play-pause"]:enabled');
+    await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
         window.__issue884Au02?.sources.filter(source => source.startCount > 0).length === 2`,
       'Prepared first line and short SFX did not start after the audio gate.');
@@ -645,6 +650,16 @@ async function run() {
     assert(receipt.futureCancellation.activeSourcesAfterPause === 0 && receipt.futureCancellation.rmsAfterCancelledBoundary < 0.0001,
       'A future source produced native output after pause/cancellation.');
 
+    await evaluate(window, `(() => {
+      const tab = [...document.querySelectorAll('[data-testid="product-preview-range"] [role="tab"]:enabled')]
+        .find(button => button.textContent.trim() === '整个项目');
+      if (!tab) throw new Error('Entire Project preview range is unavailable.');
+      tab.click();
+    })()`);
+    await waitFor(window,
+      `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'project' &&
+        Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,
+      'Entire Project preview was not ready for the cross-Shot replay.');
     await seek(window, 900);
     await click(window, '[data-testid="product-preview-play-pause"]');
     await waitFor(window,

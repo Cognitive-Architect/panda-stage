@@ -435,6 +435,15 @@ async function readChooserOpenSurface(window) {
 const unifiedReview = '[data-testid="fla-review-session"][data-workbench-route="unified"]';
 const candidate = kind => `${unifiedReview} [data-testid="fla-review-assets-panel"]:not([hidden]) [data-candidate-kind="${kind}"]`;
 
+const importAction = [
+  '[data-testid="fla-unified-import"]',
+  '[data-testid="fla-single-import"]',
+  '[data-testid="fla-frame-sequence-import-single"]',
+].map(selector => selector + ':enabled').join(', ');
+const hasVisibleImportAction = `[...document.querySelectorAll(${JSON.stringify(importAction)})]
+  .some(button => button.checkVisibility({ visibilityProperty: true }) &&
+    button.getAttribute('aria-disabled') !== 'true' && !button.closest('[inert]'))`;
+
 async function readReviewHandoff(window) {
   await waitForSelector(window, `${unifiedReview} [data-testid="fla-c03-catalog-progress"][data-phase="ready"]`, 60_000);
   return evaluate(window, `(() => ({
@@ -581,6 +590,11 @@ async function main() {
     await openFlaReview(mainWindow);
     await waitForSelector(mainWindow, candidate('raster'), 60_000);
     const rasterHandoff = await readReviewHandoff(mainWindow);
+    // Positive control for the same commit-action probe used on the failure
+    // screen. Focus a real candidate; do not click its Import action.
+    await click(mainWindow, candidate('raster') + ' .fla-c03-candidate-focus');
+    await waitForSelector(mainWindow, `${unifiedReview} [data-testid="fla-single-import"]:enabled`, 60_000);
+    rasterHandoff.hasVisibleImportAction = await evaluate(mainWindow, hasVisibleImportAction);
     rasterHandoff.screenshot = await capture(mainWindow, join(evidenceDir, 'stage-a-raster-handoff.png'));
     await closeReadyReview(mainWindow);
 
@@ -654,9 +668,8 @@ async function main() {
         diagnosticCollapsed: details?.open === false && Boolean(details.querySelector('pre')?.textContent.trim()),
         visibleText: text,
         onlyOneExit: f3?.querySelectorAll('button').length === 1,
-        noImportControls: !document.querySelector(
-          '[data-testid="fla-review-dialog"], [data-testid="fla-snapshot-import"], [data-testid="fla-frame-sequence-import"]'
-        ),
+        noIntegratedWorkbench: !document.querySelector(${JSON.stringify(unifiedReview)}),
+        noImportControls: !(${hasVisibleImportAction}),
       };
     })()`);
     await click(mainWindow, '[data-testid="fla-stage-f3-details"] summary');
@@ -715,7 +728,8 @@ async function main() {
       genuineFailureRoutesToF3: genuineFailure.f3Rendered && genuineFailure.route === 'blocked' &&
         genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent &&
         genuineFailure.diagnosticCollapsed && genuineFailure.diagnosticExpanded &&
-        genuineFailure.onlyOneExit && genuineFailure.noImportControls &&
+        genuineFailure.onlyOneExit && genuineFailure.noIntegratedWorkbench &&
+        rasterHandoff.hasVisibleImportAction && genuineFailure.noImportControls &&
         genuineFailure.visibleText === '无法读取素材',
       editorUnchangedDuringInspection: JSON.stringify(initialEditState) === JSON.stringify(finalEditState),
       projectUnchangedDuringInspection: initialProject.jsonSha256 === projectAfter.jsonSha256 &&

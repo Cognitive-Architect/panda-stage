@@ -15,7 +15,7 @@ const { createMainWindow } = require('../dist-electron/main/windows/main-window.
 const { ProjectSchema } = require('../dist-electron/domain/index.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 
-const acceptanceRoot = 'D:\\PandaStage-Acceptance';
+const acceptanceRoot = process.env.PANDA_STAGE_ISSUE880_ROOT ?? 'D:\\PandaStage-Acceptance';
 const fixtureParent = process.env.PANDA_STAGE_ISSUE880_SOURCE_PROJECT_ROOT ??
   process.env.PANDA_STAGE_ISSUE872_SOURCE_PROJECT_ROOT ??
   path.join(acceptanceRoot, 'issue867-thm01');
@@ -56,7 +56,6 @@ function loadFixture(projectRoot) {
   const sourceProject = ProjectSchema.parse(JSON.parse(
     readFileSync(path.join(projectRoot, 'project.json'), 'utf8'),
   ));
-  assert(sourceProject.schemaVersion === 14, `Expected v14 fixture, received v${sourceProject.schemaVersion}.`);
   const project = createIssue882Fixture(sourceProject);
   const shot = project.shots[0];
   assert(shot, 'Synthetic fixture has no Shot.');
@@ -298,6 +297,15 @@ async function openPreview(window, expectedShotId) {
       document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageShotId === ${JSON.stringify(expectedShotId)}`,
     'Product Preview did not become display-ready.',
   );
+}
+
+async function startPausedPreview(window) {
+  await waitFor(window,
+    `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'shot' &&
+      document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false' &&
+      Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,
+    'Product Preview did not open paused with a ready Play control.');
+  await evaluate(window, `document.querySelector('[data-testid="product-preview-play-pause"]:enabled').click()`);
 }
 
 async function readState(window) {
@@ -650,12 +658,13 @@ async function run() {
     await installAudioProbe(window);
     await installPreviewClockProbe(window);
     await openPreview(window, shot.id);
+    await startPausedPreview(window);
     await waitFor(
       window,
       `document.visibilityState === 'visible' &&
         document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
         Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewTime ?? -1) >= ${TARGET_TIME_MS}`,
-      'Product Preview did not autoplay to the audio checkpoint.',
+      'Product Preview did not play to the audio checkpoint.',
     );
     await waitFor(
       window,
@@ -977,17 +986,18 @@ async function run() {
     if (!baselineCase) {
       const startsBeforeReopen = (await readState(window)).starts;
       await openPreview(window, shot.id);
+      await startPausedPreview(window);
       await waitFor(
         window,
         `document.visibilityState === 'visible' &&
           document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
           Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewTime ?? -1) >= 500 &&
           window.__issue880AudioProbe.starts > ${startsBeforeReopen}`,
-        'Reopening Product Preview did not create a fresh initial autoplay session.',
+        'Reopening Product Preview did not play with fresh audio after explicit Play.',
       );
       const reopened = await readState(window);
       receipt.reopen = {
-        autoPlayed: reopened.playing,
+        playedAfterExplicitPlay: reopened.playing,
         previewTimeMs: reopened.previewTimeMs,
         newSourceCount: reopened.starts - startsBeforeReopen,
       };

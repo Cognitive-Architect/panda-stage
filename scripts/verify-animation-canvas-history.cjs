@@ -1,3 +1,4 @@
+const { closeCurrentProject } = require('./lib/verification-menus.cjs');
 const { app, ipcMain, dialog } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -10,7 +11,7 @@ const { ProjectService } = require('../dist-electron/main/services/ProjectServic
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
-const root = 'D:\\PandaStage-Acceptance\\issue871-am03-fix';
+const root = process.env.PANDA_STAGE_ISSUE871_ROOT ?? 'D:\\PandaStage-Acceptance\\issue871-am03-fix';
 const evidence = path.join(root, 'am03-electron');
 const userData = path.join(root, 'electron-user-data');
 const projectRoot = path.join(root, 'projects', 'issue871-electron-' + process.pid + '-' + Date.now() + '.pandastage');
@@ -469,7 +470,10 @@ async function run() {
   try {
     await openProject(window);
     await waitFor(window, 'document.querySelector(\'[data-testid="timeline-ruler-track"]\')', 'Timeline ruler missing.');
-    await click(window, '[data-testid="resource-activity-rail-assets"]');
+    await waitFor(window,
+      `Boolean(document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="assets"]:enabled'))`,
+      'Assets activity tab is unavailable.');
+    await click(window, '[data-testid="resource-activity-tabs"] [data-activity="assets"]');
     await waitFor(window, 'document.querySelector(\'[data-testid="animation-library-card"][data-animation-id="' + ids.animation + '"]\')',
       'Synthetic animation card missing.');
     await seek(window, 1000);
@@ -661,7 +665,7 @@ async function run() {
       Math.abs(savedLayer.scaleY - redone.layer.scaleY) < 0.002,
     'Saved project.json does not contain the redone Canvas/Inspector transform: ' + JSON.stringify(savedLayer));
     const openCountBeforeClose = projectOpenEvidence.length;
-    await click(window, '[data-testid="quick-action-close"]');
+    await closeCurrentProject(window);
     await waitFor(window,
       'document.querySelector(\'.editor-shell\')?.dataset.editorPage === "project-center"',
       'Saved project did not close to Project Center.');

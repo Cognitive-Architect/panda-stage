@@ -1,4 +1,4 @@
-const { openProductPreview } = require('./lib/verification-menus.cjs');
+const { openProductPreview, closeCurrentProject } = require('./lib/verification-menus.cjs');
 const { app, ipcMain, dialog } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -10,6 +10,7 @@ const { createMainWindow } = require('../dist-electron/main/windows/main-window.
 const { AssetCanvasImageService } = require('../dist-electron/main/services/AssetCanvasImageService.js');
 const { ProjectService } = require('../dist-electron/main/services/ProjectService.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
 const root = process.env.PANDA_STAGE_ISSUE890_AM04_ROOT
@@ -1222,7 +1223,10 @@ async function run() {
   try {
     await openProject(window);
     await waitFor(window, 'document.querySelector(\'[data-testid="timeline-ruler-track"]\')', 'Timeline ruler missing.');
-    await click(window, '[data-testid="resource-activity-rail-assets"]');
+    await waitFor(window,
+      `Boolean(document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="assets"]:enabled'))`,
+      'Assets activity tab is unavailable.');
+    await click(window, '[data-testid="resource-activity-tabs"] [data-activity="assets"]');
     await waitFor(
       window,
       'document.querySelector(\'[data-testid="animation-library-card"][data-animation-id="' + ids.animation + '"]\')',
@@ -1678,7 +1682,9 @@ async function run() {
     const savedDocument = JSON.parse(readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
     const savedLayers = savedDocument.shots.flatMap((shot) => shot.layers)
       .filter((layer) => layer.source.kind === 'animation');
-    assert(savedDocument.schemaVersion === 16 && savedDocument.animations.length === 1 &&
+    assert(savedDocument.schemaVersion === PROJECT_SCHEMA_VERSION,
+      `Expected saved schema v${PROJECT_SCHEMA_VERSION}; received v${savedDocument.schemaVersion}.`);
+    assert(savedDocument.animations.length === 1 &&
       savedDocument.animations[0].frames.length === 21 && savedLayers.length === 2 &&
       savedDocument.assets.length === fixture.assets.length,
     'Saved file duplicated source assets or did not persist two instances: ' + JSON.stringify({
@@ -1906,7 +1912,7 @@ async function run() {
 
     setPhase('project close, reopen, and final assertions');
     const openCountBeforeClose = projectOpenEvidence.length;
-    await click(window, '[data-testid="quick-action-close"]');
+    await closeCurrentProject(window);
     await waitFor(
       window,
       'document.querySelector(\'.editor-shell\')?.dataset.editorPage==="project-center"',

@@ -38,10 +38,13 @@ const openMenu = (windowHandle, triggerSelector, itemSelector, triggerText) =>
 const openProjectCenter = windowHandle => openMenu(
   windowHandle, '[data-testid="workbench-file-menu"]', '[role="menuitem"][data-testid="quick-action-home"]',
 );
+const closeCurrentProject = windowHandle => openMenu(
+  windowHandle, '[data-testid="workbench-file-menu"]', '[role="menuitem"][data-testid="quick-action-close"]',
+);
 const openFlaImport = windowHandle =>
   windowHandle.webContents.executeJavaScript(`${openFlaImportInRenderer}()`);
 const openProductPreview = windowHandle => openMenu(
   windowHandle, '[data-testid="workbench-command-bar"] button',
   '[role="menuitem"][data-testid="quick-action-preview"]', '视图',
 );
-module.exports = { openProjectCenter, openFlaImport, openProductPreview, openFlaImportInRenderer };
+module.exports = { openProjectCenter, closeCurrentProject, openFlaImport, openProductPreview, openFlaImportInRenderer };

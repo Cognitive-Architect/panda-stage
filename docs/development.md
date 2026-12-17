@@ -245,6 +245,21 @@ for the original failure evidence, not current runtime behavior.
 
 For an explicit installed or development comparison, set `PANDA_STAGE_PREVIEW_DIRTY_RECTS=1` before launching Panda Stage. This selects retained local redraw only in the active, read-only formal Product Preview; the interactive Editor canvas, drafts, isolated/embedded previews and export keep their existing settings. Complex blend effects, masks, pin warp, subtitle text, pending assets and unknown paint inputs use the full draw. Remove the environment variable to return to default Preview drawing. Compare the same Project, Shot and time with the same viewport; a partial repaint is not a playback-speed claim.
 
+## Formal export diagnostics
+
+### Windows 硬件 H.264（按需启用）
+
+MP4 设定明确的视频码率且使用 RGBA 流时，可在启动前设置
+`PANDA_STAGE_EXPORT_H264_ENCODER=auto`（依次尝试 NVENC、QSV、AMF），也可指定
+`h264_nvenc`、`h264_qsv` 或 `h264_amf`。未设置时沿用软件编码，包括原有质量预设。
+只有随包 FFmpeg 能在当前设备和输出规格上实际编码并通过解码探测时才采用；
+设备或编码失败时从同一冻结输入重新走软件路径，不混用失败产物。
+支持性和速度取决于随包媒体工具、驱动和设备，不能从编码器名称推断。
+
+### 目标尺寸直接绘制的实机对照
+
+设置 `PANDA_STAGE_EXPORT_DIRECT_TARGET=1` 可让支持的静态相机纯位图镜头在正式导出时直接绘制到目标画布。作者坐标、fit/crop 和画幅边界保持；字幕、遮罩、复杂 Graphic、隔离图层及不确定裁剪继续走原作者画布。这个开关默认关闭，现行重采样和缓存策略不变。对照模式不复用历史栅格，避免把旧采样路径混入结果；开启 `PANDA_STAGE_EXPORT_FRAME_TIMING=1` 时记录实际画布尺寸和 raster mode。先在同机同规格比较画面、透明边缘和耗时，再决定默认启用范围。
+
 ## Focused desktop verification
 
 Single checks can build and run independently: `pnpm verify:fla:stroke`,
@@ -281,4 +296,4 @@ pnpm verify:fla-compatibility
 
 The verifier uses real Electron and the built parser/import APIs. It cancels an isolated inspection without writing, verifies all decoded bitmap identities, checks JPEG-origin and transparent data, imports all 158 in one saved revision, then ends the session and reopens the Project to check assets and thumbnails. The FLA is read-only. Each run writes its receipt and disposable Project under a fresh directory in ignored `dist/verification/fla-compatibility`; set `PANDA_STAGE_FLA_ACCEPTANCE_ROOT` to an authorized external directory if needed.
 
-Run the current `pnpm verify:issue396-stage-d` and `pnpm verify:r06-fla` checks for the unified workbench and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. Only for a generated test fixture, append `--synthetic-smoke` to the command; that receipt is marked separately and does not satisfy original-sample or Owner UAT verification.
+Run the current `pnpm verify:issue396-stage-d` and `pnpm verify:fla:workbench` checks for the unified workbench and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. Only for a generated test fixture, append `--synthetic-smoke` to the command; that receipt is marked separately and does not satisfy original-sample or Owner UAT verification.
