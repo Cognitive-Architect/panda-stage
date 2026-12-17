@@ -786,6 +786,10 @@ it('keeps a skipped source key as the paste target until the user moves the play
     await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
     const keys = () => actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys;
     expect(keys().find(key => key.timeMs === 42)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);
+    const afterFirstPaste = keys();
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(keys()).toEqual(afterFirstPaste);
     await lane.seek(42);
     await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
     expect(keys().find(key => key.timeMs === 125)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);

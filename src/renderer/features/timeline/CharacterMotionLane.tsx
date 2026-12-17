@@ -1267,6 +1267,8 @@ export function CharacterMotionLane({
         ? {
             targetId: activeTarget,
             timesMs: [currentTimeMs],
+            ...(pasteToSelectedSource && selectedKey?.sourceMarkerFocus
+              ? { sourceMarkerFocus: selectedKey.sourceMarkerFocus } : {}),
             instance: {
               shotId: shot.id,
               layerId: pastedEdit.layerId,
