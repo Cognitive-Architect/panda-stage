@@ -20,7 +20,7 @@ import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitte
 import { sampleParticleEmitter } from '../../src/domain/particle-emitter';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
-import { Group, Layer, Stage } from 'react-konva';
+import { Group, Layer, Rect, Stage } from 'react-konva';
 import type Konva from 'konva';
 import { StageHistoryImages, StagePartImages } from '../../src/renderer/stage/StageRenderer';
 import type { StageRenderPart } from '../../src/shared/stage/render-model';
@@ -121,11 +121,35 @@ async function verify() {
   ];
   const renderEffectOrder = (order: EvaluatedLayerEffect[]) => {
     const pixels = new ImageData(new Uint8ClampedArray(before.data), before.width, before.height);
-    processOrderedLayerEffects(pixels, order, { x: 0, y: 0, width: 48, height: 27 });
+    const backdrop = new ImageData(pixels.width, pixels.height);
+    for (let channel = 0; channel < backdrop.data.length; channel += 4) backdrop.data.set([32, 64, 128, 255], channel);
+    processOrderedLayerEffects(pixels, order, { x: 0, y: 0, width: 48, height: 27 }, undefined, backdrop);
     return [...pixels.data.slice((8 * 48 + 16) * 4, (8 * 48 + 16) * 4 + 4)];
   };
   const effects = { declared: renderEffectOrder(effectOrder), swapped: renderEffectOrder([effectOrder[2]!, effectOrder[1]!, effectOrder[0]!, ...effectOrder.slice(3)]),
     swapsBlends: renderEffectOrder([...effectOrder.slice(0, 3), ...effectOrder.slice(3).reverse()]) };
+  const whiteImages = new Map([['bottom', await fill('#ffffff')]]);
+  const drawBackdrop = (stack: EvaluatedLayerEffect[]) => {
+    // A translated owner over a lower Stage layer, with part of the same
+    // foreground also visible over fully transparent pixels.
+    flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
+      <Layer><Rect width={20} height={27} fill="#204080" />
+        <Group x={3}>
+          <StagePartImages ownerLayerId="backdrop-effect" parts={[parts[0]!]} images={whiteImages}
+            composite={false} scheduleLayerDraw={false} headGroup={null} visualBounds={{ x: 2, y: 2, width: 24, height: 20 }}
+            effectStack={stack} />
+        </Group>
+      </Layer>
+    </Stage>));
+    const target = (stage as Konva.Stage | null)!;
+    target.draw();
+    const read = (canvas: HTMLCanvasElement, x: number) => [...canvas.getContext('2d')!.getImageData(x, 8, 1, 1).data];
+    const clip = target.toCanvas({ pixelRatio: 1 });
+    return { exported: read(clip, 10), displayed: read(target.getLayers()[0]!.getCanvas()._canvas, 10), uncovered: read(clip, 24) };
+  };
+  const multiply = (strength: number): EvaluatedLayerEffect => ({ id: 'test-multiply', settings: { kind: 'blend', mode: 'multiply', strength } });
+  const backdropBlend = { zero: drawBackdrop([multiply(0)]), low: drawBackdrop([multiply(0.01)]), full: drawBackdrop([multiply(1)]),
+    ordered: drawBackdrop(effectOrder.slice(3)), reversed: drawBackdrop(effectOrder.slice(3).reverse()) };
   const historyVisual = { ownerLayerId: 'bottom', kind: 'ordinary-image' as const,
     ownerTransform: { anchor: 'center' as const, x: 0, y: 0, scaleX: 1, scaleY: 1, flipX: false,
       rotationDeg: 0, opacity: 1, visible: true, zIndex: 0 },
@@ -268,7 +292,7 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, transitions, effects, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

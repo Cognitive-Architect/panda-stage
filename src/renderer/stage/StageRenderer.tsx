@@ -75,7 +75,7 @@ import {
 } from './stageVisualFrame';
 import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 import type { LayerEffectPreview } from './LayerEffectPreview';
-import { cacheLayerVisualEffects } from './layerVisualEffects';
+import { cacheLayerVisualEffects, resetLayerVisualEffects } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
 import { StageDirtyRectPainter } from './stage-dirty-rects';
 import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
@@ -385,8 +385,7 @@ export function StagePartImages({
     }
     if (appliedEffects.current) {
       appliedEffects.current = null;
-      visual.filters([]);
-      visual.globalCompositeOperation('source-over');
+      resetLayerVisualEffects(visual);
     }
     const previouslyCached = visual.isCached();
     if (

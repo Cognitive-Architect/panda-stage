@@ -94,8 +94,25 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
   image.data.set(composition.getImageData(0, 0, width, height).data);
 }
 
-const stackBlend = { ...blendModes, overlay: 'overlay' as const };
-function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds: Rect): void {
+type StackBlend = Extract<LayerEffectSettings, { kind: 'blend' }>;
+
+function blendWithBackdrop(image: ImageData, backdrop: ImageData | undefined, mode: StackBlend['mode'], strength: number) {
+  if (!backdrop || mode === 'normal' || strength === 0) return;
+  const source = image.data, below = backdrop.data;
+  for (let i = 0; i < source.length; i += 4) {
+    if (!source[i + 3] || !below[i + 3]) continue;
+    const amount = strength * below[i + 3]! / 255;
+    for (let c = 0; c < 3; c++) {
+      const s = source[i + c]! / 255, b = below[i + c]! / 255;
+      const mixed = mode === 'multiply' ? s * b : mode === 'screen' ? s + b - s * b :
+        mode === 'overlay' ? b <= 0.5 ? 2 * s * b : 1 - 2 * (1 - s) * (1 - b) : Math.min(1, s + b);
+      source[i + c] = (s + amount * (mixed - s)) * 255;
+    }
+  }
+}
+
+function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds: Rect, backdrop?: ImageData): void {
+  if (settings.kind === 'blend') return blendWithBackdrop(image, backdrop, settings.mode, settings.strength);
   if (settings.kind === 'glow' || settings.kind === 'outline') {
     applySpatialEffects(image, { ...defaultLayerVisualEffects, [settings.kind]: { radius: Math.round(settings.radius), color: settings.color } }, bounds);
     return;
@@ -153,26 +170,14 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
       break;
     }
     case 'afterimage': case 'trail': case 'motion-blur': return;
-    case 'blend': {
-      // Blend this pass into the incoming Layer image. The last blend also
-      // chooses compositing against the real Stage below the completed Layer.
-      out.drawImage(source.canvas, 0, 0);
-      out.globalCompositeOperation = stackBlend[settings.mode];
-      out.globalAlpha = settings.strength;
-      out.drawImage(source.canvas, 0, 0);
-      // Self-blending only changes color, never the source coverage/alpha.
-      const result = out.getImageData(0, 0, width, height);
-      for (let i = 3; i < result.data.length; i += 4) result.data[i] = image.data[i]!;
-      image.data.set(result.data);
-      return;
-    }
   }
   image.data.set(out.getImageData(0, 0, width, height).data);
 }
 
-export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect, origin = { x: 0, y: 0 }) {
+export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect,
+  origin = { x: 0, y: 0 }, backdrop?: ImageData) {
   for (const entry of stack) {
-    if (!entry.coverage) { nextSpatialPass(image, entry.settings, bounds); continue; }
+    if (!entry.coverage) { nextSpatialPass(image, entry.settings, bounds, backdrop); continue; }
     const { local, clip } = entry.coverage;
     if (clip.empty || !clip.paths.length || typeof Path2D === 'undefined') continue;
     const mask = localCanvas(image.width, image.height);
@@ -180,7 +185,7 @@ export function processOrderedLayerEffects(image: ImageData, stack: readonly Eva
     mask.fill(new Path2D(clip.paths.map(row => row.d).join(' ')), clip.fillRule);
     const coverage = mask.getImageData(0, 0, image.width, image.height).data;
     const original = new Uint8ClampedArray(image.data);
-    nextSpatialPass(image, entry.settings, bounds);
+    nextSpatialPass(image, entry.settings, bounds, backdrop);
     for (let i = 0; i < original.length; i += 4) {
       const m = coverage[i + 3]! / 255;
       const beforeAlpha = original[i + 3]! * (1 - m), afterAlpha = image.data[i + 3]! * m;
@@ -190,6 +195,17 @@ export function processOrderedLayerEffects(image: ImageData, stack: readonly Eva
       image.data[i + 3] = alpha;
     }
   }
+}
+
+const ordinaryCachedDraw = new WeakMap<Konva.Group, Konva.Group['_drawCachedSceneCanvas']>();
+export function resetLayerVisualEffects(node: Konva.Group) {
+  const original = ordinaryCachedDraw.get(node);
+  if (original) {
+    node._drawCachedSceneCanvas = original;
+    ordinaryCachedDraw.delete(node);
+  }
+  node.filters([]);
+  node.globalCompositeOperation('source-over');
 }
 
 function effectPadding(stack: readonly EvaluatedLayerEffect[]): number {
@@ -213,13 +229,48 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
     Boolean(effects.silhouette) || effects.feather > 0;
   // Configure compositing after the local cache so it can see the lower Stage layers.
   node.clearCache();
-  node.globalCompositeOperation('source-over');
+  resetLayerVisualEffects(node);
   node.cache({ x, y, width, height, pixelRatio: 1 });
+  const localBounds = { ...bounds, x: bounds.x - x, y: bounds.y - y };
+  const usesBackdrop = ordered.some(entry => entry.settings.kind === 'blend' && entry.settings.strength > 0 && entry.settings.mode !== 'normal');
+  if (usesBackdrop) {
+    const original = node._drawCachedSceneCanvas;
+    ordinaryCachedDraw.set(node, original);
+    let working: CanvasRenderingContext2D | undefined, below: CanvasRenderingContext2D | undefined;
+    // Konva calls the cached draw with the real destination and its local
+    // transform already applied. The same seam runs during editor paint,
+    // inside nested caches and when exporting via stage.toCanvas().
+    node._drawCachedSceneCanvas = function (context) {
+      const target = context._context;
+      context.save();
+      try {
+        context.translate(x, y);
+        const inverse = target.getTransform().inverse();
+        if (!Number.isFinite(inverse.a)) return;
+        const source = node._getCachedSceneCanvas()._canvas;
+        working ??= localCanvas(width, height);
+        below ??= localCanvas(width, height);
+        working.clearRect(0, 0, width, height);
+        working.drawImage(source, 0, 0);
+        below.resetTransform();
+        below.clearRect(0, 0, width, height);
+        below.setTransform(inverse);
+        below.drawImage(target.canvas, 0, 0);
+        const image = working.getImageData(0, 0, width, height);
+        const backdrop = below.getImageData(0, 0, width, height);
+        if (spatial) applySpatialEffects(image, effects, localBounds);
+        blendWithBackdrop(image, backdrop, effects.blend, 1);
+        processOrderedLayerEffects(image, ordered, localBounds, { x, y }, backdrop);
+        working.putImageData(image, 0, 0);
+        context._applyOpacity(node);
+        context.drawImage(working.canvas, 0, 0);
+      } finally { context.restore(); }
+    };
+    return;
+  }
   node.filters(spatial || ordered.length ? [function filter(image: ImageData) {
-    const localBounds = { ...bounds, x: bounds.x - x, y: bounds.y - y };
     if (spatial) applySpatialEffects(image, effects, localBounds);
     processOrderedLayerEffects(image, ordered, localBounds, { x, y });
   }] : []);
-  const lastBlend = [...ordered].reverse().filter(entry => !entry.coverage).map(entry => entry.settings).find(settings => settings.kind === 'blend' && settings.strength > 0);
-  node.globalCompositeOperation(lastBlend?.kind === 'blend' ? stackBlend[lastBlend.mode] : blendModes[effects.blend]);
+  node.globalCompositeOperation(blendModes[effects.blend]);
 }

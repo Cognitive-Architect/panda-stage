@@ -96,6 +96,15 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(pixels.trail.historic[3]).toBe(128);
     expect(pixels.effects.declared).not.toEqual(pixels.effects.swapped);
     expect(pixels.effects.declared).not.toEqual(pixels.effects.swapsBlends);
+    const { backdropBlend } = JSON.parse(report!) as { backdropBlend: Record<string, Record<string, number[]>> };
+    expect(backdropBlend.zero?.exported).toEqual([255, 255, 255, 255]);
+    expect(backdropBlend.low?.exported).toEqual([253, 253, 254, 255]);
+    expect(backdropBlend.full?.exported).toEqual([32, 64, 128, 255]);
+    expect(backdropBlend.ordered?.exported).not.toEqual(backdropBlend.reversed?.exported);
+    for (const row of Object.values(backdropBlend)) {
+      expect(row.exported).toEqual(row.displayed);
+      expect(row.uncovered).toEqual([255, 255, 255, 255]);
+    }
     expect(pixels.particles).toEqual({ same: true, differs: true, translucent: true, corner: [0, 0, 0, 0] });
     const { nestedAlpha } = JSON.parse(report!) as { nestedAlpha: Record<string, number[]> };
     expect(nestedAlpha.single?.[3]).toBe(128);
