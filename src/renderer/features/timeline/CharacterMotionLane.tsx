@@ -1066,7 +1066,9 @@ export function CharacterMotionLane({
   const sourceClipboardEdit = activeTarget && instanceKeyRefsFor(activeTarget) ? instanceEdit : undefined;
   const clipboardScope = JSON.stringify([scopeKey, sourceClipboardEdit?.event.id, sourceClipboardEdit?.actionId]);
   const clipboardMatches = clipboard?.scope === clipboardScope;
-  const validPasteTime = !explicitActionUnavailable && canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
+  const selectedHeldSource = sourceClipboardEdit?.holding && singleSelectedSourceFrameTimeMs === sourceClipboardEdit.sourceFrameTimeMs;
+  const validPasteTime = (!explicitActionUnavailable || selectedHeldSource) &&
+    (!sourceClipboardEdit?.holding || selectedHeldSource) && canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
 
   const adapterForTarget = (targetKey: string): MotionTargetAdapter =>
     targetKey.startsWith(BONE_TARGET_PREFIX) ? ADAPTERS.bone : adapter;
@@ -1151,7 +1153,7 @@ export function CharacterMotionLane({
       const focus = nearby.map(i => frameTimeMs(i)).find(at => {
         if (at > shot.durationMs) return false;
         const edit = refreshCharacterActionPlayheadEdit(project, { shotId: shot.id, layerId: layer.id, timeMs: at }, instanceRef);
-        return edit?.mapping && !edit.holding;
+        return edit?.mapping && (!edit.holding || edit.sourceFrameTimeMs === sourceFrameTimeMs);
       });
       timelineUiStore.seek(focus ?? timeMs, shot.durationMs);
       return;

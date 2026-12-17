@@ -13,6 +13,7 @@ import {
   upsertCharacterActionEvent,
   type Project,
 } from '../../src/domain';
+import { CharacterMotionGesture } from '../../src/renderer/features/canvas/characterMotionGesture';
 import { CharacterMotionLane } from '../../src/renderer/features/timeline/CharacterMotionLane';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -713,4 +714,56 @@ it('keeps a selected source marker when nearest snapping would leave the final l
   } finally {
     await lane.cleanup();
   }
+});
+
+it.each([false, true])('pastes into the selected terminal hold key, not its preceding key (explicit: %s)', async explicit => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const r = twoCopyRig();
+  const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 1, sourceEndBehavior: 'hold' });
+  const project = ProjectSchema.parse({ ...mapped, shots: mapped.shots.map(shot => ({ ...shot,
+    timelineEvents: shot.timelineEvents.map(event => event.id === EVENT_A ? { ...event, endMs: 3000 } : event),
+  })), characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+    ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks: [{
+      partId: r.armId, property: 'transform.rotationDeg', keys: [0, 958, 1000].map((timeMs, index) =>
+        ({ timeMs, value: [90, 6, 10][index], interpolationToNext: 'linear' })),
+    }] }),
+  }) });
+  openRig({ ...r, project }, 'D:/g1-hold-paste');
+  if (explicit) selectionStore.selectCharacterAction(EVENT_A);
+  const lane = await renderLane({ ...r, project });
+  try {
+    await act(async () => lane.marker(0)!.click());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    await act(async () => lane.marker(1000)!.click());
+    await act(async () => lane.draw());
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(1000);
+    const paste = lane.button('[data-testid="character-motion-paste-pose"]');
+    expect(paste.disabled).toBe(false);
+    await act(async () => paste.click());
+    expect(actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys.map(key => key.value))
+      .toEqual([90, 6, 90]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it.each([false, true])('drags the named half-speed source without overwriting the preceding key (loop: %s)', loop => {
+  const r = twoCopyRig();
+  const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: loop ? 167 : 1000, playbackRate: 0.5, loop });
+  const project = ProjectSchema.parse({ ...mapped, characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+    ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks: [{
+      partId: r.armId, property: 'transform.offsetX', keys: [0, 83, 125, 1000].map((timeMs, index) =>
+        ({ timeMs, value: [0, 2, 3, 20][index], interpolationToNext: 'linear' })),
+    }] }),
+  }) });
+  openRig({ ...r, project }, 'D:/g1-named-drag');
+  selectionStore.selectCharacterAction(EVENT_A);
+  const gesture = new CharacterMotionGesture(editorProjectStore, {
+    shotId: IDS.shot, layerId: r.layerId, partId: r.armId, timeMs: loop ? 292 : 208, autoKey: true,
+  }, () => true);
+  gesture.commit({ 'transform.offsetX': gesture.values['transform.offsetX'] + 1 });
+  expect(actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys.map(key => key.value))
+    .toEqual([0, 2, 4, 20]);
 });

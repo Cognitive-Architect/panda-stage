@@ -59,7 +59,12 @@ export class CharacterMotionGesture {
         shotId: input.shotId, layerId: input.layerId, timeMs: input.timeMs, eventId: this.selectionAtStart,
       });
       if (!actionEdit || !actionEdit.mapping || actionEdit.holding) throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
-      input = { ...input, actionEdit };
+      input = { ...input, actionEdit: {
+        actionId: actionEdit.actionId,
+        eventId: actionEdit.event.id,
+        loopIndex: actionEdit.loopIndex,
+        localTimeMs: actionEdit.sourceFrameTimeMs,
+      } };
     }
     this.input = input;
     if (isCharacterNodeMotionInput(input)) {
