@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const core = require('../../scripts/research/issue706-cross-corpus-core.cjs') as {
+const core = require('../../scripts/research/fla-cross-corpus-core.cjs') as {
   makeCandidateId: (sourceSha256: string, ownerKind: string, ownerName: string, frameIndex: number) => string;
   enumerateVisibleAuthoredStarts: (index: { layers: Array<{ visible: boolean; spans: Array<{ index: number; duration: number; endExclusive: number; tweenType: string }> }> }) => Array<{
     frameIndex: number;
@@ -12,7 +12,7 @@ const core = require('../../scripts/research/issue706-cross-corpus-core.cjs') as
   classifyBlockerFamily: (featureOrReason: string) => string;
   classifyPrimaryCorpus: (evidence: Record<string, unknown>) => string;
 };
-const batch = require('../../scripts/research/issue706-cross-corpus-batch.cjs') as {
+const batch = require('../../scripts/research/fla-cross-corpus-batch.cjs') as {
   buildCompletionReceipt: (fixtures: Array<Record<string, unknown>>) => unknown;
   recommendedFollowUp: (fixtureId: string, wave: number) => string;
 };

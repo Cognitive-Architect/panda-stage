@@ -455,7 +455,7 @@ async function run(args) {
     assert.equal(inspected.trace?.recoveryApplied, false, 'strict source unexpectedly entered recovery');
   }
 
-  const blockerCore = require('./issue706-cross-corpus-core.cjs');
+  const blockerCore = require('./fla-cross-corpus-core.cjs');
   const batchCore = require('./issue705-black-asset-batch-core.cjs');
   const displaySource = await readAdaptedSource(normalizedBytes);
   const discovery = collectCandidates(displaySource, inspected.catalog, inspected.source.sha256, blockerCore);

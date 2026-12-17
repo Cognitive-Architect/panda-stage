@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const BASELINE = '1e7091c4b34e4ff8b7d77bc5c10015b6e37f0c9f';
-const ELECTRON_PROBE = path.join(ROOT, 'scripts/research/issue706-cross-corpus-electron-probe.cjs');
+const ELECTRON_PROBE = path.join(ROOT, 'scripts/research/fla-cross-corpus-electron-probe.cjs');
 const SCREENSHOT_INVENTORY = Object.freeze({
   EFFECT: [
     '飞奔.跑.fla', '尴尬.fla', '内心独白.fla', '人物死亡消失.fla', '生气.fla',

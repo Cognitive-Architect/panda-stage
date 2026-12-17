@@ -417,7 +417,7 @@ async function run(args) {
   assert.equal(inspected.source.sha256, HASH(file.normalizedBytes), 'production parser inspected unexpected normalized bytes');
 
   const source = await readAdaptedSource(file.normalizedBytes);
-  const helper = require('./issue706-cross-corpus-core.cjs');
+  const helper = require('./fla-cross-corpus-core.cjs');
   const discovery = collectCandidateOwners(source, inspected.catalog, helper);
   const { buildSvgForRenderTarget } = require(path.join(ROOT, 'dist-electron/main/services/fla-static-snapshot-svg-builder.js'));
   const { createFlaStaticSnapshotBitmapMediaLookup } = require(path.join(ROOT, 'dist-electron/main/services/fla-static-snapshot-media-resolver.js'));

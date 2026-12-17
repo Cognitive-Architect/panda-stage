@@ -10,8 +10,8 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const REPORT_PATH = path.join(ROOT, 'dist/verification/issue-706/issue-706-cross-corpus-generalization.json');
 const C3_MANIFEST_PATH = path.join(ROOT, 'docs/research/fla-v1.5-c3-compatibility-recovery.json');
-const ELECTRON_PROBE = path.join(ROOT, 'scripts/research/issue706-cross-corpus-electron-probe.cjs');
-const CORE = require('./issue706-cross-corpus-core.cjs');
+const ELECTRON_PROBE = path.join(ROOT, 'scripts/research/fla-cross-corpus-electron-probe.cjs');
+const CORE = require('./fla-cross-corpus-core.cjs');
 const HASH = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
 const APPROVED_SOURCE_ROOT = path.join(
