@@ -520,7 +520,8 @@ it.each([false, true])('rejects moving a spatial shadow into a rotated layer (te
     adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } },
     effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'shadow', radius: 0, color: '#ff0000', x: 8, y: 0, strength: 1 },
       ...(terminal ? { keys: [
-        { property: 'enabled', timeMs: 0, value: false }, { property: 'enabled', timeMs: aimed.shots[0]!.durationMs, value: true },
+        { property: 'enabled', timeMs: 0, value: false, interpolation: 'step' },
+        { property: 'enabled', timeMs: aimed.shots[0]!.durationMs, value: true, interpolation: 'step' },
       ] } : {}) }],
   });
   expect(planCompositionUnwrap(effect.project, IDS.shot, sealed.instance.id).blockers)

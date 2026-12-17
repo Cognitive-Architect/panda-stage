@@ -337,9 +337,15 @@ export function resolveShotTimeForCharacterActionSource(
     : clock(sourceTimeMs) - clock(mapping.sourceStartMs)) / mapping.playbackRate;
   // Reject trimmed source keys before trying the nearest saved Shot sample.
   if (exact < passStart - 1e-8 || exact >= passEnd - 1e-8) return null;
-  const closest = Math.max(Math.ceil(passStart - 1e-8), Math.round(exact));
+  // Preserve the displayed offset of a saved source key within its pass.
+  // Only the pass start is projected from the precise clock; its rounded
+  // duration is never accumulated. Recheck the proposed marker by playback.
+  const savedPassStart = mapping.usesAuthoredSource ? savedFrameClock(passStart) : passStart;
+  const sourceDelta = mapping.reverse ? frameTimeMs(mapping.lastEditableFrameIndex) - sourceTimeMs
+    : sourceTimeMs - mapping.sourceStartMs;
+  const closest = Math.max(Math.ceil(passStart - 1e-8), Math.round(savedPassStart + sourceDelta / mapping.playbackRate));
   const frame = sourceFrameIndexForMs(sourceTimeMs);
-  for (const shotTimeMs of [closest, closest + 1, closest - 1]) {
+  for (const shotTimeMs of new Set([closest, closest + 1, closest - 1, Math.round(exact)])) {
     if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) continue;
     const sample = sampleActionMapping(mapping, event.startMs, shotTimeMs);
     if (sample.loopIndex === loopIndex && !sample.released && sample.sourceFrameIndex === frame)
