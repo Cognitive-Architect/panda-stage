@@ -73,6 +73,7 @@ export interface PinWarpPoseSample {
   readonly mode: PinWarpPoseSampleMode;
   /** Authored pose time the sample resolves from (segment start or exact pose). */
   readonly sampleTimeMs: number;
+  readonly authoredDetailIds?: readonly string[];
 }
 
 export type PinWarpPoseResult =
@@ -310,6 +311,7 @@ export function evaluatePinWarpMesh(input: {
   readonly mesh: PinWarpMeshDensity;
   readonly rect: PinWarpRect;
   readonly topology?: PinWarpTopology;
+  readonly authoredDetailIds?: readonly string[];
 }): PinWarpMeshResult {
   const { restPins, pins, mesh, rect } = input;
   if (!validRect(rect)) {
@@ -339,7 +341,7 @@ export function evaluatePinWarpMesh(input: {
     return { status: 'invalid', reason: 'invalid-mesh' };
   }
   const topology = input.topology;
-  const { foundation, details } = pinWarpConstraintSets(restPins, pins, topology);
+  const { foundation, details } = pinWarpConstraintSets(restPins, pins, topology, input.authoredDetailIds);
   const radius = Math.max(1, Math.min(rect.width, rect.height) * 0.3);
   const vertices = grid.restVertices.map((vertex) => samplePinWarpField(foundation, details, vertex, radius));
   if (!vertices.every(isFinitePinWarpPoint)) {
@@ -414,6 +416,7 @@ function lerpPoint(from: PinWarpPoint, to: PinWarpPoint, progress: number): PinW
 function resolveRawPinWarpPoseAtTime(
   pinWarp: PinWarp,
   timeMs: number,
+  rect?: PinWarpRect,
 ): PinWarpPoseResult {
   const { restPins, poses, topology } = pinWarp;
   if (topology && (topology.ids.length !== restPins.length || new Set(topology.ids).size !== topology.ids.length))
@@ -443,6 +446,7 @@ function resolveRawPinWarpPoseAtTime(
     return {
       status: 'valid',
       pins: first.pins,
+      ...(first.authoredDetailIds ? { authoredDetailIds: first.authoredDetailIds } : {}),
       mode: timeMs === first.timeMs ? 'exact' : 'hold-before',
       sampleTimeMs: first.timeMs,
     };
@@ -451,6 +455,7 @@ function resolveRawPinWarpPoseAtTime(
     return {
       status: 'valid',
       pins: last.pins,
+      ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}),
       mode: timeMs === last.timeMs ? 'exact' : 'hold-after',
       sampleTimeMs: last.timeMs,
     };
@@ -460,17 +465,39 @@ function resolveRawPinWarpPoseAtTime(
     const to = poses[index + 1]!;
     if (timeMs < from.timeMs || timeMs > to.timeMs) continue;
     if (timeMs === from.timeMs) {
-      return { status: 'valid', pins: from.pins, mode: 'exact', sampleTimeMs: from.timeMs };
+      return { status: 'valid', pins: from.pins, ...(from.authoredDetailIds ? { authoredDetailIds: from.authoredDetailIds } : {}), mode: 'exact', sampleTimeMs: from.timeMs };
     }
     if (timeMs === to.timeMs) {
-      return { status: 'valid', pins: to.pins, mode: 'exact', sampleTimeMs: to.timeMs };
+      return { status: 'valid', pins: to.pins, ...(to.authoredDetailIds ? { authoredDetailIds: to.authoredDetailIds } : {}), mode: 'exact', sampleTimeMs: to.timeMs };
     }
     const progress = (timeMs - from.timeMs) / (to.timeMs - from.timeMs);
+    const pins = from.pins.map((pin, index) => lerpPoint(pin, to.pins[index]!, progress));
+    const constrained = new Set<string>();
+    const passiveIds = topology?.passiveZeroIds ?? [];
+    if (topology && passiveIds.length) {
+      const fromField = pinWarpConstraintSets(restPins, from.pins, topology, from.authoredDetailIds);
+      const toField = pinWarpConstraintSets(restPins, to.pins, topology, to.authoredDetailIds);
+      const inherited = (at: PinWarpPoint, field: typeof fromField) => {
+        const previous = samplePinWarpField(field.foundation, field.details, at, detailRadius(field.foundation, rect));
+        const baseline = mlsRigid(field.foundation, at);
+        return { x: previous.x - baseline.x, y: previous.y - baseline.y };
+      };
+      for (const id of passiveIds) {
+        const i = topology.ids.indexOf(id), at = restPins[i];
+        const lower = from.pins[i], upper = to.pins[i];
+        if (!at || !lower || !upper) continue;
+        const fromPassive = !from.authoredDetailIds?.includes(id) && lower.x === 0 && lower.y === 0;
+        const toPassive = !to.authoredDetailIds?.includes(id) && upper.x === 0 && upper.y === 0;
+        if (fromPassive && toPassive) continue;
+        constrained.add(id);
+        if (fromPassive || toPassive) pins[i] = lerpPoint(fromPassive ? inherited(at, fromField) : lower,
+          toPassive ? inherited(at, toField) : upper, progress);
+      }
+    }
     return {
       status: 'valid',
-      pins: from.pins.map((pin, pinIndex) =>
-        lerpPoint(pin, to.pins[pinIndex]!, progress),
-      ),
+      pins,
+      ...(constrained.size ? { authoredDetailIds: [...constrained] } : {}),
       mode: 'between',
       sampleTimeMs: from.timeMs,
     };
@@ -479,6 +506,7 @@ function resolveRawPinWarpPoseAtTime(
   return {
     status: 'valid',
     pins: last.pins,
+    ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}),
     mode: 'hold-after',
     sampleTimeMs: last.timeMs,
   };
@@ -497,11 +525,12 @@ export function requirePinWarpHandleIndex(warp: PinWarp, id: string): number {
   return index;
 }
 
-function pinWarpConstraintSets(rest: readonly PinWarpPoint[], raw: readonly PinWarpPoint[], topology?: PinWarpTopology) {
+function pinWarpConstraintSets(rest: readonly PinWarpPoint[], raw: readonly PinWarpPoint[], topology?: PinWarpTopology,
+  authoredDetailIds?: readonly string[]) {
   const foundation: PointPair[] = [], details: PointPair[] = [];
   for (const [index, from] of rest.entries()) {
     const id = topology?.ids[index] ?? '';
-    const pair = { from, to: raw[index]!, passiveWhenZero: topology?.passiveZeroIds?.includes(id) };
+    const pair = { from, to: raw[index]!, passiveWhenZero: topology?.passiveZeroIds?.includes(id) && !authoredDetailIds?.includes(id) };
     (topology?.detailIds.includes(id) ? details : foundation).push(pair);
   }
   return { foundation, details };
@@ -528,15 +557,19 @@ function samplePinWarpField(foundation: PointPair[], details: PointPair[], point
   return { x: base.x + x / scale, y: base.y + y / scale };
 }
 
-/** Public pose sampling returns actual handle positions, including locally initialized details. */
-export function resolvePinWarpPoseAtTime(warp: PinWarp, timeMs: number, rect?: PinWarpRect): PinWarpPoseResult {
-  const raw = resolveRawPinWarpPoseAtTime(warp, timeMs);
-  if (raw.status === 'invalid' || !warp.topology?.detailIds.length) return raw;
-  const { foundation, details } = pinWarpConstraintSets(warp.restPins, raw.pins, warp.topology);
+function detailRadius(foundation: readonly PointPair[], rect?: PinWarpRect) {
   const xs = foundation.map(pair => pair.from.x), ys = foundation.map(pair => pair.from.y);
   const width = rect?.width ?? Math.max(...xs) - Math.min(...xs);
   const height = rect?.height ?? Math.max(...ys) - Math.min(...ys);
-  const radius = Math.max(1, Math.min(width, height) * 0.3);
+  return Math.max(1, Math.min(width, height) * 0.3);
+}
+
+/** Public pose sampling returns actual handle positions, including locally initialized details. */
+export function resolvePinWarpPoseAtTime(warp: PinWarp, timeMs: number, rect?: PinWarpRect): PinWarpPoseResult {
+  const raw = resolveRawPinWarpPoseAtTime(warp, timeMs, rect);
+  if (raw.status === 'invalid' || !warp.topology?.detailIds.length) return raw;
+  const { foundation, details } = pinWarpConstraintSets(warp.restPins, raw.pins, warp.topology, raw.authoredDetailIds);
+  const radius = detailRadius(foundation, rect);
   return { ...raw, pins: raw.pins.map((point, index) => {
     const id = warp.topology!.ids[index]!;
     if (!warp.topology!.detailIds.includes(id)) return point;
@@ -563,7 +596,7 @@ export function retirePinWarpHandle(warp: PinWarp, id: string): PinWarp {
   const topology = readPinWarpTopology(warp);
   if (topology.detailIds.includes(id) && warp.poses.every(pose => {
     const p = pose.pins[index]!;
-    return topology.passiveZeroIds?.includes(id) ? p.x === 0 && p.y === 0 : pinPointsWithinNoopEpsilon(p, { x: 0, y: 0 });
+    return topology.passiveZeroIds?.includes(id) && !pose.authoredDetailIds?.includes(id) && p.x === 0 && p.y === 0;
   })) {
     return { ...warp, topology: { ...topology, version: topology.version + 1, ids: topology.ids.filter(entry => entry !== id),
       detailIds: topology.detailIds.filter(entry => entry !== id), passiveZeroIds: topology.passiveZeroIds?.filter(entry => entry !== id) }, restPins: warp.restPins.filter((_, i) => i !== index),
@@ -573,9 +606,9 @@ export function retirePinWarpHandle(warp: PinWarp, id: string): PinWarp {
 }
 
 export function evaluatePinWarpAtTime(warp: PinWarp, timeMs: number, rect: PinWarpRect): PinWarpMeshResult {
-  const pose = resolveRawPinWarpPoseAtTime(warp, timeMs);
+  const pose = resolveRawPinWarpPoseAtTime(warp, timeMs, rect);
   if (pose.status === 'invalid') return pose;
-  return evaluatePinWarpMesh({ restPins: warp.restPins, pins: pose.pins, mesh: warp.mesh, rect, topology: warp.topology });
+  return evaluatePinWarpMesh({ restPins: warp.restPins, pins: pose.pins, mesh: warp.mesh, rect, topology: warp.topology, authoredDetailIds: pose.authoredDetailIds });
 }
 
 /**
@@ -678,15 +711,15 @@ export function setPinWarpPinAtTime(input: {
   if (pinPointsWithinNoopEpsilon(evaluatedPin, point)) {
     return pinWarp;
   }
-  const original = resolveRawPinWarpPoseAtTime(pinWarp, timeMs);
+  const original = resolveRawPinWarpPoseAtTime(pinWarp, timeMs, rect);
   if (original.status === 'invalid') throw new Error('控制点姿态无效。');
   const { foundation } = pinWarpConstraintSets(pinWarp.restPins, original.pins, pinWarp.topology);
   const base = topology.detailIds.includes(topology.ids[pinIndex]!) ? mlsRigid(foundation, pinWarp.restPins[pinIndex]!) : { x: 0, y: 0 };
   const value = { x: point.x - base.x, y: point.y - base.y };
-  // A deliberate drag exactly onto the foundation still constrains the
-  // point. Distinguish it from the exact zero reserved for undragged handles.
-  if (value.x === 0 && value.y === 0 && topology.passiveZeroIds?.includes(topology.ids[pinIndex]!))
-    value.x = Number.EPSILON;
+  const id = topology.ids[pinIndex]!;
+  const authoredDetailIds = topology.passiveZeroIds?.includes(id)
+    ? [...new Set([...original.authoredDetailIds ?? [], id])] : original.authoredDetailIds;
+  const authored = authoredDetailIds?.length ? { authoredDetailIds: [...authoredDetailIds] } : {};
   const existing = pinWarp.poses.find((pose) => pose.timeMs === timeMs);
   if (existing) {
     return {
@@ -695,6 +728,7 @@ export function setPinWarpPinAtTime(input: {
         pose === existing
           ? {
               timeMs,
+              ...authored,
               pins: pose.pins.map((pin, index) =>
                 index === pinIndex ? value : pin,
               ),
@@ -710,14 +744,14 @@ export function setPinWarpPinAtTime(input: {
   pins[pinIndex] = value;
   return {
     ...pinWarp,
-    poses: sortedPoses([...pinWarp.poses, { timeMs, pins }]),
+    poses: sortedPoses([...pinWarp.poses, { timeMs, pins, ...authored }]),
   };
 }
 
 /** Adds (or leaves unchanged) a pose at `timeMs` holding the evaluated pins. */
-export function addPinWarpPoseAtTime(pinWarp: PinWarp, timeMs: number): PinWarp {
+export function addPinWarpPoseAtTime(pinWarp: PinWarp, timeMs: number, rect?: PinWarpRect): PinWarp {
   if (pinWarp.poses.some((pose) => pose.timeMs === timeMs)) return pinWarp;
-  const evaluated = resolveRawPinWarpPoseAtTime(pinWarp, timeMs);
+  const evaluated = resolveRawPinWarpPoseAtTime(pinWarp, timeMs, rect);
   if (evaluated.status === 'invalid') {
     throw new Error('当前控制点姿态无效，无法记录。');
   }
@@ -728,7 +762,8 @@ export function addPinWarpPoseAtTime(pinWarp: PinWarp, timeMs: number): PinWarp 
     ...pinWarp,
     poses: sortedPoses([
       ...pinWarp.poses,
-      { timeMs, pins: evaluated.pins.map(clonePoint) },
+      { timeMs, pins: evaluated.pins.map(clonePoint),
+        ...(evaluated.authoredDetailIds?.length ? { authoredDetailIds: [...evaluated.authoredDetailIds] } : {}) },
     ]),
   };
 }

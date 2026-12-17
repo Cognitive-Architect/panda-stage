@@ -850,3 +850,30 @@ it('evaluates one reusable native Graphic through the same formal warp without a
   if (old?.status !== 'valid' || next?.status !== 'valid') throw new Error('Vector mesh is invalid');
   expect(next.mesh).toEqual(old.mesh);
 });
+
+it('interpolates a newly dragged cuff from the inherited field and keeps a genuinely authored zero active', () => {
+  const rect = { x: -50, y: -50, width: 100, height: 100 };
+  let warp = createPinWarp(rect, 0, { columns: 8, rows: 8 });
+  warp = addPinWarpHandle(warp, { x: 0, y: 0 }, 'old-support');
+  warp = setPinWarpPinAtTime({ pinWarp: warp, timeMs: 0, pinIndex: 6, point: { x: 0, y: 8 }, rect });
+  warp = addPinWarpHandle(warp, { x: 12.5, y: 0 }, 'new-cuff');
+  const sample = (p: PinWarp, time: number) => {
+    const mesh = evaluatePinWarpAtTime(p, time, rect);
+    if (mesh.status !== 'valid') throw new Error(mesh.reason);
+    return mesh.mesh.vertices[41]!.y;
+  };
+  const moved = setPinWarpPinAtTime({ pinWarp: warp, timeMs: 1000, pinIndex: 7, point: { x: 12.5, y: 9 }, rect });
+  const reopened = PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(moved)));
+  expect(sample(reopened, 0)).toBeCloseTo(8, 8);
+  expect(sample(reopened, 42)).toBeCloseTo(8.042, 8);
+  expect(sample(reopened, 500)).toBeCloseTo(8.5, 8);
+  expect(sample(reopened, 1000)).toBeCloseTo(9, 8);
+
+  const lower = setPinWarpPinAtTime({ pinWarp: warp, timeMs: 0, pinIndex: 7, point: { x: 12.5, y: -1 }, rect });
+  const crossing = setPinWarpPinAtTime({ pinWarp: lower, timeMs: 1000, pinIndex: 7, point: { x: 12.5, y: 1 }, rect });
+  expect(sample(crossing, 458)).toBeCloseTo(-0.084, 8);
+  expect(sample(crossing, 500)).toBeCloseTo(0, 8);
+  expect(sample(crossing, 542)).toBeCloseTo(0.084, 8);
+  const keyedZero = addPinWarpPoseAtTime(crossing, 500, rect);
+  expect(sample(PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(keyedZero))), 500)).toBeCloseTo(0, 8);
+});

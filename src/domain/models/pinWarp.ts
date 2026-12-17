@@ -42,10 +42,13 @@ export const PinWarpMeshDensitySchema = z.strictObject({
 });
 export type PinWarpMeshDensity = z.infer<typeof PinWarpMeshDensitySchema>;
 
+export const PinWarpIdSchema = z.string().trim().min(1).max(128);
 export const PinWarpPoseSchema = z.strictObject({
   /** Shot-local authored time; must be a project frame-grid time inside the Shot. */
   timeMs: FiniteNumberSchema.int().nonnegative(),
   pins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
+  /** An authored zero is a constraint, not an undragged detail handle. */
+  authoredDetailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS).optional(),
 });
 
 /**
@@ -56,7 +59,6 @@ export const PinWarpPoseSchema = z.strictObject({
  * and every evaluation returns an explicit invalid result so a broken warp
  * degrades to the ordinary un-warped image locally (never NaN, never a crash).
  */
-export const PinWarpIdSchema = z.string().trim().min(1).max(128);
 const PinWarpTopologySchema = z.strictObject({
   version: z.number().int().nonnegative(),
   ids: z.array(PinWarpIdSchema).min(PIN_WARP_MIN_PINS).max(PIN_WARP_MAX_PINS),
@@ -121,6 +123,9 @@ export const PinWarpAuthoringSchema = PinWarpSchema.superRefine(
     }
     let previousTimeMs = -1;
     for (const [poseIndex, pose] of poses.entries()) {
+      if (pose.authoredDetailIds?.some(id => !topology?.detailIds.includes(id)) ||
+          pose.authoredDetailIds && new Set(pose.authoredDetailIds).size !== pose.authoredDetailIds.length)
+        context.addIssue({ code: 'custom', path: ['poses', poseIndex, 'authoredDetailIds'], message: '姿态含无效的局部控制点身份。' });
       if (pose.pins.length !== restPins.length) {
         context.addIssue({
           code: 'custom',
