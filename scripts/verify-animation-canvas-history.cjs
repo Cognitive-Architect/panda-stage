@@ -1,3 +1,4 @@
+const { canvasClientPoint: point, ensureCanvasGestureScale, setInspectorScalePercent } = require('./lib/verification-canvas.cjs');
 const { closeCurrentProject } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
@@ -303,14 +304,6 @@ async function openProject(window) {
     'Project background did not load.');
 }
 
-async function point(window, x, y) {
-  return window.webContents.executeJavaScript(
-    '(() => { const v=document.querySelector(\'[data-testid="project-canvas-viewport"]\'); const r=v.getBoundingClientRect();' +
-    'const s=Number(v.dataset.displayScale); return {x:Math.round(r.left+Number(v.dataset.offsetX)+' + x + '*s),' +
-    'y:Math.round(r.top+Number(v.dataset.offsetY)+' + y + '*s)}; })()',
-  );
-}
-
 async function pointerDrag(window, from, to, steps = 6) {
   window.show();
   window.focus();
@@ -602,15 +595,21 @@ async function run() {
 
     await seek(window, 1000);
     current = await state(window);
+    await ensureCanvasGestureScale(window, current.layer.x, current.layer.y);
+    const hit = await point(window, current.layer.x, current.layer.y);
+    await browserDrag(window, hit, hit, 1);
+    await waitFor(window,
+      `document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.selectedLayerId === ${JSON.stringify(layerId)}`,
+      'Could not select the visible animation before its native drag.');
     const start = await point(window, current.layer.x, current.layer.y);
     const finish = await point(window, current.layer.x + 80, current.layer.y + 40);
-    await pointerDrag(window, start, finish, 8);
+    await browserDrag(window, start, finish, 8);
     const moved = await state(window);
     assert(Math.abs(moved.layer.x - (current.layer.x + 80)) < 3 && Math.abs(moved.layer.y - (current.layer.y + 40)) < 3,
       'Canvas drag did not change animation base transform: ' + JSON.stringify(moved.layer));
-    await click(window, '[data-testid="layer-transform-scale"] input');
-    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
-    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
+    await setInspectorScalePercent(window, current.layer.scaleX * 110);
+    await waitFor(window, `Math.abs(JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson).find(layer => layer.id === ${JSON.stringify(layerId)})?.scaleX - ${current.layer.scaleX * 1.1}) < 0.002`,
+      'Inspector did not commit the typed scale percentage.');
     const scaled = await state(window);
     assert(Math.abs(scaled.layer.scaleX - current.layer.scaleX * 1.1) < 0.002,
       'Inspector scale action did not change animation base scale.');

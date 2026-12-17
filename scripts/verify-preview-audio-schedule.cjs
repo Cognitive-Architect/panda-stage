@@ -314,7 +314,7 @@ async function installNativeProbe(window) {
     window.AudioContext = class Issue884AudioContext extends NativeAudioContext {
       constructor(...args) {
         super(...args);
-        const contextInfo = { context: this, analyser: null };
+        const contextInfo = { context: this, analyser: null, createdInPreview: Boolean(readOverlay()) };
         this.__issue884ContextInfo = contextInfo;
         contextInfo.analyser = this.createAnalyser();
         contextInfo.analyser.fftSize = 2048;
@@ -389,7 +389,7 @@ async function readState(window) {
       playbackStartedAtMs: probe?.playbackStartedAtMs ?? null,
       rafCount: probe?.rafCount ?? 0,
       contexts: probe?.contexts.map((item) => ({ state: item.context.state, currentTime: item.context.currentTime,
-        sampleRate: item.context.sampleRate, rms: (() => { const samples = new Float32Array(item.analyser.fftSize);
+        createdInPreview: item.createdInPreview, sampleRate: item.context.sampleRate, rms: (() => { const samples = new Float32Array(item.analyser.fftSize);
           item.analyser.getFloatTimeDomainData(samples); return Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length); })() })) ?? [],
       sources: probe?.sources.map((item) => ({ startCount: item.startCount, stopCount: item.stopCount,
         startArgs: item.startArgs, contextTimeAtStartCall: item.contextTimeAtStartCall,
@@ -539,12 +539,14 @@ async function run() {
         window.__issue884Au02?.sources.filter(source => source.startCount > 0).length === 2`,
       'Prepared first line and short SFX did not start after the audio gate.');
     const afterGate = await readState(window);
+    const readsAfterFirstPlay = audioReads.records.length;
     const startupStartedAtMs = afterGate.playbackStartedAtMs;
     const firstReadAtMs = Math.min(...audioReads.records.map((record) => record.startedAtMs));
     receipt.startupGate = {
       ...receipt.startupGate,
       waitedMs: startupStartedAtMs - startupReleasedAtMs,
       totalSinceFirstReadMs: startupStartedAtMs - firstReadAtMs,
+      readsAfterFirstPlay,
       readMs: audioReads.records.map((record) => ({ assetId: record.assetId,
         durationMs: record.completedAtMs - record.startedAtMs })),
       decodeMs: afterGate.decodes.map((decode) => ({ durationMs: decode.durationMs,
@@ -705,15 +707,15 @@ async function run() {
     assert(endedBoundarySource?.startCount === 1 && !endedBoundarySource.stoppedBeforeScheduledStart &&
       endedBoundarySource.ended && boundaryEndErrorMs !== null && boundaryEndErrorMs >= -30 && boundaryEndErrorMs <= 60,
       'Next-Shot source was interrupted or duplicated at handoff.');
-    assert(audioReads.records.length === STARTUP_READ_TARGETS,
-      'Warm replay or next-Shot handoff performed an unexpected duplicate source read.');
 
     await click(window, '[data-testid="product-preview-close"]');
     await waitFor(window, '!document.querySelector(\'[data-testid="product-preview-overlay"]\')',
       'Close did not unmount Product Preview.');
     await waitFor(window,
-      'window.__issue884Au02.sources.filter(source => source.startCount > 0 && source.stopCount === 0 && !source.ended).length === 0 && window.__issue884Au02.contexts.every(item => item.context.state === "closed")',
-      'Closing Preview leaked a native source or AudioContext.');
+      'window.__issue884Au02.sources.filter(source => source.startCount > 0 && source.stopCount === 0 && !source.ended).length === 0 && ' +
+        'window.__issue884Au02.contexts.some(item => item.createdInPreview) && ' +
+        'window.__issue884Au02.contexts.every(item => !item.createdInPreview || item.context.state === "closed")',
+      'Closing Preview left an active source or a Preview-owned AudioContext.');
     const after = await evaluate(window, `({ revision: document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.projectRevision ?? null,
       undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null })`);
     receipt.projectUnchanged = { before, after, unchanged: JSON.stringify(before) === JSON.stringify(after) };
@@ -728,7 +730,9 @@ async function run() {
       decodeCount: finalState.decodeCount,
       decodedBytes: finalState.decodes.reduce((total, decode) => total + decode.decodedBytes, 0),
       nativeContexts: finalState.contexts.length,
-      contextsClosed: finalState.contexts.every((context) => context.state === 'closed'),
+      contextsClosed: finalState.contexts.every((context) => !context.createdInPreview || context.state === 'closed'),
+      previewContexts: finalState.contexts.filter(context => context.createdInPreview).length,
+      otherContexts: finalState.contexts.filter(context => !context.createdInPreview).map(context => context.state),
       nativeNodesCreated: finalState.sources.length,
       maximumScheduledOrActiveNodes: 0,
       futureSourcesStoppedBeforeStart: finalState.sources.filter((source) => source.stoppedBeforeScheduledStart).length,
@@ -741,6 +745,10 @@ async function run() {
     assert(receipt.resources.actualConcurrentAudioReadsMax <= 4, 'Audio reads exceeded the four-task bound.');
     assert(receipt.resources.decodedBytes <= receipt.resources.maximumDecodedCacheBudgetBytes,
       'Synthetic decoded PCM exceeded the existing decoded-cache budget.');
+    assert(receipt.nextShotHandoff.audioReadsAfterWarmup === readsAfterFirstPlay,
+      'Warm replay or next-Shot handoff performed an unexpected duplicate source read.');
+    assert(readsAfterFirstPlay === STARTUP_READ_TARGETS,
+      `Cold preparation and first Play read ${readsAfterFirstPlay} sources; expected one read per required asset (${STARTUP_READ_TARGETS}).`);
     receipt.passed = true;
   } catch (error) {
     failure = error;

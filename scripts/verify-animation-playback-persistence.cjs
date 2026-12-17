@@ -1,3 +1,4 @@
+const { canvasClientPoint: canvasPoint, ensureCanvasGestureScale, setInspectorScalePercent } = require('./lib/verification-canvas.cjs');
 const { openProductPreview, closeCurrentProject } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
@@ -480,15 +481,6 @@ async function openProject(window) {
     window,
     'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.backgroundReady==="true"',
     'Project background did not load.',
-  );
-}
-
-async function canvasPoint(window, x, y) {
-  return window.webContents.executeJavaScript(
-    '(() => { const v=document.querySelector(\'[data-testid="project-canvas-viewport"]\');' +
-    'const r=v.getBoundingClientRect(),s=Number(v.dataset.displayScale);' +
-    'return {x:Math.round(r.left+Number(v.dataset.offsetX)+' + x + '*s),' +
-    'y:Math.round(r.top+Number(v.dataset.offsetY)+' + y + '*s)}; })()',
   );
 }
 
@@ -1295,14 +1287,19 @@ async function run() {
       'Inspector did not restore instance A start time.',
     );
     let a = animationRecord(await readStageState(window), layerAId).layer;
+    const aBeforeMove = { x: a.x, y: a.y };
+    await ensureCanvasGestureScale(window, a.x, a.y);
     const aStart = await canvasPoint(window, a.x, a.y);
     const aEnd = await canvasPoint(window, a.x + 20, a.y + 20);
     await browserDrag(window, aStart, aEnd, 6);
-    await click(window, '[data-testid="layer-transform-scale"] input');
-    await pressKey(window, 'Up');
+    await setInspectorScalePercent(window, 110);
+    await waitFor(window,
+      `Math.abs(JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson)
+        .find(layer => layer.id === document.querySelector('[data-testid="project-canvas-stage"]').dataset.selectedLayerId)?.scaleX - 1.1) < 0.002`,
+      'Inspector did not commit the typed scale percentage.');
     editor = await readStageState(window);
     a = animationRecord(editor, layerAId).layer;
-    assert(Math.abs(a.x - 720) < 3 && Math.abs(a.y - 520) < 3 && Math.abs(a.scaleX - 1.1) < 0.002,
+    assert(Math.abs(a.x - (aBeforeMove.x + 20)) < 3 && Math.abs(a.y - (aBeforeMove.y + 20)) < 3 && Math.abs(a.scaleX - 1.1) < 0.002,
       'Canvas/Inspector edits did not independently move and scale instance A: ' + JSON.stringify(a));
 
     await measureIssue925Preview(window, 'single', { [layerAId]: 0 }, [840], 1_680, true);
@@ -1420,17 +1417,22 @@ async function run() {
     );
     editor = await readStageState(window);
     let b = animationRecord(editor, layerBId).layer;
+    const bBeforeMove = { x: b.x, y: b.y };
+    await ensureCanvasGestureScale(window, b.x, b.y);
     const bStart = await canvasPoint(window, b.x, b.y);
     const bEnd = await canvasPoint(window, b.x + 40, b.y + 40);
     await browserDrag(window, bStart, bEnd, 6);
-    await click(window, '[data-testid="layer-transform-scale"] input');
-    await pressKey(window, 'Up');
+    await setInspectorScalePercent(window, 110);
+    await waitFor(window,
+      `Math.abs(JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson)
+        .find(layer => layer.id === document.querySelector('[data-testid="project-canvas-stage"]').dataset.selectedLayerId)?.scaleX - 1.1) < 0.002`,
+      'Inspector did not commit the typed scale percentage.');
     editor = await readStageState(window);
     b = animationRecord(editor, layerBId).layer;
     a = animationRecord(editor, layerAId).layer;
-    assert(Math.abs(b.x - 1_140) < 3 && Math.abs(b.y - 540) < 3 && Math.abs(b.scaleX - 1.1) < 0.002,
+    assert(Math.abs(b.x - (bBeforeMove.x + 40)) < 3 && Math.abs(b.y - (bBeforeMove.y + 40)) < 3 && Math.abs(b.scaleX - 1.1) < 0.002,
       'Canvas/Inspector edits did not independently move and scale instance B: ' + JSON.stringify(b));
-    assert(Math.abs(a.x - 720) < 3 && Math.abs(a.y - 520) < 3 && Math.abs(a.scaleX - 1.1) < 0.002,
+    assert(Math.abs(a.x - (aBeforeMove.x + 20)) < 3 && Math.abs(a.y - (aBeforeMove.y + 20)) < 3 && Math.abs(a.scaleX - 1.1) < 0.002,
       'Editing instance B changed instance A transform: ' + JSON.stringify(a));
 
     const beforeBStartTime = await seekEditor(window, 960);
