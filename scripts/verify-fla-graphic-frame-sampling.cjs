@@ -404,7 +404,7 @@ function writeSequencePngs(outDir, items) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help || !args.source || !args.out) {
-    process.stderr.write('Usage: electron scripts/verify-issue680-p1-c03.cjs --source "<approved 人物倒地.fla>" --out "<external-acceptance-dir>"\n');
+    process.stderr.write('Usage: electron scripts/verify-fla-graphic-frame-sampling.cjs --source "<approved 人物倒地.fla>" --out "<external-acceptance-dir>"\n');
     process.exit(args.help ? 0 : 2);
     return;
   }

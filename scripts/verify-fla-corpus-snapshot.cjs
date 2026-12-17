@@ -366,7 +366,7 @@ async function runGateB(importService, renderSession, sourcePath, outDir, captur
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help || !args['source-a'] || !args['source-b'] || !args.out) {
-    process.stderr.write('Usage: electron scripts/verify-issue676-p0-c03.cjs --source-a "<文件.fla>" --source-b "<沙雕表情大全（免费分享，短剧慎用）.fla>" --out "<external-acceptance-dir>"\n');
+    process.stderr.write('Usage: electron scripts/verify-fla-corpus-snapshot.cjs --source-a "<文件.fla>" --source-b "<沙雕表情大全（免费分享，短剧慎用）.fla>" --out "<external-acceptance-dir>"\n');
     process.exit(args.help ? 0 : 2);
     return;
   }

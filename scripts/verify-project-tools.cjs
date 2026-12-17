@@ -2,7 +2,7 @@
 // entry with every existing creation tool, and ActionPresetPanel has exactly one
 // owner while the legacy compatibility host is not mounted in landscape.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-tools.cjs
+//   electron scripts/verify-project-tools.cjs
 /* global document, HTMLElement */
 'use strict';
 
