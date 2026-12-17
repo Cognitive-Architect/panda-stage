@@ -3,14 +3,29 @@ import { RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
 import type { Project } from '../../domain/models/project';
-import { applyRehearsalChanges, rehearsalChanges, type RehearsalChange } from '../../domain/services/RehearsalChanges';
+import {
+  analyzeRehearsalSharedImpact,
+  applyRehearsalChanges,
+  matchesRehearsalChangeScope,
+  rehearsalEventsConflict,
+  rehearsalChanges,
+  rehearsalSharedSceneDependencyConflicts,
+  retimeRehearsalChanges,
+  type RehearsalChange,
+  type RehearsalScopeOptions,
+  type RehearsalSelector,
+} from '../../domain/services/RehearsalChanges';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number };
-type Set = { id: string; goal: string; shotIds: string[]; base: Project; revision: number; candidates: Map<string, Candidate> };
+type Set = {
+  id: string; goal: string; shotIds: string[]; base: Project; revision: number;
+  scopeOptions: RehearsalScopeOptions;
+  candidates: Map<string, Candidate>;
+};
 type Editor = {
   current: { project: Project; revision: number };
   verifiedDraft?: RehearsalDraft;
@@ -24,9 +39,13 @@ const CHANGE_BUDGET = 8 * 1024 * 1024;
 let boundProject: Command['session'] | undefined;
 
 const result = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
-function summary(candidate: Candidate) {
-  return { id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
-    changed: candidate.changes.length, paths: candidate.changes.map(change => change.path) };
+function summary(candidate: Candidate, projectForImpact?: Project) {
+  const impact = projectForImpact ? analyzeRehearsalSharedImpact(projectForImpact, candidate.project) : undefined;
+  return {
+    id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
+    changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
+    ...(impact?.hasSharedChanges ? { sharedImpact: impact } : {}),
+  };
 }
 
 export function executeDesktopRehearsal({ session, action }: Command, editor: Editor): DesktopAutomationResult {
@@ -36,7 +55,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[]) {
-    const changes = rehearsalChanges(set.base, project, set.shotIds);
+    const changes = rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions);
     const cost = JSON.stringify(changes).length * 2 + 256;
     const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
@@ -59,11 +78,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length || action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Declare existing unique Shots.' };
       }
+      const scopeOptions: RehearsalScopeOptions = {
+        allowSharedDefinitions: action.allowSharedDefinitions === true,
+        allowSharedScenes: action.allowSharedScenes === true,
+      };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, candidates: new Map() };
-      const candidates = action.variants.map(variant => summary(build(set, variant)));
+        revision: editor.current.revision, scopeOptions, candidates: new Map() };
+      const candidates = action.variants.map(variant => summary(build(set, variant), set.base));
       sets.set(set.id, set);
-      return result({ setId: set.id, revision: set.revision, candidates });
+      return result({ setId: set.id, revision: set.revision, candidates,
+        ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
     if (action.kind === 'discard-draft') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };
@@ -79,19 +103,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (draft.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'A Shot in the retained draft no longer exists.' };
       }
+      const scopeOptions: RehearsalScopeOptions = {
+        allowSharedDefinitions: draft.allowSharedDefinitions === true,
+        allowSharedScenes: draft.allowSharedScenes === true,
+      };
       const changes = draft.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-      const rebased = applyRehearsalChanges(editor.current.project, changes, { requireSemanticBaseline: true });
+      const rebased = applyRehearsalChanges(editor.current.project, changes, { requireSemanticBaseline: true, ...scopeOptions });
       if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
       if (rebased.project === editor.current.project) return result({ status: 'already-present', draftId: draft.id, revision: editor.current.revision });
       // Validate the authored data through the native Project schema, without installing it in the Editor.
       const verifiedProject = ProjectSchema.parse(rebased.project);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
-        revision: editor.current.revision, base: editor.current.project, candidates: new Map() };
+        revision: editor.current.revision, base: editor.current.project, scopeOptions, candidates: new Map() };
       const candidate = makeCandidate(set, draft.label, verifiedProject, []);
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
       sets.set(set.id, set);
-      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate) });
+      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base) });
     }
 
     const set = sets.get(action.setId);
@@ -103,7 +131,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     };
     switch (action.kind) {
       case 'derive':
-        return result({ setId: set.id, candidate: summary(build(set, action.variant, find(action.candidateId))) });
+        return result({ setId: set.id, candidate: summary(build(set, action.variant, find(action.candidateId)), set.base) });
       case 'compare': {
         let remaining = 64 * 1024;
         return result({ setId: set.id, goal: set.goal, shotIds: set.shotIds, baseRevision: set.revision,
@@ -117,7 +145,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               remaining -= cost;
               details.push(receipt);
             }
-            return { ...summary(candidate), ...(action.includeValues ? { details, omittedDetailCount: candidate.changes.length - details.length } : {}) };
+            return { ...summary(candidate, set.base), ...(action.includeValues ? { details, omittedDetailCount: candidate.changes.length - details.length } : {}) };
           }) });
       }
       case 'observe': {
@@ -133,14 +161,193 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       case 'combine': {
         const parents = action.picks.map(pick => find(pick.candidateId));
-        const changes = action.picks.flatMap((pick, i) => pick.paths.map(path => {
-          const match = parents[i]!.changes.find(change => JSON.stringify(change.path) === JSON.stringify(path));
-          if (!match) throw new Error('Choose an actual change path from the candidate comparison receipt.');
-          return match;
-        }));
-        const combined = applyRehearsalChanges(set.base, changes);
-        if (combined.conflicts.length) return result({ status: 'conflict', conflicts: combined.conflicts });
-        return result({ setId: set.id, candidate: summary(makeCandidate(set, action.label, combined.project, parents)) });
+        const retimeConflicts: RehearsalSelector[][] = [];
+        const selectedByPick: Array<{ candidateId: string; changes: RehearsalChange[] }> = action.picks.map((pick, i) => {
+          const parent = parents[i]!;
+          let matched: RehearsalChange[];
+          if (pick.paths?.length) {
+            matched = pick.paths.map(path => {
+              const match = parent.changes.find(change => JSON.stringify(change.path) === JSON.stringify(path));
+              if (!match) throw new Error('Choose an actual change path from the candidate comparison receipt.');
+              return match;
+            });
+          } else if (pick.scope) {
+            matched = parent.changes.filter(change => matchesRehearsalChangeScope(change, pick.scope!, { base: set.base, candidate: parent.project }));
+            if (!matched.length) throw new Error('No candidate changes matched the requested combine scope.');
+          } else {
+            throw new Error('Each pick requires paths or a scope selector.');
+          }
+          const retimed = retimeRehearsalChanges(matched, pick.retime ?? {}, { base: set.base, candidate: parent.project });
+          matched = retimed.changes.map(change => change.retimeBundle ?
+            { ...change, retimeBundle: JSON.stringify([i, change.retimeBundle]) } : change);
+          retimeConflicts.push(...retimed.conflicts);
+          return { candidateId: parent.id, changes: matched };
+        });
+
+        // Detect and resolve overlapping change paths across picks.
+        const resolutionMap = new Map(
+          (action.resolutions ?? []).map(item => [JSON.stringify(item.path), item.winnerCandidateId]),
+        );
+        const byPath = new Map<string, Array<{ candidateId: string; change: RehearsalChange }>>();
+        for (const group of selectedByPick) {
+          for (const change of group.changes) {
+            const key = JSON.stringify(change.path);
+            const entries = byPath.get(key) ?? [];
+            entries.push({ candidateId: group.candidateId, change });
+            byPath.set(key, entries);
+          }
+        }
+
+        const policy = action.conflictPolicy ?? 'report';
+        let resolvedChanges: RehearsalChange[] = [];
+        const overlapConflictPaths: RehearsalSelector[][] = [];
+        const conflictDetails: Array<{
+          path: RehearsalSelector[];
+          candidates: Array<{ candidateId: string; before: unknown; after: unknown }>;
+        }> = [];
+        const resolvedConflicts: Array<{ path: RehearsalSelector[]; winnerCandidateId: string; policy: string }> = [];
+        const skippedConflicts: RehearsalSelector[][] = policy === 'skip-conflicts' ? [...retimeConflicts] : [];
+        if (policy !== 'skip-conflicts') overlapConflictPaths.push(...retimeConflicts);
+
+        for (const [key, entries] of byPath) {
+          if (entries.length === 1) {
+            resolvedChanges.push(entries[0]!.change);
+            continue;
+          }
+          const distinctValues = new Set(entries.map(item => JSON.stringify(item.change.after)));
+          if (distinctValues.size === 1) {
+            resolvedChanges.push(entries[0]!.change);
+            continue;
+          }
+          const explicitWinner = resolutionMap.get(key);
+          if (explicitWinner) {
+            const chosen = entries.find(item => item.candidateId === explicitWinner);
+            if (!chosen) throw new Error('Conflict resolution winnerCandidateId does not match any conflicting pick.');
+            resolvedChanges.push(chosen.change);
+            resolvedConflicts.push({ path: chosen.change.path, winnerCandidateId: explicitWinner, policy: 'explicit' });
+            continue;
+          }
+          if (policy === 'prefer-first') {
+            resolvedChanges.push(entries[0]!.change);
+            resolvedConflicts.push({ path: entries[0]!.change.path, winnerCandidateId: entries[0]!.candidateId, policy });
+          } else if (policy === 'prefer-last') {
+            const last = entries.at(-1)!;
+            resolvedChanges.push(last.change);
+            resolvedConflicts.push({ path: last.change.path, winnerCandidateId: last.candidateId, policy });
+          } else {
+            const target = policy === 'skip-conflicts' ? skippedConflicts : overlapConflictPaths;
+            target.push(entries[0]!.change.path);
+            conflictDetails.push({
+              path: entries[0]!.change.path,
+              candidates: entries.map(item => ({ candidateId: item.candidateId, before: item.change.before, after: item.change.after })),
+            });
+          }
+        }
+
+        // Different Event IDs can still collide on an exclusive authoring range.
+        // Compare actual transformed intervals, not their ID keys.
+        const blocked = new Set<RehearsalChange>();
+        const interval = (change: RehearsalChange) => {
+          const collection = change.path[2], shot = change.path[1], value = change.after;
+          if (!collection || !('field' in collection) || collection.field !== 'timelineEvents' ||
+              !shot || !('id' in shot) || !value || typeof value !== 'object' || !('type' in value)) return undefined;
+          return { shot: shot.id, value };
+        };
+        const intervals = resolvedChanges.flatMap(change => {
+          const span = interval(change);
+          return span ? [{ change, span }] : [];
+        });
+        for (const [i, left] of intervals.entries()) {
+          for (const right of intervals.slice(i + 1)) {
+            if ((policy === 'prefer-first' || policy === 'prefer-last') && (blocked.has(left.change) || blocked.has(right.change))) continue;
+            const { span: a } = left, { span: b } = right;
+            if (a.shot !== b.shot || !rehearsalEventsConflict(set.base, a.shot, a.value, b.value)) continue;
+            const candidates = [left.change, right.change].map(change => ({
+              candidateId: byPath.get(JSON.stringify(change.path))?.find(entry => entry.change === change)?.candidateId ?? '',
+              before: change.before, after: change.after,
+            }));
+            const leftWinner = resolutionMap.get(JSON.stringify(left.change.path));
+            const rightWinner = resolutionMap.get(JSON.stringify(right.change.path));
+            const explicit = leftWinner ?? rightWinner;
+            const index = explicit ? candidates.findIndex(candidate => candidate.candidateId === explicit) :
+              policy === 'prefer-first' ? 0 : policy === 'prefer-last' ? 1 : -1;
+            if (index >= 0) {
+              const winner = index === 0 ? left : right, loser = index === 0 ? right : left;
+              blocked.add(loser.change);
+              resolvedConflicts.push({ path: loser.change.path, winnerCandidateId: candidates[index]!.candidateId, policy: explicit ? 'explicit' : policy });
+              if (winner === right) break;
+            } else {
+              blocked.add(left.change);
+              blocked.add(right.change);
+              const target = policy === 'skip-conflicts' ? skippedConflicts : overlapConflictPaths;
+              target.push(left.change.path, right.change.path);
+              conflictDetails.push({ path: right.change.path, candidates });
+            }
+          }
+        }
+        const bundles = new Map<string, RehearsalChange[]>();
+        for (const pick of selectedByPick) for (const change of pick.changes) {
+          if (change.retimeBundle) {
+            const pair = bundles.get(change.retimeBundle) ?? [];
+            pair.push(change);
+            bundles.set(change.retimeBundle, pair);
+          }
+        }
+        const resolvedSet = new Set(resolvedChanges);
+        for (const pair of bundles.values()) {
+          if (pair.some(change => !resolvedSet.has(change) || blocked.has(change))) {
+            for (const change of pair) if (!blocked.has(change)) {
+              blocked.add(change);
+              skippedConflicts.push(change.path);
+            }
+          }
+        }
+        resolvedChanges = resolvedChanges.filter(change => !blocked.has(change));
+
+        if (overlapConflictPaths.length > 0) {
+          return result({
+            status: 'conflict',
+            conflicts: overlapConflictPaths,
+            conflictDetails,
+            nonConflictingCount: resolvedChanges.length,
+          });
+        }
+
+        const apply = () => applyRehearsalChanges(set.base, resolvedChanges, {
+          ...set.scopeOptions,
+          skipConflicts: policy === 'skip-conflicts',
+        });
+        let combined = apply();
+        if (policy === 'skip-conflicts' && combined.conflicts.length) {
+          const applied = new Set(combined.appliedPaths?.map(path => JSON.stringify(path)));
+          const incomplete = new Set<string>();
+          for (const change of resolvedChanges) {
+            if (change.retimeBundle && !applied.has(JSON.stringify(change.path))) incomplete.add(change.retimeBundle);
+          }
+          if (incomplete.size) {
+            resolvedChanges = resolvedChanges.filter(change => {
+              if (!change.retimeBundle || !incomplete.has(change.retimeBundle)) return true;
+              skippedConflicts.push(change.path);
+              return false;
+            });
+            combined = apply();
+          }
+        }
+        if (combined.conflicts.length && policy !== 'skip-conflicts') {
+          return result({ status: 'conflict', conflicts: combined.conflicts });
+        }
+        const validated = ProjectSchema.parse(combined.project);
+        const created = makeCandidate(set, action.label, validated, parents);
+        return result({
+          setId: set.id,
+          candidate: summary(created, set.base),
+          appliedCount: combined.appliedPaths?.length ?? resolvedChanges.length,
+          ...(resolvedConflicts.length ? { resolvedConflicts } : {}),
+          ...(skippedConflicts.length || combined.conflicts.length ? {
+            skippedConflicts: [...skippedConflicts, ...combined.conflicts],
+            ...(conflictDetails.length ? { conflictDetails } : {}),
+          } : {}),
+        });
       }
       case 'preview': {
         const candidate = find(action.candidateId);
@@ -153,13 +360,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
         const current = editor.current.project;
-        const rebased = applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true });
+        const rebased = applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
-        const changes = rehearsalChanges(current, rebased.project, set.shotIds);
+        const changes = rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
         const retainedDraft = RehearsalDraftSchema.parse({
           version: 1, id: action.draftId ?? crypto.randomUUID(), projectId: session.projectId, projectSchemaVersion: current.schemaVersion,
-          goal: set.goal, label: candidate.label, shotIds: set.shotIds, changes,
+          goal: set.goal, label: candidate.label, shotIds: set.shotIds,
+          ...(set.scopeOptions.allowSharedDefinitions ? { allowSharedDefinitions: true } : {}),
+          ...(set.scopeOptions.allowSharedScenes ? { allowSharedScenes: true } : {}),
+          changes,
           source: { candidateId: candidate.id, candidateVersion: candidate.version },
         });
         return result({ status: 'draft-ready', retainedDraft, revision: editor.current.revision });
@@ -167,14 +377,42 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       case 'confirm': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
-        const rebased = applyRehearsalChanges(editor.current.project, candidate.changes);
+        const current = editor.current.project;
+        const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
+        if (dependencyConflicts.length) return result({
+          status: 'conflict', conflicts: dependencyConflicts, revision: editor.current.revision,
+          message: 'Shared Scene inheritance changed. Replan including the affected Shots before confirming.',
+        });
+        // Compare the actual rebased native result, not an old link or a path
+        // whose selector may be the entire collection.
+        const sharedImpact = analyzeRehearsalSharedImpact(current, rebased.project);
+        if (sharedImpact.hasSharedChanges && set.revision !== editor.current.revision) {
+          const planned = analyzeRehearsalSharedImpact(set.base, candidate.project);
+          if (sharedImpact.affectedShotIds.some(id => !planned.affectedShotIds.includes(id))) {
+            return result({ status: 'conflict', candidateId: candidate.id, revision: editor.current.revision, sharedImpact,
+              message: 'New Shots depend on this edit. Rehearse again to review the expanded scope.' });
+          }
+        }
+        if (sharedImpact.hasSharedChanges && action.authorizeSharedImpact !== true) {
+          return result({
+            status: 'authorization-required',
+            candidateId: candidate.id,
+            revision: editor.current.revision,
+            sharedImpact,
+            message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
+          });
+        }
         const directorReceipt = action.directorNote && rebased.project !== editor.current.project
-          ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote)
+          ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote, set.scopeOptions)
           : undefined;
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
-        return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
-          ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}) });
+        return result({
+          status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+          ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
+          ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),
+        });
       }
       case 'extract-motion': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };

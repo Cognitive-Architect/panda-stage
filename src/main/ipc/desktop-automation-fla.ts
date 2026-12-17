@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
 import type { DesktopFlaSequenceManifest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -20,6 +21,19 @@ type SequenceJob = {
   status: 'running' | 'completed' | 'cancelled' | 'failed';
   error?: Extract<FlaFrameSequenceResponse, { ok: false }>['error'];
 };
+type CastingCapability = 'supported' | 'unverified' | 'unsupported';
+export interface FlaCastingEvidence {
+  symbolCount: number | null;
+  bitmapCount: number;
+  soundCount: number | null;
+  videoCount: number | null;
+  authoredTweens: CastingCapability;
+  editableParts: CastingCapability;
+  renderedFrameSequence: CastingCapability;
+  partTarget?: { renderTargetId: string; selectedFrameIndex: number };
+  sequenceRange?: FlaFrameSequenceRange;
+  sourceSha256: string;
+}
 type SequenceServices = {
   store: Pick<FlaFrameSequenceService, 'cancel' | 'subscribe' | 'isLatestAcceptedSequence' | 'getConfirmedSequence' | 'releaseSequence'>;
   render: (request: FlaFrameSequenceRequest) => Promise<FlaFrameSequenceResponse>;
@@ -28,10 +42,12 @@ type SequenceServices = {
 type Job = {
   id: string;
   startedAt: number;
+  sourcePath: string;
+  expectedSourceVersion?: string;
   cancelled: boolean;
   settled: boolean;
   result?: ReturnType<typeof inspectionReceipt>;
-  parts?: { id: string; generation: number; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
+  parts?: { id: string; generation: number; purpose: 'parts' | 'graphic-instance'; target: NonNullable<FlaCastingEvidence['partTarget']>; response?: FlaPartPreviewResponse; cancelled?: boolean; failed?: boolean };
   sequence?: SequenceJob;
   video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
   targets?: Map<string, FlaRenderTarget>;
@@ -96,7 +112,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
       }
       prune();
-      const job: Job = { id: randomUUID(), startedAt: Date.now(), cancelled: false, settled: false };
+      const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,
+        cancelled: false, settled: false };
       jobs.set(job.id, job);
       void Promise.resolve().then(() => job.cancelled ? undefined : service.inspectSource(sourcePath, job.id, expectedSourceVersion)).then(
         result => {
@@ -126,6 +143,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, status: 'completed', sessionId, ...details,
         total: candidates.length, offset, nextOffset: offset + limit < candidates.length ? offset + limit : null,
         candidates: candidates.slice(offset, offset + limit) });
+    },
+    castingEvidence(id: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null {
+      const current = live(id);
+      if (!current || current.job.sourcePath !== sourcePath || !current.job.expectedSourceVersion) return null;
+      const inspectedIdentity = splitSelectedSourceVersion(current.job.expectedSourceVersion);
+      const displayedIdentity = splitSelectedSourceVersion(sourceVersion);
+      if (inspectedIdentity.metadata !== displayedIdentity.metadata) return null;
+      const session = service.getSession(current.result.sessionId);
+      if (!session) return null;
+      const { ir } = session;
+      const sourceSha256 = session.originalSourceSha256 ?? ir.source.sha256;
+      if (displayedIdentity.digest && displayedIdentity.digest !== sourceSha256) return null;
+      const preview = current.job.parts;
+      const response = preview?.response;
+      let editableParts: CastingCapability = 'unverified';
+      let partTarget: FlaCastingEvidence['partTarget'];
+      if (preview?.purpose === 'parts' && !preview.cancelled && response?.ok) {
+        if (response.capability === 'WHOLE_IMAGE_ONLY') {
+          editableParts = 'unsupported';
+          partTarget = preview.target;
+        } else if (response.capability === 'EDITABLE_PARTS_READY' &&
+            parts?.getPlan(response.planId, current.result.sessionId, preview.generation) && response.partPreviews.length >= 2) {
+          editableParts = 'supported';
+          partTarget = preview.target;
+        }
+      }
+      const sequence = current.job.sequence;
+      const provenSequence = sequence?.status === 'completed' && sequence.completedFrameCount >= 2 &&
+        sequences?.store.isLatestAcceptedSequence(current.result.sessionId, sequence.id) &&
+        Boolean(sequences.store.getConfirmedSequence(sequence.id));
+      const authoredTweens: CastingCapability = ir.structure === undefined ? 'unverified'
+        : ir.structure.tweenCount > 0 ? 'supported' : 'unsupported';
+      return { symbolCount: ir.structure?.symbolCount ?? null, bitmapCount: ir.media.length,
+        soundCount: ir.sounds?.length ?? null, videoCount: ir.videos?.length ?? null, authoredTweens, editableParts,
+        renderedFrameSequence: provenSequence ? 'supported' : 'unverified',
+        ...(partTarget ? { partTarget } : {}), ...(provenSequence ? { sequenceRange: sequence.range } : {}),
+        sourceSha256 };
     },
     hasSnapshotPreview: Boolean(snapshots),
     hasVideo: Boolean(videos),
@@ -323,7 +377,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
       const idPreview = randomUUID();
       const generation = (job.parts?.generation ?? 0) + 1;
-      const preview: NonNullable<Job['parts']> = { id: idPreview, generation };
+      const preview: NonNullable<Job['parts']> = { id: idPreview, generation, purpose,
+        target: { renderTargetId: candidateId, selectedFrameIndex } };
       job.parts = preview;
       // The real service owns only one held Part plan. Let it supersede the previous
       // operation and release our old response references as well.

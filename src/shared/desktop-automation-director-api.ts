@@ -6,6 +6,9 @@ export const DirectorReceiptSchema = z.strictObject({
   id: z.uuid(),
   title: z.string().trim().min(1).max(160),
   shotIds: z.array(z.uuid()).min(1).max(32),
+  sharedScope: z.literal(true).optional(),
+  sharedShotIds: z.array(z.uuid()).optional(),
+  coupledSceneShotIds: z.array(z.uuid()).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
   capture: z.strictObject({
@@ -15,7 +18,8 @@ export const DirectorReceiptSchema = z.strictObject({
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
 }).refine(receipt => receipt.changes.every(change => {
-  const shot = change.path[1];
+  const [root, shot] = change.path;
+  if (root && 'field' in root && root.field !== 'shots') return receipt.sharedScope === true;
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
 }), 'Changes must match the reviewed Shot scope.').refine(({ exactFrame, changes }) => !exactFrame || changes.some(change => {
   const [, shot, collection, layer] = change.path;
@@ -25,7 +29,7 @@ export const DirectorReceiptSchema = z.strictObject({
 }), 'The exact observation frame must identify a changed layer.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });
-const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content']) });
+const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),

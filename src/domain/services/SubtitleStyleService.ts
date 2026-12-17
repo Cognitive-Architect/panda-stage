@@ -54,6 +54,23 @@ export class SubtitleStyleService {
     });
   }
 
+  duplicate(project: Project, styleId: string, name: string): Project {
+    const style = project.subtitleStyles.find(candidate => candidate.id === styleId);
+    if (!style) throw new SubtitleStyleServiceError('SUBTITLE_STYLE_NOT_FOUND', '找不到要复制的字幕样式。');
+    const copy = SubtitleStyleSchema.parse({ ...style, id: crypto.randomUUID(), name });
+    return ProjectSchema.parse({ ...project, subtitleStyles: [...project.subtitleStyles, copy], updatedAt: this.now().toISOString() });
+  }
+
+  remove(project: Project, styleId: string): Project {
+    const subtitleStyles = project.subtitleStyles.filter(candidate => candidate.id !== styleId);
+    if (subtitleStyles.length === project.subtitleStyles.length) {
+      throw new SubtitleStyleServiceError('SUBTITLE_STYLE_NOT_FOUND', '找不到要删除的字幕样式。');
+    }
+    if (!subtitleStyles.length || project.shots.some(shot => shot.defaultSubtitleStyleId === styleId ||
+      shot.dialogues.some(line => line.subtitleStyleId === styleId))) throw new Error('请先替换仍在使用的字幕样式。');
+    return ProjectSchema.parse({ ...project, subtitleStyles, updatedAt: this.now().toISOString() });
+  }
+
   update(
     project: Project,
     styleId: string,
