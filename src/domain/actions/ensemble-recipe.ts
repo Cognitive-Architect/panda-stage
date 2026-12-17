@@ -7,7 +7,7 @@ import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
 import { ACTION_PRESET_BY_ID } from './ActionPreset';
 import { applyPresetEvents } from './applyPresetEvents';
 import { createPresetEvents } from './createPresetEvents';
-import { EnsembleRecipeRunSchema, type EnsembleRecipeRun, type EnsembleRecipeStep } from '../models/actionRecipe';
+import { EnsembleRecipeRunSchema, type EnsembleRecipe, type EnsembleRecipeRun, type EnsembleRecipeStep } from '../models/actionRecipe';
 import type { EffectDriver } from '../models/effectCue';
 import type { Project } from '../models/project';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -47,6 +47,31 @@ function seedText(text: string) {
   return state >>> 0;
 }
 
+function ensembleClock(ensemble: EnsembleRecipe, startMs: number, tempo: number, fps: number) {
+  const clock = (offset: number) => frameTimeMs(frameIndexForTimeMs(Math.max(0, startMs + offset / tempo), fps), fps);
+  const markerTime = new Map(ensemble.markers.map(row => [row.id, row.offsetMs]));
+  const offsetFor = (step: EnsembleRecipeStep) => (step.syncId ? markerTime.get(step.syncId) ?? 0 : 0) + step.offsetMs;
+  const timeFor = (step: EnsembleRecipeStep) => clock(offsetFor(step));
+  const endFor = (step: EnsembleRecipeStep) => {
+    const start = timeFor(step);
+    if (!('durationMs' in step)) return start;
+    const frame = frameIndexForTimeMs(start, fps);
+    return frameTimeMs(Math.max(frame + 1, frameIndexForTimeMs(start + step.durationMs / tempo, fps)), fps);
+  };
+  return { clock, offsetFor, timeFor, endFor };
+}
+
+export function ensembleRecipeTimeRange(ensemble: EnsembleRecipe, startMs: number, fps: number,
+  stepBindings: EnsembleRecipeRun['stepBindings'], tempo = 1) {
+  const clock = ensembleClock(ensemble, startMs, tempo, fps);
+  const steps = ensemble.steps.filter(step => stepBindings?.[step.id] !== null);
+  return {
+    earliestMs: Math.min(startMs, ...steps.map(step => startMs + clock.offsetFor(step) / tempo)),
+    endMs: Math.max(clock.clock(0) + 1, ...ensemble.markers.map(row => clock.clock(row.offsetMs)),
+      ...steps.map(clock.endFor)),
+  };
+}
+
 export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const options = EnsembleRecipeRunSchema.parse(raw);
   const { shotId, startMs, tempo, strength, spacing } = options;
@@ -63,9 +88,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const occupied = slots.flatMap(row => row.layerId ? [row.layerId] : []);
   if (new Set(occupied).size !== occupied.length) throw new Error('同一图层只能占一个角色槽；相同角色定义可使用不同图层实例。');
   const assigned = new Map(slots.map(row => [row.id, row]));
-  const clock = (offset: number) => frameTimeMs(frameIndexForTimeMs(Math.max(0, startMs + offset / tempo), project.fps), project.fps);
-  const markerTime = new Map(ensemble.markers.map(row => [row.id, row.offsetMs]));
-  const timeFor = (step: EnsembleRecipeStep) => clock((step.syncId ? markerTime.get(step.syncId) ?? 0 : 0) + step.offsetMs);
+  const { clock, offsetFor, timeFor, endFor } = ensembleClock(ensemble, startMs, tempo, project.fps);
   const { ordered, cyclic } = orderSteps(ensemble.steps, timeFor);
   let draft = project;
   const markers = new Map<string, { id: string; label: string }>();
@@ -94,9 +117,8 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     if (!slot?.layerId) { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
     if (step.requires?.some(id => receipts.get(id)?.status !== 'applied')) { skip('显式前置步骤未完成。'); continue; }
     if (options.stepBindings?.[step.id] === null) { skip('本次明确跳过。'); continue; }
-    const endMs = 'durationMs' in step ? frameTimeMs(Math.max(frameIndexForTimeMs(timeMs, project.fps) + 1,
-      frameIndexForTimeMs(timeMs + step.durationMs / tempo, project.fps)), project.fps) : timeMs;
-    if (endMs > shot.durationMs || startMs + ((step.syncId ? markerTime.get(step.syncId) ?? 0 : 0) + step.offsetMs) / tempo < 0)
+    const endMs = endFor(step);
+    if (endMs > shot.durationMs || startMs + offsetFor(step) / tempo < 0)
       { skip('此步会超出镜头时间窗。'); continue; }
     const target = { shotId, layerId: slot.layerId, startMs: timeMs };
     const before = shots(draft, shotId);

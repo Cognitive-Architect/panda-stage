@@ -203,7 +203,7 @@ function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlock
       return { ...dialogueBaseline(shot, dialogue), ...(revisionKey && row
         ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'dialogue', row.ordinal]) } : {}) };
     }),
-    performances: block.performances.filter(row => row.status === 'ready' && (row.dialogueId ||
+    performances: block.performances.filter(row => row.status === 'ready' && row.property !== 'ensemble-recipe' && (row.dialogueId ||
       (row.eventIds.length && !row.cameraKeyTimes?.length && !row.motionKeys?.length && !row.motionKeyTimes?.length)))
       .map(row => ({ ...performanceBaseline(plan, shot, row, crypto.randomUUID()), ...(revisionKey
         ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'performance:' + row.directiveId]) } : {}) })),
@@ -806,6 +806,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           id: item.id, label: item.events.map(event => shotAt(next, found)!.timelineEvents.find(entry => entry.id === event.id)?.type).filter(Boolean).join(' / ') || '运镜／关键帧',
         })) } : {}),
       });
+      if (row.property === 'ensemble-recipe') {
+        // A single-layer receipt cannot safely remove or replace a whole marker group.
+        addRow('conflict', [row.issueMessage ?? '续作不会覆盖多人配方的跨图层联动；请在镜头中编辑原配方组。']);
+        continue;
+      }
       if (row.status !== 'ready' || lineId === undefined) {
         addRow('conflict', [row.issueMessage ?? '先明确关联的对白，本行表演不变。']);
         continue;

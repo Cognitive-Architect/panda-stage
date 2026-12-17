@@ -1398,3 +1398,66 @@ it('flags a facing discontinuity at a real adjacent cut even when actor position
   expect(directed.shots.find(row => row.id === firstId)?.direction).toBeUndefined();
   expect(directed.shots.find(row => row.id === secondId)?.direction?.continuityWarnings).toEqual([expect.stringContaining('朝向改变')]);
 });
+
+it('previews a native multi-actor handoff with its prop, sound and effect in both director takes', () => {
+  const base = buildWf04Project();
+  const handoff = crypto.randomUUID(), propId = crypto.randomUUID();
+  const step = () => crypto.randomUUID();
+  const project = saveActionRecipe(ProjectSchema.parse({ ...base, assets: [...base.assets, { id: propId, name: '测试包裹', kind: 'image', width: 160, height: 160,
+      relativePath: 'parcel.png', mimeType: 'image/png', sha256: 'f'.repeat(64), usage: 'uncategorized', keywords: [] }] }), {
+    name: '多人递包裹', steps: [], ensemble: {
+      roles: [{ id: 'giver', label: '交出', kind: 'actor' }, { id: 'receiver', label: '接收', kind: 'actor' },
+        { id: 'parcel', label: '包裹', kind: 'prop' }],
+      markers: [{ id: 'exchange', label: '交接点', offsetMs: 0 }],
+      steps: [
+        { id: handoff, kind: 'action', slot: 'giver', preferredName: '挥手', offsetMs: 0, syncId: 'exchange', durationMs: 250 },
+        { id: step(), kind: 'expression', slot: 'receiver', preferredName: '开心', offsetMs: 0, syncId: 'exchange', durationMs: 250 },
+        { id: step(), kind: 'prop', slot: 'receiver', propSlot: 'parcel', offsetMs: 0, syncId: 'exchange', requires: [handoff] },
+        { id: step(), kind: 'sound', slot: 'receiver', assetId: AUDIO_IDS.a7, offsetMs: 0, syncId: 'exchange', durationMs: 125 },
+        { id: step(), kind: 'effect', slot: 'receiver', style: 'flash', radius: 22, count: 2, offsetMs: 83,
+          templateSlot: 'parcel', syncId: 'exchange', durationMs: 250 },
+      ],
+    },
+  });
+  const script = ['镜头：交接', '时长：7500ms', '背景：背景', '出场：师兄、小师妹', '道具：测试包裹', '站位：双人对话',
+    '对白：', '师兄：接着。', '小师妹：我接到了。', '表演：', '2｜配方｜多人递包裹｜槽=giver:角色1｜槽=receiver:角色2｜槽=parcel:道具1'].join('\n');
+  const options = { bindSpeakerInstances: true, direction: {
+    styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true,
+  } };
+  const original = JSON.stringify(project);
+  const plan = planScriptPerformance(project, script, options);
+  expect(JSON.stringify(project)).toBe(original);
+  const performance = plan.performances.find(row => row.property === 'ensemble-recipe');
+  expect(performance).toMatchObject({ status: 'ready', issueMessage: null, dialogueId: null, layerId: null });
+  expect(performance?.eventIds.length).toBeGreaterThanOrEqual(2);
+  const id = plan.createdShotIds[0]!;
+  const verify = (take: Project) => {
+    const shot = take.shots.find(row => row.id === id)!;
+    const parcel = shot.layers.find(row => row.source.kind === 'asset' && row.source.assetId === propId)!;
+    const mark = shot.timelineMarkers!.find(row => row.name.includes('交接点'))!;
+    const receiver = shot.layers.find(row => row.source.kind === 'character' && row.source.characterId === CHAR2_ID)!;
+    const trigger = shot.effectCues!.find(row => row.anchorLayerId === receiver.id);
+    expect(shot.dialogues).toHaveLength(2);
+    expect(shot.audioClips.find(row => row.assetId === AUDIO_IDS.a7)?.startMs).toBe(mark.timeMs);
+    expect(parcel.parentKeys?.find(row => row.parentLayerId === receiver.id)?.timeMs).toBe(mark.timeMs);
+    expect(trigger?.anchorLayerId).toBe(receiver.id);
+    return mark.timeMs;
+  };
+  const primary = verify(plan.candidateProject!);
+  const alternate = verify(directorPreviewProject(plan.candidateProject!, id, 'alternate')!);
+  expect(alternate).not.toBe(primary);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+  const take = reopened.shotTakes!.find(row => row.shotId === id)!;
+  expect(verify(editShotTake(reopened, id, { kind: 'switch', takeId: take.takes.find(row => row.id !== take.activeId)!.id }))).toBe(alternate);
+  const saved = captureGenesisScriptSource(plan)!;
+  const source = saved.genesisScriptSources!.at(-1)!;
+  expect(source.shots[0]?.performances.some(row => row.events.some(event => performance!.eventIds.includes(event.id)))).toBe(false);
+  const revised = planScriptPerformance({ ...saved, shots: [] }, script, options);
+  const patch = planGenesisScriptUpdate(saved, revised, { sourceId: source.id, blocks: { 1: id },
+    scope: { shotIds: [id] } });
+  expect(patch.rows.find(row => row.kind === 'performance' && row.label.includes('多人递包裹'))).toMatchObject({ status: 'conflict' });
+  expect(patch.project.shots.find(row => row.id === id)?.effectCues).toEqual(saved.shots.find(row => row.id === id)?.effectCues);
+  const bad = planScriptPerformance(project, script.replace('receiver:角色2', 'receiver:角色1'), options);
+  expect(bad.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'issue', issueCode: 'TARGET_LAYER_UNRESOLVED' });
+  expect(bad.candidateProject?.shots.find(row => row.id === bad.createdShotIds[0])?.timelineMarkers ?? []).toHaveLength(0);
+});

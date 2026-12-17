@@ -33,6 +33,7 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
   const actor = project.characters.find(item => item.id === targets.find(item => item.key === target)?.characterId);
   const activeRecipe = project.actionRecipes?.find(item => item.id === recipeId);
   const camera = action === 'camera-motion';
+  const ensemble = action === 'action-recipe' ? activeRecipe?.ensemble : undefined;
   const anchored = timing !== 'shot';
   return <>
     <details>
@@ -62,11 +63,11 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
         const time = safeText(data.get('time'));
         const duration = safeText(data.get('duration'));
         const cue = safeText(data.get('dialogue'));
-        if ((!anchored && !time) || (anchored && !cue) || (!camera && !target && !anchored)) return;
+        if ((!anchored && !time) || (anchored && !cue) || (!camera && !ensemble && !target && !anchored)) return;
         const parts = [anchored ? cue : `镜头时间=${time}ms`, PERFORMANCE_ACTION_LABELS[action]];
         if (anchored) parts.push(`锚点=${timing === 'end' ? '结尾' : '起点'}`);
         if (anchored && time) parts.push(`偏移=${time}ms`);
-        if (!camera && target) parts.push(`目标=${target}`);
+        if (!camera && !ensemble && target) parts.push(`目标=${target}`);
         if (duration) parts.push(`时长=${duration}ms`);
         if (action === 'move') {
           const x = safeText(data.get('x')), y = safeText(data.get('y'));
@@ -85,7 +86,12 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
           if (!choice) return;
           parts.push(choice);
         }
-        if (activeRecipe && action === 'action-recipe') for (const step of activeRecipe.steps) {
+        if (ensemble) for (const role of ensemble.roles) {
+          const slot = safeText(data.get(`slot:${role.id}`));
+          if (!slot) return;
+          parts.push(`槽=${role.id}:${slot}`);
+        }
+        if (activeRecipe && action === 'action-recipe' && !ensemble) for (const step of activeRecipe.steps) {
           const binding = safeText(data.get(step.id));
           if (binding) parts.push(`绑定=${step.id}:${binding}`);
         }
@@ -95,7 +101,7 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
           onChange={event => setAction(event.currentTarget.value as PerformanceDirectiveAction)}>
           {Object.entries(PERFORMANCE_ACTION_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></label>
-        {!camera && <label>目标 <select value={target} disabled={disabled} onChange={event => setTarget(event.currentTarget.value)}>
+        {!camera && !ensemble && <label>目标 <select value={target} disabled={disabled} onChange={event => setTarget(event.currentTarget.value)}>
           <option value="">{anchored ? '随说话角色' : '选择舞台对象'}</option>
           {targets.map(item => <option key={item.key} value={item.key}>{item.label}{targets.filter(other => other.label === item.label).length > 1 ? ` · ${item.key}` : ''}</option>)}
         </select></label>}
@@ -128,7 +134,13 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
           <option value="">选择配方</option>
           {project.actionRecipes?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-          {activeRecipe?.steps.map((step, index) => <label key={step.id}>步骤 {index + 1} <select name={step.id} disabled={disabled}>
+          {ensemble?.roles.map(role => <label key={`${recipeId}:${role.id}`}>{role.label} <select
+            name={`slot:${role.id}`} required disabled={disabled}>
+            <option value="">{role.kind === 'actor' ? '选择此演员' : '选择此道具'}</option>
+            {targets.filter(item => item.key.startsWith(role.kind === 'actor' ? '角色' : '道具')).map(item =>
+              <option key={item.key} value={item.key}>{item.label} · {item.key}</option>)}
+          </select></label>)}
+          {!ensemble && activeRecipe?.steps.map((step, index) => <label key={step.id}>步骤 {index + 1} <select name={step.id} disabled={disabled}>
             <option value="">使用配方默认绑定</option><option value="skip">跳过</option>
             {(step.kind === 'expression' ? actor?.expressions : step.kind === 'action' ? actor?.actions : [])?.map(item =>
               <option key={item.id} value={item.id}>{item.name}</option>)}

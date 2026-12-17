@@ -50,3 +50,11 @@ it('rebases authored-slot targets independently of inherited template slots', ()
   }]]);
   expect(reconcileQuickSceneDirectives([prior], [next], undefined, slots).rows[0]?.text).toContain('目标=草稿角色2');
 });
+
+it('rebases each unchanged ensemble role after reordering and refuses to redirect a removed prop', () => {
+  const prior = { id: 'scene', text: '镜头：甲\n出场：甲、乙\n道具：包裹\n表演：镜头时间=500ms｜配方｜交接｜槽=giver:角色1｜槽=receiver:角色2｜槽=parcel:道具1' };
+  const next = { ...prior, text: prior.text.replace('甲、乙', '乙、甲').replace('道具：包裹\n', '') };
+  const slots = new Map([['scene', { cast: new Map([[0, 1], [1, 0]]), prop: new Map<number, number>() }]]);
+  const remapped = reconcileQuickSceneDirectives([prior], [next], undefined, slots).rows[0]?.text;
+  expect(remapped).toContain('槽=giver:角色2｜槽=receiver:角色1｜槽=parcel:已移除道具1');
+});

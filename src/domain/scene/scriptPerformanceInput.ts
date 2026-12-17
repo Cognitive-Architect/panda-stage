@@ -167,6 +167,7 @@ export interface ParsedPerformanceDirective {
   readonly shotTimeMs?: number;
   readonly targetSlot?: PerformanceTargetSlot;
   readonly positionReference?: PerformanceTargetSlot;
+  readonly ensembleSlots?: Readonly<Record<string, PerformanceTargetSlot>>;
   readonly recipeBindings?: Readonly<Record<string, string | null>>;
   readonly recipePresetOverrides?: Readonly<Record<string, ActionRecipePresetParameters>>;
   readonly actionLabel: string;
@@ -482,6 +483,7 @@ function parsePerformanceDirectiveLine(
   let targetSlot: PerformanceTargetSlot | undefined;
   let positionReference: PerformanceTargetSlot | undefined;
   const recipeBindings: Record<string, string | null> = {};
+  const ensembleSlots: Record<string, PerformanceTargetSlot> = Object.create(null);
   const recipePresetOverrides: Record<string, ActionRecipePresetParameters> = {};
 
   for (const token of parts.slice(2)) {
@@ -503,6 +505,16 @@ function parsePerformanceDirectiveLine(
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的移动参考对象无效或重复。`);
         }
         positionReference = reference;
+        continue;
+      }
+      if (key === '槽' || key === 'slot') {
+        const [role, rawTarget, extra] = val.split(':');
+        const target = rawTarget && parsePerformanceTarget(rawTarget.trim());
+        if (action !== 'action-recipe' || !role || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role) ||
+          !target || extra !== undefined || Object.hasOwn(ensembleSlots, role)) {
+          return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行多人配方槽位无效或重复；例如「槽=receiver:角色2」。`);
+        }
+        ensembleSlots[role] = target;
         continue;
       }
       if (key === '绑定') {
@@ -596,6 +608,7 @@ function parsePerformanceDirectiveLine(
     ...(shotTimeMs !== null ? { shotTimeMs } : {}),
     ...(targetSlot ? { targetSlot } : {}),
     ...(positionReference ? { positionReference } : {}),
+    ...(Object.keys(ensembleSlots).length ? { ensembleSlots } : {}),
     ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
     ...(Object.keys(recipePresetOverrides).length ? { recipePresetOverrides } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),

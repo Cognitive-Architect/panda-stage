@@ -4,6 +4,8 @@ import {
   ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
 import { applyEnsembleRecipe } from '../../src/domain/actions/ensemble-recipe';
+import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
+import { directorPreviewProject } from '../../src/domain/scene/director-intent-report';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
@@ -71,6 +73,42 @@ describe('Expansion #1777 axis retargeting', () => {
     const expectedOffset = evaluateAnimationTrackAtTime(plan.boneTracks.find(row => row.property === 'transform.offsetY')!, 500);
     expect(expectedOffset).toBeCloseTo(10);
     expect(read(reopened).offsetY).toBeCloseTo(expectedOffset);
+  });
+
+  it('keeps the shared action valid when a second director take is reopened', () => {
+    const { project, characterId } = rig();
+    const propId = crypto.randomUUID();
+    const registered = saveActionRecipe(ProjectSchema.parse({ ...project, assets: [...project.assets, {
+      id: propId, kind: 'image', name: '道具盒子', width: 80, height: 80, relativePath: 'box.png', mimeType: 'image/png',
+      sha256: 'b'.repeat(64), usage: 'uncategorized', keywords: [],
+    }] }), { name: '递盒子', steps: [], ensemble: {
+      roles: [{ id: 'sender', label: '演员', kind: 'actor' }, { id: 'prop', label: '盒子', kind: 'prop' }],
+      markers: [{ id: 'motion', label: '递出', offsetMs: 0 }],
+      steps: [{ id: crypto.randomUUID(), kind: 'action', slot: 'sender', preferredName: '不同轴的递件动作', offsetMs: 0,
+        syncId: 'motion', durationMs: 1000 }],
+    } });
+    const script = [
+      '镜头：递盒子', '时长：2000ms', '出场：骨树角色', '道具：道具盒子',
+      '表演：镜头时间=0ms｜配方｜递盒子｜槽=sender:角色1｜槽=prop:道具1',
+    ].join('\n');
+    const plan = planScriptPerformance(registered, script, {
+      direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true },
+    });
+    expect(plan.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'ready' });
+    const id = plan.createdShotIds[0]!;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+    const alternate = directorPreviewProject(reopened, id, 'alternate')!;
+    const actor = reopened.characters.find(row => row.id === characterId);
+    expect(actor?.actions).toHaveLength(1);
+    const offsets = [reopened, alternate].map(take => {
+      const shot = take.shots.find(row => row.id === id)!;
+      const event = shot.timelineEvents.find(row => row.type === 'character-action');
+      expect(event?.actionId).toBe(actor?.actions?.[0]?.id);
+      const posed = evaluateShotAtTime(shot, 500, take).layers.find(layer => layer.id === event?.layerId);
+      return posed?.characterBonePose?.find(pose => pose.boneId === torso)?.values.offsetY;
+    });
+    expect(offsets[0]).toBeGreaterThan(0);
+    expect(offsets[1]).toBeGreaterThan(offsets[0]!);
   });
 
   it('does not guess between duplicate slots and keeps a manual target after reopening', () => {

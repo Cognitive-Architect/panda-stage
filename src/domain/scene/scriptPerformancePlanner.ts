@@ -22,6 +22,7 @@ import {
   type TimelineEvent,
 } from '../models';
 import type { ActionRecipe } from '../models/actionRecipe';
+import { applyEnsembleRecipe, ensembleRecipeTimeRange } from '../actions/ensemble-recipe';
 import {
   AutoSubtitleAudioService,
   canScheduleUnvoicedDialogue,
@@ -304,6 +305,49 @@ function resolvePerformanceRef<T extends { id: string; name: string }>(items: re
 
 function normalizeLookupName(name: string): string {
   return name.trim().toLocaleLowerCase();
+}
+
+/** A take only stores Shot overrides. Keep the real generated action definitions
+ * those overrides reference; reuse equal ones instead of duplicating every take. */
+function retainAlternateRetargetActions(primary: Project, alternate: Project, shotIds: readonly string[]) {
+  const shotSet = new Set(shotIds);
+  const retained = new Map(primary.characters.map(character => [character.id, character] as const));
+  const alternateActors = new Map(alternate.characters.map(character => [character.id, character] as const));
+  let changed = false;
+  const shots = alternate.shots.map(shot => {
+    if (!shotSet.has(shot.id) || shot.sharedSceneLink) return shot;
+    const owners = new Map(shot.layers.flatMap(layer => layer.source.kind === 'character'
+      ? [[layer.id, layer.source.characterId] as const] : []));
+    const timelineEvents = shot.timelineEvents.map(event => {
+      if (event.type !== 'character-action') return event;
+      const actorId = owners.get(event.layerId);
+      const target = actorId ? retained.get(actorId) : undefined;
+      if (target?.mode !== 'adaptive-parts' || target.actions?.some(action => action.id === event.actionId)) return event;
+      const source = alternateActors.get(target.id);
+      if (source?.mode !== 'adaptive-parts') return event;
+      const action = source.actions?.find(action => action.id === event.actionId);
+      const provenance = source.universalMotionActionSources?.find(row => row.generatedActionId === event.actionId);
+      if (!action || !('kind' in action) || !provenance) return event;
+      const comparable = (record: typeof provenance) => JSON.stringify({ ...record, generatedActionId: undefined });
+      const signature = JSON.stringify({ ...action, id: undefined, name: undefined });
+      const same = target.actions?.find(candidate => 'kind' in candidate &&
+        JSON.stringify({ ...candidate, id: undefined, name: undefined }) === signature &&
+        target.universalMotionActionSources?.some(row => row.generatedActionId === candidate.id && comparable(row) === comparable(provenance)));
+      if (same) return { ...event, actionId: same.id, name: same.name };
+      const taken = new Set(target.actions?.map(item => normalizeLookupName(item.name)));
+      let name = action.name;
+      for (let n = 2; taken.has(normalizeLookupName(name)); n++) name = `${action.name.slice(0, 44)} (备选 ${n})`;
+      retained.set(target.id, { ...target, actions: [...target.actions ?? [], { ...action, name }],
+        universalMotionActionSources: [...target.universalMotionActionSources ?? [], provenance] });
+      changed = true;
+      return { ...event, name };
+    });
+    return { ...shot, timelineEvents };
+  });
+  return {
+    primary: changed ? { ...primary, characters: primary.characters.map(actor => retained.get(actor.id) ?? actor) } : primary,
+    alternate: { ...alternate, shots },
+  };
 }
 
 function inferCharacterActionDurationMs(
@@ -1220,6 +1264,100 @@ function planScriptPerformanceStyle(
     }
 
     const shot = candidate.shots.find(entry => entry.id === targetShotId);
+    const requestedRecipe = directive.recipeName ?? '';
+    const recipes = candidate.actionRecipes ?? [];
+    const boundRecipe = recipeByName.get(normalizeLookupName(requestedRecipe));
+    const matchedRecipe = directive.action === 'action-recipe' ? (boundRecipe
+      ? recipes.find(recipe => recipe.id === boundRecipe) : resolvePerformanceRef(recipes, requestedRecipe)) : undefined;
+    if (directive.action === 'action-recipe' && (matchedRecipe?.ensemble || directive.ensembleSlots)) {
+      const ensemble = matchedRecipe?.ensemble;
+      const startMs = anchorBaseMs + directive.offsetMs;
+      if (!matchedRecipe || !ensemble) {
+        pushIssue(matchedRecipe ? 'VALIDATION_FAILED' : 'RECIPE_NOT_FOUND',
+          matchedRecipe ? '只有多人配方支持「槽」映射。' : `找不到多人配方「${directive.recipeName ?? ''}」。`);
+        continue;
+      }
+      if (!shot) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '多人配方的镜头未生成。');
+        continue;
+      }
+      const target = { shotId: shot.id, shotName: shot.name, property: 'ensemble-recipe', recipeId: matchedRecipe.id, startMs };
+      if (directive.targetSlot || directive.recipePresetOverrides || directive.durationMs !== undefined) {
+        pushIssue('VALIDATION_FAILED', '多人配方请使用「槽」逐一选演员和道具，并沿用配方原时长与参数。', target);
+        continue;
+      }
+      const requestedSlots = directive.ensembleSlots ?? {};
+      if (Object.keys(requestedSlots).some(role => !ensemble.roles.some(item => item.id === role))) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '多人配方含有未知的槽名。', target);
+        continue;
+      }
+      const slots: Record<string, string> = Object.create(null);
+      const used = new Set<string>();
+      const missing: string[] = [];
+      for (const role of ensemble.roles) {
+        const selector = requestedSlots[role.id];
+        const id = selector && resolveSlot(selector);
+        const layer = shot.layers.find(row => row.id === id && row.id !== shot.backgroundLayerId && !row.locked);
+        const requiredKind = role.kind === 'actor' ? 'cast' : 'prop';
+        if (!layer || selector?.kind !== requiredKind || used.has(layer.id)) {
+          missing.push(`${role.label}（${role.id}）`);
+          continue;
+        }
+        slots[role.id] = layer.id;
+        used.add(layer.id);
+      }
+      if (missing.length) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', `请为多人配方指定不同的兼容图层：${missing.join('、')}。例如「槽=receiver:角色2」。`, target);
+        continue;
+      }
+      const stepBindings = { ...overrides.recipeBindingsByDirectiveId?.[directive.directiveId], ...directive.recipeBindings };
+      if (Object.entries(stepBindings).some(([id, value]) => {
+        const step = ensemble.steps.find(item => item.id === id);
+        return !step || (value !== null && step.kind !== 'action' && step.kind !== 'expression');
+      })) {
+        pushIssue('VALIDATION_FAILED', '多人配方绑定引用未知步骤，或目标不是动作／表情。', target);
+        continue;
+      }
+      const { earliestMs, endMs } = ensembleRecipeTimeRange(ensemble, startMs, candidate.fps, stepBindings);
+      const needsExtension = endMs > shot.durationMs;
+      if (earliestMs < 0 || (needsExtension && !extendShotForPerformance)) {
+        pushIssue('OUT_OF_SHOT_BOUNDS', `多人配方「${matchedRecipe.name}」必须完整落在镜头内（${earliestMs}–${endMs}ms）。`,
+          { ...target, endMs, ...(needsExtension ? { requiredShotDurationMs: endMs } : {}) });
+        continue;
+      }
+      referencedRecipeIds.add(matchedRecipe.id);
+      for (const step of ensemble.steps) {
+        if (stepBindings[step.id] === null) continue;
+        const audioId = step.kind === 'sound' ? step.assetId : step.kind === 'dialogue' ? step.audioAssetId : undefined;
+        if (audioId) referencedAudioIds.add(audioId);
+      }
+      try {
+        const input = needsExtension ? shotService.setDuration(candidate, shot.id, endMs) : candidate;
+        const planned = applyEnsembleRecipe(input, { shotId: shot.id, recipeId: matchedRecipe.id, startMs,
+          slotBindings: slots, stepBindings, tempo: 1, strength: 1, spacing: 1 });
+        const messages = [...planned.warnings, ...planned.steps.flatMap(step =>
+          step.status === 'skipped' && stepBindings[step.stepId] !== null && step.reason ? [step.reason] : [])];
+        if (!planned.applied) {
+          pushIssue('VALIDATION_FAILED', messages.join('；') || '多人配方没有可应用的步骤。', { ...target, endMs });
+          continue;
+        }
+        candidate = planned.project;
+        if (needsExtension) extendedForPerformanceByBlock.add(directive.blockIndex);
+        // The recipe marker owns all its linked actors, props, sound and effects.
+        // Do not additionally give these objects to a single dialogue/layer owner.
+        plannedPerformances.push({
+          ...target, directiveId: directive.directiveId, blockIndex: directive.blockIndex, sourceLineNumber: directive.sourceLineNumber,
+          raw: directive.raw, dialogueOrdinal: directive.dialogueOrdinal, draftRowId: resolvedDraftRowId, dialogueId: null,
+          layerId: null, characterId: null, speakerName: null, action: directive.action,
+          actionLabel: `多人配方：${matchedRecipe.name}`, endMs, requiredShotDurationMs: null, status: 'ready',
+          eventIds: planned.steps.flatMap(step => step.eventIds ?? []),
+          issueCode: null, issueMessage: messages.length ? [...new Set(messages)].join('；') : null,
+        });
+      } catch (error) {
+        pushIssue('VALIDATION_FAILED', error instanceof Error ? error.message : '多人配方生成失败。', { ...target, endMs });
+      }
+      continue;
+    }
     const speaker = shot?.dialogues.find(dialogue => dialogue.id === targetDialogue?.dialogueId);
     const speakerSlots = targetDialogue?.characterId ? sceneBlock.castLayerIdsByCharacterId[targetDialogue.characterId] ?? [] : [];
     const layerId = directive.targetSlot ? resolveSlot(directive.targetSlot)
@@ -1353,10 +1491,6 @@ function planScriptPerformanceStyle(
     }
 
     if (directive.action === 'action-recipe') {
-      const recipes = candidate.actionRecipes ?? [];
-      const requested = directive.recipeName ?? '';
-      const boundRecipe = recipeByName.get(normalizeLookupName(requested));
-      const matchedRecipe = boundRecipe ? recipes.find(recipe => recipe.id === boundRecipe) : resolvePerformanceRef(recipes, requested);
       if (!matchedRecipe) {
         pushIssue(
           'RECIPE_NOT_FOUND',
@@ -1759,11 +1893,12 @@ function planScriptPerformanceStyle(
       })), createId, (row, coverage) => anchorCoverage.set(row.directiveId, coverage)))
       : null;
   if (finalCandidate && comparison) {
-    const primary = finalCandidate;
     const alternate = comparison;
+    const prepared = retainAlternateRetargetActions(finalCandidate, alternate.project, scenePlan.createdShotIds);
+    const primary = prepared.primary;
     const takes = scenePlan.createdShotIds.flatMap(shotId => {
       const current = primary.shots.find(row => row.id === shotId);
-      const other = alternate.project.shots.find(row => row.id === shotId);
+      const other = prepared.alternate.shots.find(row => row.id === shotId);
       if (!current || !other || current.sharedSceneLink) return [];
       const activeId = createId();
       return [{ shotId, activeId, takes: [{ id: activeId, name: alternate.primaryName, overrides: [] },
