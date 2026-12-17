@@ -1,5 +1,7 @@
+import * as compositionPlayback from '../../src/domain/composition-playback';
+import { addCompositionInstance, createBlankComposition, saveCompositionContent } from '../../src/domain/services/CompositionService';
 import { inspectProduction } from '../../src/main/services/export-production-check';
-import { configureFormalOutput } from '../../src/shared/export-output-profile';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { deliveryProject } from '../../src/shared/export-delivery';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -3328,6 +3330,36 @@ it('freezes a chosen repeated sequence on its own clock without replacing the sa
   expect(result.candidate.project.shots).toEqual(project.shots);
   expect(f.getCurrent().project.activeEditorialSequenceId).toBeUndefined();
   expect(result.candidate.scope).toEqual({ kind: 'sequence', sequenceId, selectedRange: true });
+});
+
+it('requires nested recordings only in the chosen editorial audio window, and never walks audio for silent output', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const assetId = randomUUID(), sequenceId = randomUUID(), clipId = randomUUID();
+  const source = createBlankComposition(ProjectSchema.parse({ ...base, assets: [...base.assets,
+    { id: assetId, kind: 'audio', name: '后半段录音', relativePath: 'assets/later.wav', durationMs: 250,
+      mimeType: 'audio/wav', sha256: 'a'.repeat(64) }] }), { name: '录音合成', durationMs: 1000 });
+  const recorded = saveCompositionContent(source.project, source.definition.id, { ...source.definition.content,
+    audioClips: [{ id: clipId, assetId, name: '后半段对白', role: 'dialogue', startMs: 500, endMs: 750, offsetMs: 0, volume: 1 }] });
+  const placed = addCompositionInstance(recorded, IDS.shot, source.definition.id);
+  const project = ProjectSchema.parse({ ...placed.project, editorialSequences: [{ id: sequenceId, name: '剪辑',
+    occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }],
+    range: { startMs: 0, endMs: 250 },
+  }] });
+  const f = await harness({ media, project });
+  const short = await selectOutput(f, 'short.mp4');
+  const scope = { kind: 'sequence' as const, sequenceId };
+  const trimmed = await f.service.prepare({ ...requestFor(f, short.selectionId), scope: { ...scope, selectedRange: true } });
+  expect(trimmed).toMatchObject({ status: 'PREPARATION_READY' });
+  const full = await selectOutput(f, 'full.mp4');
+  expect(await f.service.prepare({ ...requestFor(f, full.selectionId), scope })).toMatchObject({
+    status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
+  });
+  const silent = await selectOutput(f, 'silent.mp4');
+  const walk = vi.spyOn(compositionPlayback, 'resolveCompositionAudioClips');
+  expect(await f.service.prepare({ ...requestFor(f, silent.selectionId), scope,
+    output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } })).toMatchObject({ status: 'PREPARATION_READY' });
+  expect(walk).not.toHaveBeenCalled();
 });
 
 it('freezes portrait packaging and shifted captions without writing into the original cut', async () => {

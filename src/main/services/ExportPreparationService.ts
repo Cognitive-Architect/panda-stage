@@ -1,6 +1,5 @@
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
-import { editorialMixClips } from '../../domain/selectors/editorialMix';
-import { editorialSourceLimits } from '../../domain/selectors/editorialTiming';
+import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
 import { createHash, randomUUID } from 'node:crypto';
@@ -717,29 +716,17 @@ export class ExportPreparationService {
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
       const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
-      const shots = scope && !imagesOnly ? scope.spans.map(span => {
-        const { sourceInMs, sourceOutMs } = editorialSourceLimits(span, scope.startMs, scope.endMs);
-        return { ...span.shot, audioClips: span.shot.audioClips.filter(clip => clip.endMs > sourceInMs && clip.startMs < sourceOutMs) };
-      }) : selectedShots;
-      const visualProject = { ...project, shots };
+      const audioGroups = imagesOnly ? [] : selectExportAudioGroups(project, scope || undefined);
+      const visualProject = { ...project, shots: selectedShots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
-        { imagesOnly, workbench: output !== undefined });
+        { imagesOnly, workbench: output !== undefined, audioGroups });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
-        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
-        .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
-      if (!imagesOnly) {
-        const existing = new Set(media.map(row => row.asset.id));
-        for (const clip of editorialMixClips(project) ?? []) {
-          if (existing.has(clip.assetId) || scope && (clip.startMs >= scope.endMs || clip.endMs <= scope.startMs)) continue;
-          const asset = project.assets.find(row => row.id === clip.assetId && row.kind === 'audio');
-          if (asset) { media.push({ asset, usages: [`作品混音“${asset.name}”`] }); existing.add(asset.id); }
-        }
-      }
+        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
       const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0 && (scope?.startMs ?? Infinity) < span.startMs + span.transitionMs && (scope?.endMs ?? 0) > span.startMs
         ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
-      if (overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }).some(({ asset }) => asset.kind === 'video'))
+      if (overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video'))
         return this.block(request.attemptId, [{ code: 'INVALID_PROJECT', location: '作品过渡',
           problem: '当前过渡叠加了视频源，无法同时验证两个视频取帧。',
           nextStep: '仅将这一处过渡改为硬切，或先渲染该视频组合，再重新准备。' }], 'video in overlapping editorial transition');

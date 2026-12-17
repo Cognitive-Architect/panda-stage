@@ -1,7 +1,4 @@
-import { editorialMixClips, rangeGainEnvelope, type EditorialMixClip } from '../../domain/selectors/editorialMix';
-import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
-import { editorialClock } from '../../domain/selectors/editorialClock';
-import { trimCompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
+import { editorialMixClips, rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
@@ -2193,12 +2190,7 @@ export class ExportService {
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const selectionEnd = range?.endMs ?? durationMs;
-    const spans = range?.spans ?? editorialClock(project).spans;
-    const mixed = editorialMixClips(project);
-    const voices: { startMs: number; endMs: number; clips: readonly EditorialMixClip[] }[] = mixed
-      ? [{ startMs: 0, endMs: projectDurationMs(project), clips: mixed }]
-      : spans.map(span => ({ startMs: span.startMs, endMs: span.endMs, clips: editorialAudioForSpan(project, span) }));
+    const voices = selectExportAudioGroups(project, range ?? undefined);
     if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
@@ -2220,12 +2212,8 @@ export class ExportService {
       if (!Number.isSafeInteger(span.endMs)) {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
-      for (const inputClip of span.clips) {
+      for (const clip of span.clips) {
         signal.throwIfAborted();
-        const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
-        const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
-        if (endMs <= startMs) continue;
-        const clip = trimCompositionAudioOccurrence(inputClip, startMs, endMs);
         if (
           !Number.isSafeInteger(clip.startMs) ||
           !Number.isSafeInteger(clip.endMs) ||
@@ -2286,7 +2274,7 @@ export class ExportService {
             `Audio clip ${clip.id} exceeds the frozen source duration.`,
           );
         }
-        mappedClips.push({ shotStartMs, clip: { ...clip, ...(inputClip.gainEnvelope ? { gainEnvelope: inputClip.gainEnvelope } : {}) } });
+        mappedClips.push({ shotStartMs, clip });
       }
     }
 

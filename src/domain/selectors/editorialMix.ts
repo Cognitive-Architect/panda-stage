@@ -2,7 +2,7 @@ import { occurrenceId, trimCompositionAudioOccurrence, type CompositionAudioOccu
 import { MAX_AUDIO_GAIN_POINTS, type AudioGainPoint, type EditorialAudioBus, type EditorialAudioMix } from '../models/editorialAudioMix';
 import type { Project } from '../models/project';
 import { editorialAudioForSpan } from './editorialAudio';
-import { editorialClock, editorialSequence } from './editorialClock';
+import { editorialClock, editorialSequence, type EditorialSpan } from './editorialClock';
 
 export type EditorialMixClip = CompositionAudioOccurrence & { gainEnvelope?: AudioGainPoint[] };
 
@@ -135,4 +135,31 @@ export function resolveEditorialAudioMix(project: Project) {
 
 export function editorialMixClips(project: Project): readonly EditorialMixClip[] | undefined {
   return resolveEditorialAudioMix(project)?.clips;
+}
+
+export interface ExportAudioGroup {
+  label: string;
+  startMs: number;
+  endMs: number;
+  clips: readonly EditorialMixClip[];
+}
+
+/** Freeze precisely the clips the formal mix will read, including the selected work range. */
+export function selectExportAudioGroups(project: Project,
+  range?: { startMs: number; endMs: number; spans: readonly EditorialSpan[] }): ExportAudioGroup[] {
+  const clock = editorialClock(project);
+  const start = range?.startMs ?? 0, end = range?.endMs ?? clock.durationMs;
+  const mix = editorialMixClips(project);
+  const groups: ExportAudioGroup[] = mix
+    ? [{ label: '作品混音', startMs: 0, endMs: clock.durationMs, clips: mix }]
+    : (range?.spans ?? clock.spans).map(span => ({ label: '镜头“' + span.shot.name + '”',
+      startMs: span.startMs, endMs: span.endMs, clips: editorialAudioForSpan(project, span) }));
+  return groups.map(group => ({ ...group, clips: group.clips.flatMap(input => {
+    const from = Math.max(input.startMs, start - group.startMs), to = Math.min(input.endMs, end - group.startMs);
+    if (to <= from) return [];
+    return [from === input.startMs && to === input.endMs ? input : {
+      ...trimCompositionAudioOccurrence(input, from, to),
+      ...(input.gainEnvelope ? { gainEnvelope: input.gainEnvelope } : {}),
+    }];
+  }) }));
 }
