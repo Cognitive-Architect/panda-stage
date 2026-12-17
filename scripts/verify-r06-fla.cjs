@@ -257,6 +257,10 @@ async function run() {
     .some(card => card.dataset.candidateIdentity === ${JSON.stringify(retainedSelection)} &&
       card.querySelector('input[type="checkbox"]')?.checked)`), 'selection survives a search with no results');
 
+  await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid="fla-c03-candidate-grid"] [data-candidate-identity]')]
+    .find(card => card.dataset.candidateIdentity === ${JSON.stringify(retainedSelection)})
+    .querySelector('input[type="checkbox"]').click()`);
+
   const selected = await js(() => {
     const candidate = [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
       .find(node => !node.dataset.testid.startsWith('fla-snapshot-candidate-group-'));
