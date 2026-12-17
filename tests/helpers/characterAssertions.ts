@@ -1,4 +1,4 @@
-import type { Character, ExpressionCharacter, Project } from '../../src/domain';
+import type { Character, ExpressionCharacter } from '../../src/domain';
 
 /** Assert that a legacy Character fixture has the expression-based shape. */
 export function asExpressionCharacter(
@@ -8,10 +8,4 @@ export function asExpressionCharacter(
     throw new Error('Expected an expression-based Character fixture.');
   }
   return character;
-}
-
-export function firstExpressionCharacter(
-  project: Pick<Project, 'characters'>,
-): ExpressionCharacter {
-  return asExpressionCharacter(project.characters[0]);
 }

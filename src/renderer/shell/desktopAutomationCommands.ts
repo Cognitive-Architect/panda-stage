@@ -999,10 +999,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'shot.create' || command.name === 'shot.rename') {
-      if (isAutoRigDesktopCommand(command)) {
-      return fail('COMMAND_FAILED', 'AutoRig commands must execute through the async automation pipeline.');
-    }
-    return commitOne(command);
+      return commitOne(command);
     }
     if (command.name === 'arrangement.edit') {
       if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');
