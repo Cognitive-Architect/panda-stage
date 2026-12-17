@@ -88,7 +88,12 @@ it('keeps a moving clap pose and its audible window on the same frame across sim
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(native)));
   const shot = reopened.shots[0]!;
   const audio = collectCompositionAudioOccurrences(reopened, shot);
-  expect(audio.map(clip => [clip.instancePath[0]!.layerId, clip.startMs, clip.endMs, !!clip.reverse])).toEqual([
+  const instanceId = (clip: typeof audio[number]) => {
+    const instance = clip.instancePath?.[0];
+    if (!instance) throw new Error('A composition audio cue must identify its own instance.');
+    return instance.layerId;
+  };
+  expect(audio.map(clip => [instanceId(clip), clip.startMs, clip.endMs, !!clip.reverse])).toEqual([
     [forward.layer.id, 250, 500, false], [reverse.layer.id, 500, 750, true],
   ]);
   const sources = Object.fromEntries(reopened.assets.map(asset => [asset.id, asset.relativePath]));
@@ -104,7 +109,7 @@ it('keeps a moving clap pose and its audible window on the same frame across sim
   expect(positions(forward.layer.id, audio[0]!, true)).toEqual(regular);
   expect(positions(reverse.layer.id, audio[1]!, true)).toEqual(backwards);
   for (const clip of audio) {
-    const id = clip.instancePath[0]!.layerId;
+    const id = instanceId(clip);
     const owner = shot.layers.find(layer => layer.id === id)!;
     const expected = clip.reverse ? backwards : regular;
     const samples = expected.map((_, index) => {
