@@ -716,11 +716,12 @@ it('keeps a selected source marker when nearest snapping would leave the final l
   }
 });
 
-it.each([false, true])('pastes into the selected terminal hold key, not its preceding key (explicit: %s)', async explicit => {
+it.each([false, true].flatMap(explicit => [1, 2.3].map(rate => ({ explicit, rate }))))(
+  'pastes into the terminal hold key (explicit: $explicit, rate: $rate)', async ({ explicit, rate }) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const r = twoCopyRig();
   const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
-    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 1, sourceEndBehavior: 'hold' });
+    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: rate, sourceEndBehavior: 'hold' });
   const project = ProjectSchema.parse({ ...mapped, shots: mapped.shots.map(shot => ({ ...shot,
     timelineEvents: shot.timelineEvents.map(event => event.id === EVENT_A ? { ...event, endMs: 3000 } : event),
   })), characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
@@ -735,9 +736,9 @@ it.each([false, true])('pastes into the selected terminal hold key, not its prec
   try {
     await act(async () => lane.marker(0)!.click());
     await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
-    await act(async () => lane.marker(1000)!.click());
+    await act(async () => lane.markers().find(marker => marker.dataset.sourceFrameTimeMs === '1000')!.click());
     await act(async () => lane.draw());
-    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(1000);
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(rate === 1 ? 1000 : 458);
     const paste = lane.button('[data-testid="character-motion-paste-pose"]');
     expect(paste.disabled).toBe(false);
     await act(async () => paste.click());
@@ -766,4 +767,29 @@ it.each([false, true])('drags the named half-speed source without overwriting th
   gesture.commit({ 'transform.offsetX': gesture.values['transform.offsetX'] + 1 });
   expect(actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys.map(key => key.value))
     .toEqual([0, 2, 4, 20]);
+});
+
+it('keeps a skipped source key as the paste target until the user moves the playhead', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const r = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 3 });
+  openRig({ ...r, project }, 'D:/g1-off-grid-paste');
+  selectionStore.selectCharacterAction(EVENT_A);
+  const lane = await renderLane({ ...r, project });
+  try {
+    await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '1000')!.click());
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    const keys = () => actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys;
+    expect(keys().find(key => key.timeMs === 42)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);
+    await lane.seek(42);
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(keys().find(key => key.timeMs === 125)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);
+  } finally {
+    await lane.cleanup();
+  }
 });

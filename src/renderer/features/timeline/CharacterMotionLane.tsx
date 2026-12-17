@@ -122,6 +122,8 @@ interface MotionKeySelection {
   timesMs: number[];
   /** #1506 F7 / #1507 G1: set only for projected instance-copy source keys. */
   instance?: CharacterActionInstanceSelection;
+  /** Shot playhead immediately after a single source marker was activated. */
+  sourceMarkerFocus?: { shotTimeMs: number; mappingKey: string };
 }
 
 type MotionLaneKind = 'v1' | 'v3' | 'bone';
@@ -595,6 +597,8 @@ export function CharacterMotionLane({
         timeMs: currentTimeMs, eventId: actionEventId,
       })
     : undefined;
+  const markerMappingKey = instanceEdit?.mapping
+    ? JSON.stringify([instanceEdit.event.startMs, instanceEdit.event.endMs, instanceEdit.mapping]) : '';
   const explicitActionUnavailable = laneMode === 'v1' && Boolean(explicitAction && (!instanceEdit?.mapping || instanceEdit.holding));
   /** #1507 G1: track the displayed copy (and its loop cycle) or clear the selection. */
   useEffect(() => {
@@ -607,10 +611,13 @@ export function CharacterMotionLane({
         return null;
       }
       // Same source identity on another cycle: keep the key, re-label the occurrence.
-      if (identity.loopIndex === instanceEdit.loopIndex) return current;
-      return { ...current, instance: { ...identity, loopIndex: instanceEdit.loopIndex } };
+      const focus = current.sourceMarkerFocus?.shotTimeMs === timelineUiStore.getSnapshot().currentTimeMs &&
+        current.sourceMarkerFocus.mappingKey === markerMappingKey && identity.loopIndex === instanceEdit.loopIndex
+        ? current.sourceMarkerFocus : undefined;
+      if (identity.loopIndex === instanceEdit.loopIndex && focus === current.sourceMarkerFocus) return current;
+      return { ...current, sourceMarkerFocus: focus, instance: { ...identity, loopIndex: instanceEdit.loopIndex } };
     });
-  }, [instanceEdit]);
+  }, [instanceEdit, currentTimeMs, markerMappingKey]);
   // #1491: Bone-track lock coverage comes from the pure formal solve planner, so
   // only Bones the end-effector solver really rotates inside the authored range
   // are marked. Rows without coverage (the root pelvis, Part rows) never show a
@@ -1066,7 +1073,11 @@ export function CharacterMotionLane({
   const sourceClipboardEdit = activeTarget && instanceKeyRefsFor(activeTarget) ? instanceEdit : undefined;
   const clipboardScope = JSON.stringify([scopeKey, sourceClipboardEdit?.event.id, sourceClipboardEdit?.actionId]);
   const clipboardMatches = clipboard?.scope === clipboardScope;
-  const selectedHeldSource = sourceClipboardEdit?.holding && singleSelectedSourceFrameTimeMs === sourceClipboardEdit.sourceFrameTimeMs;
+  const pasteToSelectedSource = Boolean(sourceClipboardEdit?.mapping && selectedKey?.sourceMarkerFocus?.shotTimeMs === currentTimeMs &&
+    selectedKey.sourceMarkerFocus.mappingKey === markerMappingKey &&
+    selectedInstanceSelection?.loopIndex === sourceClipboardEdit.loopIndex && singleSelectedSourceFrameTimeMs !== null);
+  const selectedHeldSource = sourceClipboardEdit?.holding &&
+    (pasteToSelectedSource || singleSelectedSourceFrameTimeMs === sourceClipboardEdit.sourceFrameTimeMs);
   const validPasteTime = (!explicitActionUnavailable || selectedHeldSource) &&
     (!sourceClipboardEdit?.holding || selectedHeldSource) && canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
 
@@ -1096,10 +1107,22 @@ export function CharacterMotionLane({
         actionId: instanceRef.actionId,
       };
       const sourceFrameTimeMs = instanceRef.sourceFrameTimeMs;
+      // A display marker can fall between Shot frames. Prefer an exact
+      // source hit in this cycle, then the nearest live frame for viewing.
+      const ordinal = characterActionSourceFrameIndexForTimeMs(timeMs);
+      const nearby = [ordinal, ordinal - 1, ordinal + 1].filter(index => index >= 0)
+        .map(index => frameTimeMs(index)).filter(at => at <= shot.durationMs)
+        .sort((a, b) => Math.abs(a - timeMs) - Math.abs(b - timeMs));
+      const candidates = nearby.map(at => ({ at, edit: refreshCharacterActionPlayheadEdit(project,
+        { shotId: shot.id, layerId: layer.id, timeMs: at }, instanceRef) })).filter(row => row.edit?.mapping);
+      const focus = candidates.find(row => row.edit?.sourceFrameTimeMs === sourceFrameTimeMs) ??
+        candidates.find(row => !row.edit?.holding);
+      timelineUiStore.seek(focus?.at ?? timeMs, shot.durationMs);
       if (!shiftKey) {
         setSelectedKey({
           targetId: targetKey,
           timesMs: [timeMs],
+          sourceMarkerFocus: { shotTimeMs: timelineUiStore.getSnapshot().currentTimeMs, mappingKey: markerMappingKey },
           instance: {
             shotId: shot.id,
             ...identity,
@@ -1145,17 +1168,6 @@ export function CharacterMotionLane({
             : null;
         });
       }
-      // The marker is an inverse source projection; the playhead is snapped
-      // separately. Near a repetition boundary, prefer a frame in its own cycle.
-      const ordinal = characterActionSourceFrameIndexForTimeMs(timeMs);
-      const nearby = [ordinal, ...[ordinal - 1, ordinal + 1].filter(i => i >= 0)
-        .sort((a, b) => Math.abs(frameTimeMs(a) - timeMs) - Math.abs(frameTimeMs(b) - timeMs))];
-      const focus = nearby.map(i => frameTimeMs(i)).find(at => {
-        if (at > shot.durationMs) return false;
-        const edit = refreshCharacterActionPlayheadEdit(project, { shotId: shot.id, layerId: layer.id, timeMs: at }, instanceRef);
-        return edit?.mapping && (!edit.holding || edit.sourceFrameTimeMs === sourceFrameTimeMs);
-      });
-      timelineUiStore.seek(focus ?? timeMs, shot.durationMs);
       return;
     }
     if (!baseSelected) selectionStore.selectCharacterAction(null);
@@ -1214,9 +1226,10 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const currentSource = sourceClipboardEdit && refreshCharacterActionPlayheadEdit(snapshot.project, {
-        shotId: shot.id, layerId: layer.id, timeMs: currentTimeMs,
-      }, { ...sourceClipboardEdit, eventId: sourceClipboardEdit.event.id });
+      const currentSource = pasteToSelectedSource ? resolveSelectionInstanceEdit(snapshot.project)
+        : sourceClipboardEdit && refreshCharacterActionPlayheadEdit(snapshot.project, {
+          shotId: shot.id, layerId: layer.id, timeMs: currentTimeMs,
+        }, { ...sourceClipboardEdit, eventId: sourceClipboardEdit.event.id });
       if (sourceClipboardEdit && !currentSource?.mapping) {
         reportStale();
         return;
@@ -1241,6 +1254,10 @@ export function CharacterMotionLane({
             shotId: shot.id,
             layerId: layer.id,
             timeMs: currentTimeMs, eventId: instanceEdit.event.id,
+            ...(pasteToSelectedSource && currentSource ? { actionEdit: {
+              actionId: currentSource.actionId, eventId: currentSource.event.id, loopIndex: currentSource.loopIndex,
+              localTimeMs: currentSource.sourceFrameTimeMs,
+            } } : {}),
           })
         : undefined;
       setSelectedKey(pastedEdit
