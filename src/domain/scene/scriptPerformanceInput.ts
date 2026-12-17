@@ -18,6 +18,11 @@ import {
   type SceneParseIssue,
 } from './sceneInput';
 
+export function isScriptPerformanceEnsembleSlotOption(input: string) {
+  const key = input.trim().toLowerCase();
+  return key === '槽' || key === 'slot';
+}
+
 export const SCRIPT_DIALOGUE_SECTION = '对白';
 export const SCRIPT_PERFORMANCE_SECTION = '表演';
 export const SCRIPT_NARRATOR_KEYWORD = '旁白';
@@ -507,7 +512,7 @@ function parsePerformanceDirectiveLine(
         positionReference = reference;
         continue;
       }
-      if (key === '槽' || key === 'slot') {
+      if (isScriptPerformanceEnsembleSlotOption(key)) {
         const [role, rawTarget, extra] = val.split(':');
         const target = rawTarget && parsePerformanceTarget(rawTarget.trim());
         if (action !== 'action-recipe' || !role || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role) ||

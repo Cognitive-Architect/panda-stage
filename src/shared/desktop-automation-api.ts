@@ -729,7 +729,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     layerIds: z.array(z.uuid()).min(1).max(128), edit: LayerEffectStackEditSchema }),
   z.strictObject({ name: z.literal('effects.stack.inspect'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('effects.emitter.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
-    layerId: z.uuid().optional(), assetId: z.uuid().optional(), title: NameSchema.optional(),
+    layerId: z.uuid().optional(), assetId: z.uuid().nullable().optional(), title: NameSchema.optional(),
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
     emitter: ParticleEmitterSchema.nullable() }),
   z.strictObject({ name: z.literal('effects.emitter.sample'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),

@@ -1309,6 +1309,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         }, '放置合成实例');
         return outcome(current.revision, { command: command.name, ...placed.value });
       }
+      if (command.name === 'composition.seal') {
+        const view = editorProjectStore.getEditingSnapshot()!.project;
+        const linked = planCompositionSeal(view, command.shotId, command).media.audio.filter(item => item.linkedOnly);
+        if (linked.length) {
+          const names = linked.slice(0, 5).map(item => `${item.name} (${item.id})`).join('、');
+          return fail('COMMAND_FAILED', `未移动任何内容。另有 ${linked.length} 段关联录音：${names}。用 composition.plan-seal 查看完整清单，并通过 audioClipIds 明确选择后再封装。`);
+        }
+      }
       const authored = editorProjectStore.editProjectWithResult(project => {
         if (command.name === 'composition.create') {
           const change = createBlankComposition(project, { ...command, name: command.title });

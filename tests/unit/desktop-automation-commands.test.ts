@@ -359,6 +359,36 @@ it('places and seeks a single native emitter through Animator', async () => {
   expect(a).toEqual(b);
   expect(a).toMatchObject({ ok: true, data: { particles: expect.arrayContaining([expect.objectContaining({ ageMs: expect.any(Number) })]) } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers.filter(layer => layer.particleEmitter)).toHaveLength(1);
+  const emitter = { ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' } };
+  const edit = { ...context, name: 'effects.emitter.set', layerId, emitter };
+  const owner = () => editorProjectStore.getSnapshot()!.project.shots[0]?.layers.find(layer => layer.id === layerId);
+  expect(command({ ...edit, expectedRevision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true });
+  expect(owner()?.source).toMatchObject({ kind: 'asset', assetId: IDS.assetBg });
+  expect(command({ ...edit, assetId: null, expectedRevision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true });
+  expect(owner()?.source).toEqual({ kind: 'particle' });
+});
+
+it('does not silently move attached dialogue audio during an Animator seal', async () => {
+  const { ProjectSchema } = await import('../../src/domain/models/project');
+  const raw = buildProject(), audio = crypto.randomUUID();
+  const base = ProjectSchema.parse({ ...raw, assets: [...raw.assets, { id: audio, kind: 'audio', name: '测试音',
+    mimeType: 'audio/wav', relativePath: 'line.wav', durationMs: 1000 }] });
+  const authored = new DialogueService().createManyTimed(base, { shotId: IDS.shot, lines: [{
+    text: '带声音。', speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar,
+    audioAssetId: audio, startMs: 1000, endMs: 2000, audioEndMs: 2000,
+  }] }).project;
+  const clip = authored.shots[0]!.dialogues[0]!.audioClipId;
+  editorProjectStore.open('C:/tmp/seal-voice.pandastage', authored);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const input = { name: 'composition.seal', title: '选定演员', session: state.data.session, shotId: IDS.shot,
+    expectedRevision: before.revision, layerIds: [IDS.layerChar] };
+  expect(command(input)).toMatchObject({ ok: false, message: expect.stringContaining('composition.plan-seal') });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ ...input, audioClipIds: [clip] })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.getSnapshot()!.project.compositions?.[0]?.content.audioClips.map(row => row.id)).toEqual([clip]);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.audioClips.some(row => row.id === clip)).toBe(false);
 });
 
 it('creates duplicate ordered glows atomically on two layers and queries a keyed effect identity', () => {
