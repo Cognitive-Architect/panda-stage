@@ -82,7 +82,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(transitions.flash).toEqual([255, 255, 255, 255]);
     expect(pixels.nativeWarp).toEqual({ moved: [37, 187, 238, 255], vacated: [0, 0, 0, 0] });
     expect(pixels.nativeTrace).toEqual({ left: [255, 0, 0, 255], right: [0, 0, 255, 255], hole: [0, 0, 0, 0], elements: 2 });
-    expect(pixels.nativeSvg).toEqual({ outer: [22, 136, 204, 255], hole: [0, 0, 0, 0], warnings: 1, size: [64, 48] });
+    expect(pixels.nativeSvg).toEqual({ outer: [230, 119, 34, 255], hole: [0, 0, 0, 0], warnings: 1, size: [64, 48] });
     expect(pixels.nativeBoolean).toEqual({ kept: [37, 187, 238, 255], removed: [0, 0, 0, 0], curves: true });
     expect(pixels.nativeArt).toEqual({ mid: [37, 187, 238, 255], corner: [0, 0, 0, 0], noRasterSource: true });
     expect(pixels.adjusted.halo[3]).toBeGreaterThan(0);

@@ -221,7 +221,13 @@ async function verify() {
   const svgArt = createNativeGraphicFromSvgPlan(native.project, svgPlan);
   const svgArtDef = svgArt.project.animations.find(item => item.id === svgArt.animationId);
   if (!svgArtDef || !isNativeFlaGraphicDefinition(svgArtDef)) throw new Error('Missing SVG author definition.');
-  const reread = createNativeGraphicFromSvgPlan(native.project, planEditableSvg(exportNativeGraphicSvg(svgArtDef, 0).svg));
+  const sourceRegion = svgPlan.shapes[0]!.region;
+  const recolored = setNativeGraphicDrawing(svgArt.project, { animationId: svgArt.animationId, frameOrdinal: 0,
+    nodePath: [svgArtDef.structure!.frames[0]!.layers[0]!.nodes[0]!.id], regionRef: sourceRegion.regionRef, paintEdits: ['fill'],
+    drawing: { geometry: { kind: 'pen', contours: sourceRegion.contours }, fill: '#e67722', stroke: null, opacity: 1 } });
+  const recoloredDef = recolored.project.animations.find(item => item.id === svgArt.animationId);
+  if (!recoloredDef || !isNativeFlaGraphicDefinition(recoloredDef)) throw new Error('Missing recolored SVG definition.');
+  const reread = createNativeGraphicFromSvgPlan(native.project, planEditableSvg(exportNativeGraphicSvg(recoloredDef, 0).svg));
   const rereadDef = reread.project.animations.find(item => item.id === reread.animationId);
   if (!rereadDef || !isNativeFlaGraphicDefinition(rereadDef)) throw new Error('Missing round-trip SVG author definition.');
   const svgVisual = evaluateFlaGraphicVisual({ definition: rereadDef, frameOrdinal: 0, mode: 'definition' });

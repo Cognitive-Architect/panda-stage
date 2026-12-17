@@ -75,3 +75,37 @@ it('keeps editable cubic curves across a real mirrored and scaled Graphic Boolea
   expect(editor.undo()).toBe(true);
   expect(definition(editor.getSnapshot()!.project).structure?.frames[0]?.layers[0]?.nodes).toHaveLength(2);
 });
+
+it('edits each styled region of a union by stable identity without changing its sibling', () => {
+  const art = createBlankNativeGraphicDefinition(buildProject(), { name: 'Two-color union', width: 100, height: 100 });
+  const common = { animationId: art.animationId, frameOrdinal: 0 };
+  const shape = (x: number, fill: string) =>
+    ({ geometry: { kind: 'rectangle' as const, x, y: 10, width: 40, height: 50 }, fill, stroke: null, opacity: 1 });
+  const a = setNativeGraphicDrawing(art.project, { ...common, drawing: shape(10, '#ff0044') });
+  const b = setNativeGraphicDrawing(a.project, { ...common, drawing: shape(30, '#0099ff') });
+  const union = nativeGraphicBoolean(b.project, { ...common, leftPath: a.nodePath, rightPath: b.nodePath, operation: 'union', apply: true });
+  const regions = (project: Project) => {
+    const node = project.animations.find(row => row.id === art.animationId);
+    if (!node || !isNativeFlaGraphicDefinition(node)) throw new Error('Missing Graphic');
+    return node.flaGraphicSharedShapeOverrides!['0']![JSON.stringify(a.nodePath)]!.regions;
+  };
+  expect(union.regions).toHaveLength(2);
+  const editor = new EditorProjectStore();
+  editor.open('region-undo', union.project);
+  for (const [index, region] of union.regions.entries()) {
+    const before = regions(editor.getSnapshot()!.project);
+    const contours = structuredClone(region.contours);
+    const point = contours[0]!.commands[0]!;
+    if (point.type !== 'M') throw new Error('Missing outline start');
+    point.y += 3;
+    const after = editor.editProject(project => setNativeGraphicDrawing(project, {
+      ...common, nodePath: a.nodePath, regionRef: region.regionRef, paintEdits: [],
+      drawing: { geometry: { kind: 'pen', contours }, fill: region.fill.color!, stroke: null, opacity: 1 },
+    }).project);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(after)));
+    expect(regions(reopened)[index]).toMatchObject({ regionRef: region.regionRef, fill: region.fill, contours });
+    expect(regions(reopened)[1 - index]).toEqual(before[1 - index]);
+  }
+  expect(editor.undo()).toBe(true);
+  expect(regions(editor.getSnapshot()!.project)[1]).toEqual(union.regions[1]);
+});

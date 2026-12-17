@@ -12,7 +12,7 @@ import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../do
 import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
-import { NativeGraphicDrawingSchema } from '../domain/models/nativeGraphicDrawing';
+import { NativeGraphicDrawingSchema, NativeGraphicPaintEditsSchema } from '../domain/models/nativeGraphicDrawing';
 import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
@@ -697,7 +697,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     title: NameSchema.optional(), width: z.number().int().min(1).max(8192), height: z.number().int().min(1).max(8192) }),
   z.strictObject({ name: z.literal('graphic.native.draw'), ...Scene, expectedRevision: TimeMsSchema,
     animationId: z.uuid(), frameOrdinal: TimeMsSchema, layerIndex: TimeMsSchema.optional(),
-    nodePath: GraphicNodePathSchema.optional(), drawing: NativeGraphicDrawingSchema, geometryOnly: z.boolean().optional() }),
+    nodePath: GraphicNodePathSchema.optional(), regionRef: z.string().trim().min(1).max(128).optional(),
+    drawing: NativeGraphicDrawingSchema, geometryOnly: z.boolean().optional(), paintEdits: NativeGraphicPaintEditsSchema.optional() }),
   z.strictObject({ name: z.literal('character.vector-skin.create'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), partId: z.uuid(), boneIds: z.array(z.uuid()).min(2).max(8) }),
   z.strictObject({ name: z.literal('character.vector-skin.paint'), ...Scene, expectedRevision: TimeMsSchema,

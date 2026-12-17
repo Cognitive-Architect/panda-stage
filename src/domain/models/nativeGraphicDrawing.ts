@@ -23,3 +23,5 @@ export const NativeGraphicDrawingSchema = z.strictObject({
 }).refine(shape => shape.fill !== null || shape.stroke !== null, '请为轮廓指定填充或描边。');
 export type NativeGraphicDrawing = z.infer<typeof NativeGraphicDrawingSchema>;
 export type NativeGraphicGeometry = z.infer<typeof NativeGraphicGeometrySchema>;
+export const NativeGraphicPaintEditsSchema = z.array(z.enum(['fill', 'stroke-enabled', 'stroke-color', 'stroke-width'])).max(4);
+export type NativeGraphicPaintEdit = z.infer<typeof NativeGraphicPaintEditsSchema>[number];

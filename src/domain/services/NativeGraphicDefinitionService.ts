@@ -1,7 +1,7 @@
 import type { NativeSvgPlan } from '../native-graphic-svg';
 import { computeNativeGraphicBoolean, type NativeGraphicBooleanOperation } from '../native-graphic-boolean';
-import { NativeGraphicDrawingSchema, type NativeGraphicDrawing } from '../models/nativeGraphicDrawing';
-import { nativeGraphicContours } from '../native-graphic-drawing';
+import { NativeGraphicDrawingSchema, type NativeGraphicDrawing, type NativeGraphicPaintEdit } from '../models/nativeGraphicDrawing';
+import { editNativeGraphicRegion, nativeGraphicContours } from '../native-graphic-drawing';
 import { CharacterService } from './CharacterService';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
@@ -940,7 +940,8 @@ export function createNativeGraphicFromSvgPlan(project: Project, plan: NativeSvg
 }
 
 export function setNativeGraphicDrawing(project: Project, input: { animationId: string; frameOrdinal: number; layerIndex?: number;
-  nodePath?: readonly string[]; drawing: NativeGraphicDrawing; geometryOnly?: boolean; createId?: () => string }) {
+  nodePath?: readonly string[]; regionRef?: string; drawing: NativeGraphicDrawing;
+  geometryOnly?: boolean; paintEdits?: readonly NativeGraphicPaintEdit[]; createId?: () => string }) {
   const { definition } = resolveNativeEditableDefinition(project, input.animationId);
   const { frame, authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
   const structure = definition.structure!;
@@ -953,35 +954,40 @@ export function setNativeGraphicDrawing(project: Project, input: { animationId: 
     throw new Error('所选作者帧的形状已不存在。');
   const original = previous ? previous.siblings[previous.index] : undefined;
   const existing = definition.flaGraphicSharedShapeOverrides?.[String(authoredOrdinal)]?.[JSON.stringify(input.nodePath)];
-  if (previous && (!existing || existing.regions.length !== 1 || existing.extractedRegions.length))
+  const authored = input.regionRef ? existing?.regions.find(row => row.regionRef === input.regionRef) :
+    existing?.regions.length === 1 ? existing.regions[0] : undefined;
+  if (previous && (!authored || existing?.extractedRegions.length))
     throw new Error('此节点不是可直接重画的原生轮廓，请用现有的区域钢笔和顶点工具。');
+  if (!previous && (input.regionRef || input.geometryOnly || input.paintEdits !== undefined))
+    throw new Error('改点或局部改色前，请先选定现有的样式区。');
   if (!previous && !frame.layers[layerIndex]) throw new Error('找不到当前作者帧的图形图层。');
-  const region: FlaEditableShapeRegion = {
-    regionRef: existing?.regions[0]?.regionRef ?? 'native-outline',
+  const region: FlaEditableShapeRegion = authored && (input.geometryOnly || input.paintEdits !== undefined) ?
+    editNativeGraphicRegion(authored, drawing, input.geometryOnly ? [] : input.paintEdits ?? []) : {
+    regionRef: authored?.regionRef ?? 'native-outline',
     fill: { kind: 'solid', color: drawing.fill ?? '#000000', opacity: drawing.fill ? drawing.opacity : 0, fillRule: 'nonzero' },
     contours,
     strokes: drawing.stroke ? contours.map(contour => ({ color: drawing.stroke!.color, lineWidth: drawing.stroke!.width,
       opacity: drawing.opacity, lineCap: 'round', lineJoin: 'round', miterLimit: 4, closed: contour.closed, commands: contour.commands })) : [],
     bounds: { x: 0, y: 0, width: 1, height: 1 },
   };
-  if (input.geometryOnly) {
-    const authored = existing?.regions[0];
-    if (!authored || authored.contours.length !== contours.length) throw new Error('仅移动点时必须保持原轮廓数量。');
-    region.fill = structuredClone(authored.fill);
-    region.strokes = authored.strokes.map(stroke => {
-      const index = authored.contours.findIndex(contour => JSON.stringify(contour.commands) === JSON.stringify(stroke.commands));
-      return index < 0 ? structuredClone(stroke) : { ...stroke, ...contours[index]! };
-    });
-  }
   const calculated = computeFlaShapeRegionBounds(region);
   region.bounds = calculated ? { ...calculated, width: Math.max(1, calculated.width), height: Math.max(1, calculated.height) } : region.bounds;
   const nodePath = input.nodePath ?? [shapeId];
+  if (previous && original && existing && authored) {
+    const regions = existing.regions.map(row => row.regionRef === authored.regionRef ? region : row);
+    const baseViewBox = unionFlaShapeRegionBounds(regions) ?? existing.baseViewBox;
+    const next = replaceSiblingsInStructure(structure, authoredOrdinal, previous, previous.siblings.map((row, index) =>
+      index === previous.index ? { ...original, fallbackViewBox: baseViewBox } : row));
+    const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, {
+      ...existing, baseViewBox, regions,
+    });
+    return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath,
+      project: commitNativeStructure(project, definition.id, next, overrides) };
+  }
   const built = buildNativeNodeFromLeaf({ kind: 'vector', label: '原生轮廓', worldTransform: IDENTITY_MATRIX,
     baseViewBox: region.bounds, regions: [region], residueStrokes: [], clipPaths: [] },
-    shapeId, original?.drawOrder ?? frame.layers[layerIndex]!.nodes.length, original?.localTransform ?? IDENTITY_MATRIX, IDENTITY_MATRIX);
-  const nextStructure = previous ? replaceSiblingsInStructure(structure, authoredOrdinal, previous,
-    previous.siblings.map((row, i) => i === previous.index ? { ...built.node, ...(row.clipPaths ? { clipPaths: row.clipPaths } : {}) } : row))
-    : FlaGraphicStructureSchema.parse({ ...structure, frames: structure.frames.map(row => row.ordinal === authoredOrdinal ? {
+    shapeId, frame.layers[layerIndex]!.nodes.length, IDENTITY_MATRIX, IDENTITY_MATRIX);
+  const nextStructure = FlaGraphicStructureSchema.parse({ ...structure, frames: structure.frames.map(row => row.ordinal === authoredOrdinal ? {
       ...row, layers: row.layers.map((layer, i) => i === layerIndex ? { ...layer, nodes: [...layer.nodes, built.node] } : layer),
     } : row) });
   const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, built.shapeOverride!);

@@ -3,6 +3,7 @@ import { Window } from 'happy-dom';
 import { planEditableSvg, exportNativeGraphicSvg } from '../../src/domain/native-graphic-svg';
 import { createNativeGraphicFromSvgPlan, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
 import { FlaGraphicDefinitionSchema } from '../../src/domain/models/animation';
+import { pickFlaShapeRegionAtPoint } from '../../src/domain/fla-shape-vector';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { buildProject } from './domain/testProject';
 
@@ -59,5 +60,29 @@ describe('editable SVG geometry, not imported markup', () => {
     expect(roundtrip.shapes[0]!.region.strokes[0]).toMatchObject({ lineJoin: 'bevel', opacity: 0.4 });
     expect(reopened.assets).toEqual(original.assets);
     expect(JSON.stringify(original)).toBe(originalJson);
+  });
+
+  it('recolors fill and stroke separately with an even-odd hole and dissimilar opacity and joins', () => {
+    const plan = planEditableSvg('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">' +
+      '<path d="M5 5H75V75H5Z M30 30H50V50H30Z" fill="#dd2244" fill-rule="evenodd" fill-opacity=".7" ' +
+      'stroke="#244464" stroke-opacity=".4" stroke-width="3" stroke-linejoin="bevel" stroke-linecap="square"/></svg>');
+    const installed = createNativeGraphicFromSvgPlan(buildProject(), plan);
+    const read = (project: typeof installed.project) => FlaGraphicDefinitionSchema.parse(project.animations.find(row => row.id === installed.animationId));
+    const nodePath = [read(installed.project).structure!.frames[0]!.layers[0]!.nodes[0]!.id];
+    const original = plan.shapes[0]!.region;
+    const base = { animationId: installed.animationId, frameOrdinal: 0, nodePath, regionRef: original.regionRef };
+    const drawing = { geometry: { kind: 'pen' as const, contours: original.contours }, fill: '#28ff16',
+      stroke: { color: '#8100ff', width: 12 }, opacity: 1 };
+    const recolorStroke = setNativeGraphicDrawing(installed.project, { ...base, drawing, paintEdits: ['stroke-color'] });
+    const afterStroke = planEditableSvg(exportNativeGraphicSvg(read(recolorStroke.project), 0).svg).shapes[0]!.region;
+    expect(afterStroke.fill).toEqual(original.fill);
+    expect(afterStroke.strokes).toEqual(original.strokes.map(row => ({ ...row, color: '#8100ff' })));
+    const recolorFill = setNativeGraphicDrawing(recolorStroke.project, { ...base, drawing, paintEdits: ['fill'] });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(recolorFill.project)));
+    const afterFill = planEditableSvg(exportNativeGraphicSvg(read(reopened), 0).svg).shapes[0]!.region;
+    expect(afterFill.fill).toMatchObject({ fillRule: 'evenodd', opacity: 0.7, color: '#28ff16' });
+    expect(afterFill.strokes).toEqual(afterStroke.strokes);
+    expect(pickFlaShapeRegionAtPoint([afterFill], 40, 40, 0)).toBeFalsy();
+    expect(pickFlaShapeRegionAtPoint([afterFill], 18, 18, 0)).toBeTruthy();
   });
 });

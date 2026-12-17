@@ -3,11 +3,11 @@ import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapT
 import { exportNativeGraphicSvg, planEditableSvg, type NativeSvgPlan, type NativeSvgWarning } from '../../domain/native-graphic-svg';
 import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
 import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
-import { commandsToSvgPathD, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
+import { commandsToSvgPathD, type FlaEditableShapeRegion, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
 import { isNativeFlaGraphicDefinition, type FlaGraphicDefinition } from '../../domain/models/animation';
 import type { FlaGraphicStructureNode } from '../../domain/models/flaGraphicStructure';
-import type { NativeGraphicDrawing, NativeGraphicGeometry } from '../../domain/models/nativeGraphicDrawing';
-import { nativeGraphicContours } from '../../domain/native-graphic-drawing';
+import type { NativeGraphicDrawing, NativeGraphicGeometry, NativeGraphicPaintEdit } from '../../domain/models/nativeGraphicDrawing';
+import { editNativeGraphicRegion, nativeGraphicContours } from '../../domain/native-graphic-drawing';
 import {
   addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
 } from '../../domain/services/NativeGraphicDefinitionService';
@@ -16,7 +16,8 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../stores/Editor
 import { Button } from '../ui';
 
 type Point = { x: number; y: number };
-type Draft = { geometry: NativeGraphicGeometry; path?: string[]; transform?: string; geometryOnly?: boolean };
+type Draft = { geometry: NativeGraphicGeometry; path?: string[]; transform?: string; region?: FlaEditableShapeRegion;
+  paintEdits?: NativeGraphicPaintEdit[] };
 type Drag = { kind: 'new'; from: Point } | { kind: 'pen'; from: Point }
   | { kind: 'handle'; contour: number; command: number; x: string; y: string };
 
@@ -25,6 +26,16 @@ function symbolTransform(node: FlaGraphicStructureNode) {
   return `matrix(${a} ${b} ${c} ${d} ${tx} ${ty})`;
 }
 const defaults = { fill: '#ffdd77', stroke: { color: '#241a31', width: 2 }, opacity: 1 };
+function RegionPaths({ region }: { region: FlaEditableShapeRegion }) {
+  return <>
+    <path d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
+      fill={region.fill.opacity > 0 ? region.fill.color ?? '#222222' : 'none'}
+      fillOpacity={region.fill.opacity} fillRule={region.fill.fillRule} />
+    {region.strokes.map((stroke, index) => <path key={index} d={commandsToSvgPathD(stroke.commands)}
+      fill="none" stroke={stroke.color} strokeWidth={stroke.lineWidth} strokeOpacity={stroke.opacity}
+      strokeLinecap={stroke.lineCap} strokeLinejoin={stroke.lineJoin} strokeMiterlimit={stroke.miterLimit} />)}
+  </>;
+}
 function orderedPen(from: Point, to: Point, start: Point, previous: FlaVectorPathCommand[]): FlaVectorPathCommand[] {
   if (previous.length === 0) return [{ type: 'M', ...from }];
   if (Math.hypot(from.x - to.x, from.y - to.y) < 2) return [...previous, { type: 'L', ...from }];
@@ -54,9 +65,9 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const run = (body: () => void) => {
     try { body(); setError(''); } catch (cause) { setError(cause instanceof Error ? cause.message : '无法保存图形。'); }
   };
-  const changePaint = (next: typeof style) => {
+  const changePaint = (next: typeof style, edit: NativeGraphicPaintEdit) => {
     setStyle(next);
-    if (draft?.geometryOnly) setDraft({ ...draft, geometryOnly: false });
+    setDraft(previous => previous?.region ? { ...previous, paintEdits: [...new Set([...(previous.paintEdits ?? []), edit])] } : previous);
   };
   const reset = () => { drag.current = null; pen.current = []; penControl.current = undefined; setDraft(undefined); };
   const point = (event: PointerEvent<SVGElement>) => {
@@ -107,28 +118,24 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const display = (nodes: readonly FlaGraphicStructureNode[], path: string[] = []): React.ReactNode =>
     nodes.map(node => {
       const next = [...path, node.id];
-      const current = regions?.[JSON.stringify(next)]?.regions[0];
-      if (JSON.stringify(draft?.path) === JSON.stringify(next)) return null;
+      const current = regions?.[JSON.stringify(next)]?.regions ?? [];
       return <g key={node.id} transform={symbolTransform(node)}>
-        {node.type === 'group' ? display(node.children, next) : current && <path
-          d={current.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
-          fill={current.fill.opacity > 0 ? current.fill.color ?? '#222222' : 'none'} fillOpacity={current.fill.opacity} fillRule={current.fill.fillRule}
-          strokeOpacity={current.strokes[0]?.opacity} strokeLinecap={current.strokes[0]?.lineCap} strokeLinejoin={current.strokes[0]?.lineJoin}
-          stroke={current.strokes[0]?.color ?? 'none'} strokeWidth={current.strokes[0]?.lineWidth ?? 0}
+        {node.type === 'group' ? display(node.children, next) : current.map(region =>
+          JSON.stringify(draft?.path) === JSON.stringify(next) && draft?.region?.regionRef === region.regionRef ? null : <g key={region.regionRef}
           onPointerDown={event => {
             event.stopPropagation();
             if (disabled) return;
             if (event.shiftKey && next.length === 1) { setBooleanDraft(undefined); setMarked(marked.includes(node.id) ? marked.filter(id => id !== node.id) : [...marked, node.id]); return; }
             reset();
-            const parentScreen = (event.currentTarget.parentElement as unknown as SVGGElement).getScreenCTM();
+            const parentScreen = event.currentTarget.getScreenCTM();
             const rootScreen = svg.current?.getScreenCTM();
             const transform = rootScreen && parentScreen ? rootScreen.inverse().multiply(parentScreen) : undefined;
-            setDraft({ geometry: { kind: 'pen', contours: structuredClone(current.contours) }, path: next, geometryOnly: true,
+            setDraft({ geometry: { kind: 'pen', contours: structuredClone(region.contours) }, path: next, region,
               transform: transform ? `matrix(${transform.a} ${transform.b} ${transform.c} ${transform.d} ${transform.e} ${transform.f})` : undefined });
-            setStyle({ fill: current.fill.opacity > 0 ? current.fill.color ?? '#222222' : null,
-              stroke: current.strokes[0] ? { color: current.strokes[0].color, width: current.strokes[0].lineWidth } : null,
-              opacity: Math.max(current.fill.opacity, current.strokes[0]?.opacity ?? 0) });
-          }} aria-label="选择轮廓" role="img" />}
+            setStyle({ fill: region.fill.opacity > 0 ? region.fill.color ?? '#222222' : null,
+              stroke: region.strokes[0] ? { color: region.strokes[0].color, width: region.strokes[0].lineWidth } : null,
+              opacity: Math.max(region.fill.opacity, region.strokes[0]?.opacity ?? 0) || 1 });
+          }} aria-label="选择轮廓" role="img"><RegionPaths region={region} /></g>)}
       </g>;
     });
   const actors = editorProjectStore.getSnapshot()?.project.characters.filter(row => row.mode === 'adaptive-parts') ?? [];
@@ -140,13 +147,13 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
       <label>帧<select value={frameOrdinal} onChange={event => { reset(); setBooleanDraft(undefined); setMarked([]); setFrame(Number(event.target.value)); }}>
         {definition.frames.map(row => <option value={row.ordinal} key={row.ordinal}>{row.ordinal + 1}</option>)}
       </select></label>
-      <label><input type="checkbox" checked={style.fill !== null} onChange={event => changePaint({ ...style, fill: event.target.checked ? '#ffdd77' : null })} />填充</label>
-      {style.fill && <input type="color" aria-label="填充颜色" value={style.fill} onChange={event => changePaint({ ...style, fill: event.target.value })} />}
-      <label><input type="checkbox" checked={style.stroke !== null} onChange={event => changePaint({ ...style, stroke: event.target.checked ? defaults.stroke : null })} />描边</label>
+      <label><input type="checkbox" checked={style.fill !== null} onChange={event => changePaint({ ...style, fill: event.target.checked ? '#ffdd77' : null }, 'fill')} />填充</label>
+      {style.fill && <input type="color" aria-label="填充颜色" value={style.fill} onChange={event => changePaint({ ...style, fill: event.target.value }, 'fill')} />}
+      <label><input type="checkbox" checked={style.stroke !== null} onChange={event => changePaint({ ...style, stroke: event.target.checked ? defaults.stroke : null }, 'stroke-enabled')} />描边</label>
       {style.stroke && <><input type="color" aria-label="描边颜色" value={style.stroke.color} onChange={event =>
-        setStyle({ ...style, stroke: { ...style.stroke!, color: event.target.value } })} />
+        changePaint({ ...style, stroke: { ...style.stroke!, color: event.target.value } }, 'stroke-color')} />
         <label>描边宽度<input type="number" min="0.1" max="128" value={style.stroke.width}
-          onChange={event => changePaint({ ...style, stroke: { ...style.stroke!, width: Number(event.target.value) } })} /></label></>}
+          onChange={event => changePaint({ ...style, stroke: { ...style.stroke!, width: Number(event.target.value) } }, 'stroke-width')} /></label></>}
     </div>
     <svg aria-label="原生矢量画布" ref={svg} tabIndex={0} style={{ width: '100%', maxHeight: 300, background: '#263143', touchAction: 'none' }}
       viewBox={`0 0 ${definition.source.canvas.width} ${definition.source.canvas.height}`}
@@ -167,7 +174,9 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
           fill="#24e0c3" opacity={0.6} fillRule={region.fill.fillRule} stroke="#f1fff9" strokeWidth={1.5} />)}
       </g>}
       <g ref={drawingLayer} transform={draft?.transform}>
-        {draft && nativeGraphicContours(draft.geometry).map((contour, index) => <path key={index}
+        {draft?.region ? <g pointerEvents="none"><RegionPaths
+          region={editNativeGraphicRegion(draft.region, { ...style, geometry: draft.geometry }, draft.paintEdits ?? [])} /></g>
+          : draft && nativeGraphicContours(draft.geometry).map((contour, index) => <path key={index}
           d={commandsToSvgPathD(contour.commands)} fill={style.fill ?? 'none'} stroke={style.stroke?.color ?? 'none'}
           opacity={style.opacity} strokeWidth={style.stroke?.width ?? 0} pointerEvents="none" />)}
         {draft?.geometry.kind === 'pen' && draft.geometry.contours.flatMap((contour, contourIndex) => contour.commands.flatMap((cmd, commandIndex) => {
@@ -192,7 +201,8 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
         if (!draft) return;
         run(() => {
           editorProjectStore.editProject(project => setNativeGraphicDrawing(project, { animationId: definition.id,
-            frameOrdinal, nodePath: draft.path, geometryOnly: draft.geometryOnly, drawing: { ...style, geometry: draft.geometry } }).project, '提交原生轮廓');
+            frameOrdinal, nodePath: draft.path, regionRef: draft.region?.regionRef, paintEdits: draft.region ? draft.paintEdits ?? [] : undefined,
+            drawing: { ...style, geometry: draft.geometry } }).project, '提交原生轮廓');
           reset();
         });
       }}>提交轮廓</Button>
