@@ -153,10 +153,11 @@ function buildFrameBlocks() {
             </DOMFrame>`).join('');
 }
 
-async function writeZeroRasterFixture(sourcePath) {
+async function writeVectorFixture(sourcePath, { mixed = false, recovered = false } = {}) {
   const zip = new JSZip();
   zip.file('DOMDocument.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="640" height="360" frameRate="30">
+  ${mixed ? '<media><DOMBitmapItem name="mixed.png" href="mixed.png" frameRight="80" frameBottom="80"/></media>' : ''}
   <timelines><DOMTimeline name="issue407-render-scene"><layers><DOMLayer><frames>
     <DOMFrame index="0"><elements/></DOMFrame>
   </frames></DOMLayer></layers></DOMTimeline></timelines>
@@ -166,8 +167,16 @@ async function writeZeroRasterFixture(sourcePath) {
   <timeline><DOMTimeline name="issue407-vector"><layers><DOMLayer name="shapes">
     <frames>${buildFrameBlocks()}</frames>
   </DOMLayer></layers></DOMTimeline></timeline>
-</DOMSymbolItem>`);
-  writeFileSync(sourcePath, await zip.generateAsync({ type: 'nodebuffer' }));
+</DOMSymbolItem>`, { createFolders: false });
+  if (mixed) zip.file('LIBRARY/mixed.png', createPng([80, 190, 110]), { createFolders: false });
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  if (recovered) {
+    // Reuse the +54 size-declaration recovery case on a newly generated ZIP.
+    const eocd = bytes.length - 22;
+    assert(bytes.readUInt32LE(eocd) === 0x06054b50, 'Expected a comment-free fixture ZIP.');
+    bytes.writeUInt32LE(bytes.readUInt32LE(eocd + 12) + 54, eocd + 12);
+  }
+  writeFileSync(sourcePath, bytes);
 }
 
 const LATENCY_FIXTURE = {
@@ -234,6 +243,7 @@ const nativePicker = {
   cancelled: 0,
 };
 const cancelObservations = [];
+const inspectionTraces = new Map();
 
 function installAcceptanceInstrumentation() {
   const serviceModule = require(join(
@@ -245,6 +255,12 @@ function installAcceptanceInstrumentation() {
     'FlaImportService.js',
   ));
   const servicePrototype = serviceModule.FlaImportService.prototype;
+  const originalInspectSource = servicePrototype.inspectSource;
+  servicePrototype.inspectSource = async function observedInspectSource(sourcePath, ...args) {
+    const result = await originalInspectSource.call(this, sourcePath, ...args);
+    inspectionTraces.set(sourcePath, result.trace);
+    return result;
+  };
   const originalCancel = servicePrototype.cancel;
   servicePrototype.cancel = function observedCancel(request) {
     const response = originalCancel.call(this, request);
@@ -463,6 +479,8 @@ async function main() {
   const fixtureRoot = mkdtempSync(join(acceptanceRoot, 'fla-inspection-'));
   const rasterSource = join(fixtureRoot, 'issue407-stage-a-raster.fla');
   const renderSource = join(fixtureRoot, 'issue407-stage-a-render.fla');
+  const mixedSource = join(fixtureRoot, 'mixed-bitmap-and-vector.fla');
+  const recoveredSource = join(fixtureRoot, 'recovered-vector.fla');
   const latencySource = join(fixtureRoot, 'issue407-stage-a-latency.fla');
   const failureSource = join(fixtureRoot, 'issue407-stage-a-failure.fla');
   mkdirSync(evidenceDir, { recursive: true });
@@ -472,12 +490,16 @@ async function main() {
   let sourceBefore = {};
   try {
     await writeRasterFixture(rasterSource);
-    await writeZeroRasterFixture(renderSource);
+    await writeVectorFixture(renderSource);
+    await writeVectorFixture(mixedSource, { mixed: true });
+    await writeVectorFixture(recoveredSource, { recovered: true });
     await writeLatencyFixture(latencySource);
     writeFailureFixture(failureSource);
     sourceBefore = {
       raster: sha256(rasterSource),
       render: sha256(renderSource),
+      mixed: sha256(mixedSource),
+      recovered: sha256(recoveredSource),
       latency: sha256(latencySource),
       failure: sha256(failureSource),
     };
@@ -569,6 +591,20 @@ async function main() {
     zeroRasterHandoff.screenshot = await capture(mainWindow, join(evidenceDir, 'stage-a-zero-raster-handoff.png'));
     await closeReadyReview(mainWindow);
 
+    process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = mixedSource;
+    await openFlaReview(mainWindow);
+    await waitForSelector(mainWindow, candidate('raster'), 60_000);
+    await waitForSelector(mainWindow, candidate('snapshot'), 60_000);
+    const mixedHandoff = await readReviewHandoff(mainWindow);
+    await closeReadyReview(mainWindow);
+
+    process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = recoveredSource;
+    await openFlaReview(mainWindow);
+    await waitForSelector(mainWindow, candidate('snapshot'), 60_000);
+    const recoveredHandoff = await readReviewHandoff(mainWindow);
+    const recoveredTrace = inspectionTraces.get(recoveredSource);
+    await closeReadyReview(mainWindow);
+
     // Run the former raster header coverage through the current unified dialog.
     const windowSize = mainWindow.getSize();
     const narrowSourceHashes = new Map();
@@ -637,6 +673,8 @@ async function main() {
     const sourceAfter = {
       raster: sha256(rasterSource),
       render: sha256(renderSource),
+      mixed: sha256(mixedSource),
+      recovered: sha256(recoveredSource),
       latency: sha256(latencySource),
       failure: sha256(failureSource),
     };
@@ -668,6 +706,12 @@ async function main() {
       zeroRasterSuccessHandoff: zeroRasterHandoff.integratedReviewVisible && zeroRasterHandoff.snapshotCount > 0 &&
         zeroRasterHandoff.rasterCount === 0 && !zeroRasterHandoff.stageAPresent &&
         !zeroRasterHandoff.f3Present && !zeroRasterHandoff.successInterstitialPresent,
+      mixedSourceSharesWorkbench: mixedHandoff.integratedReviewVisible &&
+        mixedHandoff.rasterCount > 0 && mixedHandoff.snapshotCount > 0 && !mixedHandoff.f3Present,
+      recoveredSourceSharesWorkbench: recoveredHandoff.integratedReviewVisible &&
+        recoveredHandoff.snapshotCount > 0 && recoveredHandoff.rasterCount === 0 &&
+        !recoveredHandoff.f3Present && recoveredTrace?.recoveryApplied === true &&
+        recoveredTrace.postNormalizationStrictResult === 'pass',
       genuineFailureRoutesToF3: genuineFailure.f3Rendered && genuineFailure.route === 'blocked' &&
         genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent &&
         genuineFailure.diagnosticCollapsed && genuineFailure.diagnosticExpanded &&
@@ -697,7 +741,7 @@ async function main() {
         latencyMs: cancelLatencyMs,
         mainCancel: cancelObservation,
       },
-      handoffs: { raster: rasterHandoff, zeroRaster: zeroRasterHandoff },
+      handoffs: { raster: rasterHandoff, zeroRaster: zeroRasterHandoff, mixed: mixedHandoff, recovered: recoveredHandoff },
       genuineFailure,
       project: { initial: initialProject, after: projectAfter },
       source: { before: sourceBefore, after: sourceAfter },

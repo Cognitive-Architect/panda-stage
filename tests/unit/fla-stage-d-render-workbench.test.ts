@@ -14,10 +14,6 @@ const sequence = readFileSync(
   'src/renderer/fla-import/FlaFrameSequenceReview.tsx',
   'utf8',
 );
-const route = readFileSync(
-  'src/renderer/fla-import/fla-content-route.ts',
-  'utf8',
-);
 const styles = readOrderedStylesheetSource();
 const previewTransaction = readFileSync(
   'src/renderer/fla-import/fla-static-snapshot-preview-transaction.ts',
@@ -39,9 +35,7 @@ describe('Issue #775 C03 preserves the Stage D render contracts', () => {
     expect(session).toContain('embedded');
   });
 
-  it('keeps zero-raster routing and the project mutation boundary unchanged', () => {
-    expect(route).toContain("'v2r-target-discovery'");
-    expect(route).toContain("'v1-raster-review'");
+  it('keeps both render modes inside the project mutation boundary', () => {
     expect(session).toContain('createFlaWorkbenchCandidates({');
     expect(snapshot).not.toContain('window.pandaStage.assets');
     expect(snapshot).not.toContain('updateProject');

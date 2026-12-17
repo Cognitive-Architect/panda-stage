@@ -123,7 +123,6 @@ describe('Issue #402 Stage F presentation contract', () => {
 
 describe('Issue #402 integration/source contracts', () => {
   const session = readFileSync('src/renderer/fla-import/FlaCompatibilityReviewSession.tsx', 'utf8');
-  const route = readFileSync('src/renderer/fla-import/fla-content-route.ts', 'utf8');
   const snapshot = readFileSync('src/renderer/fla-import/FlaStaticSnapshotReview.tsx', 'utf8');
   const sequence = readFileSync('src/renderer/fla-import/FlaFrameSequenceReview.tsx', 'utf8');
   const unified = readFileSync('src/renderer/fla-import/FlaUnifiedWorkbench.tsx', 'utf8');
@@ -135,8 +134,6 @@ describe('Issue #402 integration/source contracts', () => {
     expect(session).toContain('if (response && !response.ok)');
     expect(session).toContain('<FlaStageF3Blocked response={response} onClose={onClose} />');
     expect(session).toContain('<FlaUnifiedWorkbench');
-    expect(session).not.toContain('routeFlaInspection(response)');
-    expect(route).toContain("'v2r-target-discovery'");
   });
 
   it('keeps F2 focus separate from R1/R2 target selection and uses the existing discovery boundary', () => {
