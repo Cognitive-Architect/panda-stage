@@ -8,7 +8,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { cp, mkdtemp, readdir, rename, rm, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, realpath, rename, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -265,11 +265,16 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       ] };
       const copyPreview = await delivery.command({ kind: 'preview', batch: copyBatch });
       expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: copyPreview }).success).toBe(true);
+      // Delivery uses the canonical disk path. Windows can supply an 8.3
+      // alias in the project document while realpath returns the long name.
+      const originalRoot = await realpath(originalDelivery.projectRoot);
+      const copyRoot = await realpath(copiedRoot);
+      expect(copyRoot).not.toBe(originalRoot);
       expect(copyPreview).toMatchObject({ results: [
-        expect.objectContaining({ series: expect.objectContaining({ projectRoot: await projects.openReadOnly(originalDelivery.projectRoot).then(doc => doc.projectRoot) }) }),
-        expect.objectContaining({ conflict: false }),
-        expect.objectContaining({ projectName: '分集副本', conflict: false }),
-        expect.objectContaining({ projectName: '分集副本', conflict: false }),
+        { series: { projectRoot: originalRoot }, conflict: false },
+        { series: { projectRoot: originalRoot }, conflict: false },
+        { series: { projectRoot: copyRoot }, projectName: '分集副本', conflict: false },
+        { series: { projectRoot: copyRoot }, projectName: '分集副本', conflict: false },
       ] });
       if (!('results' in copyPreview) || !copyPreview.results) throw new Error('Missing delivery preview');
       expect(new Set(copyPreview.results.map(row => row.jobId)).size).toBe(4);
