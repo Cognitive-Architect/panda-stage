@@ -46,6 +46,17 @@ describe('OpenTimelineIO editorial interchange', () => {
     const audible = editorialMixClips(editorialView(imported.project, imported.sequenceId));
     expect(audible).toEqual(current);
     expect(imported.findings).toEqual([]);
+    const older = JSON.parse(exported.text);
+    delete older.metadata.PandaStage.sequenceId;
+    delete older.tracks.children[0].children[0].metadata.PandaStage.dialogueOffsetMs;
+    const withoutOffset = importEditorialOtio(source, JSON.stringify(older));
+    expect(editorialSequence(withoutOffset.project, withoutOffset.sequenceId)?.occurrences[0]?.dialogueOffsetMs).toBe(offset);
+    expect(editorialMixClips(withoutOffset.project)).toEqual(current);
+    const unrelated = saveEditorialSequence(source, { id: id('984'), name: '同一出现的其他剪法',
+      occurrences: [{ id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 4000, dialogueOffsetMs: 125 }] });
+    const ambiguous = importEditorialOtio(unrelated, JSON.stringify(older));
+    expect(ambiguous.findings).toContainEqual(expect.objectContaining({ occurrenceId: first, details: expect.stringContaining('对白偏移') }));
+
     const external = importEditorialOtio({ ...source, id: id('983') }, exported.text);
     expect(external.findings).toContainEqual(expect.objectContaining({ occurrenceId: first,
       details: expect.stringContaining('对白偏移') }));
@@ -105,6 +116,24 @@ describe('OpenTimelineIO editorial interchange', () => {
     expect(editorialMixClips(result.project)).toMatchObject([{ assetId: audioId, role: 'dialogue' }]);
     expect(editorialSequence(result.project, result.sequenceId)?.audioMix).toBeUndefined();
     const audioTrack = parsed.tracks.children.find((value: { kind: string }) => value.kind === 'Audio');
+    const disabled = structuredClone(parsed);
+    disabled.tracks.children[1].enabled = false;
+    const silence = importEditorialOtio(project, JSON.stringify(disabled));
+    expect(editorialMixClips(silence.project)).toEqual([]);
+    expect(silence.findings).toContainEqual(expect.objectContaining({ details: expect.stringContaining('音轨已禁用') }));
+    expect(editorialMixClips(editorialView(project, seq))).toHaveLength(1);
+
+    const trimmed = structuredClone(parsed);
+    const importedClip = trimmed.tracks.children[1].children[0];
+    delete importedClip.metadata.PandaStage;
+    importedClip.source_range.duration.value -= 1;
+    const inspected = importEditorialOtio(project, JSON.stringify(trimmed));
+    expect(editorialMixClips(inspected.project)).toHaveLength(1);
+    expect(inspected.findings).toContainEqual(expect.objectContaining({ occurrenceId: 'audio:2:1',
+      details: expect.stringContaining('未叠加') }));
+    const explicit = importEditorialOtio(project, JSON.stringify(trimmed), { relink: { 'audio:2:1': audioId } });
+    expect(editorialMixClips(explicit.project)).toHaveLength(2);
+
     parsed.tracks.children.push(structuredClone(audioTrack));
     const copied = importEditorialOtio(project, JSON.stringify(parsed));
     expect(editorialMixClips(copied.project)?.map(row => row.assetId)).toEqual([audioId, audioId]);
