@@ -23,6 +23,11 @@ export function isScriptPerformanceEnsembleSlotOption(input: string) {
   return key === '槽' || key === 'slot';
 }
 
+export function scriptPerformanceObjectOption(input: string): 'target' | 'reference' | undefined {
+  const key = input.trim();
+  return key === '目标' ? 'target' : key === '参考' ? 'reference' : undefined;
+}
+
 export const SCRIPT_DIALOGUE_SECTION = '对白';
 export const SCRIPT_PERFORMANCE_SECTION = '表演';
 export const SCRIPT_NARRATOR_KEYWORD = '旁白';
@@ -497,14 +502,15 @@ function parsePerformanceDirectiveLine(
     if (eqIndex > 0) {
       const key = token.slice(0, eqIndex).trim().toLowerCase();
       const val = token.slice(eqIndex + 1).trim();
-      if (key === '目标') {
+      const objectOption = scriptPerformanceObjectOption(key);
+      if (objectOption === 'target') {
         targetSlot = parsePerformanceTarget(val);
         if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
         continue;
       }
-      if (key === '参考') {
+      if (objectOption === 'reference') {
         const reference = parsePerformanceTarget(val);
         if (action !== 'move' || !reference || positionReference) {
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的移动参考对象无效或重复。`);

@@ -58,3 +58,11 @@ it.each(['槽', 'slot', 'SLOT', 'sLoT'])('rebases %s ensemble roles and refuses 
   const remapped = reconcileQuickSceneDirectives([prior], [next], undefined, slots).rows[0]?.text;
   expect(remapped).toContain(`${keyword}=giver:角色2｜${keyword}=receiver:角色1｜${keyword}=parcel:已移除道具1`);
 });
+
+it('preserves the moving actor and the distinct position reference across cast reorder', () => {
+  const prior = { id: 'scene', text: '镜头：走位\n出场：甲、乙、丙\n表演：镜头时间=500ms｜移动｜目标=角色1｜参考=角色2' };
+  const next = { ...prior, text: prior.text.replace('甲、乙、丙', '甲、丙、乙') };
+  const slots = new Map([['scene', { cast: new Map([[0, 0], [1, 2], [2, 1]]), prop: new Map<number, number>() }]]);
+  expect(reconcileQuickSceneDirectives([prior], [next], undefined, slots).rows[0]?.text)
+    .toContain('目标=角色1｜参考=角色3');
+});

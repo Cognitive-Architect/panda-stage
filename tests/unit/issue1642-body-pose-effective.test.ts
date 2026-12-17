@@ -70,6 +70,21 @@ describe('#1642 Body Pose effective Part and Bone application', () => {
     expect(planCharacterBodyPose(reopened, address, poseId, { partIds: [], boneIds: [] }).project).toBe(reopened);
   });
 
+  it('stores the counterpart Part name with its mirrored identity', () => {
+    const f = fixture(), [left, right] = f.partIds;
+    const named = ProjectSchema.parse({ ...f.project, characters: f.project.characters.map(row => row.id !== f.characterId || row.mode !== 'adaptive-parts' ? row : {
+      ...row, parts: row.parts.map(part => part.partId === left ? { ...part, displayName: '左手' }
+        : part.partId === right ? { ...part, displayName: '右手' } : part),
+    }) });
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 500 };
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(named, address, '举左手', [left!], () => poseId);
+    const mirror = duplicateCharacterBodyPoseMirrored(saved, address, poseId, '举右手');
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(mirror.project)));
+    expect(adaptiveCharacterOf(reopened, f.characterId).bodyPoses?.map(pose =>
+      pose.parts.map(part => [part.partId, part.partName]))).toEqual([[[left, '左手']], [[right, '右手']]]);
+  });
+
   it('mirrors only the selected wrist onto the opposite private source and rejects a stale owner', () => {
     const f = fixture();
     const root = randomUUID(), left = randomUUID(), right = randomUUID();

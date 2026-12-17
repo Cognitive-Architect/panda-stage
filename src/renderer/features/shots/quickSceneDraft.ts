@@ -1,5 +1,5 @@
 import { normalizeSceneResourceName, parseScriptPerformanceInput, parseScriptSceneInput, type StableDialogueDraftRow } from '../../../domain';
-import { isScriptPerformanceEnsembleSlotOption } from '../../../domain/scene/scriptPerformanceInput';
+import { isScriptPerformanceEnsembleSlotOption, scriptPerformanceObjectOption } from '../../../domain/scene/scriptPerformanceInput';
 
 export const quickSceneParseOptions = { retainInvalidHeaderDrafts: true } as const;
 
@@ -260,9 +260,9 @@ export function reconcileQuickSceneDirectives(
           ? String(target.offset + targetIndex + 1) : `已移除对白 ${ordinal[1]}`;
         value = value.replace(/(^\s*(?:表演\s*[:：]\s*)?)\d+(?=\s*[|｜])/u, (_, prefix: string) => prefix + nextOrdinal);
       }
-      if (slots) value = value.replace(/([|｜]\s*(目标|槽|[a-zA-Z]+)\s*=\s*([a-z][a-z0-9_-]{0,31}:\s*)?)((?:草稿)?(?:角色|道具))([1-9]\d*)(?=\s*(?:[|｜]|$))/gu,
+      if (slots) value = value.replace(/([|｜]\s*([\p{L}]+)\s*=\s*([a-z][a-z0-9_-]{0,31}:\s*)?)((?:草稿)?(?:角色|道具))([1-9]\d*)(?=\s*(?:[|｜]|$))/gu,
         (match, prefix: string, key: string, role: string | undefined, kind: string, number: string) => {
-          if (role ? !isScriptPerformanceEnsembleSlotOption(key) : key !== '目标') return match;
+          if (role ? !isScriptPerformanceEnsembleSlotOption(key) : !scriptPerformanceObjectOption(key)) return match;
           const normalize = (token: string) => token.replace(/\s+/gu, '').replace(/^[a-zA-Z]+(?==)/u, name => name.toLowerCase());
           const authored = normalize(prefix.slice(1) + kind + number);
           if (!priorTokens.some(token => normalize(token) === authored)) return match;

@@ -108,7 +108,8 @@ function projectedBodyPose(character: ReturnType<typeof resolveBodyPoseTarget>['
   const parts = original.parts.flatMap(part => {
     if (placement.partIds && !placement.partIds.includes(part.partId)) return [];
     const targetId = mappedPart(part.partId);
-    if (!targetId || !character.parts.some(item => item.partId === targetId)) { missingPartIds.push(part.partId); return []; }
+    const targetPart = targetId && character.parts.find(item => item.partId === targetId);
+    if (!targetId || !targetPart) { missingPartIds.push(part.partId); return []; }
     if (partTargets.has(targetId)) throw new Error('同一个目标部件不能接收多个姿势。');
     partTargets.add(targetId);
     if (!placement.mirrorX && targetId === part.partId) return [part];
@@ -119,7 +120,8 @@ function projectedBodyPose(character: ReturnType<typeof resolveBodyPoseTarget>['
     }
     // A different Part has its own pivot; reflect the stored local values around that pivot.
     const { referencePivot, ...rest } = part;
-    return [{ ...rest, partId: targetId, properties, ...(targetId === part.partId && referencePivot ? { referencePivot } : {}) }];
+    return [{ ...rest, partId: targetId, partName: targetId === part.partId ? part.partName : targetPart.displayName,
+      properties, ...(targetId === part.partId && referencePivot ? { referencePivot } : {}) }];
   });
   const bones = (original.bones ?? []).flatMap(entry => {
     if (placement.boneIds && !placement.boneIds.includes(entry.boneId)) return [];
@@ -197,7 +199,8 @@ export function duplicateCharacterBodyPoseMirrored(project: Project, address: Bo
   const name = uniqueBodyPoseName(saved, input);
   const mirrored = projectedBodyPose(character, pose, { mirrorX: true });
   if (!mirrored.pose.parts.length && !mirrored.pose.bones.length) throw new Error('没有可安全镜像的部件或骨骼。');
-  const copy = CharacterBodyPoseSchema.parse({ ...mirrored.pose, name, id: createId() });
+  const copy = CharacterBodyPoseSchema.parse({ ...mirrored.pose, name, id: createId(),
+    bones: mirrored.pose.bones.length ? mirrored.pose.bones : undefined });
   return {
     project: ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
       ? { ...character, bodyPoses: [...saved, copy] } : entry) }),
