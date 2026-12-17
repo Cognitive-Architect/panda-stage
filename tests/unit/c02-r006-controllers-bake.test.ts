@@ -128,6 +128,31 @@ it('reopens, restores one character bake, then regenerates from the changed live
   expect(removed.shots.find(row => row.id === shotId)?.layers.find(row => row.id === layerId)?.controllerUnboundRanges)
     .toContainEqual({ controllerId: earlierFace, startMs: 500, endMs: 833 });
 
+  const markedId = crypto.randomUUID();
+  const overlapping = ProjectSchema.parse({ ...withEarlierFace, shots: terminal.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: row.layers.map(l => l.id !== layerId ? l : { ...l, controllerUnboundRanges:
+      l.controllerUnboundRanges!.map(range => range.controllerId === earlierFace ? { ...range, startMs: 1000, endMs: 2000 } : range),
+    }), timelineEvents: [...row.timelineEvents, {
+      id: markedId, type: 'expression', layerId, expressionId: plain, startMs: 1000, endMs: 2000,
+      localControllerBakeId: earlierFace,
+    }],
+  }) });
+  for (const first of [CTRL_B, earlierFace]) {
+    let stage = overlapping;
+    for (const controllerId of [first, first === CTRL_B ? earlierFace : CTRL_B]) {
+      const shot = stage.shots.find(row => row.id === shotId)!;
+      const layer = shot.layers.find(row => row.id === layerId)!;
+      const selected = legacyCharacterBakeExpressions(stage, shot, layer, controllerId, 1000);
+      if (controllerId === CTRL_B) expect(selected.map(row => row.id)).toContain(terminalSmile);
+      else expect(selected).toEqual([]);
+      stage = editLayerMotionBake(stage, { ...request, controllerId,
+        legacyExpressionIds: selected.filter(row => row.id !== insideManual).map(row => row.id) });
+    }
+    const events = stage.shots.find(row => row.id === shotId)!.timelineEvents;
+    expect(events.some(event => event.id === terminalSmile || event.id === markedId)).toBe(false);
+    expect(events.some(event => event.id === insideManual)).toBe(true);
+  }
+
   const regenerated = bake(restored, 1000, 2000).project;
   expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
   // Replacing the exact same bake samples the live value, not its old keys.

@@ -512,20 +512,21 @@ export function legacyCharacterBakeExpressions(project: Project, shot: Shot, lay
   const controllers = character?.mode === 'adaptive-parts' ? character.controllers ?? [] : [];
   const controller = controllers.find(row => row.id === controllerId);
   if (!target || !controller) return [];
-  const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event =>
-    event.layerId === layer.id && event.startMs >= target.startMs && event.startMs <= target.endMs);
-  if (expressions.some(event => event.localControllerBakeId === controllerId)) return [];
+  const expressions = shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id);
+  const inside = (event: typeof expressions[number], range: typeof target) =>
+    range.startMs <= event.startMs && event.startMs <= range.endMs &&
+    event.endMs <= Math.max(range.endMs, event.startMs + 1);
+  const hasOwnedFace = (range: typeof target) =>
+    expressions.some(event => event.localControllerBakeId === range.controllerId && inside(event, range));
+  if (hasOwnedFace(target)) return [];
   const canStillAuthorExpression = controller.samples.some(sample => sample.expressionId);
   const faceOwners = new Set(controllers.filter(row => row.id !== controllerId &&
     row.samples.some(sample => sample.expressionId)).map(row => row.id));
-  // Current samples are not a history of the bake. They can distinguish an
-  // overlapping body-only range when another face owner is still known, but
-  // a legacy expression otherwise stays available for manual confirmation.
-  return expressions.filter(event => !event.localControllerBakeId &&
-    event.endMs <= Math.max(target.endMs, event.startMs + 1) &&
-    (canStillAuthorExpression || !ranges.some(row => faceOwners.has(row.controllerId) &&
-      row.startMs <= event.startMs && event.startMs <= row.endMs &&
-      event.endMs <= Math.max(row.endMs, event.startMs + 1))));
+  // A range with explicit expression ownership cannot claim unmarked legacy
+  // expressions. Only competing unmarked ranges affect manual candidates.
+  const competing = canStillAuthorExpression ? [] : ranges.filter(row => faceOwners.has(row.controllerId) && !hasOwnedFace(row));
+  return expressions.filter(event => !event.localControllerBakeId && inside(event, target) &&
+    !competing.some(range => inside(event, range)));
 }
 
 export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,

@@ -163,15 +163,16 @@ describe('OpenTimelineIO editorial interchange', () => {
       expect(restored.findings).toContainEqual(expect.objectContaining({ details: expect.stringContaining('未叠加') }));
     }
 
-    for (const marked of [false, true]) {
+    for (const marked of [false, true]) for (const disabledTrack of [false, true]) {
       const disabledCopy = structuredClone(marked ? audioTrack : unmarked);
-      disabledCopy.enabled = false;
+      (disabledTrack ? disabledCopy : disabledCopy.children[0]).enabled = false;
       for (const audioTracks of [[unmarked, disabledCopy], [disabledCopy, unmarked]]) {
         const restored = importEditorialOtio(project, JSON.stringify({ ...parsed,
           tracks: { ...parsed.tracks, children: [parsed.tracks.children[0], ...audioTracks] },
         }));
         expect(editorialMixClips(restored.project)).toMatchObject([{ assetId: audioId, role: 'dialogue' }]);
         expect(editorialSequence(restored.project, restored.sequenceId)?.audioMix).toBeUndefined();
+        expect(restored.findings).not.toContainEqual(expect.objectContaining({ details: expect.stringContaining('保持静音') }));
       }
     }
 

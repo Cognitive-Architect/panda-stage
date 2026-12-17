@@ -368,7 +368,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     }
     const trackDisabled = record.enabled === false;
     if (trackDisabled) findings.push({ status: 'unexchanged', at: label(record.name, `A${index + 1}`),
-      details: '音轨已禁用：不叠加外部声音，可确认的原生出现也保持静音。' });
+      details: '音轨已禁用，未叠加该轨声音。原生声音以最终混音为准。' });
     let cursor = 0;
     for (const [at, raw] of list(record.children).entries()) {
       const node = object(raw);
@@ -403,7 +403,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
           if (confirmed) disabledNative.add(confirmed.id);
           if (!trackDisabled || !confirmed && sameProject && nativeAudio.size) findings.push({
             status: 'unexchanged', at: label(node.name, key), occurrenceId: key,
-            details: confirmed ? '此元素已禁用，对应原生出现保持静音。'
+            details: confirmed ? '此元素已禁用，未叠加该段声音。原生声音以最终混音为准。'
               : '此元素已禁用且无法唯一关联原生声音；没有叠加，请核对原生轨道。',
           });
           cursor += range.durationMs;
