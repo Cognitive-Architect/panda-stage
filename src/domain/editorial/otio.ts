@@ -66,7 +66,7 @@ export function exportEditorialOtio(project: Project, sequenceId: string, option
     const tailHandle = nextOverlap - Math.floor(nextOverlap / 2);
     const cutDuration = span.endMs - span.startMs - ownLead - tailHandle;
     const original = { occurrenceId: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
-      rate: row.rate, reverse: row.reverse, takeId: row.takeId, dialogueOffsetMs: row.dialogueOffsetMs, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs, standardDurationMs: cutDuration,
+      rate: row.rate, reverse: row.reverse, takeId: row.takeId, dialogueOffsetMs: row.dialogueOffsetMs ?? 0, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs, standardDurationMs: cutDuration,
       standardStartMs: row.sourceInMs + ownLead };
     if (span.transitionMs > 0) {
       const authored = row.transitionIn!;
@@ -422,7 +422,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
           continue;
         }
         if (matchingRanges.length) {
-          if (matchingRanges.length === 1) matchedAudio.add(matchingRanges[0]!.id);
+          // An inferred duplicate must not consume the explicit native track identity.
           findings.push({ status: 'unexchanged', at: label(node.name, key), occurrenceId: key,
             details: '音轨缺少来源标记，且与保留的原生声音使用同一素材和入点、时段高度重叠；未叠加，若确为副本，请显式重连这一处。' });
           cursor += range.durationMs;
