@@ -330,9 +330,9 @@ export class ExportService {
     hints?: IdleShotHints): Promise<IdleRenderResult> {
     const { candidate } = input;
     const { project, scope, renderSettings: settings } = candidate;
-    const { shots, durationMs } = scope ? resolveExportScope(project, scope) :
-      { shots: project.shots, durationMs: projectDurationMs(project) };
-    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const { shots, durationMs, sampleDurationMs } = scope ? resolveExportScope(project, scope) :
+      { shots: project.shots, durationMs: projectDurationMs(project), sampleDurationMs: undefined };
+    const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
     const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames, elapsedMs: 0,
       renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0 });
     if (project.activeEditorialSequenceId || candidate.stageSize || !this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
@@ -344,7 +344,7 @@ export class ExportService {
     if (!(await this.cacheBudget?.plan())?.writable) return skip('low-space');
     signal.throwIfAborted();
     if (this.activeJob || this.foregroundOwnsRenderer || this.foregroundRequest || this.cacheChange) return skip('busy');
-    const active = this.createJob({ durationMs, fps: settings.fps, idleProgress: progress });
+    const active = this.createJob({ durationMs, fps: settings.fps, totalFrames, idleProgress: progress });
     active.idleHints = hints;
     const abort = () => this.cancelJob(active.jobId);
     signal.addEventListener('abort', abort, { once: true });
@@ -384,13 +384,13 @@ export class ExportService {
       return { status: 'unavailable', reason: 'unsupported-profile' };
     }
     const scope = candidate.scope ?? { kind: 'project' as const };
-    const { shots, durationMs } = resolveExportScope(project, scope);
+    const { shots, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
     const visual = visualManifest(candidate, shots, storage.subtitleEnvironment);
     if (visual.reason) return { status: 'unavailable', reason: visual.reason };
     const encoder = await adapter.getResumeEncoderIdentity?.();
     if (!encoder) return { status: 'unavailable', reason: 'encoder-identity' };
     const renderer = JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity]);
-    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
     const raw = this.supportsRawFrames(settings);
     const directory = storage.checkpointDirectory;
     const root = path.dirname(directory);
@@ -639,7 +639,8 @@ export class ExportService {
     if (project.shots.length === 0) {
       throw new Error('Formal export candidate has no Shot.');
     }
-    const durationMs = input.candidate.scope ? resolveExportScope(project, input.candidate.scope).durationMs : projectDurationMs(project);
+    const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : undefined;
+    const durationMs = range?.durationMs ?? projectDurationMs(project);
     const settings = input.candidate.renderSettings;
     if (
       (!('format' in settings) || settings.format !== 'gif') &&
@@ -651,7 +652,8 @@ export class ExportService {
     }
     const active = this.createJob({
       durationMs,
-      fps: input.candidate.renderSettings.fps,
+      fps: settings.fps,
+      totalFrames: formalFrameCount(durationMs, settings.fps, range?.sampleDurationMs),
       attemptId: input.candidate.attemptId,
       snapshotId: input.candidate.snapshotId,
     });
@@ -2450,8 +2452,9 @@ export class ExportService {
           ...(project
             ? {
                 shotId: (frame as ProjectFrameScheduleEntry).shotId,
-                shotLocalTimeMs: (frame as ProjectFrameScheduleEntry)
-                  .shotLocalTimeMs,
+                shotLocalTimeMs: (frame as ProjectFrameScheduleEntry).shotLocalTimeMs,
+                ...((frame as ProjectFrameScheduleEntry).compositionSampleTimeMs !== undefined
+                  ? { compositionSampleTimeMs: (frame as ProjectFrameScheduleEntry).compositionSampleTimeMs } : {}),
               }
             : {}),
           ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),

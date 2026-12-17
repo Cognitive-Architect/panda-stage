@@ -708,7 +708,7 @@ export class ExportPreparationService {
         ? configureFormalOutput(output, pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
         : pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
           : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
-      if (scope) formalFrameCount(scope.durationMs, renderSettings.fps);
+      if (scope) formalFrameCount(scope.durationMs, renderSettings.fps, scope.sampleDurationMs);
       if (output && !pngSequence) {
         await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', output);
         this.throwIfCancelled(active);

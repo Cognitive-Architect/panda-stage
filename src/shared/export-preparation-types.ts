@@ -111,7 +111,9 @@ export const ExportScopeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('project') }).strict(),
   z.object({ kind: z.literal('shot'), shotId: ProjectIdSchema }).strict(),
   z.strictObject({ kind: z.literal('sequence'), sequenceId: ProjectIdSchema, selectedRange: z.boolean().optional(), profileId: ProjectIdSchema.optional() }),
-  z.object({ kind: z.literal('range'), startMs: z.number().int().nonnegative().safe(), endMs: z.number().int().positive().safe() }).strict(),
+  z.strictObject({ kind: z.literal('range'), startMs: z.number().int().nonnegative().safe(), endMs: z.number().int().positive().safe(),
+    // Isolated composition ranges retain the actual half-open duration for frame scheduling.
+    sampleDurationMs: z.number().finite().positive().optional() }),
 ]);
 export type ExportScope = z.infer<typeof ExportScopeSchema>;
 

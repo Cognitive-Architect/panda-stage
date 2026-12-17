@@ -1686,7 +1686,8 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const { content } = effectiveCompositionContent(project, definition, layer);
   const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
   const continuous = !!options?.nestedCompositionClock || !!evaluated.continuousCompositionClock;
-  const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming,
+  const parentTime = continuous ? evaluated.animationTimeMs ?? timeMs : timeMs;
+  const sample = sampleCompositionSource(content.durationMs, project.fps, parentTime, layer.compositionTiming,
     continuous || !quantize ? 'continuous' : 'frame-sample', evaluated.compositionClockDirection);
   // An untimed wrapper forwards the parent sample unchanged. Only a timing
   // transform (or an already continuous clock) consumes the outer frame grid.

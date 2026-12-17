@@ -234,6 +234,7 @@ export function ExportRendererApp(): React.JSX.Element {
         subtitleCues,
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
+        frameRequest?.compositionSampleTimeMs,
       );
       return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
@@ -245,6 +246,7 @@ export function ExportRendererApp(): React.JSX.Element {
     };
   }, [
     formalRequest,
+    frameRequest?.compositionSampleTimeMs,
     project,
     shot,
     shotLocalTimeMs,

@@ -631,6 +631,7 @@ export interface ShotEvaluationOptions {
   readonly observeActionMix?: boolean;
   readonly continuousCompositionClock?: true;
   readonly compositionClockDirection?: CompositionClockDirection;
+  readonly compositionSampleTimeMs?: number;
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
 }
@@ -1427,9 +1428,11 @@ function evaluatePreparedShot(
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
       ...(layer.source.kind === 'composition' ? {
-        animationTimeMs: options?.continuousCompositionClock ? Math.max(0, Math.min(requestedTimeMs, prepared.durationMs)) : timeMs,
-        ...(options?.continuousCompositionClock ? { continuousCompositionClock: true as const,
-          compositionClockDirection: options.compositionClockDirection } : {}),
+        animationTimeMs: options?.continuousCompositionClock || options?.compositionSampleTimeMs !== undefined
+          ? Math.max(0, Math.min(options.compositionSampleTimeMs ?? requestedTimeMs, prepared.durationMs)) : timeMs,
+        ...(options?.continuousCompositionClock || options?.compositionSampleTimeMs !== undefined ? {
+          continuousCompositionClock: true as const, compositionClockDirection: options.compositionClockDirection,
+        } : {}),
       } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),

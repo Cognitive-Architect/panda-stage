@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { DialogueService, evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
-import { addCompositionInstance, copyCompositionPerformanceRange, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, copyCompositionPerformanceRange, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, saveCompositionContent, sealComposition, setCompositionCrop, setCompositionInstanceCrop, setCompositionTiming, unwrapCompositionInstance } from '../../src/domain/services/CompositionService';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { sampleCompositionSource } from '../../src/domain/composition-source-time';
 import { exportFrameTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { ShotSchema } from '../../src/domain/models/shot';
 import { projectCompositionExport } from '../../src/shared/composition-export';
-import { formalFrameCount, resolveExportScope } from '../../src/shared/export-types';
+import { formalFrameCount, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -504,3 +504,31 @@ it('excludes the private media of a permanently hidden nested composition but in
     { id: randomUUID(), type: 'visibility', layerId: b.instance.id, startMs: 500, endMs: 700, visible: true }] });
   expect(assets(revealed)).toContain(secret.assetId);
 });
+
+it.each([[83, 6, 0], [100, 6, 0], [83, 6, 1], [100, 1, 0]])(
+  'exports exactly the relative instance frames from %i ms (%i frames, source in %i)',
+  (origin, count, first) => {
+    const raw = buildProject();
+    const blank = createBlankComposition(raw, { name: '可辨认的相对帧', durationMs: 1000 });
+    const prop = { ...raw.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!, id: randomUUID() };
+    const authored = saveCompositionContent(blank.project, blank.definition.id, { ...blank.definition.content, layers: [prop],
+      timelineEvents: [{ id: randomUUID(), type: 'move', layerId: prop.id, startMs: 0, endMs: 1000, easing: 'linear',
+        from: { x: 100, y: 200 }, to: { x: 700, y: 200 } }] });
+    const instance = addCompositionInstance(authored, IDS.shot, blank.definition.id);
+    const directed = setCompositionTiming(instance.project, IDS.shot, instance.layer.id, { startMs: origin, firstFrame: first,
+      endFrameExclusive: first + count, rate: 1, loop: false, reverse: false, endBehavior: 'release' });
+    const cropped = projectCompositionExport(directed, { kind: 'instance', shotId: IDS.shot, layerId: instance.layer.id });
+    const frames = [...iterateScopedExportFrames(cropped.project, cropped.scope, 24)];
+    expect(frames).toHaveLength(count);
+    const source = cropped.project.shots[0]!;
+    const positions = frames.map((frame, index) => {
+      expect(frame.compositionSampleTimeMs).toBeCloseTo(origin + index * 1000 / 24, 9);
+      const evalFrame = evaluateExportShotAtTime(cropped.project, source, frame.shotLocalTimeMs,
+        undefined, undefined, undefined, frame.compositionSampleTimeMs);
+      return buildStageRenderModel(cropped.project, evalFrame, Object.fromEntries(cropped.project.assets.map(asset => [asset.id, asset.relativePath])))
+        .layers.find(row => row.id === instance.layer.id)?.parts[0]?.render.x;
+    });
+    expect(new Set(positions.filter(value => typeof value === 'number')).size).toBe(count);
+    positions.slice(1).forEach((value, index) => expect(value!).toBeGreaterThan(positions[index]!));
+  },
+);

@@ -44,7 +44,8 @@ export function projectCompositionExport(project: Project, choice: CompositionEx
     if (!bounds) throw new Error('合成的实例入点或出点已失效。');
     const startMs = timing?.startMs ?? 0;
     const plays = timing?.loop ? timing.passes ?? Infinity : 1;
-    const endMs = Math.min(parent.durationMs, startMs + Math.ceil(bounds.span * plays / (timing?.rate ?? 1)));
+    const sampleDurationMs = Math.min(parent.durationMs - startMs, bounds.span * plays / (timing?.rate ?? 1));
+    const endMs = startMs + Math.ceil(sampleDurationMs);
     if (endMs <= startMs) throw new Error('实例在所属镜头内没有可输出的时间。');
     const masks = new Set(parent.layers.filter(candidate => candidate.maskTargets?.includes(layer.id)).map(candidate => candidate.id));
     const included = (id: string) => id === layer.id || masks.has(id);
@@ -55,7 +56,7 @@ export function projectCompositionExport(project: Project, choice: CompositionEx
         (event.type !== 'visibility' || included(event.layerId)) && (event.type !== 'mouth-pose' || !event.dialogueId)),
       creativeIntents: undefined, retainedBeyondDuration: undefined,
     };
-    scope = { kind: 'range', startMs, endMs };
+    scope = { kind: 'range', startMs, endMs, sampleDurationMs };
   }
   const snapshot = ProjectSchema.parse({ ...project, shots: [shot], shotFinals: undefined, shotTakes: undefined,
     libraryInstallations: undefined, genesisScriptSources: undefined, editorialSequences: undefined, activeEditorialSequenceId: undefined });
