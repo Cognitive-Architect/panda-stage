@@ -49,6 +49,10 @@ export const PinWarpPoseSchema = z.strictObject({
   pins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
   /** An authored zero is a constraint, not an undragged detail handle. */
   authoredDetailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS).optional(),
+  /** Sparse neighbor influence for an in-between pose keyed during a detail's fade. */
+  detailInfluences: z.array(z.strictObject({
+    id: PinWarpIdSchema, weight: FiniteNumberSchema.min(0).max(1),
+  })).max(PIN_WARP_MAX_PINS).optional(),
 });
 
 /**
@@ -126,6 +130,9 @@ export const PinWarpAuthoringSchema = PinWarpSchema.superRefine(
       if (pose.authoredDetailIds?.some(id => !topology?.detailIds.includes(id)) ||
           pose.authoredDetailIds && new Set(pose.authoredDetailIds).size !== pose.authoredDetailIds.length)
         context.addIssue({ code: 'custom', path: ['poses', poseIndex, 'authoredDetailIds'], message: '姿态含无效的局部控制点身份。' });
+      if (pose.detailInfluences && (pose.detailInfluences.some(({ id }) => !topology?.passiveZeroIds?.includes(id)) ||
+          new Set(pose.detailInfluences.map(({ id }) => id)).size !== pose.detailInfluences.length))
+        context.addIssue({ code: 'custom', path: ['poses', poseIndex, 'detailInfluences'], message: '姿态含无效的局部控制点影响。' });
       if (pose.pins.length !== restPins.length) {
         context.addIssue({
           code: 'custom',

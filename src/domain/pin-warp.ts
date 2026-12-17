@@ -411,6 +411,18 @@ function lerpPoint(from: PinWarpPoint, to: PinWarpPoint, progress: number): PinW
   };
 }
 
+function storedDetailInfluence(pose: PinWarp['poses'][number]) {
+  return pose.detailInfluences?.length ? new Map(pose.detailInfluences.map(({ id, weight }) => [id, weight])) : undefined;
+}
+
+function sampledPoseMetadata(sample: PinWarpPoseSample, draggedId?: string) {
+  const detailInfluences = [...sample.detailInfluence ?? []].flatMap(([id, weight]) => id === draggedId ? [] : [{ id, weight }]);
+  return {
+    ...(sample.authoredDetailIds?.length ? { authoredDetailIds: [...sample.authoredDetailIds] } : {}),
+    ...(detailInfluences.length ? { detailInfluences } : {}),
+  };
+}
+
 /**
  * Resolves the pose at `timeMs`: exact at authored times, linear between
  * adjacent poses, hold before the first / after the last pose. Deterministic
@@ -449,7 +461,7 @@ function resolveRawPinWarpPoseAtTime(
     return {
       status: 'valid',
       pins: first.pins,
-      ...(first.authoredDetailIds ? { authoredDetailIds: first.authoredDetailIds } : {}),
+      ...(first.authoredDetailIds ? { authoredDetailIds: first.authoredDetailIds } : {}), detailInfluence: storedDetailInfluence(first),
       mode: timeMs === first.timeMs ? 'exact' : 'hold-before',
       sampleTimeMs: first.timeMs,
     };
@@ -458,7 +470,7 @@ function resolveRawPinWarpPoseAtTime(
     return {
       status: 'valid',
       pins: last.pins,
-      ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}),
+      ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}), detailInfluence: storedDetailInfluence(last),
       mode: timeMs === last.timeMs ? 'exact' : 'hold-after',
       sampleTimeMs: last.timeMs,
     };
@@ -468,10 +480,10 @@ function resolveRawPinWarpPoseAtTime(
     const to = poses[index + 1]!;
     if (timeMs < from.timeMs || timeMs > to.timeMs) continue;
     if (timeMs === from.timeMs) {
-      return { status: 'valid', pins: from.pins, ...(from.authoredDetailIds ? { authoredDetailIds: from.authoredDetailIds } : {}), mode: 'exact', sampleTimeMs: from.timeMs };
+      return { status: 'valid', pins: from.pins, ...(from.authoredDetailIds ? { authoredDetailIds: from.authoredDetailIds } : {}), detailInfluence: storedDetailInfluence(from), mode: 'exact', sampleTimeMs: from.timeMs };
     }
     if (timeMs === to.timeMs) {
-      return { status: 'valid', pins: to.pins, ...(to.authoredDetailIds ? { authoredDetailIds: to.authoredDetailIds } : {}), mode: 'exact', sampleTimeMs: to.timeMs };
+      return { status: 'valid', pins: to.pins, ...(to.authoredDetailIds ? { authoredDetailIds: to.authoredDetailIds } : {}), detailInfluence: storedDetailInfluence(to), mode: 'exact', sampleTimeMs: to.timeMs };
     }
     const progress = (timeMs - from.timeMs) / (to.timeMs - from.timeMs);
     const pins = from.pins.map((pin, index) => lerpPoint(pin, to.pins[index]!, progress));
@@ -479,8 +491,9 @@ function resolveRawPinWarpPoseAtTime(
     const influences = new Map<string, number>();
     const passiveIds = topology?.passiveZeroIds ?? [];
     if (topology && passiveIds.length) {
-      const fromField = pinWarpConstraintSets(restPins, from.pins, topology, from.authoredDetailIds);
-      const toField = pinWarpConstraintSets(restPins, to.pins, topology, to.authoredDetailIds);
+      const previousInfluence = storedDetailInfluence(from), nextInfluence = storedDetailInfluence(to);
+      const fromField = pinWarpConstraintSets(restPins, from.pins, topology, from.authoredDetailIds, previousInfluence);
+      const toField = pinWarpConstraintSets(restPins, to.pins, topology, to.authoredDetailIds, nextInfluence);
       const inherited = (at: PinWarpPoint, field: typeof fromField) => {
         const previous = samplePinWarpField(field.foundation, field.details, at, detailRadius(field.foundation, rect));
         const baseline = mlsRigid(field.foundation, at);
@@ -497,10 +510,12 @@ function resolveRawPinWarpPoseAtTime(
         if (fromPassive || toPassive) {
           pins[i] = lerpPoint(fromPassive ? inherited(at, fromField) : lower,
             toPassive ? inherited(at, toField) : upper, progress);
-          // the exact handle follows its constraint immediately; its surrounding
-          // field must ease in from the deformation that already existed.
-          influences.set(id, fromPassive ? progress : 1 - progress);
         }
+        // An inserted pose keeps the sampled fade, so splitting a span does not
+        // repaint surrounding vertices even when both endpoints are now keyed.
+        const lowerWeight = fromPassive ? 0 : previousInfluence?.get(id) ?? 1;
+        const upperWeight = toPassive ? 0 : nextInfluence?.get(id) ?? 1;
+        if (lowerWeight !== 1 || upperWeight !== 1) influences.set(id, lowerWeight + (upperWeight - lowerWeight) * progress);
       }
     }
     return {
@@ -516,7 +531,7 @@ function resolveRawPinWarpPoseAtTime(
   return {
     status: 'valid',
     pins: last.pins,
-    ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}),
+    ...(last.authoredDetailIds ? { authoredDetailIds: last.authoredDetailIds } : {}), detailInfluence: storedDetailInfluence(last),
     mode: 'hold-after',
     sampleTimeMs: last.timeMs,
   };
@@ -730,7 +745,7 @@ export function setPinWarpPinAtTime(input: {
   const id = topology.ids[pinIndex]!;
   const authoredDetailIds = topology.passiveZeroIds?.includes(id)
     ? [...new Set([...original.authoredDetailIds ?? [], id])] : original.authoredDetailIds;
-  const authored = authoredDetailIds?.length ? { authoredDetailIds: [...authoredDetailIds] } : {};
+  const authored = sampledPoseMetadata({ ...original, authoredDetailIds }, id);
   const existing = pinWarp.poses.find((pose) => pose.timeMs === timeMs);
   if (existing) {
     return {
@@ -773,8 +788,7 @@ export function addPinWarpPoseAtTime(pinWarp: PinWarp, timeMs: number, rect?: Pi
     ...pinWarp,
     poses: sortedPoses([
       ...pinWarp.poses,
-      { timeMs, pins: evaluated.pins.map(clonePoint),
-        ...(evaluated.authoredDetailIds?.length ? { authoredDetailIds: [...evaluated.authoredDetailIds] } : {}) },
+      { timeMs, pins: evaluated.pins.map(clonePoint), ...sampledPoseMetadata(evaluated) },
     ]),
   };
 }

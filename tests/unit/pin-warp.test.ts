@@ -873,6 +873,14 @@ it('interpolates a newly dragged cuff from the inherited field and keeps a genui
   expect(Math.abs(sample(reopened, 1, 42) - oldNeighbor)).toBeLessThan(0.1);
   expect(sample(reopened, 42, 42)).toBeGreaterThan(sample(reopened, 1, 42));
   expect(sample(reopened, 42, 42)).toBeLessThan(sample(reopened, 1000, 42));
+  const recorded = PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(addPinWarpPoseAtTime(reopened, 42, rect))));
+  for (const time of [1, 41, 42, 43, 83, 500, 999]) {
+    for (const vertex of [40, 41, 42, 43]) expect(sample(recorded, time, vertex)).toBeCloseTo(sample(reopened, time, vertex), 6);
+  }
+  const changedEarlierPin = setPinWarpPinAtTime({ pinWarp: reopened, timeMs: 42, pinIndex: 6, point: { x: 0, y: 8.5 }, rect });
+  const keyed = PinWarpAuthoringSchema.parse(JSON.parse(JSON.stringify(changedEarlierPin)));
+  expect(keyed.poses.find(row => row.timeMs === 42)?.detailInfluences).toEqual([{ id: 'new-cuff', weight: 0.042 }]);
+
 
   const lower = setPinWarpPinAtTime({ pinWarp: warp, timeMs: 0, pinIndex: 7, point: { x: 12.5, y: -1 }, rect });
   const crossing = setPinWarpPinAtTime({ pinWarp: lower, timeMs: 1000, pinIndex: 7, point: { x: 12.5, y: 1 }, rect });
