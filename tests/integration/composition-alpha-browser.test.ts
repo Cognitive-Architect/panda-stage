@@ -124,6 +124,20 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(temporal.mask?.outside).toEqual([0, 0, 0, 0]);
     expect(temporal.adjustment?.inside).toEqual(temporal.after?.inside);
     expect(temporal.adjustment?.outside).toEqual(temporal.bare?.outside);
+    const { multiplyTrail, controlTrail, additiveAlpha } = JSON.parse(report!) as {
+      multiplyTrail: Record<string, Record<string, number[]>>;
+      controlTrail: Record<string, Record<string, number[]>>;
+      additiveAlpha: Record<string, Record<string, number[]>>;
+    };
+    expect(controlTrail.preview?.inside).toEqual([128, 128, 128, 255]);
+    expect(multiplyTrail.preview?.inside).toEqual([0, 0, 0, 255]);
+    expect(multiplyTrail.preview?.current).toEqual([0, 0, 0, 255]);
+    expect(multiplyTrail.exported).toEqual(multiplyTrail.preview);
+    for (const row of Object.values(additiveAlpha)) {
+      expect(row.displayed).toEqual(row.exported);
+      expect(row.exported?.[3]).toBe(255);
+      expect(row.uncovered?.[3]).toBe(128);
+    }
     const { geometricParticle } = JSON.parse(report!) as { geometricParticle: { fill: number[]; blank: number[]; media: number } };
     expect(geometricParticle).toEqual({ fill: [238, 119, 68, 255], blank: [0, 0, 0, 0], media: 0 });
     expect(pixels.bottom?.[3]).toBe(128);

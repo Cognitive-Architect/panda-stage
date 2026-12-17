@@ -4,7 +4,20 @@ import { createSeededRng } from '../../domain/geometry/radialBurst';
 import { defaultLayerVisualEffects, type LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 
 type Rect = { x: number; y: number; width: number; height: number };
-export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement; rect: Rect };
+export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement; rect: Rect;
+  renderWithBackdrop?: (backdrop: HTMLCanvasElement, ownerOrigin: { x: number; y: number }) => HTMLCanvasElement };
+
+const inheritedBackdrops = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();
+/** A transparent history scratch surface samples the lower Stage without painting it into history. */
+export function drawWithLayerEffectBackdrop<T>(target: CanvasRenderingContext2D, backdrop: HTMLCanvasElement, draw: () => T): T {
+  const previous = inheritedBackdrops.get(target);
+  inheritedBackdrops.set(target, backdrop);
+  try { return draw(); }
+  finally {
+    if (previous) inheritedBackdrops.set(target, previous);
+    else inheritedBackdrops.delete(target);
+  }
+}
 
 const blendModes: Record<LayerVisualEffects['blend'], GlobalCompositeOperation> = {
   normal: 'source-over', multiply: 'multiply', screen: 'screen', add: 'lighter',
@@ -97,6 +110,10 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
 
 type StackBlend = Extract<LayerEffectSettings, { kind: 'blend' }>;
 
+export function needsLayerEffectBackdrop(ordered: readonly EvaluatedLayerEffect[]) {
+  return ordered.some(entry => entry.settings.kind === 'blend' && entry.settings.strength > 0 && entry.settings.mode !== 'normal');
+}
+
 function blendWithBackdrop(image: ImageData, backdrop: ImageData | undefined, mode: StackBlend['mode'], strength: number) {
   if (!backdrop || mode === 'normal' || strength === 0) return;
   const source = image.data, below = backdrop.data;
@@ -176,14 +193,17 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
 }
 
 export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect,
-  origin = { x: 0, y: 0 }, backdrop?: ImageData, temporal?: ReadonlyMap<string, TemporalEffectUnderlay>) {
+  origin = { x: 0, y: 0 }, backdrop?: ImageData, temporal?: ReadonlyMap<string, TemporalEffectUnderlay>,
+  backdropCanvas?: HTMLCanvasElement) {
   for (const entry of stack) {
     const underlay = temporal?.get(entry.id);
     if (underlay) {
       const foreground = localCanvas(image.width, image.height);
       foreground.putImageData(image, 0, 0);
       const combined = localCanvas(image.width, image.height);
-      combined.drawImage(underlay.canvas, underlay.rect.x - origin.x, underlay.rect.y - origin.y);
+      const raster = backdropCanvas && underlay.renderWithBackdrop
+        ? underlay.renderWithBackdrop(backdropCanvas, origin) : underlay.canvas;
+      combined.drawImage(raster, underlay.rect.x - origin.x, underlay.rect.y - origin.y);
       combined.drawImage(foreground.canvas, 0, 0);
       image.data.set(combined.getImageData(0, 0, image.width, image.height).data);
       continue;
@@ -244,11 +264,10 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
   const spatial = effects.blur > 0 || effects.glow.radius > 0 || effects.outline.radius > 0 ||
     Boolean(effects.silhouette) || effects.feather > 0;
   // Configure compositing after the local cache so it can see the lower Stage layers.
-  node.clearCache();
   resetLayerVisualEffects(node);
   node.cache({ x, y, width, height, pixelRatio: 1 });
   const localBounds = { ...bounds, x: bounds.x - x, y: bounds.y - y };
-  const usesBackdrop = ordered.some(entry => entry.settings.kind === 'blend' && entry.settings.strength > 0 && entry.settings.mode !== 'normal');
+  const usesBackdrop = needsLayerEffectBackdrop(ordered) || [...temporal?.values() ?? []].some(row => row.renderWithBackdrop);
   if (usesBackdrop) {
     const original = node._drawCachedSceneCanvas;
     ordinaryCachedDraw.set(node, original);
@@ -271,14 +290,17 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
         below.resetTransform();
         below.clearRect(0, 0, width, height);
         below.setTransform(inverse);
-        below.drawImage(target.canvas, 0, 0);
+        below.drawImage(inheritedBackdrops.get(target) ?? target.canvas, 0, 0);
         const image = working.getImageData(0, 0, width, height);
         const backdrop = below.getImageData(0, 0, width, height);
         if (spatial) applySpatialEffects(image, effects, localBounds);
-        blendWithBackdrop(image, backdrop, effects.blend, 1);
-        processOrderedLayerEffects(image, ordered, localBounds, { x, y }, backdrop, temporal);
+        if (effects.blend !== 'add') blendWithBackdrop(image, backdrop, effects.blend, 1);
+        processOrderedLayerEffects(image, ordered, localBounds, { x, y }, backdrop, temporal, below.canvas);
         working.putImageData(image, 0, 0);
         context._applyOpacity(node);
+        // Additive compositing adds premultiplied coverage too; changing the
+        // source RGB and drawing source-over would drop half-alpha overlaps.
+        if (effects.blend === 'add') target.globalCompositeOperation = blendModes.add;
         context.drawImage(working.canvas, 0, 0);
       } finally { context.restore(); }
     };

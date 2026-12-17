@@ -18,6 +18,7 @@ import { buildProject } from '../unit/domain/testProject';
 import { isNativeFlaGraphicDefinition } from '../../src/domain/models/animation';
 import { processOrderedLayerEffects } from '../../src/renderer/stage/layerVisualEffects';
 import type { EvaluatedLayerEffect } from '../../src/domain/models/layerEffectStack';
+import { defaultLayerVisualEffects } from '../../src/domain/models/layerVisualEffects';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { sampleParticleEmitter } from '../../src/domain/particle-emitter';
 import { createRoot } from 'react-dom/client';
@@ -197,15 +198,15 @@ async function verify() {
   const effects = { declared: renderEffectOrder(effectOrder), swapped: renderEffectOrder([effectOrder[2]!, effectOrder[1]!, effectOrder[0]!, ...effectOrder.slice(3)]),
     swapsBlends: renderEffectOrder([...effectOrder.slice(0, 3), ...effectOrder.slice(3).reverse()]) };
   const whiteImages = new Map([['bottom', await fill('#ffffff')]]);
-  const drawBackdrop = (stack: EvaluatedLayerEffect[]) => {
+  const drawBackdrop = (stack: EvaluatedLayerEffect[], additive = false) => {
     // A translated owner over a lower Stage layer, with part of the same
     // foreground also visible over fully transparent pixels.
     flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
-      <Layer><Rect width={20} height={27} fill="#204080" />
-        <Group x={3}>
+      <Layer><Rect width={20} height={27} fill={additive ? "#ffffff" : "#204080"} opacity={additive ? 0.5 : 1} />
+        <Group x={3} opacity={additive ? 0.5 : 1}>
           <StagePartImages ownerLayerId="backdrop-effect" parts={[parts[0]!]} images={whiteImages}
             composite={false} scheduleLayerDraw={false} headGroup={null} visualBounds={{ x: 2, y: 2, width: 24, height: 20 }}
-            effectStack={stack} />
+            effectStack={stack} effects={additive ? { ...defaultLayerVisualEffects, blend: "add" } : undefined} />
         </Group>
       </Layer>
     </Stage>));
@@ -218,12 +219,38 @@ async function verify() {
   const multiply = (strength: number): EvaluatedLayerEffect => ({ id: 'test-multiply', settings: { kind: 'blend', mode: 'multiply', strength } });
   const backdropBlend = { zero: drawBackdrop([multiply(0)]), low: drawBackdrop([multiply(0.01)]), full: drawBackdrop([multiply(1)]),
     ordered: drawBackdrop(effectOrder.slice(3)), reversed: drawBackdrop(effectOrder.slice(3).reverse()) };
+  const additiveAlpha = { zero: drawBackdrop([multiply(0)], true), low: drawBackdrop([multiply(0.01)], true) };
   const historyVisual = { ownerLayerId: 'bottom', kind: 'ordinary-image' as const,
     ownerTransform: { anchor: 'center' as const, x: 0, y: 0, scaleX: 1, scaleY: 1, flipX: false,
       rotationDeg: 0, opacity: 1, visible: true, zIndex: 0 },
     combinedLocalBounds: { x: 0, y: 0, width: 26, height: 24 }, headGroup: null,
     parts: [], facePlacement: null, activeFace: null, resources: { required: [], candidates: [], fallback: [] },
   };
+  const drawBlendTrail = (strength: number) => {
+    const historyBounds = { x: 2, y: 2, width: 24, height: 20 };
+    const motionBlur = { id: 'backdrop-trail', settings: { kind: 'trail' as const, count: 1,
+      offsetMs: 400, intervalMs: 100, strength: 0.5, decay: 1, tint: false, color: '#000000' } };
+    const current = { ...parts[0]!, render: { ...parts[0]!.render, x: 26 } };
+    const history = [{ sample: { id: 'old-position', effectId: motionBlur.id, sourceMs: 0,
+      visual: historyVisual, opacity: 0.5, prefix: [multiply(strength)],
+      matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } }, parts: [parts[0]!], resources: [] }];
+    flushSync(() => tree.render(<Stage width={52} height={27} ref={node => { stage = node; }}>
+      <Layer><Rect width={52} height={27} fill="#000000" />
+        <StagePartImages ownerLayerId="physical-history" parts={[current]} images={whiteImages}
+          composite={true} scheduleLayerDraw={false} headGroup={null}
+          visualBounds={{ ...historyBounds, x: 26 }} effectStack={[multiply(strength), motionBlur]} historyGroups={history} />
+      </Layer>
+    </Stage>));
+    const target = (stage as Konva.Stage | null)!;
+    target.draw();
+    const read = (canvas: HTMLCanvasElement) => {
+      const ctx = canvas.getContext('2d')!;
+      return { inside: [...ctx.getImageData(10, 8, 1, 1).data], current: [...ctx.getImageData(38, 8, 1, 1).data] };
+    };
+    return { preview: read(target.getLayers()[0]!.getCanvas()._canvas), exported: read(target.toCanvas({ pixelRatio: 1 })) };
+  };
+  const multiplyTrail = drawBlendTrail(1);
+  const controlTrail = drawBlendTrail(0);
   const captureTrail = (sourceMs: number) => {
     const history = sourceMs < 0 ? [] : [{
       sample: { id: 'history', sourceMs, visual: historyVisual, opacity: 0.5, prefix: [
@@ -370,7 +397,7 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, geometricParticle, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

@@ -76,7 +76,8 @@ import {
 } from './stageVisualFrame';
 import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 import type { LayerEffectPreview } from './LayerEffectPreview';
-import { cacheLayerVisualEffects, layerEffectPadding, resetLayerVisualEffects, type TemporalEffectUnderlay } from './layerVisualEffects';
+import { cacheLayerVisualEffects, drawWithLayerEffectBackdrop, layerEffectPadding, needsLayerEffectBackdrop,
+  resetLayerVisualEffects, type TemporalEffectUnderlay } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
 import { StageDirtyRectPainter } from './stage-dirty-rects';
 import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
@@ -419,8 +420,8 @@ function StagePartImagesBody({
       return;
     }
     const startedAt = previewDiagnosticNow();
-    visual.clearCache();
     if (!cacheEligible) {
+      if (previouslyCached) visual.clearCache();
       cachedVisualSignatureRef.current = cacheInputSignature;
       recordPreviewDuration('composite-cache-clear', startedAt, { ownerLayerId });
       return;
@@ -617,6 +618,7 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
 }) {
   const body = useRef<Konva.Group>(null);
   const inputs = useRef(new Map<string, Konva.Group>());
+  const historyBackdrops = useRef(new WeakMap<Konva.Group, HTMLCanvasElement>());
   const passes = new Map<string, StageHistoryGroup[]>();
   const detached: StageHistoryGroup[] = [];
   for (const group of groups) {
@@ -647,9 +649,28 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
       if (right <= left || bottom <= top) continue;
       const x = Math.floor(left), y = Math.floor(top);
       const rect = { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
-      host.clearCache();
-      host.cache({ ...rect, pixelRatio: 1 });
-      rasters.set(id, { canvas: host._getCachedSceneCanvas()._canvas, rect });
+      const capture = () => {
+        // Konva.cache replaces this node's canvas. clearCache would also
+        // erase every descendant's prepared prefix before we capture it.
+        host.cache({ ...rect, pixelRatio: 1 });
+        return host._getCachedSceneCanvas()._canvas;
+      };
+      const canvas = capture();
+      if (samples.some(({ sample }) => needsLayerEffectBackdrop(sample.prefix))) {
+        let aligned: CanvasRenderingContext2D | null | undefined;
+        rasters.set(id, { rect, canvas, renderWithBackdrop: (backdrop, origin) => {
+          if (aligned === undefined) {
+            const surface = document.createElement('canvas'); surface.width = rect.width; surface.height = rect.height;
+            aligned = surface.getContext('2d');
+          }
+          if (!aligned) return canvas;
+          aligned.clearRect(0, 0, rect.width, rect.height);
+          aligned.drawImage(backdrop, origin.x - rect.x, origin.y - rect.y);
+          historyBackdrops.current.set(host, aligned.canvas);
+          try { return capture(); }
+          finally { historyBackdrops.current.delete(host); }
+        } });
+      } else rasters.set(id, { canvas, rect });
     }
     cacheLayerVisualEffects(node, bounds, effects, stack, rasters);
     if (scheduleLayerDraw) node.getLayer()?.batchDraw();
@@ -664,7 +685,11 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
       if (host.drawScene === Konva.Group.prototype.drawScene) {
         const draw = host.drawScene;
         host.drawScene = function (canvas, top, buffer) {
-          return top === this ? draw.call(this, canvas, top, buffer) : this;
+          if (top !== this) return this;
+          const backdrop = historyBackdrops.current.get(host);
+          return backdrop && canvas
+            ? drawWithLayerEffectBackdrop(canvas.getContext()._context, backdrop, () => draw.call(this, canvas, top, buffer))
+            : draw.call(this, canvas, top, buffer);
         };
       }
       inputs.current.set(id, host);
