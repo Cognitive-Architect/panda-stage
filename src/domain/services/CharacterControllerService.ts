@@ -512,7 +512,7 @@ export function legacyCharacterBakeExpressions(project: Project, shot: Shot, lay
   const controllers = character?.mode === 'adaptive-parts' ? character.controllers ?? [] : [];
   const controller = controllers.find(row => row.id === controllerId);
   if (!target || !controller) return [];
-  const expressions = shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id);
+  const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event => event.layerId === layer.id);
   const inside = (event: typeof expressions[number], range: typeof target) =>
     range.startMs <= event.startMs && event.startMs <= range.endMs &&
     event.endMs <= Math.max(range.endMs, event.startMs + 1);

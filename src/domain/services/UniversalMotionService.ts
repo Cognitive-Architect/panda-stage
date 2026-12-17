@@ -7,6 +7,7 @@ import {
   characterBoneParentRestFrame,
   characterBoneRestLocalMatrix,
   characterBoneTargetRef,
+  characterBoneTrackParentFrame,
   characterBoneWorldRestTransforms,
   evaluateCharacterBonePose,
   resolveCharacterBoneTree,
@@ -234,7 +235,21 @@ export function captureUniversalMotion(
       throw new Error('源动作不存在或不包含骨骼轨道。');
     }
     const seenAddr = new Set<string>();
-    for (const track of action.boneTracks) {
+    const offsets = new Set(['transform.offsetX', 'transform.offsetY']);
+    const projectedBones = new Set(action.boneTracks.filter(track => track.offsetBasis).map(track => track.boneId));
+    const captureTracks = action.boneTracks.filter(track => !projectedBones.has(track.boneId) || !offsets.has(track.property));
+    for (const boneId of projectedBones) {
+      const targetBone = boneById.get(boneId);
+      if (!targetBone) continue;
+      const tracks = action.boneTracks.filter(track => track.boneId === boneId && offsets.has(track.property));
+      const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+      const mapped = retargetCharacterBoneChannels({ targetBone, mirror: false, proportion: 1, preserveNeutralOffsets: true,
+        refParentWorld: characterBoneTrackParentFrame(identity, tracks.find(track => track.offsetBasis)?.offsetBasis),
+        targetParentRest: identity, channels: new Map(tracks.map(track => [track.property, track])) });
+      if (mapped.mixedTranslationProperties.length) throw new Error('此动作的位移轴使用不同缓动，请先在镜头中烘焙再捕获通用动作。');
+      captureTracks.push(...mapped.boneTracks);
+    }
+    for (const track of captureTracks) {
       const slot = slotMap.get(track.boneId)?.slot;
       if (!slot) continue;
       const addr = `${slot}:${track.property}`;
@@ -318,6 +333,15 @@ export function captureUniversalMotion(
     universalMotions: [...(project.universalMotions ?? []), motion],
   });
   return { project: nextProject, motion };
+}
+
+export function universalMotionTranslationScale(
+  rule: Pick<UniversalMotionRetargetRule, 'translationScale' | 'translationScaleMode'>,
+  referenceLength: number | undefined,
+  targetLength: number | undefined,
+): number {
+  return rule.translationScaleMode === 'auto-proportion' && referenceLength && targetLength
+    ? targetLength / referenceLength : rule.translationScale;
 }
 
 /** Shared parent-rest-space remapping, used for both reusable motions and native character actions. */
@@ -573,9 +597,7 @@ export function planUniversalMotionRetarget(
       : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const targetParentRest = characterBoneParentRestFrame(targetWorlds, targetBone);
 
-    const proportion = rule.translationScaleMode === 'auto-proportion' && refBone?.length && targetBone.length
-      ? targetBone.length / refBone.length
-      : rule.translationScale;
+    const proportion = universalMotionTranslationScale(rule, refBone?.length, targetBone.length);
     const isRootSlot = rule.sourceSlot === 'root' || rule.sourceSlot === 'hips';
     const mapped = retargetCharacterBoneChannels({
       channels: channelsBySlot.get(rule.sourceSlot) ?? new Map(),

@@ -11,6 +11,7 @@ import {
   CHARACTER_BONE_MAX_COUNT,
   type AdaptivePartsCharacter,
   type CharacterBone,
+  type CharacterBoneActionTrack,
   type CharacterBoneRestLocal,
 } from './models/character';
 import type { CharacterBoneTargetRef } from './models/animationCore';
@@ -247,6 +248,16 @@ export function characterBoneParentRestFrame(
 ): AffineMatrix2D {
   const parent = worlds?.get(bone.parentBoneId ?? '') ?? IDENTITY_CHARACTER_BONE_MATRIX;
   return bone.inheritRotation === false ? translationOnly(parent) : parent;
+}
+
+/** A source-axis track may retain a rest basis inherited from a previous rig. */
+export function characterBoneTrackParentFrame(
+  parent: AffineMatrix2D,
+  basis: CharacterBoneActionTrack['offsetBasis'],
+): AffineMatrix2D {
+  return basis ? multiplyAffineMatrices(parent, {
+    a: basis.x.x, b: basis.x.y, c: basis.y.x, d: basis.y.y, tx: 0, ty: 0,
+  }) : parent;
 }
 
 /** Rotation-only part of an affine matrix, applied to a parent-space offset. */

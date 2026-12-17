@@ -1,4 +1,4 @@
-import { characterBoneParentRestFrame, characterBoneWorldRestTransforms, resolveCharacterBoneTree } from '../character-bone-pose';
+import { characterBoneParentRestFrame, characterBoneTrackParentFrame, characterBoneWorldRestTransforms, resolveCharacterBoneTree } from '../character-bone-pose';
 import { characterSemanticBoneSlotAmbiguities, characterSemanticBoneSlotIndex, resolveCharacterSemanticBoneSlots } from '../character-semantic-slots';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
@@ -87,7 +87,8 @@ export function retargetNativeActionBoneTracks(source: AdaptivePartsCharacter, a
     const input = {
       channels: new Map(allowed.map(track => [track.property, track])),
       targetBone,
-      refParentWorld: characterBoneParentRestFrame(sourceWorlds, sourceBone),
+      refParentWorld: characterBoneTrackParentFrame(characterBoneParentRestFrame(sourceWorlds, sourceBone),
+        allowed.find(track => track.offsetBasis)?.offsetBasis),
       targetParentRest: characterBoneParentRestFrame(targetWorlds, targetBone),
       proportion: rule.translationScaleMode !== 'explicit' && sourceBone.length && targetBone.length
         ? targetBone.length / sourceBone.length : rule.translationScale,

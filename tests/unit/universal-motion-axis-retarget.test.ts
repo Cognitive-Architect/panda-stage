@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyUniversalMotionRetarget, createCharacterPartAnimationClip, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
+  applyUniversalMotionRetarget, captureUniversalMotion, createCharacterPartAnimationClip, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
   ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
 import { previewCharacterReplacementMotion } from '../../src/domain/services/CharacterSkinAndMigrationService';
@@ -40,6 +40,89 @@ function rig(parentRotation = 0) {
 }
 
 describe('Expansion #1777 axis retargeting', () => {
+  it.each([
+    { name: 'complementary axes', angle: 45, length: 20, masks: ['x', 'y'], first: [10.6066, -3.5355], back: [10, 5] },
+    { name: 'complementary priorities', angle: 45, length: 20, masks: ['x', 'y'], priority: 2, first: [10.6066, -3.5355], back: [10, 5] },
+    { name: 'complementary half weights', angle: 45, length: 20, masks: ['x', 'y'], weight: 0.5, first: [5.3033, -1.7678], back: [5, 2.5] },
+    { name: 'explicit ratio', angle: 90, length: 40, masks: ['y'], explicit: true, first: [15, 0], back: [0, 15] },
+    { name: 'automatic ratio', angle: 90, length: 40, masks: ['y'], first: [10, 0], back: [0, 5] },
+    { name: 'mirrored X', angle: 90, length: 20, masks: ['x'], mirror: true, first: [0, 10], back: [-10, 0] },
+    { name: 'mirrored Y', angle: 90, length: 20, masks: ['y'], mirror: true, first: [5, 0], back: [0, 5] },
+    { name: 'unclamps the unedited rotation on return', angle: 0, length: 20, masks: ['y+r'], rotation: true, first: [0, 5], back: [0, 5] },
+    { name: 'reuses a full equivalent action at capacity', angle: 0, length: 40, masks: ['y'], full: true, first: [0, 10], back: [0, 5] },
+  ])('keeps the masked placement through replacement: $name', spec => {
+    const { project, characterId, layerId, shotId } = rig();
+    const source = project.characters.find(row => row.id === characterId);
+    if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
+    const [targetId, rootId, handId, voiceId] = Array.from({ length: 4 }, () => crypto.randomUUID()) as [string, string, string, string];
+    const voice = project.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+    const motion = project.universalMotions![0]!;
+    let prepared = ProjectSchema.parse({ ...project,
+      characters: [...project.characters, { ...source, id: targetId, name: 'Test cast replacement', defaultVoiceProfileId: voiceId,
+        parts: source.parts.map(part => ({ ...part, partId: crypto.randomUUID() })),
+        bones: [{ ...source.bones![0]!, id: rootId, restLocal: { x: 0, y: 0, rotationDeg: spec.angle } },
+          { ...source.bones![1]!, id: handId, parentBoneId: rootId, partId: undefined, length: spec.length,
+            ...(spec.rotation ? { minDeg: -5, maxDeg: 5 } : {}) }],
+      }], voiceProfiles: [...project.voiceProfiles, { ...voice, id: voiceId, characterId: targetId }],
+      universalMotions: [{ ...motion, channels: [
+        ...motion.channels.filter(track => !spec.full || track.property === 'transform.offsetY').map(track =>
+          track.property === 'transform.offsetX' ? { ...track, keys: track.keys.map(key =>
+            ({ ...key, interpolationToNext: 'linear', value: key.value * 2 })) } : track),
+        ...(spec.rotation ? [{ slot: 'torso', property: 'transform.rotationDeg', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+        ] }] : []),
+      ] }],
+    });
+    const makeRule = (boneId: string) => ({ sourceSlot: 'torso' as const, targetBoneId: boneId, mirror: false,
+      translationScale: spec.explicit ? 3 : 1, translationScaleMode: spec.explicit ? 'explicit' as const : 'auto-proportion' as const, amplitudeScale: 1 });
+    if (spec.full) {
+      const plan = planUniversalMotionRetarget(prepared, motionId, targetId, { rules: [makeRule(handId)] });
+      const actionId = crypto.randomUUID();
+      const head = { id: actionId, name: 'Existing matching action', kind: 'layered', tracks: [], boneTracks: plan.boneTracks };
+      prepared = ProjectSchema.parse({ ...prepared, characters: prepared.characters.map(row => row.id !== targetId ? row : {
+        ...row, actions: [head, ...Array.from({ length: 63 }, (_, i) =>
+          ({ ...head, id: crypto.randomUUID(), name: `Other ${i}` }))],
+        universalMotionMappings: [{ universalMotionId: motionId, generatedActionId: actionId,
+          rules: plan.rules, rootMotionMode: plan.rootMotionMode, allowExaggeration: false }],
+      }) });
+    }
+    const all = applyUniversalMotionRetarget(prepared, motionId, {
+      shotId, layerId, startMs: 0, endMs: 1000, rules: [makeRule(torso)],
+    }).project;
+    const event = all.shots[0]!.timelineEvents.find(row => row.type === 'character-action' && row.layerId === layerId)!;
+    const masked = ProjectSchema.parse({ ...all, shots: all.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, timelineEvents: [...shot.timelineEvents.filter(row => row !== event),
+        ...spec.masks.map((mask, i) => ({ ...event, ...(i ? { id: crypto.randomUUID() } : {}),
+          directionSign: spec.mirror ? -1 : 1, priority: i ? spec.priority : undefined, weight: spec.weight,
+          mask: { properties: mask === 'x' ? ['transform.offsetX'] : mask === 'y' ? ['transform.offsetY'] :
+            ['transform.offsetY', 'transform.rotationDeg'] },
+        }))],
+    }) });
+    const first = replaceCharacterDefinitionInPlace(masked, { shotId, layerId, targetCharacterId: targetId }).project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(first)));
+    const sample = (p: Project, boneId: string) => evaluateShotAtTime(p.shots[0]!, 500, p)
+      .layers.find(row => row.id === layerId)!.characterBonePose!.find(row => row.boneId === boneId)!.values;
+    const targetValues = sample(reopened, handId);
+    expect(targetValues.offsetX).toBeCloseTo(spec.first[0]!);
+    expect(targetValues.offsetY).toBeCloseTo(spec.first[1]!);
+    if (spec.rotation) expect(targetValues.rotationDeg).toBeCloseTo(2.5);
+    if (spec.name === 'complementary axes') {
+      const y = reopened.shots[0]!.timelineEvents.find(row => row.type === 'character-action' &&
+        row.layerId === layerId && row.mask?.properties?.includes('transform.offsetY'));
+      if (!y || y.type !== 'character-action') throw new Error('Missing Y placement.');
+      const { motion: captured } = captureUniversalMotion(reopened, { sourceCharacterId: targetId, sourceActionId: y.actionId,
+        name: 'Recaptured Y' });
+      expect(evaluateAnimationTrackAtTime(captured.channels.find(row => row.property === 'transform.offsetX')!, 500)).toBeCloseTo(3.5355);
+      expect(evaluateAnimationTrackAtTime(captured.channels.find(row => row.property === 'transform.offsetY')!, 500)).toBeCloseTo(3.5355);
+    }
+    if (spec.full) expect(reopened.characters.find(row => row.id === targetId)?.actions).toHaveLength(64);
+    const back = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: characterId }).project;
+    const sourceValues = sample(back, torso);
+    expect(sourceValues.offsetX).toBeCloseTo(spec.back[0]!);
+    expect(sourceValues.offsetY).toBeCloseTo(spec.back[1]!);
+    if (spec.rotation) expect(sourceValues.rotationDeg).toBeCloseTo(10);
+  });
+
   it('keeps independent per-axis easing through retarget, placement and reopening', () => {
     const { project, characterId, shotId, layerId, read } = rig();
     const plan = planUniversalMotionRetarget(project, motionId, characterId);

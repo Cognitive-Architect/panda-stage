@@ -696,7 +696,12 @@ export const CharacterBoneActionTrackSchema = z.object({
   boneId: IdSchema,
   property: TransformAnimationPropertySchema,
   keys: z.array(AnimationKeySchema).min(2),
-}).strict();
+  // Selected source-local offsets must mix before projection into this bone.
+  offsetBasis: z.strictObject({ x: ArmPointSchema, y: ArmPointSchema }).optional(),
+}).strict().refine(({ property, offsetBasis }) => !offsetBasis ||
+  ((property === 'transform.offsetX' || property === 'transform.offsetY') &&
+    Math.abs(offsetBasis.x.x * offsetBasis.y.y - offsetBasis.x.y * offsetBasis.y.x) > 1e-12),
+{ path: ['offsetBasis'], message: 'An offset basis requires a non-singular bone translation track.' });
 
 const LayeredCharacterActionV37Schema = z.object({
   id: IdSchema,

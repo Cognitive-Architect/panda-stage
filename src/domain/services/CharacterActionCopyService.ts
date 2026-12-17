@@ -1122,8 +1122,12 @@ function storeActionPartTracks(
     ...(typeof partId === 'string' ? { tracks: replaceActionPartTracks(current, partId, nextTracks) } : {
       boneTracks: [
         ...(current.boneTracks ?? []).filter(track => track.boneId !== partId.boneId),
-        ...nextTracks.map(track => ({ boneId: partId.boneId, property: TransformAnimationPropertySchema.parse(track.property),
-          keys: track.keys })),
+        ...nextTracks.map(track => {
+          const property = TransformAnimationPropertySchema.parse(track.property);
+          const offsetBasis = (property === 'transform.offsetX' || property === 'transform.offsetY')
+            ? current.boneTracks?.find(row => row.boneId === partId.boneId && row.offsetBasis)?.offsetBasis : undefined;
+          return { boneId: partId.boneId, property, keys: track.keys, ...(offsetBasis ? { offsetBasis } : {}) };
+        }),
       ],
     }),
   });
