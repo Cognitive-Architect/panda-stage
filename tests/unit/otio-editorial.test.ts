@@ -27,6 +27,30 @@ function editable(withGap = true) {
 }
 
 describe('OpenTimelineIO editorial interchange', () => {
+  it.each([-4000, 4000, 500])('preserves dialogue offset %s as native occurrence metadata without reviving muted time', offset => {
+    const original = editable(false);
+    const audio = id('981'), clipId = id('982');
+    const voiced = ProjectSchema.parse({ ...original, assets: [...original.assets, { id: audio, name: '完整对白',
+      kind: 'audio', relativePath: 'voice.wav', mimeType: 'audio/wav', sha256: 'a'.repeat(64), durationMs: 4000 }],
+      shots: original.shots.map(shot => shot.id === IDS.shot ? { ...shot, audioClips: [{
+        id: clipId, assetId: audio, name: '完整对白', role: 'dialogue', startMs: 0, endMs: 4000, offsetMs: 0, volume: 1,
+      }] } : shot) });
+    const source = saveEditorialSequence(voiced, { id: seq, name: '偏移对白', occurrences: [
+      { id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 4000, dialogueOffsetMs: offset },
+    ] });
+    const current = editorialMixClips(editorialView(source, seq));
+    expect(current?.length).toBe(Math.abs(offset) === 4000 ? 0 : 1);
+    const exported = exportEditorialOtio(source, seq, { includeAudio: true });
+    const imported = importEditorialOtio(source, exported.text);
+    expect(editorialSequence(imported.project, imported.sequenceId)?.occurrences[0]?.dialogueOffsetMs).toBe(offset);
+    const audible = editorialMixClips(editorialView(imported.project, imported.sequenceId));
+    expect(audible).toEqual(current);
+    expect(imported.findings).toEqual([]);
+    const external = importEditorialOtio({ ...source, id: id('983') }, exported.text);
+    expect(external.findings).toContainEqual(expect.objectContaining({ occurrenceId: first,
+      details: expect.stringContaining('对白偏移') }));
+  });
+
   it('keeps two four-second clips at seven seconds with valid OTIO handles and preserves editable repeats and gaps', async () => {
     const project = editable(false);
     const clean = exportEditorialOtio(project, seq);

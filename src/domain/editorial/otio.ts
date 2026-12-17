@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { MutedNativeClipIdsSchema } from '../models/editorialAudioMix';
-import type { EditorialOccurrence, EditorialSequence } from '../models/editorialSequence';
+import { EditorialOccurrenceSchema, type EditorialOccurrence, type EditorialSequence } from '../models/editorialSequence';
 import { LayerSchema } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
@@ -66,7 +66,7 @@ export function exportEditorialOtio(project: Project, sequenceId: string, option
     const tailHandle = nextOverlap - Math.floor(nextOverlap / 2);
     const cutDuration = span.endMs - span.startMs - ownLead - tailHandle;
     const original = { occurrenceId: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
-      rate: row.rate, reverse: row.reverse, takeId: row.takeId, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs, standardDurationMs: cutDuration,
+      rate: row.rate, reverse: row.reverse, takeId: row.takeId, dialogueOffsetMs: row.dialogueOffsetMs, gap: row.exchange?.gap, spanMs: span.endMs - span.startMs, standardDurationMs: cutDuration,
       standardStartMs: row.sourceInMs + ownLead };
     if (span.transitionMs > 0) {
       const authored = row.transitionIn!;
@@ -311,7 +311,12 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
       details: options.simplify ? '未知转场显式替换为叠化。' : '未知转场画面未交换，保留重叠时钟并显示硬切。',
     });
     if (sourceOutMs <= sourceInMs) throw new Error(`片段“${name}”没有可用时长。`);
+    const dialogueOffset = EditorialOccurrenceSchema.shape.dialogueOffsetMs.safeParse(metadata.dialogueOffsetMs);
+    if (metadata.dialogueOffsetMs !== undefined && (!authored || !dialogueOffset.success))
+      findings.push({ status: 'unexchanged', at: name, occurrenceId: id,
+        details: '这一处的原生对白偏移不能还原；仅保留标准交换音轨，请核对对白位置。' });
     occurrences.push({ id, shotId: shot.id, sourceInMs, sourceOutMs,
+      ...(authored && dialogueOffset.success && dialogueOffset.data !== undefined ? { dialogueOffsetMs: dialogueOffset.data } : {}),
       ...(authored && typeof metadata.rate === 'number' ? { rate: metadata.rate } : {}),
       ...(authored && metadata.reverse === true ? { reverse: true } : {}),
       ...(authored && typeof metadata.takeId === 'string' && project.shotTakes?.some(set => set.shotId === authored.id && set.takes.some(take => take.id === metadata.takeId)) ? { takeId: metadata.takeId } : {}),
