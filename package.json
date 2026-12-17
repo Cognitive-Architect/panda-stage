@@ -72,7 +72,7 @@
     "verify:issue657-audio-foundation": "pnpm build && electron scripts/verify-issue657-audio-foundation.cjs",
     "verify:issue660-export-audio-mix": "pnpm build && node scripts/verify-issue660-export-audio-mix.cjs",
     "verify:issue1472": "node scripts/verify-issue1472-pin-warp-pixels.cjs",
-    "verify:m1": "pnpm build && node scripts/verify-m1.cjs",
+    "verify:project:filesystem": "vitest run --config vitest.integration.config.ts tests/integration/project-lifecycle.test.ts tests/integration/day14-lifecycle.test.ts tests/integration/unsaved-close-lifecycle.test.ts tests/integration/recovery-lifecycle.test.ts",
     "verify:gate-a": "node scripts/verify-gate-a.cjs",
     "dist": "pnpm build && node scripts/build-distribution.cjs",
     "build": "pnpm typecheck && pnpm build:renderer && pnpm build:electron",

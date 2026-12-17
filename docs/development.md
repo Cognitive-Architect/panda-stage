@@ -135,21 +135,16 @@ Run the focused integration test with `pnpm exec vitest run --config vitest.inte
 
 ## Project lifecycle diagnostic
 
-The Windows filesystem diagnostic can be run independently of Core CI:
+Run the focused filesystem integration checks independently of Core CI:
 
 ```powershell
-pnpm verify:m1
+pnpm verify:project:filesystem
 ```
 
-`verify:m1` uses real Unicode/space/emoji directories and exercises
-create/save/reopen, an injected atomic-save failure, crash recovery without
-formal-file replacement, directory movement, recent-project relocation,
-relative asset portability, and save/cancel/discard close outcomes. It writes
-machine-readable evidence and an operation log under `dist/verification/m1/`.
-
-GitHub Actions runs both unit and integration suites for code PRs and `main`
-pushes. `verify:m1` is a manual filesystem diagnostic; it is not run by CI.
-
+The checks use disposable Unicode, space, and emoji paths. They cover atomic
+save and reopen, moved recovery snapshots and relative assets, recent-project
+relocation, close cancellation, and selective recovery cleanup. Renderer
+filesystem boundaries are checked by the editor surface ownership contract.
 
 `pnpm verify:workbench` writes a fresh verification project, profile and screenshots under
 `dist/verification/workbench/` (or the parent set by `PANDA_R01_ACCEPTANCE_ROOT`).

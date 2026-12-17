@@ -93,6 +93,7 @@ describe('Day 14 complete moved-project lifecycle', () => {
     };
     const saved = await projectService.save(oldRoot, savedProject);
     await recentProjects.record(saved);
+    const formalBytes = await readFile(path.join(oldRoot, 'project.json'));
     const autosave = new AutosaveService({
       recoveryService,
       clock: inertClock,
@@ -132,14 +133,17 @@ describe('Day 14 complete moved-project lifecycle', () => {
     expect(
       await readFile(path.join(movedRoot, relativeAssetPath), 'utf8'),
     ).toBe('portable-asset');
-    expect(
-      (
-        await recoveryService.detectLatest(
-          movedRoot,
-          reopened.project,
-        )
-      )?.project.name,
-    ).toBe('移动前未保存恢复');
+    const restartedRecovery = new RecoveryService();
+    const candidate = await restartedRecovery.detectLatest(movedRoot, reopened.project);
+    if (!candidate) throw new Error('The moved project lost its recovery candidate.');
+    expect(candidate.project.name).toBe('移动前未保存恢复');
+    const restored = await restartedRecovery.restore(
+      movedRoot, candidate.recoveryFilePath, reopened.project.id,
+    );
+    expect(restored.project).toEqual(recoveredProject);
+    await restartedRecovery.ignore(movedRoot, candidate.recoveryFilePath, reopened.project.id);
+    expect(await readFile(candidate.recoveryFilePath)).not.toHaveLength(0);
+    expect(await readFile(path.join(movedRoot, 'project.json'))).toEqual(formalBytes);
 
     const entries = await recentProjects.relocate(oldRoot, reopened);
 
