@@ -1,7 +1,7 @@
 // R06-G (#1503) focused Electron check: the standalone product preview owns
 // playback while open, exposes play/pause/seek/close, and never writes the Project.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-preview.cjs
+//   electron scripts/verify-preview-controls.cjs
 /* global document, window */
 'use strict';
 

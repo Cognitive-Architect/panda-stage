@@ -1,7 +1,7 @@
 // R06-D1 (#1501) focused Electron check: the asset workspace enters the real FLA
 // review for a real fixture, keeps inspection read-only, and cancels cleanly.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-fla.cjs
+//   electron scripts/verify-fla-workbench.cjs
 // For Graphic character creation, set PANDA_R06_FLA_CHARACTER_SOURCE to
 // tests/fixtures/fla-object-motion/R06-CHARACTER.fla. It adapts the OM-2D
 // fixture to two static stage occurrences and two independently editable parts.

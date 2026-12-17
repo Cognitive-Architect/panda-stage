@@ -235,6 +235,24 @@ project is reopened. Cache paths are not persisted in `project.json`.
 
 For an explicit installed or development comparison, set `PANDA_STAGE_PREVIEW_DIRTY_RECTS=1` before launching Panda Stage. This selects retained local redraw only in the active, read-only formal Product Preview; the interactive Editor canvas, drafts, isolated/embedded previews and export keep their existing settings. Complex blend effects, masks, pin warp, subtitle text, pending assets and unknown paint inputs use the full draw. Remove the environment variable to return to default Preview drawing. Compare the same Project, Shot and time with the same viewport; a partial repaint is not a playback-speed claim.
 
+## Focused desktop verification
+
+Single checks can build and run independently: `pnpm verify:fla:stroke`,
+`pnpm verify:fla:inspection-lifecycle`, `pnpm verify:fla:workbench`,
+`pnpm verify:preview:controls`, or `pnpm verify:recovery:restore`.
+
+When running a batch against the same checkout and build settings, build once.
+For example, these recovery checks start separate Electron sessions and use
+separate disposable projects and profiles. Set `PANDA_R06_ACCEPTANCE_ROOT` to
+a scratch directory if not using the default Windows acceptance root.
+
+```powershell
+pnpm build
+pnpm exec electron scripts/verify-recovery.cjs restore
+pnpm exec electron scripts/verify-recovery.cjs ignore
+pnpm exec electron scripts/verify-recovery.cjs error
+```
+
 ## FLA parser compatibility
 
 Before changing the parser pin or runtime, run the real-sample compatibility verifier with the original, authorized 158-bitmap FLA fixture (156 placements, 2 library-only images). The fixture is external to Git. Its identity is pinned by SHA-256 in the [corpus manifest](research/fla-corpus-manifest.json) as `fla-84682edcd49b8fcc`. On Windows PowerShell:
