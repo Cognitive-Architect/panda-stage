@@ -1,10 +1,12 @@
 'use strict';
 
 // Radix opens these production menus on pointerdown, not on HTMLElement.click().
-async function openMenu(windowHandle, triggerSelector, itemSelector) {
+async function openMenu(windowHandle, triggerSelector, itemSelector, triggerText) {
   const contents = windowHandle.webContents;
   const opened = await contents.executeJavaScript(`(() => {
-    const trigger = document.querySelector(${JSON.stringify(triggerSelector)});
+    const trigger = [...document.querySelectorAll(${JSON.stringify(triggerSelector)})].find(node =>
+      ${JSON.stringify(triggerText)} === undefined || node.textContent.trim() === ${JSON.stringify(triggerText)});
+
     if (!trigger?.checkVisibility({ visibilityProperty: true }) ||
         trigger.disabled || trigger.getAttribute('aria-disabled') === 'true') return false;
     if (trigger.getAttribute('aria-expanded') !== 'true') {
@@ -36,4 +38,8 @@ const openProjectCenter = windowHandle => openMenu(
 const openFlaImport = windowHandle => openMenu(
   windowHandle, '[data-testid="resource-asset-import-menu"]', '[role="menuitem"][data-testid="resource-asset-import-fla"]',
 );
-module.exports = { openProjectCenter, openFlaImport };
+const openProductPreview = windowHandle => openMenu(
+  windowHandle, '[data-testid="workbench-command-bar"] button',
+  '[role="menuitem"][data-testid="quick-action-preview"]', '视图',
+);
+module.exports = { openProjectCenter, openFlaImport, openProductPreview };

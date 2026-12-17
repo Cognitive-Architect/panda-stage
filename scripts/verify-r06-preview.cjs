@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { app, BrowserWindow, dialog } = require('electron');
+const { openProductPreview } = require('./lib/verification-menus.cjs');
 
 const root = path.resolve(__dirname, '..');
 const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-preview');
@@ -79,23 +80,7 @@ async function run() {
   await delay(500);
   const before = await state();
 
-  const opened = await js(() => {
-    const trigger = [...document.querySelectorAll('[data-testid="workbench-command-bar"] button')]
-      .find(node => node.textContent.trim() === '视图');
-    if (!trigger) return false;
-    trigger.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    trigger.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    trigger.click();
-    return true;
-  });
-  assert.equal(opened, true, 'the view menu is reachable');
-  await waitFor(() => Boolean(document.querySelector('[data-testid="quick-action-preview"]')), 'preview menu item');
-  await js(() => {
-    const item = document.querySelector('[data-testid="quick-action-preview"]');
-    item?.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    item?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    return true;
-  });
+  await openProductPreview(win);
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-overlay"]')), 'product preview overlay');
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'preview playback control is ready');
   assert.equal(await js(() => document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying), 'false', 'independent preview starts paused');
@@ -139,34 +124,37 @@ async function run() {
   assert.notEqual(seekTime, pausedTime, 'the seek control moves the preview position');
   assert.deepEqual(await state(), before, 'watching the product preview does not write the project');
 
-  // End-of-shot boundary: seek to the end, play and confirm the preview parks on
-  // the final frame and offers replay instead of silently looping or overrunning.
-  await js(() => {
+  // Start before the boundary and observe the running clock reach the end by itself.
+  const target = await js(() => {
     const scrubber = document.querySelector('[data-testid="product-preview-scrubber"]');
-    if (!scrubber) return false;
+    const nearEnd = Math.max(0, Number(scrubber.max) - 600);
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(scrubber, scrubber.max);
+    setter.call(scrubber, String(nearEnd));
     scrubber.dispatchEvent(new window.Event('input', { bubbles: true }));
     scrubber.dispatchEvent(new window.Event('change', { bubbles: true }));
-    return true;
+    return nearEnd;
   });
-  await delay(400);
-  await js(() => {
-    const play = document.querySelector('[data-testid="product-preview-play"]')
-      ?? document.querySelector('[data-testid="product-preview-play-pause"]');
-    play?.click();
-    return Boolean(play);
-  });
-  await delay(1500);
-  const endState = await js(() => ({
-    timecode: (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim(),
-    replay: Boolean(document.querySelector('[data-testid="product-preview-replay"]')),
-    stop: Boolean(document.querySelector('[data-testid="product-preview-stop"]')),
-  }));
-  assert.equal(endState.replay, true, 'the preview offers replay at the end of the shot: ' + JSON.stringify(endState));
-  assert.deepEqual(await state(), before, 'reaching the preview end does not write the project');
+  await waitFor(() => document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false', 'seek remains paused');
+  await js(() => document.querySelector('[data-testid="product-preview-play-pause"]').click());
+  await waitFor(() => document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true', 'near-end playback starts');
+  const endState = await waitFor(() => {
+    const overlay = document.querySelector('[data-testid="product-preview-overlay"]');
+    const scrubber = document.querySelector('[data-testid="product-preview-scrubber"]');
+    return overlay?.dataset.previewPlaying === 'false' &&
+      Boolean(document.querySelector('[data-testid="product-preview-replay"]:enabled')) && scrubber &&
+      Math.abs(Number(scrubber.max) - Number(scrubber.value)) <= 1 &&
+      { finalMs: Number(scrubber.value) };
+  }, 'preview naturally stops on the last frame');
+  assert(endState.finalMs > target, 'playback must actually progress after the seek');
+  await js(() => document.querySelector('[data-testid="product-preview-replay"]').click());
+  const replayMs = await waitFor(() => {
+    const overlay = document.querySelector('[data-testid="product-preview-overlay"]');
+    const value = Number(document.querySelector('[data-testid="product-preview-scrubber"]')?.value);
+    return overlay?.dataset.previewPlaying === 'true' && value > 0 && value < 500 && value;
+  }, 'replay advances from the start');
+  assert.deepEqual(await state(), before, 'reaching the end and replaying do not write the project');
 
-  fs.writeFileSync(path.join(acceptance, 'preview.json'), JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime], endState }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'preview.json'), JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime], endState, replayMs }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'preview.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="product-preview-close"]')?.click(); return true; });
