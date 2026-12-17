@@ -2,6 +2,7 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { buildStageNestedGroup } from '../../src/shared/stage/render-model';
 import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-transition-canvas';
@@ -91,6 +92,56 @@ async function verify() {
   const nestedOutput = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!;
   const nestedAt = (x: number, y: number) => [...nestedOutput.getImageData(x, y, 1, 1).data];
   const nestedAlpha = { single: nestedAt(6, 8), overlap: nestedAt(16, 8), top: nestedAt(29, 8), outsideCrop: nestedAt(34, 8) };
+  const trailActor = crypto.randomUUID(), trailMask = crypto.randomUUID(), adjustId = crypto.randomUUID(), hiddenTarget = crypto.randomUUID();
+  const trailEffect = { id: crypto.randomUUID(), enabled: true, settings: { kind: 'trail' as const, count: 1,
+    offsetMs: 400, intervalMs: 100, strength: 0.5, decay: 1, tint: false, color: '#000000' } };
+  const tintEffect = { id: crypto.randomUUID(), enabled: true,
+    settings: { kind: 'silhouette' as const, color: '#1166ff' },
+    keys: [{ timeMs: 0, property: 'enabled', value: false, interpolation: 'step' },
+      { timeMs: 250, property: 'enabled', value: true, interpolation: 'step' }] };
+  const trailScene = createBlankComposition(base, { name: 'Temporal owner', durationMs, width: 48, height: 27 });
+  const trailNested = createBlankComposition(trailScene.project, { name: 'Temporal parent', durationMs, width: 48, height: 27 });
+  const childUse = addCompositionInstance(trailNested.project, trailNested.definition.content.id, trailScene.definition.id);
+  const trailPlaced = addCompositionInstance(childUse.project, shotId, trailNested.definition.id);
+  const renderTemporal = (mode: 'bare' | 'before' | 'after' | 'nested-mask' | 'adjustment', formal = false) => {
+    const stack = mode === 'before' ? [tintEffect, trailEffect] : (mode === 'after' ? [trailEffect, tintEffect] : [trailEffect]);
+    const content = saveCompositionContent(trailPlaced.project, trailScene.definition.id, {
+      ...trailScene.definition.content,
+      layers: [
+        LayerSchema.parse({ id: trailActor, name: 'Moving red tile', source: { kind: 'asset', assetId: mediaIds[0] },
+          x: 13, y: 11, anchor: 'center', zIndex: 0, locked: false, flipX: false, effectStack: stack }),
+        ...(mode === 'nested-mask' || mode === 'adjustment' ? [
+          LayerSchema.parse({ id: trailMask, name: 'Stencil', source: { kind: 'asset', assetId: mediaIds[1] },
+            x: 15, y: 8, anchor: 'center', zIndex: 1, locked: false, flipX: false,
+            maskTargets: [mode === 'nested-mask' ? trailActor : hiddenTarget] }),
+        ] : []),
+        ...(mode === 'adjustment' ? [
+          LayerSchema.parse({ id: hiddenTarget, name: 'Hidden mask target', source: { kind: 'asset', assetId: mediaIds[0] },
+            x: 0, y: 0, anchor: 'center', zIndex: 3, locked: false, flipX: false, visible: false }),
+          LayerSchema.parse({ id: adjustId, name: 'Masked grade', source: { kind: 'control' },
+            x: 0, y: 0, anchor: 'center', zIndex: 2, locked: false, flipX: false, effectStack: [tintEffect],
+            adjustment: { enabled: true, scope: { kind: 'mask', maskLayerId: trailMask, layerIds: [trailActor] } } }),
+        ] : []),
+      ],
+      timelineEvents: [{ id: crypto.randomUUID(), type: 'move', layerId: trailActor, startMs: 0, endMs: 400,
+        from: { x: 13, y: 11 }, to: { x: 37, y: 11 }, easing: 'linear' }],
+    });
+    const reopened = formal ? ProjectSchema.parse(JSON.parse(JSON.stringify(content))) : content;
+    const shot = reopened.shots[0]!;
+    const frame = formal ? evaluateExportShotAtTime(reopened, shot, 400) : evaluateShotAtTime(shot, 400, reopened);
+    const layer = frame.layers.find(row => row.id === trailPlaced.layer.id)!;
+    const visual = resolveLayerVisualParts(reopened, shot, layer, 400);
+    const nested = buildStageNestedGroup(reopened, { id: 'trail-wrap', visual, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 24, ty: 13.5 },
+      sourceMs: 400, opacity: 1, prefix: [] });
+    flushSync(() => tree.render(<Stage width={48} height={27} ref={node => { stage = node; }}>
+      <Layer><StageHistoryImages groups={[nested]} images={nestedImages} /></Layer>
+    </Stage>));
+    const out = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!;
+    const read = (x: number, y: number) => [...out.getImageData(x, y, 1, 1).data];
+    return { inside: read(11, 8), outside: read(11, 20), current: read(38, 8) };
+  };
+  const temporalOrder = { bare: renderTemporal('bare'), before: renderTemporal('before'), after: renderTemporal('after'),
+    formal: renderTemporal('after', true), mask: renderTemporal('nested-mask'), adjustment: renderTemporal('adjustment') };
   const emitter = { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous' as const, durationMs: 3800,
     count: 2, frequency: 3, speed: 16, size: 0.27, lifetimeMs: 900 };
   const captureParticles = (timeMs: number, seed = emitter.seed) => {
@@ -292,7 +343,7 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

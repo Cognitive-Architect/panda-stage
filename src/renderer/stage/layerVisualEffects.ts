@@ -4,6 +4,7 @@ import { createSeededRng } from '../../domain/geometry/radialBurst';
 import { defaultLayerVisualEffects, type LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 
 type Rect = { x: number; y: number; width: number; height: number };
+export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement; rect: Rect };
 
 const blendModes: Record<LayerVisualEffects['blend'], GlobalCompositeOperation> = {
   normal: 'source-over', multiply: 'multiply', screen: 'screen', add: 'lighter',
@@ -175,8 +176,18 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
 }
 
 export function processOrderedLayerEffects(image: ImageData, stack: readonly EvaluatedLayerEffect[], bounds: Rect,
-  origin = { x: 0, y: 0 }, backdrop?: ImageData) {
+  origin = { x: 0, y: 0 }, backdrop?: ImageData, temporal?: ReadonlyMap<string, TemporalEffectUnderlay>) {
   for (const entry of stack) {
+    const underlay = temporal?.get(entry.id);
+    if (underlay) {
+      const foreground = localCanvas(image.width, image.height);
+      foreground.putImageData(image, 0, 0);
+      const combined = localCanvas(image.width, image.height);
+      combined.drawImage(underlay.canvas, underlay.rect.x - origin.x, underlay.rect.y - origin.y);
+      combined.drawImage(foreground.canvas, 0, 0);
+      image.data.set(combined.getImageData(0, 0, image.width, image.height).data);
+      continue;
+    }
     if (!entry.coverage) { nextSpatialPass(image, entry.settings, bounds, backdrop); continue; }
     const { local, clip } = entry.coverage;
     if (clip.empty || !clip.paths.length || typeof Path2D === 'undefined') continue;
@@ -216,14 +227,19 @@ function effectPadding(stack: readonly EvaluatedLayerEffect[]): number {
     : settings.kind === 'distort' ? Math.max(Math.abs(settings.x), Math.abs(settings.y)) : 0), 0);
 }
 
+export function layerEffectPadding(effects: LayerVisualEffects = defaultLayerVisualEffects, ordered: readonly EvaluatedLayerEffect[] = []) {
+  return Math.ceil(Math.max(effects.blur * 3, effects.glow.radius * 3, effects.outline.radius) + effectPadding(ordered));
+}
+
 /** Cache the flattened owner visual, then blend this single draw into the real Stage. */
 export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects: LayerVisualEffects = defaultLayerVisualEffects,
-  ordered: readonly EvaluatedLayerEffect[] = []): void {
-  const padding = Math.ceil(Math.max(effects.blur * 3, effects.glow.radius * 3, effects.outline.radius) + effectPadding(ordered));
-  const x = Math.floor(bounds.x - padding);
-  const y = Math.floor(bounds.y - padding);
-  const width = Math.ceil(bounds.x + bounds.width + padding) - x;
-  const height = Math.ceil(bounds.y + bounds.height + padding) - y;
+  ordered: readonly EvaluatedLayerEffect[] = [], temporal?: ReadonlyMap<string, TemporalEffectUnderlay>): void {
+  const padding = layerEffectPadding(effects, ordered);
+  const underlays = [...(temporal?.values() ?? [])].map(row => row.rect);
+  const x = Math.floor(Math.min(bounds.x, ...underlays.map(rect => rect.x)) - padding);
+  const y = Math.floor(Math.min(bounds.y, ...underlays.map(rect => rect.y)) - padding);
+  const width = Math.ceil(Math.max(bounds.x + bounds.width, ...underlays.map(rect => rect.x + rect.width)) + padding) - x;
+  const height = Math.ceil(Math.max(bounds.y + bounds.height, ...underlays.map(rect => rect.y + rect.height)) + padding) - y;
   if (width <= 0 || height <= 0) return;
   const spatial = effects.blur > 0 || effects.glow.radius > 0 || effects.outline.radius > 0 ||
     Boolean(effects.silhouette) || effects.feather > 0;
@@ -260,7 +276,7 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
         const backdrop = below.getImageData(0, 0, width, height);
         if (spatial) applySpatialEffects(image, effects, localBounds);
         blendWithBackdrop(image, backdrop, effects.blend, 1);
-        processOrderedLayerEffects(image, ordered, localBounds, { x, y }, backdrop);
+        processOrderedLayerEffects(image, ordered, localBounds, { x, y }, backdrop, temporal);
         working.putImageData(image, 0, 0);
         context._applyOpacity(node);
         context.drawImage(working.canvas, 0, 0);
@@ -270,7 +286,7 @@ export function cacheLayerVisualEffects(node: Konva.Group, bounds: Rect, effects
   }
   node.filters(spatial || ordered.length ? [function filter(image: ImageData) {
     if (spatial) applySpatialEffects(image, effects, localBounds);
-    processOrderedLayerEffects(image, ordered, localBounds, { x, y });
+    processOrderedLayerEffects(image, ordered, localBounds, { x, y }, undefined, temporal);
   }] : []);
   node.globalCompositeOperation(blendModes[effects.blend]);
 }

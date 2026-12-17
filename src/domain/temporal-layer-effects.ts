@@ -12,7 +12,7 @@ export function sampleTemporalLayerEffects(project: Project, shot: Shot, layer: 
   const prepared = prepareShotCached(project, shot);
   const sourceStart = layer.startTimeMs ?? 0;
   const effectPositions = new Map(layer.effectStack?.map((row, index) => [row.id, index]));
-  const samples: { id: string; sourceMs: number; layer: EvaluatedLayer; prefix: EvaluatedLayerEffect[]; opacity: number }[] = [];
+  const samples: { id: string; effectId: string; sourceMs: number; layer: EvaluatedLayer; prefix: EvaluatedLayerEffect[]; opacity: number }[] = [];
   for (const { id, settings } of current.effectStack) {
     if (!isTemporalLayerEffect(settings) || settings.strength <= 0) continue;
     for (let i = settings.count - 1; i >= 0; i--) {
@@ -32,7 +32,7 @@ export function sampleTemporalLayerEffects(project: Project, shot: Shot, layer: 
       const prefix = (past.effectStack ?? []).filter(frame =>
         (effectPositions.get(frame.id) ?? Infinity) < position && !isTemporalLayerEffect(frame.settings));
       if (settings.tint) prefix.push({ id: `${id}:tint`, settings: { kind: 'silhouette', color: settings.color } });
-      samples.push({ id: `${id}:${i}`, sourceMs, layer: past, prefix,
+      samples.push({ id: `${id}:${i}`, effectId: id, sourceMs, layer: past, prefix,
         opacity: past.opacity * settings.strength * (settings.decay ** i) });
     }
   }

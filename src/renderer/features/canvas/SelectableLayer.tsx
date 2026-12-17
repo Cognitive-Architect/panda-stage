@@ -1,5 +1,5 @@
 import { createStructuredWarpTexture } from '../../stage/pinWarpCanvas';
-import { StageHistoryImages } from '../../stage/StageRenderer';
+import { StageHistoryImages, StageTemporalVisual } from '../../stage/StageRenderer';
 import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
 import { ParticleSprites } from '../../stage/ParticleSprites';
@@ -698,6 +698,16 @@ export function SelectableLayer({
       onTap={(event) => stopAndSelect(event, layer.id, onSelect)} />
   ) : null;
   const effectBounds = pinWarp ? visualBounds : structuredCanvas?.rect ?? visualBounds;
+  const historyGroups = visual?.history?.length && historyAssets && images
+    ? buildStageHistoryGroups({ assets: historyAssets }, visual) : [];
+  const orderedHistory = Boolean(images && historyGroups.some(({ sample }) => sample.effectId &&
+    effectStack?.some(entry => entry.id === sample.effectId)) && (visual?.compositionCrop || structuredVisual || completeVisualReady));
+  const compositionContents = visual?.compositionCrop ? <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
+    clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
+    <Rect {...visual.compositionCrop} fill="transparent" />
+    {!orderedHistory && historyGroups.length > 0 && images ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
+    {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
+  </Group> : null;
   const clampNode = (node: Konva.Node): void => {
     if (inheritedSpace) return;
     const position = clampLayerPosition({
@@ -863,8 +873,8 @@ export function SelectableLayer({
       x={render.x}
       y={render.y}
       >
-        {!visual?.compositionCrop && visual?.history?.length && historyAssets && images
-          ? <StageHistoryImages groups={buildStageHistoryGroups({ assets: historyAssets }, visual)} images={images} /> : null}
+        {!orderedHistory && !visual?.compositionCrop && historyGroups.length > 0 && images
+          ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
         {layer.source.kind === 'control' ? (
           <Group name="canvas-control-marker">
             <Rect x={-36} y={-36} width={72} height={72} fill="transparent" />
@@ -874,20 +884,19 @@ export function SelectableLayer({
         ) : visual?.compositionCrop ? (
           <Group {...(visual.explicitCompositionCrop ? { clipX: visual.compositionCrop.x, clipY: visual.compositionCrop.y,
             clipWidth: visual.compositionCrop.width, clipHeight: visual.compositionCrop.height } : {})}>
+          {orderedHistory && images ? <StageTemporalVisual bounds={visual.compositionCrop} sourceClip={visual.compositionCrop}
+            effects={effects} stack={effectStack!} groups={historyGroups} images={images}>{compositionContents}</StageTemporalVisual> :
           <Group ref={effects || effectStack?.length ? node => {
             if (node) cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
           } : cacheCompositeVisual}>
-            <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
-              clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
-              <Rect {...visual.compositionCrop} fill="transparent" />
-              {visual.history?.length && historyAssets && images
-                ? <StageHistoryImages groups={buildStageHistoryGroups({ assets: historyAssets }, visual)} images={images} /> : null}
-              {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
-            </Group>
-          </Group>
+            {compositionContents}
+          </Group>}
           </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
+        ) : orderedHistory && images ? (
+          <StageTemporalVisual bounds={effectBounds} effects={pinWarpOwnsEffects ? undefined : effects}
+            stack={effectStack!} groups={historyGroups} images={images}>{structuredVisual ?? renderedParts}</StageTemporalVisual>
         ) : (effects && !pinWarpOwnsEffects || effectStack?.length) && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
             if (!node) return;

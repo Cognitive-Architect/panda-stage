@@ -317,6 +317,8 @@ export interface LayerVisualResources {
 
 export interface LayerHistoryVisual {
   id: string;
+  /** The owner's evaluated stack entry at which these samples become visible. */
+  effectId?: string;
   sourceMs: number;
   matrix: AffineMatrix2D;
   opacity: number;
@@ -1692,7 +1694,6 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const clocked = new Map(nestedTime?.layers.map(item => [item.id, item]));
   const nestedIds = new Set(content.layers.flatMap(item => item.source.kind === 'composition' ? [item.id] : []));
   const parts: LayerVisualPart[] = [];
-  const history: LayerHistoryVisual[] = [];
   const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
   const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
   const evaluatedChildren = frame?.layers.map(child => nestedIds.has(child.id) ? clocked.get(child.id) ?? child : child) ?? [];
@@ -1719,9 +1720,9 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
     const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
-    const ordered = (inner.adjustedEffects ?? child.effectStack ?? []).filter(entry => !isTemporalLayerEffect(entry.settings));
+    const ordered = inner.adjustedEffects ?? child.effectStack ?? [];
     const primary = inner.parts[0];
-    if (primary && (ordered.length || child.visualEffects ||
+    if (primary && (ordered.some(entry => !isTemporalLayerEffect(entry.settings)) || inner.history?.length || child.visualEffects ||
         inner.compositionCrop && (inner.explicitCompositionCrop || child.opacity !== 1))) {
       const clips: VisualCompositionClip[] = mask ? [{ clip: mask, matrix: origin }] : [];
       parts.push({ ...primary, partId: `${evaluated.id}:${child.id}:scoped-effects`, ownerLayerId: evaluated.id,
@@ -1731,9 +1732,6 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
       });
       continue;
     }
-    if (!mask) for (const ghost of inner.history ?? []) history.push({ ...ghost,
-      id: `${child.id}:${ghost.id}`, matrix: multiplyAffineMatrices(position, ghost.matrix), opacity: child.opacity * ghost.opacity,
-    });
     for (const part of inner.parts) {
       if (part.visible === false || part.opacity === 0) continue;
       if (part.bitmapSkin) throw new Error('此合成含暂不支持嵌套的网格蒙皮。');
@@ -1764,7 +1762,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const crop = authoredCrop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
   const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
   return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
-    ...(history.length ? { history } : {}), combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(authoredCrop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
+    combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(authoredCrop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
   };
 }
 
@@ -1826,7 +1824,7 @@ export function resolveLayerVisualParts(
       { ...options, omitTemporalEffects: true });
     if (!historic.parts.length) return [];
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...historic.resources[key]);
-    return [{ id: sample.id, matrix: multiplyAffineMatrices(inverse, world(sample.layer, historic)),
+    return [{ id: sample.id, effectId: sample.effectId, matrix: multiplyAffineMatrices(inverse, world(sample.layer, historic)),
       sourceMs: sample.sourceMs, opacity: Math.min(1, sample.opacity / Math.max(1e-6, evaluated.opacity)), visual: historic,
       prefix: sample.prefix, legacy: sample.layer.visualEffects }];
   });

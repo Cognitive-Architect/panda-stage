@@ -75,7 +75,7 @@ import {
 } from './stageVisualFrame';
 import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects';
 import type { LayerEffectPreview } from './LayerEffectPreview';
-import { cacheLayerVisualEffects, resetLayerVisualEffects } from './layerVisualEffects';
+import { cacheLayerVisualEffects, layerEffectPadding, resetLayerVisualEffects, type TemporalEffectUnderlay } from './layerVisualEffects';
 import { drawStageLayersSynchronously } from './stage-draw-completion';
 import { StageDirtyRectPainter } from './stage-dirty-rects';
 import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
@@ -279,7 +279,17 @@ interface StagePartImagesProps {
   evaluatedPinWarp?: EvaluatedPinWarp | null;
 }
 
-export function StagePartImages({
+export function StagePartImages(props: StagePartImagesProps): React.JSX.Element {
+  const hasOwnHistory = props.historyGroups?.some(group =>
+    group.sample.effectId && props.effectStack?.some(entry => entry.id === group.sample.effectId));
+  if (!hasOwnHistory) return <StagePartImagesBody {...props} />;
+  return <StageTemporalVisual bounds={props.visualBounds} sourceClip={props.sourceClip} effects={props.effects}
+    stack={props.effectStack!} groups={props.historyGroups!} images={props.images} scheduleLayerDraw={props.scheduleLayerDraw}>
+    <StagePartImagesBody {...props} effects={undefined} effectStack={undefined} historyGroups={undefined} />
+  </StageTemporalVisual>;
+}
+
+function StagePartImagesBody({
   ownerLayerId,
   effects,
   effectStack,
@@ -587,6 +597,81 @@ export function StageHistoryImages({ groups, images }: {
       </Group>
     </Group>;
   })}</>;
+}
+
+/** Source samples are rasterized once per temporal pass, not painted as
+ * independent stage layers. The common pixel stack inserts each underlay at
+ * its authored position and applies later spatial effects to the whole owner.
+ */
+export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups, images, scheduleLayerDraw = true, children }: {
+  bounds: VisualLocalRect;
+  sourceClip?: VisualLocalRect;
+  effects?: LayerVisualEffects;
+  stack: readonly EvaluatedLayerEffect[];
+  groups: readonly StageHistoryGroup[];
+  images: ReadonlyMap<string, HTMLImageElement>;
+  scheduleLayerDraw?: boolean;
+  children: React.ReactNode;
+}) {
+  const body = useRef<Konva.Group>(null);
+  const inputs = useRef(new Map<string, Konva.Group>());
+  const passes = new Map<string, StageHistoryGroup[]>();
+  const detached: StageHistoryGroup[] = [];
+  for (const group of groups) {
+    const id = group.sample.effectId;
+    if (!id || !stack.some(entry => entry.id === id)) { detached.push(group); continue; }
+    const list = passes.get(id);
+    if (list) list.push(group);
+    else passes.set(id, [group]);
+  }
+  useLayoutEffect(() => {
+    const node = body.current;
+    if (!node) return;
+    const rasters = new Map<string, TemporalEffectUnderlay>();
+    for (const [id, samples] of passes) {
+      const host = inputs.current.get(id);
+      if (!host) continue;
+      const client = host.getClientRect({ skipTransform: true });
+      const pad = Math.max(0, ...samples.map(({ sample }) => {
+        const m = sample.matrix;
+        return layerEffectPadding(sample.legacy, sample.prefix) * Math.max(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d));
+      }));
+      let left = client.x - pad, top = client.y - pad;
+      let right = client.x + client.width + pad, bottom = client.y + client.height + pad;
+      if (sourceClip) {
+        left = Math.max(left, sourceClip.x); top = Math.max(top, sourceClip.y);
+        right = Math.min(right, sourceClip.x + sourceClip.width); bottom = Math.min(bottom, sourceClip.y + sourceClip.height);
+      }
+      if (right <= left || bottom <= top) continue;
+      const x = Math.floor(left), y = Math.floor(top);
+      const rect = { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
+      host.clearCache();
+      host.cache({ ...rect, pixelRatio: 1 });
+      rasters.set(id, { canvas: host._getCachedSceneCanvas()._canvas, rect });
+    }
+    cacheLayerVisualEffects(node, bounds, effects, stack, rasters);
+    if (scheduleLayerDraw) node.getLayer()?.batchDraw();
+  });
+  const clip = sourceClip ? { clipX: sourceClip.x, clipY: sourceClip.y,
+    clipWidth: sourceClip.width, clipHeight: sourceClip.height } : {};
+  return <>
+    {[...passes].map(([id, samples]) => <Group key={id} listening={false} {...clip} ref={host => {
+      if (!host) { inputs.current.delete(id); return; }
+      // Capture explicitly with cache(top = host). Never paint this source
+      // directly in the stage or in an ancestor's effect/composition cache.
+      if (host.drawScene === Konva.Group.prototype.drawScene) {
+        const draw = host.drawScene;
+        host.drawScene = function (canvas, top, buffer) {
+          return top === this ? draw.call(this, canvas, top, buffer) : this;
+        };
+      }
+      inputs.current.set(id, host);
+    }}><StageHistoryImages groups={samples} images={images} /></Group>)}
+    <Group ref={body}>
+      {detached.length > 0 && <Group {...clip}><StageHistoryImages groups={detached} images={images} /></Group>}
+      {children}
+    </Group>
+  </>;
 }
 
 const PersistentStageParts = memo(StagePartImages, (before, after) => {
@@ -1100,7 +1185,6 @@ export function StageRenderer({
                 x={render.x}
                 y={render.y}
               >
-                {layer.visual.kind !== 'composition' && layer.historyGroups?.length ? <StageHistoryImages groups={layer.historyGroups} images={imageState.images} /> : null}
                 <PersistentStageParts
                   composite={
                     layer.visual.kind === 'composite-character' ||
@@ -1111,7 +1195,7 @@ export function StageRenderer({
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
                   effectStack={layer.visual.adjustedEffects ?? layer.effectStack}
                   sourceClip={layer.visual.compositionCrop}
-                  historyGroups={layer.visual.kind === 'composition' ? layer.historyGroups : undefined}
+                  historyGroups={layer.historyGroups}
                   evaluatedPinWarp={layer.pinWarp ?? null}
                   headGroup={layer.visual.headGroup}
                   images={imageState.images}
