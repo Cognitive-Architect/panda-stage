@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
 import type { SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
@@ -13,6 +14,10 @@ function makeTarget(root: SeriesDeliverySourceInfo, sequenceId: string): Target 
     portraitProfile: sequence?.presentations?.find(row => row.height > row.width)?.id };
 }
 const starter = (paths: string[]) => paths.join('\n');
+const retargetable = (row: SeriesDeliveryResultRow, batchId: string): QueueReceipt | undefined => {
+  const receipt = 'state' in row ? row : 'queue' in row && row.queue && 'state' in row.queue ? row.queue : undefined;
+  return receipt?.series?.batchId === batchId && ['attention', 'failed', 'paused'].includes(receipt.state) ? receipt : undefined;
+};
 
 export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [paths, setPaths] = useState(starter(roots));
@@ -32,8 +37,15 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
+  function clearRetarget() {
+    setRetargetJob(''); setNextPath(''); setRetryMode('frozen'); setExpectedSavedAt('');
+    retargetAttempt.current = null;
+  }
+  function replaceResults(rows: SeriesDeliveryResultRow[]) {
+    clearRetarget(); setResults(rows);
+  }
   function changePaths(next: string) {
-    setPaths(next); setTargets([]); setResults([]); setPreviewed(false);
+    setPaths(next); setTargets([]); replaceResults([]); setPreviewed(false);
   }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
@@ -71,7 +83,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           if (!loaded.some(target => target.root.projectId === model.projectId))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
-        setTargets(loaded); setPreviewed(false);
+        setTargets(loaded); replaceResults([]); setPreviewed(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
         const used = new Set(targets.filter(item => item !== target && item.root.projectId === target.root.projectId).map(item => item.sequenceId));
@@ -112,18 +124,18 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <button type="button" disabled={!directory || !targets.length} onClick={() => void operate(async () => {
         const value = await run(targetFor('preview'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
-        setResults(value.results); setPreviewed(true);
+        replaceResults(value.results); setPreviewed(true);
       })}>预览输出路径和冲突</button>
       <button type="button" disabled={!previewed} onClick={() => void operate(async () => {
         const value = await run(targetFor('submit'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付回执。');
-        setResults(value.results);
+        replaceResults(value.results);
       })}>冻结并提交</button>
-      <label>交付批次 ID<input value={batchId} onChange={event => { setBatchId(event.target.value); setPreviewed(false); }} /></label>
+      <label>交付批次 ID<input value={batchId} onChange={event => { setBatchId(event.target.value); replaceResults([]); setPreviewed(false); }} /></label>
       <button type="button" onClick={() => void operate(async () => {
         const value = await run({ kind: 'status', batchId });
         if (!('items' in value)) throw new Error('没有收到队列状态。');
-        setResults(value.items);
+        replaceResults(value.items);
       })}>查看批次</button>
     </fieldset>
     {!!results.length && <ol>{results.map(row => {
@@ -134,9 +146,9 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         {'projectName' in row && row.projectName} · {'outputPath' in row && row.outputPath} · {receipt?.state ?? ''}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖' : ''}{receipt?.reason ? ` · ${receipt.reason}` : ''}
         {error ? ` · ${error}` : ''}
-        {receipt?.series && ['attention', 'failed', 'paused'].includes(receipt.state) && <button type="button" onClick={() => {
-          setRetargetJob(receipt.jobId); setNextPath(''); setRetryMode('frozen');
-          setExpectedSavedAt(receipt.series?.sourceUpdatedAt ?? '');
+        {receipt && retargetable(row, batchId) && <button type="button" disabled={busy} onClick={() => {
+          clearRetarget();
+          setRetargetJob(receipt.jobId); setExpectedSavedAt(receipt.series?.sourceUpdatedAt ?? '');
         }}>仅给这份换目标</button>}
       </li>;
     })}</ol>}
@@ -147,6 +159,11 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         <option value="frozen">沿用冻结稿</option><option value="reprepare">重新准备我指定的保存版本</option></select></label>
       {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
       <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
+        const selected = results.find(item => item.jobId === retargetJob);
+        if (!selected || !retargetable(selected, batchId)) {
+          clearRetarget();
+          throw new Error('这份任务已不在当前批次，请重新选择。');
+        }
         const request = { jobId: retargetJob, outputPath: nextPath.trim(),
           mode: retryMode, expectedSavedAt: retryMode === 'reprepare' ? expectedSavedAt : undefined };
         const key = JSON.stringify(request);
@@ -156,13 +173,13 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         if (!('state' in row) || row.jobId !== retargetJob) throw new Error('没有收到这份任务的换目标回执。');
         setResults(results.map(item => item.jobId === retargetJob ? row : item));
         const log = row.retargets?.find(item => item.operationId === attempt.operationId);
-        if (log?.state === 'applied') { setRetargetJob(''); retargetAttempt.current = null; }
+        if (log?.state === 'applied') clearRetarget();
         else if (log?.state === 'failed') {
           retargetAttempt.current = null;
           throw new Error(log.message ?? '换目标失败，没有覆盖原文件。');
         } else throw new Error('换目标仍在结算，再次确认会查询同一次操作。');
       })}>确认安全目标并重试</button>
-      <button type="button" onClick={() => setRetargetJob('')}>取消</button>
+      <button type="button" onClick={clearRetarget}>取消</button>
     </fieldset>}
     {issue && <p role="alert">{issue}</p>}
   </details>;

@@ -56,3 +56,43 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
     vi.unstubAllGlobals();
   }
 });
+
+it('drops a retarget draft when the operator views another delivery batch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const projectId = crypto.randomUUID(), batchA = crypto.randomUUID(), batchB = crypto.randomUUID();
+  const jobs = [crypto.randomUUID(), crypto.randomUUID()];
+  const request = vi.fn(async (action: SeriesDeliveryAction) => {
+    if (action.kind !== 'status') throw new Error('A stale row must not reach retarget');
+    const index = action.batchId === batchA ? 0 : 1;
+    return { ok: true, value: { items: [{ jobId: jobs[index], projectId, projectName: index ? '乙' : '甲', state: 'paused',
+      series: { batchId: action.batchId, sourceUpdatedAt: '2026-12-16T00:00:00Z' },
+      outputPath: index ? 'D:/b.mp4' : 'D:/a.mp4' }] } };
+  });
+  vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (text: string) => Array.from(host.querySelectorAll('button')).find(item => item.textContent === text);
+  const write = async (label: string, value: string) => act(async () => {
+    const input = Array.from(host.querySelectorAll('label')).find(item => item.textContent?.startsWith(label))!.querySelector('input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(SeriesDeliveryPanel)));
+    await write('交付批次 ID', batchA);
+    await act(async () => button('查看批次')!.click());
+    await act(async () => button('仅给这份换目标')!.click());
+    await write('新路径', 'D:/replacement.mp4');
+    expect(button('确认安全目标并重试')?.disabled).toBe(false);
+    await write('交付批次 ID', batchB);
+    await act(async () => button('查看批次')!.click());
+    expect(host.textContent).toContain('D:/b.mp4');
+    expect(button('确认安全目标并重试')).toBeUndefined();
+    expect(request.mock.calls.map(([action]) => action.kind)).toEqual(['status', 'status']);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
