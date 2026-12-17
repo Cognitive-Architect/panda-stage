@@ -44,7 +44,7 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
   const targetId = targetProject.characters.at(-1)!.id;
   const targetRig = withBones(targetProject, targetId, [
     { id: targetRoot, parentBoneId: null, semanticSlot: 'root', restLocal: { x: 0, y: 0, rotationDeg: 0 } },
-    { id: targetHand, parentBoneId: targetRoot, semanticSlot: 'hand.L', length: 40, restLocal: { x: 40, y: 0, rotationDeg: 0 } },
+    { id: targetHand, parentBoneId: targetRoot, semanticSlot: 'hand.L', length: 40, minDeg: -5, maxDeg: 5, restLocal: { x: 40, y: 0, rotationDeg: 0 } },
   ]);
   const { project, layer } = new LayerService().createFromAdaptiveCharacter(targetRig, f.shotId, targetId, { x: 100, y: 200 });
   const target = adaptiveCharacterOf(project, targetId);
@@ -140,9 +140,14 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
   ] });
   expect(adaptiveCharacterOf(partial.project, targetId).actions?.[0]).toMatchObject({
     tracks: [{ partId: targetPartId, property: 'transform.offsetY' }],
-    boneTracks: [{ boneId: targetHand, property: 'transform.rotationDeg' }],
+    boneTracks: [{ boneId: targetHand, property: 'transform.rotationDeg', keys: [
+      expect.objectContaining({ timeMs: 0, value: 0 }), expect.objectContaining({ timeMs: 500, value: 5 }),
+    ] }],
   });
-  expect(partial.missingSourceBoneIds).toContain(sourceHand);
-  expect(partial.boneMappingWarnings).toEqual([expect.stringContaining('已跳过')]);
+  expect(partial.missingSourceBoneIds).not.toContain(sourceHand);
+  expect(partial.boneMappingWarnings).toEqual(expect.arrayContaining([expect.stringContaining('已跳过'), expect.stringContaining('限制裁剪')]));
+  expect(() => planMappedCharacterMotion(long, f.shotId, layer.id, 0, { ...input, rules: [], boneRules: [
+    { ...boneRules[0]!, properties: ['transform.offsetX', 'transform.offsetY'] },
+  ] })).toThrow(/缩短源动作/);
 
 });

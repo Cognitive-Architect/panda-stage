@@ -92,6 +92,20 @@ it('reopens, restores one character bake, then regenerates from the changed live
   expect(speech.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
   expect(formal(speech, 2500)).toEqual(formal(liveChanged, 2500));
 
+  const bodyOnly = upsertCharacterController(legacy, characterId, {
+    id: CTRL_B, name: 'Pose and face', dimension: '1d', priority: 0, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, parts: { [part0]: { rotationDeg: 0 } } },
+      { id: crypto.randomUUID(), x: 1, parts: { [part0]: { rotationDeg: 90 } } },
+    ],
+  });
+  const changedShot = bodyOnly.shots.find(row => row.id === shotId)!;
+  const changedLayer = changedShot.layers.find(row => row.id === layerId)!;
+  expect(legacyCharacterBakeExpressions(bodyOnly, changedShot, changedLayer, CTRL_B, 1000).map(event => event.id))
+    .toEqual(candidates.map(event => event.id));
+  const picked = editLayerMotionBake(bodyOnly, { ...request, legacyExpressionIds: candidates
+    .filter(event => event.id !== insideManual).map(event => event.id) });
+  expect(picked.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
+
   const regenerated = bake(restored, 1000, 2000).project;
   expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
   // Replacing the exact same bake samples the live value, not its old keys.

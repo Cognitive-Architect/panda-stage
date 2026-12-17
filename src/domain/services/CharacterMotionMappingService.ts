@@ -102,7 +102,10 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
         : [...new Set([...authoredTimes, ...Array.from({ length: frames }, (_, i) => frameTimeMs(i, fps))])];
       if (!samples || samples.length > 1200) {
         const skipped = new Set<string>(mapped.mixedTranslationProperties);
-        boneTracks.push(...mapped.boneTracks.filter(track => !skipped.has(track.property)));
+        const retained = mapped.boneTracks.filter(track => !skipped.has(track.property));
+        if (retained.length) missingSourceBoneIds.delete(rule.sourceBoneId);
+        boneTracks.push(...retained);
+        warnings.push(...mapped.warnings);
         warnings.push(`「${targetBone.name ?? targetBone.id}」的混合位移轴超过逐帧采样上限，已跳过。缩短源动作后可重试；其他属性保留。`);
         continue;
       }
@@ -163,7 +166,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   }
   const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], warnings: [] }
     : mapBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
-  if (!tracks.length && !bones.boneTracks.length) throw new Error('没有可应用的身体部件或骨骼属性。');
+  if (!tracks.length && !bones.boneTracks.length) throw new Error(bones.warnings.join('；') || '没有可应用的身体部件或骨骼属性。');
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
   const headAnchorPartId = tracks.some(track => track.partId === mappedAnchor) ? mappedAnchor : undefined;
   const partPivotOffsets = rules.flatMap(({ targetPartId, pivotOffset }) => targetPartId && (pivotOffset.x || pivotOffset.y) &&

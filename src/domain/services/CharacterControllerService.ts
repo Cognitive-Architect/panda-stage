@@ -509,15 +509,22 @@ export function legacyCharacterBakeExpressions(project: Project, shot: Shot, lay
   const target = ranges.find(row => row.controllerId === controllerId && row.startMs === startMs);
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
   const character = project.characters.find(row => row.id === characterId);
-  const controller = character?.mode === 'adaptive-parts' ? character.controllers?.find(row => row.id === controllerId) : undefined;
-  if (!target || !controller?.samples.some(sample => sample.expressionId)) return [];
+  const controllers = character?.mode === 'adaptive-parts' ? character.controllers ?? [] : [];
+  const controller = controllers.find(row => row.id === controllerId);
+  if (!target || !controller) return [];
   const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event =>
     event.layerId === layer.id && event.startMs >= target.startMs && event.startMs <= target.endMs);
   if (expressions.some(event => event.localControllerBakeId === controllerId)) return [];
-  // An overlapping arm-only bake cannot own an expression. When another
-  // face controller or a manual event could own it, keep it visible as a
-  // candidate: restoration always needs an explicit selection for these rows.
-  return expressions.filter(event => !event.localControllerBakeId && event.endMs <= Math.max(target.endMs, event.startMs + 1));
+  const canStillAuthorExpression = controller.samples.some(sample => sample.expressionId);
+  const faceOwners = new Set(controllers.filter(row => row.id !== controllerId &&
+    row.samples.some(sample => sample.expressionId)).map(row => row.id));
+  // Current samples are not a history of the bake. They can distinguish an
+  // overlapping body-only range when another face owner is still known, but
+  // a legacy expression otherwise stays available for manual confirmation.
+  return expressions.filter(event => !event.localControllerBakeId &&
+    event.endMs <= Math.max(target.endMs, event.startMs + 1) &&
+    (canStillAuthorExpression || !ranges.some(row => faceOwners.has(row.controllerId) &&
+      row.startMs <= event.startMs && event.endMs <= Math.max(row.endMs, event.startMs + 1))));
 }
 
 export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,

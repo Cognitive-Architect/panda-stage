@@ -229,6 +229,56 @@ describe('Expansion #1777 axis retargeting', () => {
     }
   });
 
+  it('does not include a different source branch through a structural descendant alias', () => {
+    const { project, characterId, shotId, layerId } = rig();
+    const left = crypto.randomUUID(), right = crypto.randomUUID(), recipientLeft = crypto.randomUUID();
+    const source = project.characters.find(item => item.id === characterId)!;
+    if (source.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
+    const hand = { length: 12, restLocal: { x: 12, y: 0, rotationDeg: 0 } };
+    const withHands = withBones(project, characterId, [...source.bones!,
+      { ...hand, id: left, name: '左手', semanticSlot: 'hand.L', parentBoneId: torso },
+      { ...hand, id: right, name: '右手', semanticSlot: 'hand.R', parentBoneId: pelvis },
+    ]);
+    const targetId = crypto.randomUUID(), voiceId = crypto.randomUUID();
+    const [newRoot, newTorso] = [crypto.randomUUID(), crypto.randomUUID()];
+    const voice = project.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+    const sourceAction = { id: crypto.randomUUID(), kind: 'layered' as const, tracks: [], name: '左上臂与右手',
+      boneTracks: [] };
+    const ready = ProjectSchema.parse({ ...withHands, characters: [...withHands.characters, {
+      ...source, id: targetId, name: '替补', defaultVoiceProfileId: voiceId,
+      parts: source.parts.map(part => ({ ...part, partId: crypto.randomUUID() })),
+      bones: [{ ...source.bones![0]!, id: newRoot }, { ...source.bones![1]!, id: newTorso, parentBoneId: newRoot, partId: undefined },
+        { ...hand, id: recipientLeft, name: '左手', semanticSlot: 'hand.L', parentBoneId: newRoot }],
+    }], voiceProfiles: [...project.voiceProfiles, { ...voice, id: voiceId, characterId: targetId }],
+    universalMotions: project.universalMotions?.map(motion => ({ ...motion,
+      referenceSkeleton: [...motion.referenceSkeleton, { ...hand, slot: 'hand.R', parentSlot: 'hips' }],
+      channels: [
+        { ...motion.channels[0]!, property: 'transform.rotationDeg', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+        ] }, { ...motion.channels[1]!, slot: 'hand.R' },
+      ],
+    })) });
+    const rule = { mirror: false, amplitudeScale: 1, translationScale: 1, translationScaleMode: 'auto-proportion' as const };
+    const targetPlan = planUniversalMotionRetarget(ready, motionId, targetId, { rules: [
+      { ...rule, sourceSlot: 'torso', targetBoneId: newTorso }, { ...rule, sourceSlot: 'hand.R', targetBoneId: recipientLeft },
+    ] });
+    const placed = applyUniversalMotionRetarget(ready, motionId, { shotId, layerId, startMs: 0, endMs: 1000 }).project;
+    const masked = ProjectSchema.parse({ ...placed, characters: placed.characters.map(row => row.id !== targetId ? row : {
+      ...row, actions: [{ ...sourceAction, boneTracks: targetPlan.boneTracks }],
+      universalMotionMappings: [{ universalMotionId: motionId, generatedActionId: sourceAction.id, rules: targetPlan.rules,
+        rootMotionMode: targetPlan.rootMotionMode, allowExaggeration: false }],
+    }), shots: placed.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+      event.type === 'character-action' && event.layerId === layerId ? { ...event, mask: { boneIds: [torso] } } : event),
+    })) });
+    const result = replaceCharacterDefinitionInPlace(masked, { shotId, layerId, targetCharacterId: targetId }).project;
+    const frame = evaluateShotAtTime(result.shots[0]!, 500, result, { observeActionMix: true }).layers.find(row => row.id === layerId)!;
+    expect(frame.characterBonePose?.find(row => row.boneId === newTorso)?.values.rotationDeg).toBeCloseTo(10);
+    expect(frame.characterBonePose?.find(row => row.boneId === recipientLeft)?.values.offsetY).toBe(0);
+    expect(frame.layeredCharacterAction?.channelMix).not.toContainEqual(expect.objectContaining({
+      target: expect.objectContaining({ boneId: recipientLeft }),
+    }));
+  });
+
   it('converts a native bone offset into the rotated and shorter target parent frame', () => {
     const { project, characterId, shotId, layerId } = rig();
     const source = project.characters.find(item => item.id === characterId);

@@ -1105,6 +1105,7 @@ export function replaceCharacterDefinitionInPlace(
   const generatedMappings: CharacterUniversalMotionMapping[] = [];
   const generatedByAction = new Map<string, string>();
   const boneMasksByAction = new Map<string, Map<string, string[]>>();
+  const occupiedTargetBonesByAction = new Map<string, Set<string>>();
   const nextPreferredMappings = new Map<string, CharacterUniversalMotionMapping>();
   const mixedActions = new Map<string, { slots: readonly string[]; canBake: boolean; baked: boolean }>();
   const resolveActionId = (srcActionId: string): string | null => {
@@ -1154,6 +1155,7 @@ export function replaceCharacterDefinitionInPlace(
         maskBones.set(rule.targetBoneId, targets);
       }
       boneMasksByAction.set(srcActionId, maskBones);
+      occupiedTargetBonesByAction.set(srcActionId, new Set(tracks.map(track => track.boneId)));
       const matchingMapping = [...targetChar.universalMotionActionSources ?? [], ...targetChar.universalMotionMappings ?? [],
         ...generatedMappings].find(item => item.universalMotionId === sourceMotion.universalMotionId &&
           item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
@@ -1220,6 +1222,7 @@ export function replaceCharacterDefinitionInPlace(
       const mixed = mixedActions.get(ev.actionId);
       if (mixed) mixedAxisSegments.push({ kind: 'action', actionId: ev.actionId, startMs: ev.startMs, endMs: ev.endMs, ...mixed });
       const maskBones = boneMasksByAction.get(ev.actionId);
+      const occupiedTargets = occupiedTargetBonesByAction.get(ev.actionId);
       const mask = ev.mask;
       // Descendants belong to the original rig. A user-paired destination
       // bone may live in another branch, and target-only descendants must not
@@ -1228,8 +1231,12 @@ export function replaceCharacterDefinitionInPlace(
       const selectedBones = expandSource ? [...characterActionMaskBoneIds(mask, sourceChar) ?? []] : mask?.boneIds;
       const selectedParts = expandSource ? [...characterActionMaskPartIds(mask, sourceChar) ?? []] : mask?.partIds;
       if (mapped) nextEvents.push({ ...ev, actionId: mapped, ...(mask ? { mask: { ...mask,
-        ...(selectedBones ? { boneIds: [...new Set(selectedBones.flatMap(id =>
-          maskBones?.get(id) ?? (boneMap[id] ? [boneMap[id]!] : [])))] } : {}),
+        ...(selectedBones ? { boneIds: [...new Set(selectedBones.flatMap(id => {
+          const destination = boneMap[id];
+          // A structural-only alias must not enable a track regenerated from
+          // another source bone (for instance a sibling's manual pairing).
+          return maskBones?.get(id) ?? (destination && !occupiedTargets?.has(destination) ? [destination] : []);
+        }))] } : {}),
         ...(selectedParts ? { partIds: [...new Set(selectedParts.flatMap(id => partMap[id] ? [partMap[id]!] : []))] } : {}),
         ...(expandSource ? { includeBoneDescendants: false } : {}),
       } } : {}) });
