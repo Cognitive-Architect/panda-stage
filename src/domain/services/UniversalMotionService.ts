@@ -107,6 +107,8 @@ export interface UniversalMotionRetargetPlan {
 }
 
 export interface UniversalMotionApplyOptions extends UniversalMotionRetargetOptions {
+  /** A placement multiplier, never written into the reusable Bone tracks. */
+  readonly eventAmplitudeScale?: number;
   readonly shotId: string;
   readonly layerId: string;
   readonly startMs: number;
@@ -962,6 +964,7 @@ export function applyUniversalMotionRetarget(
     ...(options.loop !== undefined ? { loop: options.loop } : {}),
     ...(options.priority !== undefined ? { priority: options.priority } : {}),
     ...(options.weight !== undefined ? { weight: options.weight } : {}),
+    ...(options.eventAmplitudeScale !== undefined ? { amplitudeScale: options.eventAmplitudeScale } : {}),
     ...(options.blendMode !== undefined ? { blendMode: options.blendMode } : {}),
     ...(options.fadeInMs !== undefined ? { fadeInMs: options.fadeInMs } : {}),
     ...(options.fadeOutMs !== undefined ? { fadeOutMs: options.fadeOutMs } : {}),

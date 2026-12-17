@@ -155,7 +155,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
             if (candidates.length === 1) {
               try {
                 const retargeted = applyUniversalMotionRetarget(draft, candidates[0]!.id, {
-                  ...target, endMs, amplitudeScale: strength, loop: step.loop,
+                  ...target, endMs, eventAmplitudeScale: strength, loop: step.loop,
                   playbackRate: Math.max(CHARACTER_ACTION_SOURCE_MIN_RATE, Math.min(CHARACTER_ACTION_SOURCE_MAX_RATE, tempo * (step.sourceRate ?? 1))),
                 });
                 if (retargeted.plan.ambiguousSlots.length) throw new Error('通用动作有多义骨骼，请先保存明确映射。');

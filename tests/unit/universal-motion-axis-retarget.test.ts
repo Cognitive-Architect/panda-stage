@@ -73,6 +73,15 @@ describe('Expansion #1777 axis retargeting', () => {
     const expectedOffset = evaluateAnimationTrackAtTime(plan.boneTracks.find(row => row.property === 'transform.offsetY')!, 500);
     expect(expectedOffset).toBeCloseTo(10);
     expect(read(reopened).offsetY).toBeCloseTo(expectedOffset);
+    const longer = ProjectSchema.parse({ ...registered, shots: registered.shots.map(row => ({ ...row, durationMs: 4000 })) });
+    const rehearsals = [1.5, 1.5, 1].reduce((working, strength, index) => applyEnsembleRecipe(working, {
+      shotId, recipeId: registered.actionRecipes!.at(-1)!.id, startMs: index * 1250, tempo: 1, strength,
+      spacing: 1, slotBindings: { sender: layerId },
+    }).project, longer);
+    expect(rehearsals.characters.find(row => row.id === characterId)?.actions).toHaveLength(plainActionCount + 1);
+    const performances = [500, 1750, 3000].map(timeMs => evaluateShotAtTime(rehearsals.shots[0]!, timeMs, rehearsals)
+      .layers.find(row => row.id === layerId)?.characterBonePose?.find(pose => pose.boneId === torso)?.values.offsetY);
+    expect(performances).toEqual([15, 15, 10]);
   });
 
   it('keeps the shared action valid when a second director take is reopened', () => {
@@ -132,7 +141,7 @@ describe('Expansion #1777 axis retargeting', () => {
     expect(saved.boneTracks.every(track => track.boneId === duplicate)).toBe(true);
   });
 
-  it('replaces both earlier and later placements of the same motion with their own authored rules', () => {
+  it.each([0, 63, 64])('preserves distinct placements and target mapping with %i stored actions', poolSize => {
     const { project, characterId, shotId, layerId } = rig();
     const source = project.characters.find(item => item.id === characterId);
     if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
@@ -147,7 +156,29 @@ describe('Expansion #1777 axis retargeting', () => {
         parentBoneId: bone.parentBoneId ? boneIds.get(bone.parentBoneId) : null,
         partId: bone.partId ? aliases.get(bone.partId) : undefined })),
     }], voiceProfiles: [...project.voiceProfiles, { ...profile, id: profileId, characterId: targetId }] });
-    const first = applyUniversalMotionRetarget(withTarget, motionId, { shotId, layerId, startMs: 0, endMs: 1000, weight: 0.8 }).project;
+    const manualBone = crypto.randomUUID();
+    const target = withTarget.characters.find(row => row.id === targetId)!;
+    if (target.mode !== 'adaptive-parts') throw new Error('Missing target rig.');
+    const automaticBone = target.bones!.find(row => row.id === boneIds.get(torso))!;
+    const withManual = withBones(withTarget, targetId, [...target.bones!,
+      { ...automaticBone, id: manualBone, semanticSlot: undefined, partId: undefined, name: '备用对应骨' }]);
+    const targetRule = { sourceSlot: 'torso' as const, targetBoneId: manualBone, mirror: false,
+      amplitudeScale: 1, translationScale: 1, translationScaleMode: 'auto-proportion' as const };
+    const presetActions = [1, ...(poolSize === 64 ? [0.5] : [])].map(amplitudeScale => {
+      const plan = planUniversalMotionRetarget(withManual, motionId, targetId, { rules: [{ ...targetRule, amplitudeScale }] });
+      const id = crypto.randomUUID();
+      return {
+        action: { id, name: `已保存接件 ${amplitudeScale}`, kind: 'layered' as const, tracks: [], boneTracks: plan.boneTracks },
+        source: { universalMotionId: motionId, generatedActionId: id, rules: plan.rules,
+          rootMotionMode: plan.rootMotionMode, allowExaggeration: false },
+      };
+    });
+    const seeded = poolSize ? ProjectSchema.parse({ ...withManual, characters: withManual.characters.map(row => row.id !== targetId ? row : {
+      ...row, actions: [...presetActions.map(item => item.action), ...Array.from({ length: poolSize - presetActions.length }, (_, index) =>
+        ({ ...presetActions[0]!.action, id: crypto.randomUUID(), name: `其他动作 ${index}` }))],
+      universalMotionMappings: [presetActions[0]!.source], universalMotionActionSources: presetActions.map(item => item.source),
+    }) }) : withTarget;
+    const first = applyUniversalMotionRetarget(seeded, motionId, { shotId, layerId, startMs: 0, endMs: 1000, weight: 0.8 }).project;
     const both = applyUniversalMotionRetarget(first, motionId, { shotId, layerId, startMs: 1000, endMs: 2000, weight: 0.6,
       rules: [{ sourceSlot: 'torso', targetBoneId: torso, mirror: false, amplitudeScale: 0.5, translationScale: 1,
         translationScaleMode: 'auto-proportion' }] }).project;
@@ -160,11 +191,18 @@ describe('Expansion #1777 axis retargeting', () => {
     const finalTrackValues = placed.map(event => {
       const action = actor.actions?.find(row => row.id === event.actionId);
       if (!action || !('kind' in action)) throw new Error('Lost placed action.');
-      const y = action.boneTracks?.find(row => row.boneId === boneIds.get(torso) && row.property === 'transform.offsetY');
+      const y = action.boneTracks?.find(row => row.boneId === (poolSize ? manualBone : boneIds.get(torso)) && row.property === 'transform.offsetY');
       return y && evaluateAnimationTrackAtTime(y, 500);
     });
     expect(finalTrackValues).toEqual([5, 2.5]);
     expect(actor.universalMotionActionSources).toHaveLength(2);
+    if (poolSize) {
+      expect(actor.actions).toHaveLength(64);
+      expect(placed[0]?.actionId).toBe(presetActions[0]?.action.id);
+      expect(actor.universalMotionMappings).toEqual([presetActions[0]!.source]);
+      const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(result)));
+      expect(planUniversalMotionRetarget(saved, motionId, targetId).rules[0]?.targetBoneId).toBe(manualBone);
+    }
   });
 
   it('converts a native bone offset into the rotated and shorter target parent frame', () => {

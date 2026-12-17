@@ -1088,12 +1088,18 @@ export function replaceCharacterDefinitionInPlace(
     if (sourceMotion && targetChar.mode === 'adaptive-parts' && targetChar.bones?.length) {
       const generated = generatedByAction.get(srcActionId);
       if (generated) return generated;
-      if (dstActions.length + generatedActions.length >= 64) return null;
-      const sourceRules = new Map(sourceMotion.rules.map(rule => [rule.sourceSlot, rule]));
+      const targetPreference = targetChar.universalMotionMappings?.find(row => row.universalMotionId === sourceMotion.universalMotionId);
+      const targetRules = new Map(targetPreference?.rules.map(rule => [rule.sourceSlot, rule]));
+      const chosen = input.targetOverrides?.boneMap ?? {};
       let plan: ReturnType<typeof planUniversalMotionRetarget>;
       try {
-        const rules = [...sourceRules.values()].map(rule =>
-          ({ ...rule, targetBoneId: rule.targetBoneId ? boneMap[rule.targetBoneId] : undefined }));
+        const rules = sourceMotion.rules.map(rule => {
+          if (!rule.targetBoneId) return rule;
+          const saved = targetRules.get(rule.sourceSlot);
+          const targetBoneId = Object.hasOwn(chosen, rule.targetBoneId) ? boneMap[rule.targetBoneId]
+            : saved ? saved.targetBoneId : boneMap[rule.targetBoneId];
+          return { ...rule, targetBoneId };
+        });
         const options = { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration };
         plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id, options);
         if (plan.translationBakeSlots.length) {
@@ -1107,6 +1113,17 @@ export function replaceCharacterDefinitionInPlace(
       const tracks = mixedActions.get(srcActionId)?.baked ? plan.boneTracks : plan.boneTracks.filter(track =>
         !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
       if (!tracks.length) return null;
+      const matchingMapping = [...targetChar.universalMotionActionSources ?? [], ...targetChar.universalMotionMappings ?? [],
+        ...generatedMappings].find(item => item.universalMotionId === sourceMotion.universalMotionId &&
+          item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
+          JSON.stringify(item.rules) === JSON.stringify(plan.rules) &&
+          [...dstActions, ...generatedActions].some(action => action.id === item.generatedActionId &&
+            'kind' in action && !action.instanceScope && !action.tracks.length && JSON.stringify(action.boneTracks) === JSON.stringify(tracks)));
+      if (matchingMapping) {
+        generatedByAction.set(srcActionId, matchingMapping.generatedActionId);
+        return matchingMapping.generatedActionId;
+      }
+      if (dstActions.length + generatedActions.length >= 64) return null;
       const names = new Set([...dstActions, ...generatedActions].map(item => item.name.toLowerCase()));
       const baseName = plan.universalMotionName.slice(0, 52);
       let name = baseName;
@@ -1117,7 +1134,8 @@ export function replaceCharacterDefinitionInPlace(
       generatedActions.push(action);
       const mapping = CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules });
       generatedMappings.push(mapping);
-      if (sourceChar.mode === 'adaptive-parts' && sourceChar.universalMotionMappings?.some(item => item.generatedActionId === srcActionId))
+      if (!targetPreference && sourceChar.mode === 'adaptive-parts' &&
+        sourceChar.universalMotionMappings?.some(item => item.generatedActionId === srcActionId))
         nextPreferredMappings.set(sourceMotion.universalMotionId, mapping);
       generatedByAction.set(srcActionId, action.id);
       return action.id;
