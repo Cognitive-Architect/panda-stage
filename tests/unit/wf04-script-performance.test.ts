@@ -4,6 +4,7 @@ import { applyDirectorStylePass, saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } fr
 import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { scriptReworkDialogueOptions } from '../../src/domain/scene/scriptReworkDialogueOptions';
 import { captureGenesisScriptSource, planGenesisScriptUpdate } from '../../src/domain/scene/genesisScriptUpdate';
 import { TimelineEventBatchService } from '../../src/domain/services/TimelineEventBatchService';
 import { describe, expect, it } from 'vitest';
@@ -1460,4 +1461,38 @@ it('previews a native multi-actor handoff with its prop, sound and effect in bot
   const bad = planScriptPerformance(project, script.replace('receiver:角色2', 'receiver:角色1'), options);
   expect(bad.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'issue', issueCode: 'TARGET_LAYER_UNRESOLVED' });
   expect(bad.candidateProject?.shots.find(row => row.id === bad.createdShotIds[0])?.timelineMarkers ?? []).toHaveLength(0);
+});
+
+it('offers the speaker’s trigger line when reworking the listener only, preserving the speaker and other cues', () => {
+  const project = buildWf04Project();
+  const original = ['镜头：听者反应', '时长：7200ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：第一句，不触发。', '小师妹：我听着。', '师兄：第三句，请回应。', '表演：',
+    '1｜淡入｜目标=角色1｜时长=250ms', '3｜淡入｜目标=角色2｜时长=250ms'].join('\n');
+  const baseOptions = { bindSpeakerInstances: true };
+  const seed = planScriptPerformance(project, original, baseOptions);
+  const options = { ...baseOptions, previousDialogueRows: seed.dialogueDraftRows, previousDialogueRowsAreMapped: true,
+    overrides: { audioByDraftRowId: Object.fromEntries(seed.dialogueDraftRows.map((row, index) =>
+      [row.draftRowId, { audioAssetId: [AUDIO_IDS.a1, AUDIO_IDS.a2, AUDIO_IDS.a5][index]! }])) } };
+  const plan = planScriptPerformance(project, original, options);
+  const saved = captureGenesisScriptSource(plan)!;
+  const source = saved.genesisScriptSources!.at(-1)!;
+  const shot = saved.shots.find(row => row.id === plan.createdShotIds[0])!;
+  const listener = shot.layers.find(row => row.source.kind === 'character' && row.source.characterId === CHAR2_ID)!;
+  const [first, own, trigger] = shot.dialogues;
+  expect(trigger?.speakerLayerId).not.toBe(listener.id);
+  expect(scriptReworkDialogueOptions(shot, listener.id, source.shots[0]!.performances).map(row => [row.line.id, row.triggerOnly]))
+    .toEqual([[own!.id, false], [trigger!.id, true]]);
+  expect(scriptReworkDialogueOptions(shot, listener.id).map(row => row.line.id)).toContain(trigger!.id);
+  const edited = original.replace('第一句，不触发。', '第一句，尝试误改。')
+    .replace('3｜淡入｜目标=角色2｜时长=250ms', '3｜淡入｜目标=角色2｜时长=500ms');
+  const fresh = planScriptPerformance(project, edited, options);
+  const bindings = Object.fromEntries(fresh.performances.map((row, index) => [row.directiveId, source.shots[0]!.performances[index]!.id]));
+  const patch = planGenesisScriptUpdate(saved, fresh, { sourceId: source.id, blocks: { 1: shot.id },
+    dialogues: { 1: first!.id, 2: own!.id, 3: trigger!.id }, performances: bindings,
+    scope: { shotIds: [shot.id], layerIds: [listener.id], dialogueIds: [trigger!.id], properties: ['opacity'] } });
+  const updated = patch.project.shots.find(row => row.id === shot.id)!;
+  expect(patch.rows.filter(row => row.status === 'update').map(row => row.targetId), JSON.stringify(patch.rows, null, 2)).toEqual([source.shots[0]!.performances[1]!.id]);
+  expect(updated.dialogues).toEqual(shot.dialogues);
+  expect(updated.timelineEvents.filter(event => event.layerId !== listener.id)).toEqual(shot.timelineEvents.filter(event => event.layerId !== listener.id));
+  expect(updated.timelineEvents.filter(event => event.layerId === listener.id)).not.toEqual(shot.timelineEvents.filter(event => event.layerId === listener.id));
 });

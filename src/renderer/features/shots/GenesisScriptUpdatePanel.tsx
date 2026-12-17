@@ -1,5 +1,6 @@
 import { propertyOfType } from '../../../domain/actions/createPresetEvents';
 import { ScriptReworkScopeSchema } from '../../../domain/models/scriptRework';
+import { scriptReworkDialogueOptions } from '../../../domain/scene/scriptReworkDialogueOptions';
 import { withdrawScriptRework } from '../../../domain/scene/scriptReworkWithdrawal';
 import { useEffect, useRef, useState } from 'react';
 import type { GenesisScriptCommitResponse, GenesisScriptPlanResponse, GenesisScriptUpdateSelection } from '../../../shared/genesis-script-api';
@@ -42,6 +43,8 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   const scope = request.scope;
   const scopedShot = snapshot.project.shots.find(shot => shot.id === scope?.shotIds?.[0]);
   const activeLayerId = scope?.layerIds?.[0];
+  const dialogueOptions = scopedShot ? scriptReworkDialogueOptions(scopedShot, activeLayerId,
+    source?.shots.find(row => row.shotId === scopedShot.id)?.performances) : [];
   const properties = [...new Set(['dialogue', 'camera', ...(scopedShot?.timelineEvents
     .filter(event => !activeLayerId || event.layerId === activeLayerId).map(event => propertyOfType(event.type)) ?? [])])];
   const validScope = !scoped || ScriptReworkScopeSchema.safeParse(scope).success &&
@@ -179,8 +182,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
       <label>对白<select disabled={!scopedShot} value={scope?.dialogueIds?.[0] ?? ''} onChange={event => setScope({ ...scope,
         dialogueIds: event.target.value ? [event.target.value] : undefined, overwritePerformanceIds: undefined })}>
         <option value="">全部对白</option>
-        {scopedShot?.dialogues.filter(line => !activeLayerId || line.speakerLayerId === activeLayerId)
-          .map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
+        {dialogueOptions.map(({ line, triggerOnly }) => <option key={line.id} value={line.id}>
+          {line.text}{triggerOnly ? '（触发此角色表演）' : ''}
+        </option>)}
       </select></label>
       <label>属性<select value={scope?.properties?.[0] ?? ''} onChange={event => setScope({ ...scope,
         properties: event.target.value ? [event.target.value] : undefined, overwritePerformanceIds: undefined })}>
