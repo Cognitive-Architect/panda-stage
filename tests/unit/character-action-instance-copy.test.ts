@@ -355,6 +355,45 @@ describe('instance-scoped editable action copy (#1449)', () => {
     );
   });
 
+  it('routes an overlapped wrist solve by Part and channel, ignoring masked and zero-fade owners', () => {
+    const rig = instanceRig();
+    const address = { shotId: IDS.shot, layerId: rig.layerA, timeMs: 500 };
+    const chain = {
+      segments: [
+        { partId: rig.armId, joint: { x: 0, y: 0 }, minDeg: -180, maxDeg: 180 },
+        { partId: rig.foreArmId, joint: { x: 65, y: 0 }, minDeg: 0, maxDeg: 145 },
+      ],
+      tip: { x: 120, y: 0 },
+    };
+    const copy = copyForA(rig, saveCharacterArmChain(rig.project, address, chain));
+    const rotation = 'transform.rotationDeg';
+    let project = upsertCharacterActionEvent(copy.project, IDS.shot, rig.layerA, {
+      eventId: EVENT_A, actionId: COPY_ID, startMs: 0, endMs: 1000,
+      blend: { mask: { partIds: [rig.armId], properties: [rotation] } },
+    });
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 0, endMs: 1000, blend: { mask: { partIds: [rig.facePartId] } },
+    });
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 500, endMs: 1000, blend: { fadeInMs: 250 },
+    });
+    const neutral = characterArmTipOnStage(project, address);
+    const goal = { x: neutral.x + 18, y: neutral.y + 22 };
+    const plan = planCharacterArmIk(project, address, goal);
+    const actual = characterArmTipOnStage(plan.project, address);
+    expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);
+    const edited = layeredActions(plan.project, rig.characterId);
+    expect(edited.find(action => action.id === COPY_ID)?.tracks.map(({ partId, property }) => ({ partId, property })))
+      .toEqual([{ partId: rig.armId, property: rotation }]);
+    expect(edited.find(action => action.id === ACTION_ID)).toEqual(layeredActions(project, rig.characterId).find(action => action.id === ACTION_ID));
+    const layer = plan.project.shots[0]!.layers.find(entry => entry.id === rig.layerA)!;
+    expect(layer.shotMotion?.tracks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ target: expect.objectContaining({ partId: rig.armId }), property: 'transform.offsetX' }),
+      expect.objectContaining({ target: expect.objectContaining({ partId: rig.foreArmId }), property: rotation }),
+    ]));
+    expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(partVisual(project, rig.layerB, rig.armId, 500));
+  });
+
   it('opens the existing arm IK tools only inside the instance copy', () => {
     const rig = instanceRig();
     const armChain = {

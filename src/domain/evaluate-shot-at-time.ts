@@ -1304,8 +1304,15 @@ function evaluatePreparedShot(
       }
       const hasBoneActionTracks = activeLayeredSegments.some((seg) => (seg.action.boneTracks?.length ?? 0) > 0);
       const hasPartActionTracks = activeLayeredSegments.some((seg) => seg.action.tracks.length > 0);
-      const requiresNlaPartMix =
-        hasPartActionTracks &&
+      // A primary segment may be present for timeline metadata but contribute
+      // no pose (e.g. at the first frame of a fade). Do not render its legacy
+      // tracks or pivot as a fallback.
+      const inactivePrimaryPartPose = Boolean(primaryLayeredAction &&
+        (primaryLayeredAction.action.tracks.length || primaryLayeredAction.action.partPivotOffsets?.length ||
+          primaryLayeredAction.action.headAnchorPartId) &&
+        !activeLayeredSegments.some(segment => segment.eventId === actionEvent?.id));
+      const requiresNlaPartMix = inactivePrimaryPartPose ||
+        (hasPartActionTracks &&
         (activeLayeredSegments.length > 1 ||
           activeLayeredSegments.some(
             (seg) =>
@@ -1314,9 +1321,9 @@ function evaluatePreparedShot(
               seg.mask !== undefined ||
               seg.amplitudeScale !== undefined ||
               seg.directionSign !== undefined,
-          ));
-      const needsPartAnchors = requiresNlaPartMix && activeLayeredSegments.some(({ action }) =>
-        action.headAnchorPartId !== undefined || Boolean(action.partPivotOffsets?.length));
+          )));
+      const needsPartAnchors = requiresNlaPartMix && (inactivePrimaryPartPose || activeLayeredSegments.some(({ action }) =>
+        action.headAnchorPartId !== undefined || Boolean(action.partPivotOffsets?.length)));
       if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix || options?.observeActionMix) {
         const mixed = mixCharacterActionSegments({
           layerId: layer.id,
