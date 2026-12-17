@@ -1,3 +1,4 @@
+import { characterBoneOffsetBasis, characterBoneParentRestFrame, characterBoneWorldRestTransforms } from './character-bone-pose';
 import { evaluateAnimationEase, evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from './evaluate-animation-core';
 import type { AnimationProperty } from './models/animationCore';
 import type { AdaptivePartsCharacter, CharacterBoneActionTrack, LayeredCharacterAction } from './models/character';
@@ -152,13 +153,27 @@ function applyAmplitudeAndSign(
 type BoneOffsetBasis = NonNullable<CharacterBoneActionTrack['offsetBasis']>;
 type Point = { x: number; y: number };
 type OffsetWriter = {
-  axis: Point; weight: number; value: number; reference: number; additive: boolean;
+  axis: Point; basis?: BoneOffsetBasis; sourceAxis: 'x' | 'y';
+  weight: number; value: number; reference: number; additive: boolean;
   contributor?: CharacterActionChannelContribution;
 };
 type OffsetContribution = { source: CharacterActionChannelContribution; vector: Point };
 const OFFSET_PROPERTIES = ['transform.offsetX', 'transform.offsetY'] as const;
+const NATIVE_BONE_OFFSET_BASIS: BoneOffsetBasis = { x: { x: 1, y: 0 }, y: { x: 0, y: 1 } };
 
-function mixBoneOffsets(base: Point, writers: readonly OffsetWriter[], previous: readonly OffsetContribution[]) {
+function projectOffset(basis: BoneOffsetBasis, point: Point): Point {
+  return {
+    x: basis.x.x * point.x + basis.y.x * point.y,
+    y: basis.x.y * point.x + basis.y.y * point.y,
+  };
+}
+
+function skewed(basis: BoneOffsetBasis): boolean {
+  const dot = basis.x.x * basis.y.x + basis.x.y * basis.y.y;
+  return Math.abs(dot) > 1e-9 * Math.hypot(basis.x.x, basis.x.y) * Math.hypot(basis.y.x, basis.y.y);
+}
+
+function mixOrthogonalOffsets(base: Point, writers: readonly OffsetWriter[], previous: readonly OffsetContribution[]) {
   let xx = 0, xy = 0, yy = 0, rhsX = 0, rhsY = 0, addX = 0, addY = 0;
   for (const writer of writers) {
     const { x, y } = writer.axis;
@@ -212,6 +227,42 @@ function blendChannel(base: number, writer: ChannelWriter): number {
   return blended * scaleFactor + additive;
 }
 
+function mixBoneOffsets(base: Point, writers: readonly OffsetWriter[], previous: readonly OffsetContribution[]) {
+  if (!writers.some(writer => writer.basis && skewed(writer.basis))) {
+    return mixOrthogonalOffsets(base, writers.map(writer => {
+      const length = Math.hypot(writer.axis.x, writer.axis.y);
+      return { ...writer, axis: { x: writer.axis.x / length, y: writer.axis.y / length },
+        value: writer.value * length, reference: writer.reference * length };
+    }), previous);
+  }
+  // Rig rest spaces are rotational, but older files can contain an oblique
+  // basis. Keep their affine behavior: measure each axis using the inverse
+  // basis, mix in that basis, then project back. Native channels go first.
+  const groups = new Map<string, { basis: BoneOffsetBasis; writers: OffsetWriter[] }>();
+  for (const writer of writers) {
+    const key = writer.basis ? JSON.stringify(writer.basis) : '';
+    const group = groups.get(key) ?? { basis: writer.basis ?? NATIVE_BONE_OFFSET_BASIS, writers: [] };
+    group.writers.push({ ...writer, axis: NATIVE_BONE_OFFSET_BASIS[writer.sourceAxis] });
+    groups.set(key, group);
+  }
+  let point = base, contributions = previous;
+  for (const [, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    const { x, y } = group.basis;
+    const determinant = x.x * y.y - x.y * y.x;
+    const local = (p: Point): Point => ({
+      x: (y.y * p.x - y.x * p.y) / determinant, y: (x.x * p.y - x.y * p.x) / determinant,
+    });
+    const mixed = mixOrthogonalOffsets(local(point), group.writers, contributions.map(contribution => ({
+      source: contribution.source, vector: local(contribution.vector),
+    })));
+    point = projectOffset(group.basis, mixed);
+    contributions = mixed.contributions.map(contribution => ({
+      source: contribution.source, vector: projectOffset(group.basis, contribution.vector),
+    }));
+  }
+  return { ...point, contributions };
+}
+
 /**
  * Evaluates and mixes one or more active layered Character action segments
  * (supporting simultaneous upper-body + lower-body masked bone actions!).
@@ -243,9 +294,23 @@ export function mixCharacterActionSegments(input: {
 
   // Once any translation for a bone has an authored basis, native and
   // projected channels for that bone must enter the same override pool.
-  const directionalBones = new Set(ordered.flatMap(segment => (segment.action.boneTracks ?? [])
-    .filter(track => track.offsetBasis).map(track => track.boneId)));
-  const offsetContributions = new Map<string, OffsetContribution[]>();
+  const directionalBones = new Set<string>();
+  const mirroredBones = new Set<string>();
+  for (const segment of ordered) for (const track of segment.action.boneTracks ?? []) {
+    const isOffset = track.property === 'transform.offsetX' || track.property === 'transform.offsetY';
+    if (track.offsetBasis || (isOffset && segment.directionSign === -1)) directionalBones.add(track.boneId);
+    if (isOffset && segment.directionSign === -1) mirroredBones.add(track.boneId);
+  }
+  const mirrors = new Map<string, BoneOffsetBasis>();
+  if (mirroredBones.size) {
+    const rests = characterBoneWorldRestTransforms(input.character);
+    for (const bone of input.character.bones ?? []) {
+      if (!mirroredBones.has(bone.id)) continue;
+      const parent = characterBoneParentRestFrame(rests, bone);
+      mirrors.set(bone.id, characterBoneOffsetBasis(parent, parent, true));
+    }
+  }
+  const offsetContributions = new Map<string, readonly OffsetContribution[]>();
   const priorities = new Map<number, CharacterActionMixSegment[]>();
   for (const segment of ordered) {
     const level = priorities.get(segment.priority) ?? [];
@@ -267,18 +332,22 @@ export function mixCharacterActionSegments(input: {
         if (segment.mask?.properties !== undefined && !segment.mask.properties.includes(property)) return;
         const contributor = input.observe
           ? { eventId: segment.eventId, actionId: segment.action.id, blendMode: segment.blendMode, weight } : undefined;
-        const value = applyAmplitudeAndSign(sampled, property, amp, sign);
         if (target.kind === 'character-bone' && directionalBones.has(target.boneId) &&
           (property === 'transform.offsetX' || property === 'transform.offsetY')) {
-          const axis = property === 'transform.offsetX' ? basis?.x ?? { x: 1, y: 0 } : basis?.y ?? { x: 0, y: 1 };
-          const length = Math.hypot(axis.x, axis.y);
+          const sourceAxis = property === 'transform.offsetX' ? 'x' : 'y';
+          const authored = basis ?? NATIVE_BONE_OFFSET_BASIS;
+          const mirror = sign === -1 ? mirrors.get(target.boneId) : undefined;
+          // Reflect across the character's vertical axis, never an arbitrary
+          // source/target parent's local X. Use the reflected direction once.
+          const projectedBasis = mirror
+            ? { x: projectOffset(mirror, authored.x), y: projectOffset(mirror, authored.y) } : basis;
           const list = directional.get(target.boneId) ?? [];
-          list.push({ axis: { x: axis.x / length, y: axis.y / length }, weight, value: value * length,
-            reference: applyAmplitudeAndSign(reference, property, amp, sign) * length,
-            additive: segment.blendMode === 'additive', contributor });
+          list.push({ axis: (projectedBasis ?? authored)[sourceAxis], basis: projectedBasis, sourceAxis, weight,
+            value: sampled * amp, reference: reference * amp, additive: segment.blendMode === 'additive', contributor });
           directional.set(target.boneId, list);
           return;
         }
+        const value = applyAmplitudeAndSign(sampled, property, amp, sign);
         const entry: ChannelWriter = writers.get(key) ?? { target, property, totalWeight: 0, weighted: 0, additive: 0, scaleFactor: 1 };
         if (contributor) (entry.contributors ??= []).push(contributor);
         writers.set(key, entry);

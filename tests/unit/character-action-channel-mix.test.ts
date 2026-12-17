@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mixCharacterActionSegments, type CharacterActionMixSegment } from '../../src/domain/character-action-mix';
-import type { AdaptivePartsCharacter, LayeredCharacterAction } from '../../src/domain/models/character';
+import { LayeredCharacterActionSchema, type AdaptivePartsCharacter, type LayeredCharacterAction } from '../../src/domain/models/character';
 import type { EvaluatedAnimationValue } from '../../src/domain/evaluate-animation-core';
 
 const id = (number: number) => `10000000-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -96,6 +96,21 @@ describe('Expansion #1774 action channel mix', () => {
       expect(result.values).toEqual([{ target: armTarget, property: 'transform.offsetY', value: 11 }]);
       expect(result.channelMix[0]?.contributors.map(row => row.eventId).sort()).toEqual([native.eventId, projected.eventId]);
     }
+  });
+
+  it('keeps the unauthored coefficient of an accepted oblique offset basis', () => {
+    const offsets = LayeredCharacterActionSchema.parse({ ...action, tracks: [], boneTracks: [{
+      boneId: rightArm, property: 'transform.offsetX', keys: keys(0, 0, 5),
+      offsetBasis: { x: { x: 1, y: 0 }, y: { x: 1, y: 1 } },
+    }] });
+    const result = mixCharacterActionSegments({
+      layerId, character, segments: [{ ...segment, action: offsets, weight: 1 }], baseValues: [
+        { target: armTarget, property: 'transform.offsetX', value: 10 },
+        { target: armTarget, property: 'transform.offsetY', value: 10 },
+      ],
+    });
+    // The prior pose has source (0,10); overriding only X to 5 yields (15,10) in the rig.
+    expect(result.values).toEqual([{ target: armTarget, property: 'transform.offsetX', value: 15 }]);
   });
 
 });

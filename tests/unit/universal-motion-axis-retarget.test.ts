@@ -47,7 +47,7 @@ describe('Expansion #1777 axis retargeting', () => {
     { name: 'full and X-only at 45°', angle: 45, length: 20, masks: ['all', 'x'], amplifySecond: true, observeBoth: true, first: [14.1421, -7.0711], back: [15, 5] },
     { name: 'full mirror', angle: 90, length: 20, masks: ['all'], mirror: true, first: [5, 10], back: [-10, 5] },
     { name: 'both axes mirrored', angle: 90, length: 20, masks: ['xy'], mirror: true, first: [5, 10], back: [-10, 5] },
-    { name: 'mirrored source with rotated parent', sourceAngle: 90, angle: 0, length: 20, masks: ['x'], mirror: true, first: [0, -5], back: [-5, 0] },
+    { name: 'mirrored source with rotated parent', sourceAngle: 90, angle: 0, length: 20, masks: ['x'], mirror: true, first: [0, 5], back: [5, 0] },
     { name: 'full library reuses equivalent original on return', angle: 0, length: 20, masks: ['y'], roundTripCapacity: true, first: [0, 5], back: [0, 5] },
     { name: 'complementary half weights', angle: 45, length: 20, masks: ['x', 'y'], weight: 0.5, first: [5.3033, -1.7678], back: [5, 2.5] },
     { name: 'explicit ratio', angle: 90, length: 40, masks: ['y'], explicit: true, first: [15, 0], back: [0, 15] },
@@ -114,6 +114,11 @@ describe('Expansion #1777 axis retargeting', () => {
     const sample = (p: Project, boneId: string) => evaluateShotAtTime(p.shots[0]!, 500, p)
       .layers.find(row => row.id === layerId)!.characterBonePose!.find(row => row.boneId === boneId)!.values;
     const targetValues = sample(reopened, handId);
+    if (spec.mirror) {
+      const original = sample(masked, torso);
+      expect(original.offsetX).toBeCloseTo(spec.back[0]!);
+      expect(original.offsetY).toBeCloseTo(spec.back[1]!);
+    }
     expect(targetValues.offsetX).toBeCloseTo(spec.first[0]!);
     expect(targetValues.offsetY).toBeCloseTo(spec.first[1]!);
     if (spec.rotation) expect(targetValues.rotationDeg).toBeCloseTo(2.5);
