@@ -451,6 +451,7 @@ async function dragRangeValue(window, selector, value, min = 0, max = 100) {
   );
   console.log('[issue890] range drag target: ' + JSON.stringify(diagnostics));
   await browserDrag(window, diagnostics.from, diagnostics.to, 10);
+  return diagnostics;
 }
 
 async function pressKey(window, keyCode) {
@@ -1930,20 +1931,24 @@ async function run() {
         '!document.querySelector(\'[data-testid="current-background-name"]\')',
       'Animation Appearance still contains background-management controls.',
     );
-    await dragRangeValue(window, '[data-testid="layer-opacity-range"]', 65);
+    const opacityDrag = await dragRangeValue(window, '[data-testid="layer-opacity-range"]', 65);
     const opacityAfterDrag = await window.webContents.executeJavaScript(
       '(() => { const e=document.querySelector(\'[data-testid="layer-opacity-range"]\');' +
         'const stage=document.querySelector(\'[data-testid="project-canvas-stage"]\');' +
         'const layer=JSON.parse(stage?.dataset.layerJson||"[]").find(x=>x.id==="' + layerAId + '");' +
-        'return {rangeValue:e?.value,opacity:layer?.opacity,output:document.querySelector(\'[data-testid="layer-opacity-value"]\')?.textContent}; })()',
+        'return {rangeValue:e?.value,step:Number(e?.step),opacity:layer?.opacity,output:document.querySelector(\'[data-testid="layer-opacity-value"]\')?.textContent}; })()',
     );
     console.log('[issue890] animation opacity after drag: ' + JSON.stringify(opacityAfterDrag));
-    await waitFor(
-      window,
-      'Math.abs(JSON.parse(document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.layerJson||"[]")' +
-        '.find(x=>x.id==="' + layerAId + '")?.opacity-0.65)<0.002',
-      'Animation opacity did not commit through the existing Appearance control.',
-    );
+    // The real range thumb is pixel-quantized. Verify it committed near
+    // the physical target, then verify the exact authored value round-trips.
+    const percentageAfterDrag = Number(opacityAfterDrag.rangeValue);
+    const step = opacityAfterDrag.step;
+    const pixelPercent = 100 / Math.max(1, opacityDrag.rect.width - opacityDrag.thumbWidth);
+    const committedOpacity = opacityAfterDrag.opacity;
+    assert(Number.isFinite(committedOpacity) && committedOpacity !== a.opacity && step > 0 &&
+      Math.abs(committedOpacity * 100 - percentageAfterDrag) < 0.001 &&
+      Math.abs(percentageAfterDrag - 65) <= 2 * pixelPercent + step,
+    'Animation opacity did not commit at the actual range thumb position.');
     const opacitySaveCountBefore = projectSaveEvidence.length;
     await click(window, '[data-testid="quick-action-save"]');
     await waitFor(
@@ -1957,7 +1962,7 @@ async function run() {
     const opacitySavedDocument = JSON.parse(readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
     const opacitySavedLayers = opacitySavedDocument.shots.flatMap((shot) => shot.layers)
       .filter((layer) => layer.source.kind === 'animation');
-    assert(Math.abs(opacitySavedLayers.find((layer) => layer.id === layerAId)?.opacity - 0.65) < 0.002 &&
+    assert(Math.abs(opacitySavedLayers.find((layer) => layer.id === layerAId)?.opacity - committedOpacity) < 1e-12 &&
       Math.abs(opacitySavedLayers.find((layer) => layer.id === layerBId)?.scaleX - 1.79986731171) < 1e-12,
     'Saving animation opacity changed its value or the other instance exact scale.');
 
@@ -1983,7 +1988,7 @@ async function run() {
       Math.abs(reopenedB.layer.scaleX - 1.79986731171) < 1e-12 &&
       reopenedB.layer.rotationDeg === 15,
     'Reopen did not restore each instance playback contract and exact transform values.');
-    assert(Math.abs(reopenedA.layer.opacity - 0.65) < 0.002,
+    assert(Math.abs(reopenedA.layer.opacity - committedOpacity) < 1e-12,
       'Reopen did not restore the saved animation opacity.');
     await seekEditor(window, 1_000);
     await waitFor(
