@@ -3083,7 +3083,6 @@ async function main() {
     const responseForReceipt = response ? { ...response } : response;
     if (responseForReceipt) delete responseForReceipt.issue762ProfileEvents;
     const receipt = {
-      platform: process.platform,
       schemaVersion: args.issue766FirstLoad
         ? 'issue766-first-load/1'
         : args.issue762Profile
@@ -3166,6 +3165,7 @@ async function main() {
       ...(Array.isArray(error.issue762ProfileEvents) ? error.issue762ProfileEvents : []),
     ];
     const receipt = {
+      platform: process.platform,
       schemaVersion: args.issue766FirstLoad
         ? 'issue766-first-load/1'
         : args.issue762Profile
