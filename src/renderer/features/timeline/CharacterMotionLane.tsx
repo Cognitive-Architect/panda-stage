@@ -1117,7 +1117,10 @@ export function CharacterMotionLane({
         { shotId: shot.id, layerId: layer.id, timeMs: at }, instanceRef) })).filter(row => row.edit?.mapping);
       const focus = candidates.find(row => row.edit?.sourceFrameTimeMs === sourceFrameTimeMs) ??
         candidates.find(row => !row.edit?.holding);
-      timelineUiStore.seek(focus?.at ?? timeMs, shot.durationMs);
+      // Markers are rendered for the current cycle. If no nearby Shot
+      // frame belongs to it, keep the viewer in that cycle instead of seeking
+      // an approximate frame in another occurrence.
+      timelineUiStore.seek(focus?.at ?? currentTimeMs, shot.durationMs);
       if (!shiftKey) {
         setSelectedKey({
           targetId: targetKey,
