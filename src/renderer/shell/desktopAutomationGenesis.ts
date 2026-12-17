@@ -73,9 +73,13 @@ async function executeGenesisScript(
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
-    const alternateChosen = command.directorPreview?.choose === true && command.directorPreview.variant === 'alternate';
-    if (!existing && alternateChosen && !command.direction?.alternateStyleId)
+    const alternatePreview = command.directorPreview?.variant === 'alternate';
+    const chooseAlternate = alternatePreview && command.directorPreview?.choose === true;
+    if (!existing && chooseAlternate && !command.direction?.alternateStyleId)
       return fail('INVALID_REQUEST', '选择替代方案之前请指定备选导演规则。');
+    // A preview with a named alternate returns that candidate's own token,
+    // even before confirmation. Applying that token does not re-run scheduling.
+    const alternateChosen = Boolean(command.direction?.alternateStyleId && (chooseAlternate || command.name === 'script.plan' && alternatePreview));
     const direction = alternateChosen && command.direction?.alternateStyleId ? { ...command.direction,
       styleId: command.direction.alternateStyleId, alternateStyleId: command.direction.styleId, keepTake: true } : command.direction;
     const planned = existing ? undefined : await actions.plan({

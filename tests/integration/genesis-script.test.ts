@@ -13,7 +13,7 @@ import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'nod
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService } from '../../src/domain';
+import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService, type Project } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
@@ -1191,7 +1191,7 @@ it('previews a structured director candidate without writing and commits only it
   const { root, projects, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
   try {
     const controller = new GenesisActorCreationController(editor);
-    const preview = vi.fn(() => true);
+    const preview = vi.fn<(candidate: Project, shotId: string) => boolean>(() => true);
     const actions = {
       plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
       commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
@@ -1208,7 +1208,7 @@ it('previews a structured director candidate without writing and commits only it
       intent: { focus: '张三抢笑点，李四只探身', preserve: ['camera'],
         roles: [{ actor: '张三', mode: 'accent' }, { actor: '李四', mode: 'lean' }] } };
     const planned = await run({ name: 'script.plan', script, direction,
-      directorPreview: { variant: 'alternate', choose: true, sampleTimesMs: [300, 700] } });
+      directorPreview: { variant: 'alternate', sampleTimesMs: [300, 700] } });
     if (!planned.ok) throw new Error(planned.message);
     expect(planned.data).toMatchObject({ changed: false, previewed: true, selectedCandidate: 'alternate',
       director: { shots: expect.arrayContaining([expect.objectContaining({ candidates: expect.arrayContaining([
@@ -1222,6 +1222,12 @@ it('previews a structured director candidate without writing and commits only it
     if (!applied.ok) throw new Error(applied.message);
     const reopened = (await projects.openReadOnly(root)).project;
     expect(reopened.shots.every(shot => shot.direction?.style.id === 'restrained' && !shot.camera?.keys.length)).toBe(true);
+    const [shown, shotId] = preview.mock.calls[0]!;
+    const original = shown.shots.find(row => row.id === shotId)!;
+    const saved = reopened.shots.find(row => row.id === shotId)!;
+    expect(saved.dialogues).toEqual(original.dialogues);
+    expect(saved.audioClips).toEqual(original.audioClips);
+    expect(saved.timelineEvents).toEqual(original.timelineEvents);
     expect(await run({ name: 'script.apply', script, planToken: token, expectedRevision: 0 }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
   } finally {

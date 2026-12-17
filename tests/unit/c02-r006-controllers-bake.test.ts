@@ -30,7 +30,7 @@ it('reopens, restores one character bake, then regenerates from the changed live
     { id: manualId, type: 'expression', layerId, startMs: 2750, endMs: 2900, expressionId: smile },
   ] })) });
   const configured = upsertCharacterController(withFaces, characterId, {
-    id: CTRL_B, name: 'Pose and face', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+    id: CTRL_B, name: 'Pose and face', dimension: '1d', priority: 0, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
       { id: crypto.randomUUID(), x: 0, parts: { [part0]: { rotationDeg: 0 } }, expressionId: plain },
       { id: crypto.randomUUID(), x: 1, parts: { [part0]: { rotationDeg: 90 } }, expressionId: smile },
     ],

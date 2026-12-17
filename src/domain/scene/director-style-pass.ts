@@ -32,6 +32,22 @@ function sourceKey(raw: string) {
 }
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
+function continuityCast(shot: Shot, layers: Shot['layers'], timeMs: number) {
+  const cast = new Map<string, { name: string; x: number; flipX: boolean }>();
+  const repeated = new Set<string>();
+  for (const layer of layers) {
+    if (!layer.visible || layer.source.kind !== 'character') continue;
+    const { characterId } = layer.source;
+    if (repeated.has(characterId)) continue;
+    if (cast.has(characterId)) { cast.delete(characterId); repeated.add(characterId); continue; }
+    const orientation = shot.timelineEvents.filter(event => event.type === 'flip' && event.axis === 'horizontal' &&
+      event.layerId === layer.id && event.startMs <= timeMs).sort((a, b) => a.startMs - b.startMs).at(-1);
+    cast.set(characterId, { name: layer.name, x: layer.x,
+      flipX: orientation?.type === 'flip' ? orientation.flipped : layer.flipX });
+  }
+  return cast;
+}
+
 export interface DirectorGeneratedReaction {
   shotId: string; layerId: string; dialogueId: string; ordinal: number;
   eventId: string; startMs: number; endMs: number; label: string; phase: 'reaction' | 'recover';
@@ -49,13 +65,16 @@ export function applyDirectorStylePass(
   const rhythmScale = intent?.rhythm === 'snappy' ? 0.75 : intent?.rhythm === 'patient' ? 1.3 : 1;
   const moodScale = intent?.mood === 'comic' ? 1.35 : intent?.mood === 'restrained' ? 0.75 : intent?.mood === 'tense' ? 1.12 : 1;
   const beats = new Map((direction.beats ?? []).map(row => [row.ordinal, row]));
-  let priorCast = new Map<string, number>();
+  let priorCast: ReturnType<typeof continuityCast> = new Map();
   const edited = project.shots.map((shot): Shot => {
     if (!created.has(shot.id)) return shot;
     const available = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
     const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
       (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
-    if (intent && (intent.blocks || intent.ordinals) && !belongs.length) return shot;
+    if (intent && (intent.blocks || intent.ordinals) && !belongs.length) {
+      priorCast = continuityCast(shot, shot.layers, Math.max(0, shot.durationMs - 1));
+      return shot;
+    }
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
     const roleByLayer = new Map(cast.flatMap(actor => {
       if (actor.source.kind !== 'character') return [];
@@ -70,16 +89,18 @@ export function applyDirectorStylePass(
       !retain.has('blocking') && !intent?.ordinals ? {
       ...layer, x: clamp(midpoint + (layer.x - midpoint) * style.spacing, 0, project.width),
     } : layer);
-    const currentCast = new Map(nextLayers.flatMap(layer => layer.source.kind === 'character'
-      ? [[layer.source.characterId, layer.x] as const] : []));
+    const currentCast = continuityCast(shot, nextLayers, 0);
     const common = [...currentCast.keys()].filter(id => priorCast.has(id));
     const continuityWarnings: string[] = [];
     for (let i = 0; i < common.length; i++) for (let j = i + 1; j < common.length; j++) {
       const a = common[i]!, b = common[j]!;
-      if (Math.sign(priorCast.get(a)! - priorCast.get(b)!) !== Math.sign(currentCast.get(a)! - currentCast.get(b)!))
+      if (Math.sign(priorCast.get(a)!.x - priorCast.get(b)!.x) !== Math.sign(currentCast.get(a)!.x - currentCast.get(b)!.x))
         if (!continuityWarnings.length) continuityWarnings.push('相邻镜头的同组演员左右次序翻转，请检查视线与出入画方向。');
     }
-    priorCast = currentCast;
+    const turned = common.filter(id => priorCast.get(id)!.flipX !== currentCast.get(id)!.flipX)
+      .map(id => currentCast.get(id)!.name);
+    if (turned.length) continuityWarnings.push(`相邻镜头中${turned.join('、')}朝向改变，请检查视线与出入画衔接。`);
+    priorCast = continuityCast(shot, nextLayers, Math.max(0, shot.durationMs - 1));
     const existingEvents: Shot['timelineEvents'] = shot.timelineEvents.map(event => {
       if (!castIds.has(event.layerId) || intent?.ordinals && !belongs.some(line =>
         event.startMs < line.endMs! && event.endMs > line.startMs!)) return event;

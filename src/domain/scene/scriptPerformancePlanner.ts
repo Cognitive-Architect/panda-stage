@@ -493,12 +493,21 @@ export function planScriptPerformance(
   rawInput: string,
   options: PlanScriptPerformanceOptions = {},
 ): ScriptPerformancePlan {
+  return planScriptPerformanceStyle(project, rawInput, options);
+}
+
+function planScriptPerformanceStyle(
+  project: Project,
+  rawInput: string,
+  options: PlanScriptPerformanceOptions,
+  sharedStaging?: ReturnType<typeof planAutoScenes>,
+): ScriptPerformancePlan {
   const overrides = options.overrides ?? {};
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
   const speechPace = options.speechPace ?? 1;
   const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
-  const preserveDialogueTiming = options.direction?.intent?.preserve?.some(item => item === 'audio' || item === 'dialogue');
-  const effectiveSpeechPace = directionStyle && !preserveDialogueTiming ? Math.max(0.5, Math.min(2, speechPace * directionStyle.pace)) : speechPace;
+  const intent = options.direction?.intent;
+  const preserveDialogueTiming = intent?.preserve?.some(item => item === 'audio' || item === 'dialogue');
   const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
   const createId = options.createId ?? (() => crypto.randomUUID());
 
@@ -508,7 +517,7 @@ export function planScriptPerformance(
   });
   // Stage first: explicit cast remaps must carry the same logical identity
   // into dialogue reconciliation, audio matching, and the formal actor layer.
-  const scenePlan = planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
+  const scenePlan = sharedStaging ?? planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
   const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
   const blockByIndex = new Map(parsedScenes.blocks.map(block => [block.index, block]));
   const matchingSlots = (blockIndex: number, speakerName: string) => {
@@ -799,6 +808,12 @@ export function planScriptPerformance(
     }
 
     if (readyLinesForShot.length > 0) {
+      // The schedule is sequential within a Shot; line-scoped intent must not
+      // shift other lines. Full-Shot timing is only styled in targeted blocks.
+      const clockStyle = !preserveDialogueTiming && !intent?.ordinals &&
+        (!intent?.blocks || intent.blocks.includes(blockIndex)) ? directionStyle : undefined;
+      const effectiveSpeechPace = clockStyle ? Math.max(0.5, Math.min(2, speechPace * clockStyle.pace)) : speechPace;
+      const gapMs = clockStyle ? Math.round(clockStyle.reactionMs / 3) : undefined;
       const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
         const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
         const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
@@ -824,7 +839,7 @@ export function planScriptPerformance(
         shotId,
         startMs: 0,
         speechPace: effectiveSpeechPace,
-        gapMs: directionStyle && !preserveDialogueTiming ? Math.round(directionStyle.reactionMs / 3) : undefined,
+        gapMs,
         rows: scheduleRows,
       });
 
@@ -833,7 +848,7 @@ export function planScriptPerformance(
           shotId,
           startMs: 0,
           speechPace: effectiveSpeechPace,
-        gapMs: directionStyle && !preserveDialogueTiming ? Math.round(directionStyle.reactionMs / 3) : undefined,
+          gapMs,
           rows: scheduleRows,
           ...(schedulePlan.needsShotExtension && schedulePlan.extensionToMs !== null
             ? { extendShotToMs: schedulePlan.extensionToMs }
@@ -1694,6 +1709,7 @@ export function planScriptPerformance(
 
   const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
   const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
+  let comparison: { project: Project; name: string; primaryName: string } | undefined;
   if (candidate && options.direction && directionStyle) {
     const plain = candidate;
     const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction, directionStyle, plannedDialogues, createId);
@@ -1701,18 +1717,15 @@ export function planScriptPerformance(
     if (options.direction.keepTake) {
       const otherId = options.direction.alternateStyleId;
       const other = otherId && otherId !== directionStyle.id ? resolveDirectorStyle(plain, otherId) : undefined;
-      const alternate = other ? applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput,
-        { ...options.direction, styleId: other.id, keepTake: false }, other, plannedDialogues, createId).project : plain;
-      const newTakes = scenePlan.createdShotIds.flatMap(shotId => {
-        const current = staged.project.shots.find(row => row.id === shotId);
-        const comparison = alternate.shots.find(row => row.id === shotId);
-        if (!current || !comparison || current.sharedSceneLink) return [];
-        const activeId = createId();
-        return [{ shotId, activeId, takes: [{ id: activeId, name: directionStyle.name, overrides: [] },
-          { id: createId(), name: other ? (other.name === directionStyle.name ? `${other.name} B` : other.name) : '无风格基准',
-            overrides: shotTakeOverrides(current, comparison) }] }];
-      });
-      if (newTakes.length) candidate = ProjectSchema.parse({ ...staged.project, shotTakes: [...(staged.project.shotTakes ?? []), ...newTakes] });
+      // Both takes start from the same staged identities, not from one take's
+      // finished dialogue clock. Reuse draft-row identities so actual audio
+      // bindings and user-locked source windows stay attached to the lines.
+      const alternate = other ? planScriptPerformanceStyle(project, rawInput, {
+        ...options, previousDialogueRows: reconciledDraftRows, previousDialogueRowsAreMapped: true,
+        direction: { ...options.direction, styleId: other.id, alternateStyleId: undefined, keepTake: false },
+      }, scenePlan).candidateProject : plain;
+      if (alternate) comparison = { project: alternate, primaryName: directionStyle.name,
+        name: other ? (other.name === directionStyle.name ? `${other.name} B` : other.name) : '无风格基准' };
     }
     for (const reaction of staged.reactions) {
       const dialogue = plannedDialogues.find(row => row.dialogueId === reaction.dialogueId);
@@ -1734,12 +1747,25 @@ export function planScriptPerformance(
         status: 'ready', eventIds: [reaction.eventId], issueCode: null, issueMessage: null });
     }
   }
-  const finalCandidate =
+  let finalCandidate =
     candidate && scenePlan.applicableCount > 0
       ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
         ...row, anchor: anchors.get(row.directiveId) ?? 'start',
       })), createId, (row, coverage) => anchorCoverage.set(row.directiveId, coverage)))
       : null;
+  if (finalCandidate && comparison) {
+    const primary = finalCandidate;
+    const alternate = comparison;
+    const takes = scenePlan.createdShotIds.flatMap(shotId => {
+      const current = primary.shots.find(row => row.id === shotId);
+      const other = alternate.project.shots.find(row => row.id === shotId);
+      if (!current || !other || current.sharedSceneLink) return [];
+      const activeId = createId();
+      return [{ shotId, activeId, takes: [{ id: activeId, name: alternate.primaryName, overrides: [] },
+        { id: createId(), name: alternate.name, overrides: shotTakeOverrides(current, other) }] }];
+    });
+    if (takes.length) finalCandidate = ProjectSchema.parse({ ...primary, shotTakes: [...(primary.shotTakes ?? []), ...takes] });
+  }
   for (const [index, row] of plannedPerformances.entries()) {
     const coverage = anchorCoverage.get(row.directiveId);
     if (coverage) plannedPerformances[index] = { ...row, anchorCoverage: coverage };

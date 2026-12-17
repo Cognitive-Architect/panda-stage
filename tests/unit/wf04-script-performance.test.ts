@@ -1,6 +1,6 @@
 import { directorPreviewProject, summarizeDirectorIntent } from '../../src/domain/scene/director-intent-report';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
-import { saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } from '../../src/domain/scene/director-style-pass';
+import { applyDirectorStylePass, saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } from '../../src/domain/scene/director-style-pass';
 import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -1335,4 +1335,66 @@ it('translates structured director intent into bounded, voiced candidates withou
   expect(gain(primaryShot, primaryGuard.id)).toBeGreaterThan(gain(primaryShot, partner.id));
   expect(gain(primaryShot, partner.id)).toBeLessThan(1.08);
   expect(JSON.stringify(project)).toBe(before);
+});
+
+it('schedules the compared voiced takes on their own clocks and reopens the chosen timing and reaction keys', () => {
+  const project = buildWf04Project();
+  const script = ['镜头：两人接话', '时长：7000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你先说吧。', '小师妹：那我就不客气了。', '表演：', '2｜抖动｜时长=300ms'].join('\n');
+  const intent = { focus: '第二句接得很快', preserve: ['camera'] as ['camera'] };
+  const base = { bindSpeakerInstances: true };
+  const plan = planScriptPerformance(project, script, { ...base,
+    direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true, intent } });
+  const id = plan.createdShotIds[0]!;
+  const primary = plan.candidateProject!.shots.find(shot => shot.id === id)!;
+  const displayed = directorPreviewProject(plan.candidateProject!, id, 'alternate')!.shots.find(shot => shot.id === id)!;
+  const separate = planScriptPerformance(project, script, { ...base, direction: { styleId: 'exaggerated', intent } });
+  const direct = separate.candidateProject!.shots.find(shot => shot.id === separate.createdShotIds[0])!;
+  const clock = (shot: typeof primary) => ({
+    dialogue: shot.dialogues.map(row => [row.startMs, row.endMs, Boolean(row.audioClipId)]),
+    audio: shot.audioClips.map(row => [row.startMs, row.endMs, row.assetId]),
+    reactions: shot.timelineEvents.filter(row => row.type === 'scale' || row.type === 'shake').map(row => [row.type, row.startMs, row.endMs]),
+  });
+  expect(clock(primary).dialogue).toHaveLength(2);
+  expect(clock(primary).audio).toHaveLength(2);
+  expect(clock(displayed).dialogue[1]![0]).not.toBe(clock(primary).dialogue[1]![0]);
+  expect(clock(displayed)).toEqual(clock(direct));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+  const takes = reopened.shotTakes!.find(row => row.shotId === id)!;
+  const alternate = takes.takes.find(row => row.id !== takes.activeId)!;
+  const switched = editShotTake(reopened, id, { kind: 'switch', takeId: alternate.id });
+  expect(clock(switched.shots.find(shot => shot.id === id)!)).toEqual(clock(displayed));
+  const pair = script + '\n---\n' + script.replace('两人接话', '保留原时间')
+    .replace('师兄：你先说吧。', '小师妹：你先说吧。').replace('小师妹：那我就不客气了。', '师兄：那我就不客气了。');
+  const undirected = planScriptPerformance(project, pair, base);
+  const scoped = planScriptPerformance(project, pair, { ...base,
+    direction: { styleId: 'restrained', intent: { ...intent, blocks: [1] } } });
+  const undirectedShots = undirected.createdShotIds.map(shotId => undirected.candidateProject!.shots.find(shot => shot.id === shotId)!);
+  const scopedShots = scoped.createdShotIds.map(shotId => scoped.candidateProject!.shots.find(shot => shot.id === shotId)!);
+  expect(clock(scopedShots[1]!).audio).toHaveLength(2);
+  expect(clock(scopedShots[1]!)).toEqual(clock(undirectedShots[1]!));
+  expect(clock(scopedShots[0]!).audio).not.toEqual(clock(undirectedShots[0]!).audio);
+});
+
+it('flags a facing discontinuity at a real adjacent cut even when actor positions do not change', () => {
+  const base = buildWf04Project();
+  const script = ['镜头：第一视角', '出场：师兄、小师妹', '站位：双人对话', '对白：', '师兄：前一镜。', '---',
+    '镜头：第二视角', '出场：师兄、小师妹', '站位：双人对话', '对白：', '小师妹：后一镜。'].join('\n');
+  const plan = planScriptPerformance(base, script);
+  const [firstId, secondId] = plan.createdShotIds;
+  const first = plan.candidateProject!.shots.find(row => row.id === firstId)!;
+  const second = plan.candidateProject!.shots.find(row => row.id === secondId)!;
+  const actor = first.layers.find(row => row.source.kind === 'character')!;
+  const character = actor.source.kind === 'character' ? actor.source.characterId : '';
+  const next = second.layers.find(row => row.source.kind === 'character' && row.source.characterId === character)!;
+  expect(next.x).toBe(actor.x);
+  const staged = ProjectSchema.parse({ ...plan.candidateProject, shots: plan.candidateProject!.shots.map(row => row.id !== firstId ? row : {
+    ...row, timelineEvents: [...row.timelineEvents, { id: crypto.randomUUID(), type: 'flip', layerId: actor.id,
+      startMs: 500, endMs: 542, axis: 'horizontal', flipped: !next.flipX }],
+  }) });
+  const directed = applyDirectorStylePass(staged, plan.createdShotIds, script,
+    { styleId: 'restrained', intent: { focus: '检查后一镜', blocks: [2], preserve: ['blocking'] } },
+    BUILTIN_DIRECTOR_STYLES.find(row => row.id === 'restrained')!, plan.dialogues, () => crypto.randomUUID()).project;
+  expect(directed.shots.find(row => row.id === firstId)?.direction).toBeUndefined();
+  expect(directed.shots.find(row => row.id === secondId)?.direction?.continuityWarnings).toEqual([expect.stringContaining('朝向改变')]);
 });
