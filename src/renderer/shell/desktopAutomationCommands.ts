@@ -481,18 +481,52 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       current, verifiedDraft: request.rehearsalDraft,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
-        if (operation.name === 'camera.edit') {
-          if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
-          return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+        const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
+        switch (operation.name) {
+          case 'subtitle.style.edit':
+            return new SubtitleStyleService().update(project, operation.styleId, operation.patch);
+          case 'camera.edit':
+            if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
+            return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+          case 'audio.place':
+          case 'audio.edit':
+          case 'dialogue.create':
+          case 'dialogue.edit':
+          case 'mouth.cue':
+            return applyDesktopSoundEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.edit':
+            return applyDesktopStagingEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.temporal.edit':
+            return applyDesktopLayerTemporal(project, { ...scope, ...operation }).project;
+          case 'layer.visual.edit':
+            return applyDesktopLayerVisual(project, { ...scope, ...operation }).project;
+          case 'character.part.keyframe':
+            return editPartMotion(project, { ...scope, ...operation });
+          case 'character.face.keyframe':
+            return editFaceMotion(project, { ...scope, ...operation });
+          case 'character.bone.keyframe':
+            return applyDesktopBoneKey(project, { ...scope, ...operation }).project;
+          case 'motion.template.apply':
+            return operation.edit.kind === 'expression'
+              ? planCharacterAppearanceSwitch(project, { ...operation.edit, shotId: operation.shotId, layerId: operation.layerId })
+              : planCharacterMotionTemplate(project, { ...operation.edit, shotId: operation.shotId, layerId: operation.layerId });
+          case 'motion-preset.apply':
+            return applyDesktopMotionPreset(project, { ...scope, ...operation }).project;
+          case 'action.edit':
+            return applyDesktopAction(project, { ...scope, ...operation }).project;
+          case 'c02.batch':
+          case 'c02.timeline':
+          case 'c02.controller':
+          case 'c02.skin':
+          case 'c02.shared-scene':
+            return applyDesktopC02Command(project, { ...scope, ...operation }, checkAsset).project;
+          default:
+            return editProject(project, operation).project;
         }
-        if (operation.name === 'audio.place' || operation.name === 'audio.edit') {
-          return applyDesktopSoundEdit(project, { ...scope, ...operation }, id => editorProjectStore.assertAssetNotDeleting(id)).project;
-        }
-        return editProject(project, operation).project;
       },
       preview: previewDraft,
-      commit: project => {
-        editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), '确认排练候选');
+      commit: (project, label) => {
+        editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;
       },
     });
