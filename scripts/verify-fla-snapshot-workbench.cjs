@@ -20,6 +20,7 @@ const { join, resolve } = require('node:path');
 const JSZip = require('jszip');
 
 const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
+const { assertFlaReceiptSeparateFromSource, writeFlaEvidence, writeFlaReceipt } = require('./lib/verification-fla-output.cjs');
 const { openFlaImportInRenderer } = require('./lib/verification-menus.cjs');
 const DEFAULT_ACCEPTANCE_ROOT = 'D:\\PandaStage-Acceptance\\issue398-stage-d';
 const SYNTHETIC_TARGET_COUNT = 25;
@@ -442,7 +443,7 @@ async function writeSyntheticZeroRasterFla(sourcePath) {
     );
   });
   const bytes = await zip.generateAsync({ type: 'nodebuffer' });
-  writeFileSync(sourcePath, bytes);
+  writeFileSync(sourcePath, bytes, { flag: 'wx' });
   return sha256(sourcePath);
 }
 
@@ -514,7 +515,7 @@ async function captureScreenshotAtMarker(mainWindow, marker, outputPath, pathSta
         }
       }
       const image = await mainWindow.capturePage();
-      writeFileSync(outputPath, image.toPNG());
+      writeFlaEvidence(pathState.sourcePath, outputPath, image.toPNG());
       const viewport = await mainWindow.webContents.executeJavaScript(
         '({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio })',
       );
@@ -2771,8 +2772,9 @@ async function main() {
   ));
   const evidenceDir = resolve(args.evidenceDir || join(acceptanceRoot, 'layout-evidence'));
   const userData = resolve(args.userData || join(acceptanceRoot, 'electron-user-data'));
-  const sourcePath = resolve(args.source || join(acceptanceRoot, 'issue398-stage-d-zero-raster.fla'));
+  const sourcePath = resolve(args.source || join(acceptanceRoot, `issue398-stage-d-zero-raster-${process.pid}-${Date.now()}.fla`));
   const projectName = `${args.measureScanOnly ? 'Issue761 FLA scan measurement' : 'Issue398 Stage D UI'} ${Date.now()}`;
+  assertFlaReceiptSeparateFromSource(sourcePath, outPath);
   mkdirSync(acceptanceRoot, { recursive: true });
   mkdirSync(resolve(outPath, '..'), { recursive: true });
   mkdirSync(evidenceDir, { recursive: true });
@@ -2809,7 +2811,7 @@ async function main() {
       });
     }
     if (args.issue762Profile) mainWindow.showInactive();
-    const pathState = { error: null };
+    const pathState = { error: null, sourcePath };
     const pathPromise = runStageDPath(mainWindow, acceptanceRoot, projectName, {
       measureScanOnly: Boolean(args.measureScanOnly),
       issue762Profile: Boolean(args.issue762Profile),
@@ -3081,6 +3083,7 @@ async function main() {
     const responseForReceipt = response ? { ...response } : response;
     if (responseForReceipt) delete responseForReceipt.issue762ProfileEvents;
     const receipt = {
+      platform: process.platform,
       schemaVersion: args.issue766FirstLoad
         ? 'issue766-first-load/1'
         : args.issue762Profile
@@ -3120,10 +3123,11 @@ async function main() {
         uiResponsiveness: response?.uiResponsiveness ?? null,
       } : null,
       ...(args.issue766FirstLoad ? { issue766FirstLoad: response?.issue766FirstLoad ?? null } : {}),
-      parserPath: 'real Windows Electron Main + production Renderer UI -> V2-R catalog -> bounded v1.2 deletion-first R1/R2 workbench -> static preview/explicit ImageAsset commit',
+      platform: process.platform,
+      parserPath: 'real Electron Main + production Renderer UI -> V2-R catalog -> bounded v1.2 deletion-first R1/R2 workbench -> static preview/explicit ImageAsset commit',
       response: responseForReceipt,
     };
-    writeFileSync(outPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+    writeFlaReceipt(sourcePath, outPath, receipt);
     process.stdout.write(args.issue762Profile
       ? `${JSON.stringify({ outPath, source: receipt.source, scanMeasurement: receipt.scanMeasurement, project: receipt.project, issue766FirstLoad: receipt.issue766FirstLoad ?? null, profileSummary: receipt.profile.stageSummary })}\n`
       : `${JSON.stringify(receipt)}\n`);
@@ -3229,7 +3233,7 @@ async function main() {
       response,
       error: error.message,
     };
-    writeFileSync(outPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+    writeFlaReceipt(sourcePath, outPath, receipt);
     process.stderr.write(`${error.stack || error.message}\n`);
     process.exitCode = 1;
   }
