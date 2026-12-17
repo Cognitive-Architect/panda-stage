@@ -51,7 +51,7 @@ import {
   type UniversalMotionReferenceBone,
   type UniversalMotionRetargetRule,
 } from '../models/universalMotion';
-import { listAllUniversalMotions } from '../universal-motion-library';
+import { findUniversalMotion } from '../universal-motion-library';
 import { frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 
@@ -466,8 +466,7 @@ export function planUniversalMotionRetarget(
   options: UniversalMotionRetargetOptions = {},
   translationSamples: readonly number[] = [],
 ): UniversalMotionRetargetPlan {
-  const allMotions = listAllUniversalMotions(project.universalMotions);
-  const motion = allMotions.find((m) => m.id === universalMotionId || m.builtInKey === universalMotionId);
+  const motion = findUniversalMotion(project.universalMotions, universalMotionId);
   if (!motion) throw new Error(`找不到通用动作：${universalMotionId}`);
 
   const target = project.characters.find((c) => c.id === targetCharacterId);

@@ -2,6 +2,7 @@ import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../chara
 import { characterBoneOffsetBasis, characterBoneParentRestFrame, characterBoneTrackParentFrame, characterBoneWorldRestTransforms } from '../character-bone-pose';
 import { resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots } from '../character-semantic-slots';
 import { characterActionSourceExtentMs } from '../character-action-source-time';
+import { findUniversalMotion } from '../universal-motion-library';
 import { planUniversalMotionRetarget, universalMotionTranslationScale } from './UniversalMotionService';
 import { CharacterUniversalMotionMappingSchema, type CharacterUniversalMotionMapping } from '../models/universalMotion';
 import { LayeredCharacterActionSchema } from '../models/character';
@@ -1112,7 +1113,7 @@ export function replaceCharacterDefinitionInPlace(
   const mixedActions = new Map<string, { slots: readonly string[]; canBake: boolean; baked: boolean }>();
   const offsets = (property: string) => property === 'transform.offsetX' || property === 'transform.offsetY';
   const actionPlacementKey = (event: CharacterActionEvent) =>
-    JSON.stringify([event.actionId, event.mask?.properties && [...event.mask.properties].sort()]);
+    JSON.stringify([event.actionId, event.mask?.properties && [...event.mask.properties].sort(), event.directionSign === -1]);
   const resolveActionId = (event: CharacterActionEvent): string | null => {
     const srcActionId = event.actionId;
     const source = srcActionById.get(srcActionId);
@@ -1122,7 +1123,11 @@ export function replaceCharacterDefinitionInPlace(
     const properties = event.mask?.properties;
     const singleTranslationAxis = properties && properties.includes('transform.offsetX') !== properties.includes('transform.offsetY');
     const nativeSubset = !!sourceMotion && (!!sourceMotion.nativeChannelSubset || !!singleTranslationAxis);
-    const byId = !nativeSubset && dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
+    const sourceTracks = source && 'kind' in source ? source.boneTracks ?? [] : [];
+    const retainSourceBasis = !!sourceMotion && (nativeSubset ||
+      (event.directionSign === -1 && sourceTracks.some(track => offsets(track.property))) ||
+      sourceTracks.some(track => track.offsetBasis));
+    const byId = !retainSourceBasis && dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
     if (byId) return byId.id;
     if (sourceMotion && source && 'kind' in source && sourceChar.mode === 'adaptive-parts' &&
         targetChar.mode === 'adaptive-parts' && targetChar.bones?.length) {
@@ -1143,7 +1148,7 @@ export function replaceCharacterDefinitionInPlace(
         });
         const options = { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration };
         plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id, options);
-        if (!nativeSubset && plan.translationBakeSlots.length) {
+        if (!retainSourceBasis && plan.translationBakeSlots.length) {
           const samples = Math.ceil(plan.durationMs * project.fps / 1000);
           const canBake = samples < 1200;
           const baked = !!input.targetOverrides?.bakeMixedAxes && canBake;
@@ -1153,13 +1158,11 @@ export function replaceCharacterDefinitionInPlace(
         }
       } catch { return null; }
       let tracks: Readonly<NonNullable<LayeredCharacterAction['boneTracks']>>;
-      const selected = (property: string) => !properties || properties.some(value => value === property);
-      const sourceTracks = source.boneTracks ?? [];
-      const filtered = sourceTracks.some(track => !selected(track.property));
-      if (nativeSubset) {
+      const selected = (property: string) => !nativeSubset || !properties || properties.some(value => value === property);
+      if (retainSourceBasis) {
         const sourceWorld = characterBoneWorldRestTransforms(sourceChar);
         const targetWorld = characterBoneWorldRestTransforms(targetChar);
-        const reference = project.universalMotions?.find(motion => motion.id === sourceMotion.universalMotionId)?.referenceSkeleton;
+        const reference = findUniversalMotion(project.universalMotions, sourceMotion.universalMotionId)?.referenceSkeleton;
         tracks = sourceMotion.rules.flatMap(rule => {
           const targetRule = plan.rules.find(row => row.sourceSlot === rule.sourceSlot);
           const sourceBone = sourceChar.bones?.find(bone => bone.id === rule.targetBoneId);
@@ -1197,6 +1200,13 @@ export function replaceCharacterDefinitionInPlace(
           !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
       }
       if (!tracks.length) return null;
+      const serializeTracks = (rows: typeof tracks) => JSON.stringify([...rows].sort((a, b) =>
+        a.boneId.localeCompare(b.boneId) || a.property.localeCompare(b.property)));
+      const trackSignature = serializeTracks(tracks);
+      // Selecting an action's only authored axis is not a partial action when
+      // the resulting tracks are identical to the complete catalog plan.
+      const equivalentToFull = !plan.translationBakeSlots.length && trackSignature === serializeTracks(plan.boneTracks);
+      const storesSubset = nativeSubset && !equivalentToFull;
       // Masks are authored against this source action's output bones. Resolve
       // each through the same slot mapping as its regenerated destination.
       const maskBones = new Map<string, string[]>();
@@ -1211,18 +1221,18 @@ export function replaceCharacterDefinitionInPlace(
       occupiedTargetBonesByAction.set(placementKey, new Set(tracks.map(track => track.boneId)));
       const matchingMapping = [...targetChar.universalMotionActionSources ?? [], ...targetChar.universalMotionMappings ?? [],
         ...generatedMappings].find(item => item.universalMotionId === sourceMotion.universalMotionId &&
-          (!!item.nativeChannelSubset === nativeSubset ||
-            (!item.nativeChannelSubset && !sourceMotion.nativeChannelSubset && !filtered)) && item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
+          (!!item.nativeChannelSubset === storesSubset || equivalentToFull) &&
+          item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
           JSON.stringify(item.rules) === JSON.stringify(plan.rules) &&
           [...dstActions, ...generatedActions].some(action => action.id === item.generatedActionId &&
-            'kind' in action && !action.instanceScope && !action.tracks.length && JSON.stringify(action.boneTracks) === JSON.stringify(tracks)));
+            'kind' in action && !action.instanceScope && !action.tracks.length && serializeTracks(action.boneTracks ?? []) === trackSignature));
       if (matchingMapping) {
         generatedByAction.set(placementKey, matchingMapping.generatedActionId);
         return matchingMapping.generatedActionId;
       }
       if (dstActions.length + generatedActions.length >= 64) return null;
       const names = new Set([...dstActions, ...generatedActions].map(item => item.name.toLowerCase()));
-      const baseName = plan.universalMotionName.slice(0, nativeSubset ? 48 : 52) + (nativeSubset ? ' · 选轴' : '');
+      const baseName = plan.universalMotionName.slice(0, storesSubset ? 48 : 52) + (storesSubset ? ' · 选轴' : '');
       let name = baseName;
       for (let i = 2; names.has(name.toLowerCase()); i += 1) name = `${baseName} (${i})`;
       const action = LayeredCharacterActionSchema.parse({
@@ -1230,9 +1240,9 @@ export function replaceCharacterDefinitionInPlace(
       });
       generatedActions.push(action);
       const mapping = CharacterUniversalMotionMappingSchema.parse({ ...sourceMotion, generatedActionId: action.id, rules: plan.rules,
-        ...(nativeSubset ? { nativeChannelSubset: true } : {}) });
+        nativeChannelSubset: storesSubset ? true : undefined });
       generatedMappings.push(mapping);
-      if (!nativeSubset && !targetPreference &&
+      if (!storesSubset && !targetPreference &&
         sourceChar.universalMotionMappings?.some(item => item.generatedActionId === srcActionId))
         nextPreferredMappings.set(sourceMotion.universalMotionId, mapping);
       generatedByAction.set(placementKey, action.id);

@@ -78,4 +78,24 @@ describe('Expansion #1774 action channel mix', () => {
     expect(result.channelMix.find(entry => entry.target.kind === 'character-bone' && entry.target.boneId === foot)
       ?.contributors.map(entry => entry.eventId)).toEqual([additive.eventId, segment.eventId]);
   });
+  it('blends native coverage before adding a rotated displacement from its explicit reference', () => {
+    const basis = { x: { x: 0, y: -1 }, y: { x: 1, y: 0 } };
+    const native = { ...segment, action: { ...action, tracks: [], boneTracks: [{
+      boneId: rightArm, property: 'transform.offsetY' as const, keys: keys(0, 0, 20),
+    }] } };
+    const projected = { ...segment, eventId: id(25), blendMode: 'additive' as const, referenceTimeMs: 500,
+      action: { ...action, tracks: [], boneTracks: [{
+        boneId: rightArm, property: 'transform.offsetX' as const, keys: keys(0, 4, 10), offsetBasis: basis,
+      }] } };
+    const base: EvaluatedAnimationValue[] = [
+      { target: armTarget, property: 'transform.offsetX', value: 6 },
+      { target: armTarget, property: 'transform.offsetY', value: 8 },
+    ];
+    for (const segments of [[native, projected], [projected, native]]) {
+      const result = mixCharacterActionSegments({ layerId, character, segments, baseValues: base, observe: true });
+      expect(result.values).toEqual([{ target: armTarget, property: 'transform.offsetY', value: 11 }]);
+      expect(result.channelMix[0]?.contributors.map(row => row.eventId).sort()).toEqual([native.eventId, projected.eventId]);
+    }
+  });
+
 });

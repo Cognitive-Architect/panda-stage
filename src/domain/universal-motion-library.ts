@@ -291,3 +291,8 @@ export function listAllUniversalMotions(projectMotions: readonly UniversalMotion
     ...BUILTIN_UNIVERSAL_MOTIONS.filter((b) => !customIds.has(b.id) && !(b.builtInKey && customKeys.has(b.builtInKey))),
   ];
 }
+
+/** Resolve custom and built-in motions under the same catalog precedence. */
+export function findUniversalMotion(projectMotions: readonly UniversalMotionAsset[] | undefined, idOrKey: string) {
+  return listAllUniversalMotions(projectMotions).find(motion => motion.id === idOrKey || motion.builtInKey === idOrKey);
+}

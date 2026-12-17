@@ -150,6 +150,56 @@ function applyAmplitudeAndSign(
 }
 
 type BoneOffsetBasis = NonNullable<CharacterBoneActionTrack['offsetBasis']>;
+type Point = { x: number; y: number };
+type OffsetWriter = {
+  axis: Point; weight: number; value: number; reference: number; additive: boolean;
+  contributor?: CharacterActionChannelContribution;
+};
+type OffsetContribution = { source: CharacterActionChannelContribution; vector: Point };
+const OFFSET_PROPERTIES = ['transform.offsetX', 'transform.offsetY'] as const;
+
+function mixBoneOffsets(base: Point, writers: readonly OffsetWriter[], previous: readonly OffsetContribution[]) {
+  let xx = 0, xy = 0, yy = 0, rhsX = 0, rhsY = 0, addX = 0, addY = 0;
+  for (const writer of writers) {
+    const { x, y } = writer.axis;
+    if (writer.additive) {
+      const delta = (writer.value - writer.reference) * writer.weight;
+      addX += x * delta; addY += y * delta;
+    } else {
+      xx += writer.weight * x * x;
+      xy += writer.weight * x * y;
+      yy += writer.weight * y * y;
+      rhsX += writer.weight * x * writer.value;
+      rhsY += writer.weight * y * writer.value;
+    }
+  }
+  // The symmetric coverage matrix measures override weight in each direction.
+  // Diagonalize it so each independent direction uses the same max(1, weight)
+  // normalization as a scalar channel, even for mixed authored parent frames.
+  const angle = xy === 0 ? 0 : Math.atan2(2 * xy, xx - yy) / 2;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const first = Math.max(0, xx * c * c + 2 * xy * c * s + yy * s * s);
+  const second = Math.max(0, xx * s * s - 2 * xy * c * s + yy * c * c);
+  const along = (p: Point, u: number, v: number): Point => {
+    const a = (c * p.x + s * p.y) * u, b = (-s * p.x + c * p.y) * v;
+    return { x: c * a - s * b, y: s * a + c * b };
+  };
+  const normalX = 1 / Math.max(1, first), normalY = 1 / Math.max(1, second);
+  const keepX = 1 - Math.min(1, first), keepY = 1 - Math.min(1, second);
+  const kept = along(base, keepX, keepY);
+  const blended = along({ x: rhsX, y: rhsY }, normalX, normalY);
+  // Keep vectors (rather than a destination-axis maximum) across priorities.
+  // A higher-priority Y writer cannot erase the orthogonal X contributor.
+  const contributions: OffsetContribution[] = previous.map(({ source, vector }) =>
+    ({ source, vector: along(vector, keepX, keepY) }));
+  for (const writer of writers) if (writer.contributor) {
+    const vector = { x: writer.axis.x * writer.weight, y: writer.axis.y * writer.weight };
+    contributions.push({ source: writer.contributor, vector: writer.additive ? vector : along(vector, normalX, normalY) });
+  }
+  return { x: kept.x + blended.x + addX, y: kept.y + blended.y + addY,
+    contributions: contributions.filter(({ vector }) => Math.hypot(vector.x, vector.y) > 1e-9) };
+}
+
 type ChannelWriter = {
   target: EvaluatedAnimationValue['target']; property: AnimationProperty;
   totalWeight: number; weighted: number; additive: number; scaleFactor: number;
@@ -191,6 +241,11 @@ export function mixCharacterActionSegments(input: {
   const touchedPartIds = new Set<string>();
   const touchedBoneIds = new Set<string>();
 
+  // Once any translation for a bone has an authored basis, native and
+  // projected channels for that bone must enter the same override pool.
+  const directionalBones = new Set(ordered.flatMap(segment => (segment.action.boneTracks ?? [])
+    .filter(track => track.offsetBasis).map(track => track.boneId)));
+  const offsetContributions = new Map<string, OffsetContribution[]>();
   const priorities = new Map<number, CharacterActionMixSegment[]>();
   for (const segment of ordered) {
     const level = priorities.get(segment.priority) ?? [];
@@ -199,9 +254,7 @@ export function mixCharacterActionSegments(input: {
   }
   for (const segments of priorities.values()) {
     const writers = new Map<string, ChannelWriter>();
-    const projected = new Map<string, {
-      boneId: string; basis: BoneOffsetBasis; x?: ChannelWriter; y?: ChannelWriter;
-    }>();
+    const directional = new Map<string, OffsetWriter[]>();
     for (const segment of segments) {
       const weight = Math.max(0, Math.min(1, segment.weight));
       if (weight <= 0) continue;
@@ -212,22 +265,23 @@ export function mixCharacterActionSegments(input: {
       const write = (key: string, target: EvaluatedAnimationValue['target'], property: AnimationProperty,
         sampled: number, reference: number, basis?: BoneOffsetBasis) => {
         if (segment.mask?.properties !== undefined && !segment.mask.properties.includes(property)) return;
-        const fresh = () => ({ target, property, totalWeight: 0, weighted: 0, additive: 0, scaleFactor: 1 });
-        let entry: ChannelWriter;
-        if (basis && target.kind === 'character-bone') {
-          const groupKey = `${target.boneId}:${JSON.stringify(basis)}`;
-          const group = projected.get(groupKey) ?? { boneId: target.boneId, basis };
-          const axis = property === 'transform.offsetX' ? 'x' : 'y';
-          entry = group[axis] ??= fresh();
-          projected.set(groupKey, group);
-        } else {
-          entry = writers.get(key) ?? fresh();
-          writers.set(key, entry);
-        }
-        if (input.observe) (entry.contributors ??= []).push({
-          eventId: segment.eventId, actionId: segment.action.id, blendMode: segment.blendMode, weight,
-        });
+        const contributor = input.observe
+          ? { eventId: segment.eventId, actionId: segment.action.id, blendMode: segment.blendMode, weight } : undefined;
         const value = applyAmplitudeAndSign(sampled, property, amp, sign);
+        if (target.kind === 'character-bone' && directionalBones.has(target.boneId) &&
+          (property === 'transform.offsetX' || property === 'transform.offsetY')) {
+          const axis = property === 'transform.offsetX' ? basis?.x ?? { x: 1, y: 0 } : basis?.y ?? { x: 0, y: 1 };
+          const length = Math.hypot(axis.x, axis.y);
+          const list = directional.get(target.boneId) ?? [];
+          list.push({ axis: { x: axis.x / length, y: axis.y / length }, weight, value: value * length,
+            reference: applyAmplitudeAndSign(reference, property, amp, sign) * length,
+            additive: segment.blendMode === 'additive', contributor });
+          directional.set(target.boneId, list);
+          return;
+        }
+        const entry: ChannelWriter = writers.get(key) ?? { target, property, totalWeight: 0, weighted: 0, additive: 0, scaleFactor: 1 };
+        if (contributor) (entry.contributors ??= []).push(contributor);
+        writers.set(key, entry);
         if (segment.blendMode === 'additive') {
           const adjustedReference = applyAmplitudeAndSign(reference, property, amp, sign);
           if (property === 'transform.scaleX' || property === 'transform.scaleY') {
@@ -255,22 +309,6 @@ export function mixCharacterActionSegments(input: {
             : evaluateAnimationTrackAtTime(track, segment.referenceTimeMs), track.offsetBasis);
       }
     }
-    const observe = (key: string, target: EvaluatedAnimationValue['target'], property: AnimationProperty,
-      sources: readonly ChannelWriter[]) => {
-      if (!input.observe) return;
-      const retained = new Map<string, CharacterActionChannelContribution>();
-      const coverage = Math.max(...sources.map(writer => writer.totalWeight));
-      for (const old of channelMix.get(key)?.contributors ?? []) {
-        const weight = old.weight * Math.max(0, 1 - coverage);
-        if (weight > 0) retained.set(old.eventId, { ...old, weight });
-      }
-      for (const { contributors, totalWeight } of sources) for (const segment of contributors ?? []) {
-        const weight = segment.blendMode === 'override' && totalWeight > 1 ? segment.weight / totalWeight : segment.weight;
-        const previous = retained.get(segment.eventId);
-        if (!previous || previous.weight < weight) retained.set(segment.eventId, { ...segment, weight });
-      }
-      channelMix.set(key, { target, property, contributors: [...retained.values()] });
-    };
     for (const [key, writer] of writers) {
       const { target, property } = writer;
       const authoredVisible = target.kind === 'character-part' && property === 'appearance.visible'
@@ -291,28 +329,29 @@ export function mixCharacterActionSegments(input: {
       if (target.kind === 'character-part') touchedPartIds.add(target.partId);
       if (target.kind === 'character-bone') touchedBoneIds.add(target.boneId);
     }
-    // Resolve priorities and weights on the authored axes, then project their
-    // change back to the current rig. Distinct authored bases are applied in
-    // stable order on top of native channels at the same priority.
-    for (const [, { boneId, basis, x, y }] of [...projected].sort(([a], [b]) => a.localeCompare(b))) {
-      const xKey = `bone:${boneId}:transform.offsetX`, yKey = `bone:${boneId}:transform.offsetY`;
-      const dx = channels.get(xKey)?.value ?? baseLookup.get(xKey) ?? 0;
-      const dy = channels.get(yKey)?.value ?? baseLookup.get(yKey) ?? 0;
-      const det = basis.x.x * basis.y.y - basis.x.y * basis.y.x;
-      const bx = (basis.y.y * dx - basis.y.x * dy) / det;
-      const by = (basis.x.x * dy - basis.x.y * dx) / det;
-      const ox = x ? blendChannel(bx, x) - bx : 0;
-      const oy = y ? blendChannel(by, y) - by : 0;
+    for (const [boneId, writers] of directional) {
+      const [xKey, yKey] = OFFSET_PROPERTIES.map(property => `bone:${boneId}:${property}`) as [string, string];
       const target = { kind: 'character-bone', layerId: input.layerId, boneId } as const;
-      for (const [key, axis, property, base] of [
-        [xKey, 'x', 'transform.offsetX', dx],
-        [yKey, 'y', 'transform.offsetY', dy],
+      const blended = mixBoneOffsets({
+        x: channels.get(xKey)?.value ?? baseLookup.get(xKey) ?? 0,
+        y: channels.get(yKey)?.value ?? baseLookup.get(yKey) ?? 0,
+      }, writers, offsetContributions.get(boneId) ?? []);
+      if (input.observe) offsetContributions.set(boneId, blended.contributions);
+      for (const [axis, key, property] of [
+        ['x', xKey, OFFSET_PROPERTIES[0]],
+        ['y', yKey, OFFSET_PROPERTIES[1]],
       ] as const) {
-        const sources = [basis.x[axis] !== 0 ? x : undefined, basis.y[axis] !== 0 ? y : undefined]
-          .filter((writer): writer is ChannelWriter => writer !== undefined);
-        if (!sources.length) continue;
-        channels.set(key, { target, property, value: base + basis.x[axis] * ox + basis.y[axis] * oy });
-        observe(key, target, property, sources);
+        const writesAxis = writers.some(writer => Math.abs(writer.axis[axis]) > 1e-9);
+        if (writesAxis) channels.set(key, { target, property, value: blended[axis] });
+        if (!input.observe || (!writesAxis && !channelMix.has(key))) continue;
+        const contributors = new Map<string, CharacterActionChannelContribution>();
+        for (const { source, vector } of blended.contributions) {
+          if (Math.abs(vector[axis]) <= 1e-9) continue;
+          const weight = Math.hypot(vector.x, vector.y);
+          const stored = contributors.get(source.eventId);
+          if (!stored || stored.weight < weight) contributors.set(source.eventId, { ...source, weight });
+        }
+        channelMix.set(key, { target, property, contributors: [...contributors.values()] });
       }
       touchedBoneIds.add(boneId);
     }
