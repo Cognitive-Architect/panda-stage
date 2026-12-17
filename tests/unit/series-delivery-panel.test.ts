@@ -23,7 +23,7 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
     } });
     if (action.kind === 'preview') return SeriesDeliveryResponseSchema.parse({ ok: true, value: { batchId: action.batch.batchId,
       results: [{ jobId: crypto.randomUUID(), projectRoot: 'D:/Copy.pandastage', projectName: '一集副本', sequenceName: '正片',
-        presetName: '竖版', format: 'mp4', error: 'DISK_FULL' }] } });
+        presetName: '竖版', format: 'mp4', error: 'DISK_FULL', diagnosticCode: 'ENOSPC' }] } });
     throw new Error('Unexpected operation');
   });
   vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
@@ -51,6 +51,9 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
     }) }));
     expect(host.textContent).toContain('一集副本 · 正片 · 竖版 · MP4 · 磁盘空间不足');
     expect(host.textContent).not.toContain('DISK_FULL');
+    const technical = Array.from(host.querySelectorAll('details')).find(details => details.querySelector('summary')?.textContent === '技术详情');
+    expect(technical?.open).toBe(false);
+    expect(technical?.querySelector('code')?.textContent).toBe('ENOSPC');
     await write(field('已保存工程路径，每行一个'), 'D:/One.pandastage\nD:/Copy.pandastage');
     await act(async () => button('读取已保存工程与序列').click());
     await act(async () => button('预览输出路径和冲突').click());
@@ -70,12 +73,13 @@ it('keeps same-project cuts independent and invalidates previous sources when pa
   }
 });
 
-it('drops a retarget draft when the operator views another delivery batch', async () => {
+it('keeps an unconfirmed retarget receipt on refresh, but drops the draft on a batch change', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const projectId = crypto.randomUUID(), batchA = crypto.randomUUID(), batchB = crypto.randomUUID();
   const jobs = [crypto.randomUUID(), crypto.randomUUID()];
   const request = vi.fn(async (action: SeriesDeliveryAction) => {
-    if (action.kind !== 'status') throw new Error('A stale row must not reach retarget');
+    if (action.kind === 'retarget') return { ok: false, message: '模拟同一操作的回执丢失' };
+    if (action.kind !== 'status') throw new Error('Unexpected operation');
     const index = action.batchId === batchA ? 0 : 1;
     return { ok: true, value: { items: [{ jobId: jobs[index], projectId, projectName: index ? '乙' : '甲', state: 'paused',
       series: { batchId: action.batchId, sourceUpdatedAt: '2026-12-16T00:00:00Z' },
@@ -98,11 +102,20 @@ it('drops a retarget draft when the operator views another delivery batch', asyn
     await act(async () => button('仅给这份换目标')!.click());
     await write('新路径', 'D:/replacement.mp4');
     expect(button('确认安全目标并重试')?.disabled).toBe(false);
+    await act(async () => button('确认安全目标并重试')!.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('回执丢失');
+    await act(async () => button('查看批次')!.click());
+    expect(button('确认安全目标并重试')?.disabled).toBe(false);
+    await act(async () => button('确认安全目标并重试')!.click());
+    const attempts = request.mock.calls.map(([action]) => action).filter(action => action.kind === 'retarget');
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toEqual(attempts[1]);
+    expect(attempts[1]?.request.outputPath).toBe('D:/replacement.mp4');
     await write('交付批次 ID', batchB);
     await act(async () => button('查看批次')!.click());
     expect(host.textContent).toContain('D:/b.mp4');
     expect(button('确认安全目标并重试')).toBeUndefined();
-    expect(request.mock.calls.map(([action]) => action.kind)).toEqual(['status', 'status']);
+    expect(request.mock.calls.map(([action]) => action.kind)).toEqual(['status', 'retarget', 'status', 'retarget', 'status']);
   } finally {
     await act(async () => root.unmount());
     host.remove();

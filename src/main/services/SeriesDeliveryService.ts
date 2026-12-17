@@ -15,6 +15,10 @@ const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).di
 const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+function deliveryDiagnosticCode(error: unknown) {
+  const cause = error instanceof Error ? error.cause as NodeJS.ErrnoException | undefined : undefined;
+  return typeof cause?.code === 'string' && /^[A-Z][A-Z0-9_]{1,39}$/u.test(cause.code) ? cause.code : undefined;
+}
 
 // Translate failures at the I/O boundary. Keep the original error available to
 // diagnostics without putting its syscall, internal code or file path in a delivery row.
@@ -165,7 +169,7 @@ export class SeriesDeliveryService {
       const failure = (presetIndex: number, projectRoot: string, error: unknown) => {
         const preset = source.presets[presetIndex]!;
         return { jobId: expectedJobs[presetIndex], projectRoot, projectName, sequenceName, sequenceId: source.sequenceId,
-          presetName: preset.label, format: preset.format, error: errorText(error) };
+          presetName: preset.label, format: preset.format, error: errorText(error), diagnosticCode: deliveryDiagnosticCode(error) };
       };
       const claimRoot = (root: string, sequenceId: string | undefined) => {
         const key = scopeKey(root, sequenceId);

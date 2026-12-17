@@ -123,7 +123,7 @@ it('offers actionable recovery for missing or unreadable delivery files without 
     expect(preview).toMatchObject({ results: [
       { projectName: valid.project.name, conflict: false },
       { projectName: path.basename(missingRoot), sequenceId: unavailable[0]!.sequenceId,
-        presetName: '横版', format: 'mp4', error: expect.stringContaining('重新选择工程') },
+        presetName: '横版', format: 'mp4', error: expect.stringContaining('重新选择工程'), diagnosticCode: 'ENOENT' },
       { projectName: path.basename(emptyRoot), sequenceId: unavailable[1]!.sequenceId,
         presetName: '横版', format: 'mp4', error: expect.stringContaining('从备份恢复') },
       { projectName: path.basename(brokenRoot), sequenceId: unavailable[2]!.sequenceId,

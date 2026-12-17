@@ -138,7 +138,12 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <button type="button" onClick={() => void operate(async () => {
         const value = await run({ kind: 'status', batchId });
         if (!('items' in value)) throw new Error('没有收到队列状态。');
-        replaceResults(value.items);
+        const refreshed = value.items.find(row => row.jobId === retargetJob);
+        const attempt = retargetAttempt.current;
+        const log = attempt && refreshed?.retargets?.find(item => item.operationId === attempt.operationId);
+        if (!refreshed || !retargetable(refreshed, batchId) || log?.state === 'applied') clearRetarget();
+        else if (log?.state === 'failed') retargetAttempt.current = null;
+        setResults(value.items);
       })}>查看批次</button>
     </fieldset>
     {!!results.length && <ol>{results.map(row => {
@@ -159,6 +164,9 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
+        {'diagnosticCode' in row && row.diagnosticCode && <details>
+          <summary>技术详情</summary><code>{row.diagnosticCode}</code>
+        </details>}
         {receipt && retargetable(row, batchId) && <button type="button" disabled={busy} onClick={() => {
           clearRetarget();
           setRetargetJob(receipt.jobId); setExpectedSavedAt(receipt.series?.sourceUpdatedAt ?? '');
