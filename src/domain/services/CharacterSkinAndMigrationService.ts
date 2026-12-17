@@ -1154,7 +1154,7 @@ export function replaceCharacterDefinitionInPlace(
             Array.from({ length: samples + 1 }, (_, index) => Math.min(plan.durationMs, frameTimeMs(index, project.fps))));
         }
       } catch { return null; }
-      let tracks: NonNullable<LayeredCharacterAction['boneTracks']>;
+      let tracks: Readonly<NonNullable<LayeredCharacterAction['boneTracks']>>;
       if (nativeSubset) {
         // Property names belong to the sampled source rig. Filter its local
         // channels before transforming them, never the destination axes.
