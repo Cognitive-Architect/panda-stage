@@ -510,12 +510,14 @@ export function legacyCharacterBakeExpressions(project: Project, shot: Shot, lay
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
   const character = project.characters.find(row => row.id === characterId);
   const controller = character?.mode === 'adaptive-parts' ? character.controllers?.find(row => row.id === controllerId) : undefined;
-  if (!target || !controller) return [];
+  if (!target || !controller?.samples.some(sample => sample.expressionId)) return [];
   const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event =>
     event.layerId === layer.id && event.startMs >= target.startMs && event.startMs <= target.endMs);
   if (expressions.some(event => event.localControllerBakeId === controllerId)) return [];
-  return expressions.filter(event => !event.localControllerBakeId && event.endMs <= Math.max(target.endMs, event.startMs + 1) &&
-    !ranges.some(row => row !== target && event.startMs >= row.startMs && event.startMs <= row.endMs));
+  // An overlapping arm-only bake cannot own an expression. When another
+  // face controller or a manual event could own it, keep it visible as a
+  // candidate: restoration always needs an explicit selection for these rows.
+  return expressions.filter(event => !event.localControllerBakeId && event.endMs <= Math.max(target.endMs, event.startMs + 1));
 }
 
 export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,

@@ -62,8 +62,18 @@ it('reopens, restores one character bake, then regenerates from the changed live
     { controllerId: CTRL_B, startMs: 500, endMs: 833 },
   ]);
   const insideManual = crypto.randomUUID();
-  const legacy = ProjectSchema.parse({ ...changed, shots: changed.shots.map(item => item.id !== shotId ? item : {
-    ...item, timelineEvents: [...item.timelineEvents.map(event =>
+  const armOnly = crypto.randomUUID();
+  const withArm = upsertCharacterController(changed, characterId, {
+    id: armOnly, name: 'Only the arm', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, bones: { [BONE_ARM_ID]: { rotationDeg: 0 } } },
+      { id: crypto.randomUUID(), x: 1, bones: { [BONE_ARM_ID]: { rotationDeg: 15 } } },
+    ],
+  });
+  const legacy = ProjectSchema.parse({ ...withArm, shots: withArm.shots.map(item => item.id !== shotId ? item : {
+    ...item, layers: item.layers.map(row => row.id === layerId ? { ...row, controllerUnboundRanges: [
+      ...row.controllerUnboundRanges ?? [], { controllerId: armOnly, startMs: 1000, endMs: 2000 },
+    ] } : row),
+    timelineEvents: [...item.timelineEvents.map(event =>
       event.type === 'expression' && event.localControllerBakeId === CTRL_B && event.startMs >= 1000
         ? { ...event, localControllerBakeId: undefined } : event),
     { id: insideManual, type: 'expression', layerId, startMs: 1200, endMs: 1350, expressionId: plain }],
@@ -73,6 +83,7 @@ it('reopens, restores one character bake, then regenerates from the changed live
   const candidates = legacyCharacterBakeExpressions(legacy, legacyShot, legacyLayer, CTRL_B, 1000);
   expect(candidates.map(event => event.id)).toContain(insideManual);
   expect(candidates.map(event => event.id)).not.toContain(manualId);
+  expect(legacyCharacterBakeExpressions(legacy, legacyShot, legacyLayer, armOnly, 1000)).toEqual([]);
   const request = { shotId, layerId, controllerId: CTRL_B, startMs: 1000 };
   expect(() => editLayerMotionBake(legacy, request)).toThrow(/旧.*表情/);
   expect(() => editLayerMotionBake(legacy, { ...request, legacyExpressionIds: [manualId] })).toThrow();
