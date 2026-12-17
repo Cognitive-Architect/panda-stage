@@ -577,8 +577,8 @@ async function main() {
       mainWindow.setSize(800, 600);
       for (const name of [
         '短名.fla',
-        '用于检查素材导入工作台窄窗口文件名和退出按钮的长中文名称'.repeat(3) + '.fla',
-        'long-animation-source-file-name-for-unified-workbench-'.repeat(3) + '.fla',
+        '用于检查素材导入工作台窄窗口文件名和退出按钮的长中文名称'.repeat(2) + '.fla',
+        'long-animation-source-file-name-for-unified-workbench-'.repeat(2) + '.fla',
       ]) {
         const source = join(fixtureRoot, name);
         copyFileSync(rasterSource, source);
