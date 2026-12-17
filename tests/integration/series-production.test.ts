@@ -353,6 +353,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     const pickedSound = beforePickup.assets.find(asset => asset.name === '其他集开场')!.id;
     const missingOp = randomUUID(), missingInput = { batchId: missingBatch, episodeId: missingEpisode, operationId: missingOp,
       expectedProjectUpdatedAt: beforePickup.updatedAt, input: { script: missingScript + '\n张三：补上原来缺失的第二句。',
+        allowPartial: false,
         audioByOrdinal: { '2': { audioAssetId: pickedSound } }, update: {
           sourceId: missing.sourceId!, blocks: { '1': targetShot.id }, dialogues: { '1': targetShot.dialogues[0]!.id, '2': null },
           scope: { shotIds: [targetShot.id], properties: ['dialogue'], operationId: missingOp },
