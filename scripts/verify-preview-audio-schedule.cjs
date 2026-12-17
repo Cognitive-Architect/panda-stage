@@ -1,5 +1,5 @@
 const { openProductPreview } = require('./lib/verification-menus.cjs');
-const { app, ipcMain, dialog } = require('electron');
+const { app, ipcMain } = require('electron');
 const {
   existsSync,
   mkdirSync,
@@ -196,7 +196,7 @@ function registerFixtureIpc(projectRoot, project, media, audioReads) {
   const register = (channel, handler) => ipcMain.handle(channel, handler);
   const fail = (code, message, extra = {}) => ({ ok: false, error: { code, message, ...extra } });
 
-  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'cancelled' }));
+  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'selected', projectRoot: resolvedRoot }));
   register(IPC_CHANNELS.PROJECT_OPEN, (_event, request) => path.resolve(request.projectRoot) === resolvedRoot
     ? { ok: true, value: document }
     : fail('PROJECT_NOT_FOUND', 'Unexpected Project root.', { projectRoot: request.projectRoot }));
@@ -245,6 +245,7 @@ function registerFixtureIpc(projectRoot, project, media, audioReads) {
     audioReads.records.push(record);
     audioReads.active += 1;
     audioReads.maxActive = Math.max(audioReads.maxActive, audioReads.active);
+    await audioReads.observeStartup;
     if (readDelayMs > 0) await delay(readDelayMs);
     audioReads.active -= 1;
     record.completedAtMs = Date.now();
@@ -285,15 +286,14 @@ async function waitForMain(predicate, message, timeoutMs = 10_000) {
   throw new Error(message);
 }
 
-async function openProject(window, projectRoot) {
-  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
+async function openProject(window) {
   await waitFor(window,
     `Boolean(document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]'))`,
     'Project Center open entry did not appear.');
   await evaluate(window, `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]').click()`);
   await waitFor(window,
     `Boolean(document.querySelector('[data-testid="editor-layout"]') && document.querySelector('[data-testid="project-canvas-stage"]'))`,
-    'Synthetic v14 Project did not open in the real Editor.');
+    'Synthetic Project did not open in the real Editor.');
 }
 
 async function installNativeProbe(window) {
@@ -422,10 +422,7 @@ async function seek(window, timeMs) {
     `Product Preview did not seek to ${timeMs}ms.`);
 }
 
-async function openPreview(window, expectedShotId) {
-  await openProductPreview(window);
-  await waitFor(window, `Boolean(document.querySelector('[data-testid="product-preview-overlay"]'))`,
-    'Product Preview overlay did not mount.');
+async function waitForPreviewDisplay(window, expectedShotId) {
   await waitFor(window,
     `document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageReady === 'true' &&
       document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageDisplayReady === 'true' &&
@@ -479,7 +476,8 @@ async function resumeRenderer(debuggerSession) {
 async function run() {
   const projectRoot = findFixtureRoot();
   const { project, media, cueAssetId, originalAudioAssetId, nextShotId } = createFixture(projectRoot);
-  const audioReads = { records: [], active: 0, maxActive: 0 };
+  const startupObservation = Promise.withResolvers();
+  const audioReads = { records: [], active: 0, maxActive: 0, observeStartup: startupObservation.promise };
   registerFixtureIpc(projectRoot, project, media, audioReads);
   const originalHash = sha256(readFileSync(path.join(projectRoot, 'project.json')));
   const receipt = {
@@ -510,12 +508,12 @@ async function run() {
     window.show();
     window.focus();
     window.webContents.focus();
-    await openProject(window, projectRoot);
+    await openProject(window);
     const before = await evaluate(window, `({ revision: document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.projectRevision ?? null,
       undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null })`);
     await installNativeProbe(window);
     debuggerSession = await attachRendererDebugger(window);
-    await openPreview(window, project.shots[0].id);
+    await openProductPreview(window);
 
     await waitForMain(() => audioReads.records.length >= STARTUP_READ_TARGETS,
       'Startup preparation did not request both the first Dialogue and the first SFX assets.');
@@ -526,6 +524,9 @@ async function run() {
     assert(receipt.startupGate.pendingReadCount === STARTUP_READ_TARGETS, 'The bounded startup gate did not wait for both required audio assets.');
     assert(!pending.playing && receipt.startupGate.sourcesBeforeAudioReady === 0,
       'Preview clock or an audio source started before required audio preparation finished.');
+    const startupReleasedAtMs = Date.now();
+    startupObservation.resolve();
+    await waitForPreviewDisplay(window, project.shots[0].id);
 
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'shot' &&
@@ -542,7 +543,8 @@ async function run() {
     const firstReadAtMs = Math.min(...audioReads.records.map((record) => record.startedAtMs));
     receipt.startupGate = {
       ...receipt.startupGate,
-      waitedMs: startupStartedAtMs - firstReadAtMs,
+      waitedMs: startupStartedAtMs - startupReleasedAtMs,
+      totalSinceFirstReadMs: startupStartedAtMs - firstReadAtMs,
       readMs: audioReads.records.map((record) => ({ assetId: record.assetId,
         durationMs: record.completedAtMs - record.startedAtMs })),
       decodeMs: afterGate.decodes.map((decode) => ({ durationMs: decode.durationMs,
@@ -752,6 +754,7 @@ async function run() {
       try { receipt.runtimeSnapshot = await readState(window); } catch { /* Renderer may be unavailable after a failure. */ }
     }
   } finally {
+    startupObservation.resolve();
     if (debuggerSession && window && !window.isDestroyed()) {
       try { debuggerSession.detach(); } catch { /* Window destruction also detaches its debugger. */ }
     }

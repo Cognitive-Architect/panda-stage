@@ -1,5 +1,5 @@
 const { openProductPreview, closeCurrentProject } = require('./lib/verification-menus.cjs');
-const { app, ipcMain, dialog } = require('electron');
+const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
@@ -225,7 +225,7 @@ function mockIpc(projectService) {
       ? { project: savedProject ?? fixture }
       : null,
   });
-  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'cancelled' }));
+  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'selected', projectRoot }));
   register(IPC_CHANNELS.PROJECT_OPEN, async (_event, request) => {
     if (request.projectRoot !== projectRoot) {
       return {
@@ -463,7 +463,6 @@ async function pressKey(window, keyCode) {
 }
 
 async function openProject(window) {
-  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
   await waitFor(
     window,
     'document.querySelector(\'[data-testid="project-center-screen"] [data-testid="open-project"]\')',
@@ -564,7 +563,7 @@ async function seekEditor(window, timeMs) {
     'const ruler=document.querySelector(\'[data-testid="timeline-ruler"]\');' +
     'const dock=document.querySelector(\'[data-testid="timeline-dock"]\');' +
     'const r=t.getBoundingClientRect(),rr=ruler.getBoundingClientRect();' +
-    'const x=Math.round(r.left+(r.width-Number(dock.dataset.laneLabelWidth||0))*' + timeMs + '/Number(c.dataset.duration));' +
+    'const lane=Number(dock.dataset.laneLabelWidth||0);const x=Math.round(r.left+lane+(r.width-lane)*' + timeMs + '/Number(c.dataset.duration));' +
     'return {x,y:Math.round(rr.top+rr.height/2)}; })()',
   );
   await clickPoint(window, point);
@@ -1269,7 +1268,6 @@ async function run() {
       'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.selectedLayerId==="' + layerAId + '"',
       'First animation instance was not selected after drop.',
     );
-    await click(window, '[data-testid="right-activity-rail-properties"]');
     await waitFor(
       window,
       'document.querySelector(\'[data-testid="animation-playback-controls"]\')',
@@ -1950,25 +1948,6 @@ async function run() {
       window,
       'document.querySelector(\'[data-testid="project-canvas-stage"]\')?.dataset.selectedLayerId==="' + layerBId + '"',
       'Could not select reopened animation instance B at its start time.',
-    );
-    const activeRightActivity = await window.webContents.executeJavaScript(
-      'document.querySelector(\'[data-testid="right-workspace"]\')?.dataset.activeActivity??null',
-    );
-    if (activeRightActivity !== null && activeRightActivity !== 'properties') {
-      await click(window, '[data-testid="right-activity-rail-properties"]');
-    } else if (activeRightActivity === null) {
-      const inspectorDrawerOpen = await window.webContents.executeJavaScript(
-        'document.querySelector(\'[data-testid="right-inspector"]\')?.dataset.drawerOpen==="true"',
-      );
-      if (!inspectorDrawerOpen) {
-        await click(window, '[data-testid="inspector-rail-handle"]');
-      }
-    }
-    await waitFor(
-      window,
-      'document.querySelector(\'[data-testid="right-workspace"]\')?.dataset.activeActivity==="properties"||' +
-        'document.querySelector(\'[data-testid="right-inspector"]\')?.dataset.drawerOpen==="true"',
-      'Properties workspace did not open for the reopened animation instance.',
     );
     await waitFor(
       window,

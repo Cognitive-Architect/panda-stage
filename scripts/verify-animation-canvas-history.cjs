@@ -1,5 +1,5 @@
 const { closeCurrentProject } = require('./lib/verification-menus.cjs');
-const { app, ipcMain, dialog } = require('electron');
+const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
@@ -196,7 +196,7 @@ function mockIpc(projectService) {
       ? { project: savedProject ?? fixture }
       : null,
   });
-  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'cancelled' }));
+  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'selected', projectRoot }));
   register(IPC_CHANNELS.PROJECT_OPEN, async (_event, request) => {
     if (request.projectRoot !== projectRoot) {
       return { ok: false, error: { code: 'PROJECT_NOT_FOUND', message: 'Synthetic fixture missing.', projectRoot: request.projectRoot } };
@@ -292,7 +292,6 @@ async function click(window, selector) {
 }
 
 async function openProject(window) {
-  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
   await waitFor(window, 'document.querySelector(\'[data-testid="project-center-screen"] [data-testid="open-project"]\')',
     'Project Center did not appear.');
   await window.webContents.executeJavaScript(
@@ -387,7 +386,7 @@ async function seek(window, timeMs) {
     'const c=document.querySelector(\'[data-testid="timeline-timecode"]\');' +
     'const ruler=document.querySelector(\'[data-testid="timeline-ruler"]\');' +
     'const r=t.getBoundingClientRect(); const rr=ruler.getBoundingClientRect();' +
-    'const x=Math.round(r.left+(r.width-Number(document.querySelector(\'[data-testid="timeline-dock"]\').dataset.laneLabelWidth||0))*' + timeMs + '/Number(c.dataset.duration));' +
+    'const lane=Number(document.querySelector(\'[data-testid="timeline-dock"]\').dataset.laneLabelWidth||0);const x=Math.round(r.left+lane+(r.width-lane)*' + timeMs + '/Number(c.dataset.duration));' +
     'const y=Math.round(rr.top+rr.height/2); const hit=document.elementFromPoint(x,y);' +
     'return {x,y,duration:c.dataset.duration,rect:{left:r.left,width:r.width,height:r.height},ruler:{top:rr.top,height:rr.height},hit:String(hit?.className||hit?.tagName)}; })()',
   );
@@ -535,7 +534,6 @@ async function run() {
     await waitFor(window,
       'document.querySelector(\'[data-testid="project-canvas-stage"]\').dataset.selectedLayerId==="' + layerId + '"',
       'Animation was not selected after drop.');
-    await click(window, '[data-testid="right-activity-rail-properties"]');
     await waitFor(window, 'document.querySelector(\'[data-testid="layer-transform-panel"]\')?.dataset.selectedLayerId==="' + layerId + '"',
       'Inspector did not select the dropped animation.');
     current = await state(window);

@@ -1,5 +1,5 @@
 const { openProductPreview } = require('./lib/verification-menus.cjs');
-const { app, BrowserWindow, ipcMain, screen, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen } = require('electron');
 const {
   existsSync,
   mkdirSync,
@@ -125,7 +125,7 @@ function registerFixtureIpc(projectRoot, project) {
   const assetFor = (request) => project.assets.find((asset) => asset.id === request.assetId);
   const register = (channel, handler) => ipcMain.handle(channel, handler);
 
-  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'cancelled' }));
+  register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({ ok: true, status: 'selected', projectRoot: resolvedRoot }));
   register(IPC_CHANNELS.PROJECT_OPEN, (_event, request) =>
     path.resolve(request.projectRoot) === resolvedRoot
       ? { ok: true, value: document }
@@ -217,8 +217,7 @@ async function evaluate(window, source) {
   return window.webContents.executeJavaScript(source, true);
 }
 
-async function openProject(window, projectRoot) {
-  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
+async function openProject(window) {
   await waitFor(
     window,
     `Boolean(document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]'))`,
@@ -229,7 +228,7 @@ async function openProject(window, projectRoot) {
     window,
     `Boolean(document.querySelector('[data-testid="editor-layout"]') &&
       document.querySelector('[data-testid="project-canvas-stage"]'))`,
-    'Synthetic v14 project did not open in the real Editor.',
+    'Synthetic project did not open in the real Editor.',
   );
 }
 
@@ -297,6 +296,18 @@ async function openPreview(window, expectedShotId) {
       document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageShotId === ${JSON.stringify(expectedShotId)}`,
     'Product Preview did not become display-ready.',
   );
+}
+
+async function selectEditorShot(window, shotId) {
+  await evaluate(window, `document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="shots"]:enabled').click()`);
+  const row = '[data-testid="shot-list-view"] [data-shot-id="' + shotId + '"] [data-shot-row-focusable="true"]';
+  await waitFor(window,
+    `Boolean(document.querySelector(${JSON.stringify(row)}))`,
+    'Shot List did not expose the expected fixture Shot.');
+  await evaluate(window, `document.querySelector(${JSON.stringify(row)}).click()`);
+  await waitFor(window,
+    `document.querySelector(${JSON.stringify(row)})?.getAttribute('aria-current') === 'true'`,
+    'The Editor did not select the requested Shot.');
 }
 
 async function startPausedPreview(window) {
@@ -522,7 +533,7 @@ async function runFrontstageStall(window) {
   };
 }
 
-async function runPausedRangeLifecycle(window, secondShotId) {
+async function runPausedRangeLifecycle(window) {
   await evaluate(window, `document.querySelector('[data-testid="product-preview-play-pause"]')?.click()`);
   await waitFor(
     window,
@@ -536,7 +547,7 @@ async function runPausedRangeLifecycle(window, secondShotId) {
   );
   const afterPause = await readState(window);
   const transitions = [];
-  for (const [range, tabIndex] of [['shot', 1], ['project', 0]]) {
+  for (const [range, tabIndex] of [['project', 0], ['shot', 1]]) {
     await evaluate(window, `document.querySelectorAll('[data-testid="product-preview-range"] [role="tab"]')[${tabIndex}]?.click()`);
     await waitFor(
       window,
@@ -546,22 +557,7 @@ async function runPausedRangeLifecycle(window, secondShotId) {
     await delay(260);
     const state = await readState(window);
     transitions.push({ range, state });
-    if (range === 'shot' && secondShotId) {
-      await evaluate(window, `document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="shots"]')?.click()`);
-      await waitFor(window,
-        `Boolean(document.querySelector('[data-testid="shot-list-view"] [data-shot-id="${secondShotId}"] button'))`,
-        'Shot List did not expose the second synthetic Shot while Preview was open.');
-      await evaluate(window,
-        `document.querySelector('[data-testid="shot-list-view"] [data-shot-id="${secondShotId}"] button')?.click()`);
-      await waitFor(
-        window,
-        `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewShotId === ${JSON.stringify(secondShotId)}`,
-        'Product Preview did not follow the current Shot selection while the Shot range was active.',
-      );
-      await delay(260);
-      const afterShotSelection = await readState(window);
-      transitions.push({ range: 'shot-selection', state: afterShotSelection });
-    }
+
   }
   return {
     afterPause,
@@ -654,7 +650,7 @@ async function run() {
     window.show();
     window.focus();
     window.webContents.focus();
-    await openProject(window, projectRoot);
+    await openProject(window);
     await installAudioProbe(window);
     await installPreviewClockProbe(window);
     await openPreview(window, shot.id);
@@ -755,7 +751,7 @@ async function run() {
     }
 
     if (baselineCase !== 'stall') {
-      const rangeLifecycle = await runPausedRangeLifecycle(window, project.shots[1]?.id);
+      const rangeLifecycle = await runPausedRangeLifecycle(window);
       receipt.rangeLifecycle = {
         ...rangeLifecycle,
         durationRelationship: {
@@ -766,7 +762,7 @@ async function run() {
       };
       assert(rangeLifecycle.stayedPaused && rangeLifecycle.noAudioStarts,
         'Changing Project/Shot range restarted autoplay or audio after the user paused Preview.');
-      const endOfRange = await runEndOfRangeLifecycle(window, project.shots[1]?.durationMs ?? shot.durationMs);
+      const endOfRange = await runEndOfRangeLifecycle(window, shot.durationMs);
       receipt.endOfRange = endOfRange;
       assert(endOfRange.didNotRestart,
         'Product Preview restarted after reaching the selected Shot end.');
@@ -984,6 +980,21 @@ async function run() {
     receipt.escapeClose = { closed: true, activeSources: 0, audioContextsClosed: true };
 
     if (!baselineCase) {
+      const secondShot = project.shots[1];
+      if (secondShot) {
+        // The Editor is inert while formal Preview is open. Select through
+        // the Shot List between sessions rather than clicking behind the modal.
+        await selectEditorShot(window, secondShot.id);
+        await openPreview(window, secondShot.id);
+        const selected = await readState(window);
+        assert(selected.range === 'shot' && !selected.playing && selected.previewTimeMs === 0 &&
+          selected.activeSources === 0, 'Preview of the selected Shot did not open paused at zero.');
+        receipt.selectedShotReopen = selected;
+        await evaluate(window, `document.querySelector('[data-testid="product-preview-close"]').click()`);
+        await waitFor(window, `!document.querySelector('[data-testid="product-preview-overlay"]')`,
+          'Selected-Shot Preview did not close.');
+        await selectEditorShot(window, shot.id);
+      }
       const startsBeforeReopen = (await readState(window)).starts;
       await openPreview(window, shot.id);
       await startPausedPreview(window);
