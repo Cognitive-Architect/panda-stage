@@ -8,6 +8,7 @@ import { resolveCharacterActionRenderTransform } from '../selectors/visualParts'
 import { effectiveCompositionContent } from './CompositionParameterService';
 import { LAYER_ANCHOR } from '../constants';
 import { CompositionCropSchema, CompositionDefinitionSchema, type CompositionCrop } from '../models/composition';
+import { MAX_FLATTENED_ADJUSTMENT_TARGETS } from '../models/layerAdjustment';
 import { LayerSchema, type Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { CompositionContentSchema, ShotSchema, type Shot } from '../models/shot';
@@ -308,6 +309,10 @@ export function forkCompositionInstance(project: Project, shotId: string, layerI
   }) };
 }
 
+function inheritedAdjustmentTargets(source: Shot, adjustment: Layer) {
+  return source.layers.filter(layer => layer.zIndex < adjustment.zIndex && layer.source.kind !== 'control').map(layer => layer.id);
+}
+
 export function planCompositionUnwrap(project: Project, shotId: string, layerId: string) {
   const { parent, shot, layer, definition } = compositionInstance(project, shotId, layerId);
   const effective = effectiveCompositionContent(project, definition, layer);
@@ -334,6 +339,33 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
         item.animationTimeLink?.sourceLayerId === layerId || item.parkedRigParents?.some(key => key.parentId === layerId))) ||
       Object.values(shot.sharedSceneLink?.memberLayerIds ?? {}).includes(layerId))
     blockers.add('外层仍有事件、层级、时间链接或遮罩指向此实例；请处理这些关系后再展开。');
+  const single = source.layers.length === 1 ? source.layers[0] : undefined;
+  const redirectGrade = single && (single.source.kind === 'character' || single.source.kind === 'asset') ? single.id : undefined;
+  const adjustmentBindings = new Set<string>();
+  let keepParticleOrigin = false;
+  for (const outside of shot.layers) {
+    if (outside.id === layerId) continue;
+    const particleAnchor = outside.particleEmitter?.anchor;
+    if (particleAnchor?.layerId === layerId) {
+      if (particleAnchor.target.kind === 'object') keepParticleOrigin = true;
+      else blockers.add(`粒子「${outside.name}」引用合成内部锚点；请保留合成或先重新绑定。`);
+    }
+    const scope = outside.adjustment?.scope;
+    if (scope?.kind === 'mask' && scope.maskLayerId === layerId) {
+      blockers.add(`调整层「${outside.name}」使用合成作为遮罩；请保留合成或先更换遮罩。`);
+    } else if (scope?.layerIds?.includes(layerId)) {
+      if (redirectGrade) adjustmentBindings.add(outside.id);
+      else blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);
+    } else if (scope && !scope.layerIds && outside.adjustment?.enabled && outside.zIndex > layer.zIndex &&
+      source.layers.length > 1) {
+      blockers.add(`调整层「${outside.name}」对下层合成整体生效，展开会改变作用方式。`);
+    }
+  }
+  for (const row of source.layers) {
+    const scope = row.adjustment?.scope;
+    if (scope && !scope.layerIds && inheritedAdjustmentTargets(source, row).length > MAX_FLATTENED_ADJUSTMENT_TARGETS)
+      blockers.add(`内层调整「${row.name}」作用范围过大，请保留合成或分组后再展开。`);
+  }
   const collides = (a: readonly { id: string }[], b: readonly { id: string }[]) => {
     const ids = new Set(a.map(item => item.id));
     return b.some(item => ids.has(item.id));
@@ -350,13 +382,14 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     const external = outsideMarkers.get(row.id);
     return external && (external.name !== row.name || external.timeMs !== row.timeMs);
   })) blockers.add('同一时间标记在内外已有不同修改，请保留合成或先统一标记。');
-  return { parent, shot, layer, definition, source, restoredBindings, blockers: [...blockers] };
+  return { parent, shot, layer, definition, source, restoredBindings, redirectGrade, adjustmentBindings,
+    keepParticleOrigin, blockers: [...blockers] };
 }
 
 export function unwrapCompositionInstance(project: Project, shotId: string, layerId: string, dependencies: CompositionDependencies = {}) {
   const planned = planCompositionUnwrap(project, shotId, layerId);
   if (planned.blockers.length) throw new Error(planned.blockers.join('；'));
-  const { shot, parent, source, restoredBindings } = planned;
+  const { shot, parent, source, restoredBindings, adjustmentBindings, redirectGrade, keepParticleOrigin } = planned;
   const at = (dependencies.now ?? (() => new Date()))().toISOString();
   const rawTail = (shot.retainedBeyondDuration || source.retainedBeyondDuration) ? {
     timelineEvents: [...shot.retainedBeyondDuration?.timelineEvents ?? [], ...source.retainedBeyondDuration?.timelineEvents ?? []],
@@ -370,14 +403,22 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
   const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex).map(item => {
     const scope = item.adjustment?.scope;
     if (!item.adjustment || !scope || scope.kind === 'objects' || scope.layerIds) return item;
-    const ids = source.layers.filter(layer => layer.zIndex < item.zIndex && layer.source.kind !== 'control').map(layer => layer.id);
+    const ids = inheritedAdjustmentTargets(source, item);
     return { ...item, adjustment: { ...item.adjustment,
       enabled: item.adjustment.enabled && ids.length > 0, scope: { ...scope, ...(ids.length ? { layerIds: ids } : {}) } } };
   });
+  const origin = keepParticleOrigin ? LayerSchema.parse({ id: planned.layer.id, name: `${planned.layer.name} · 粒子锚点`,
+    source: { kind: 'control' }, anchor: planned.layer.anchor, x: planned.layer.x, y: planned.layer.y,
+    zIndex: planned.layer.zIndex, visible: true, locked: planned.layer.locked, flipX: false }) : undefined;
   const outerMarkerIds = new Set(shot.timelineMarkers?.map(row => row.id));
   const updated = (parent ? CompositionContentSchema : ShotSchema).parse({ ...shot,
-    layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => item.id === layerId ? inside : [item])
-      .map((item, zIndex) => {
+    layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => {
+      if (item.id === layerId) return origin ? [...inside, origin] : inside;
+      if (!adjustmentBindings.has(item.id) || !redirectGrade || !item.adjustment?.scope.layerIds) return [item];
+      const scope = item.adjustment.scope;
+      return [{ ...item, adjustment: { ...item.adjustment, scope: { ...scope,
+        layerIds: scope.layerIds.map(id => id === layerId ? redirectGrade : id) } } }];
+    }).map((item, zIndex) => {
         const target = item.parentAttachment?.target;
         if (!restoredBindings.has(item.id) || target?.kind !== 'composition-child') return { ...item, zIndex };
         return { ...item, zIndex, parentLayerId: target.layerId, parentAttachment: target.inner && target.innerFallback

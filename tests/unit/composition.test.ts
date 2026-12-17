@@ -436,3 +436,49 @@ it('accepts Animator transparent PNG and atlas targets through the same isolated
   expect(sourceIds).not.toContain(IDS.assetBg);
   expect(planPngSequenceFrames(authored.project, options).totalFrames).toBeGreaterThan(0);
 });
+
+it('keeps an exterior emitter at the original composition origin and redirects a single-child grade', async () => {
+  const { setParticleEmitter } = await import('../../src/domain/services/ParticleEmitterService');
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
+  const { layerAdjustmentPasses } = await import('../../src/domain/adjustment-layer-effects');
+  const sealed = sealComposition(buildProject(), IDS.shot, { name: '演员原点', layerIds: [IDS.layerChar] });
+  const emitter = setParticleEmitter(sealed.project, IDS.shot, { emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' }, anchor: { layerId: sealed.instance.id, target: { kind: 'object' }, offset: { x: 11, y: -7 } },
+  } });
+  const adjusted = setAdjustmentLayer(emitter.project, IDS.shot, {
+    adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } },
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1.1, contrast: 1 } }],
+  }).project;
+  const sample = (project: typeof adjusted) => {
+    const shot = project.shots[0]!;
+    const authored = shot.layers.find(layer => layer.id === emitter.layer.id)!;
+    const evaluated = evaluateShotAtTime(shot, 83, project).layers.find(layer => layer.id === authored.id)!;
+    return sampleAttachedParticles(project, shot, authored, evaluated, 83);
+  };
+  const before = sample(adjusted);
+  expect(before).not.toHaveLength(0);
+  expect(planCompositionUnwrap(adjusted, IDS.shot, sealed.instance.id).blockers).toEqual([]);
+  const unwrapped = unwrapCompositionInstance(adjusted, IDS.shot, sealed.instance.id).project;
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(unwrapped)));
+  expect(sample(reopened)).toEqual(before);
+  const shot = reopened.shots[0]!;
+  expect(shot.layers.find(row => row.id === sealed.instance.id)?.source).toEqual({ kind: 'control' });
+  const pass = (id: string) => layerAdjustmentPasses(shot, shot.layers.find(row => row.id === id)!, 83);
+  expect(pass(IDS.layerChar)).toHaveLength(1);
+  expect(pass(IDS.layerAsset)).toEqual([]);
+});
+
+it.each([64, 65])('preserves a below adjustment on %i flattened internal layers without leaking to the outside', async count => {
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const fixture = sealComposition(buildProject(), IDS.shot, { name: '内调色', layerIds: [IDS.layerAsset] });
+  const layers = Array.from({ length: count }, (_, zIndex) => ({ ...fixture.definition.content.layers[0]!, id: randomUUID(), zIndex }));
+  const authored = saveCompositionContent(fixture.project, fixture.definition.id, { ...fixture.definition.content, layers });
+  const adjustment = setAdjustmentLayer(authored, fixture.definition.content.id, { title: '内侧限制',
+    adjustment: { enabled: true, scope: { kind: 'below' } } });
+  expect(planCompositionUnwrap(adjustment.project, IDS.shot, fixture.instance.id).blockers).toEqual([]);
+  const unwrapped = unwrapCompositionInstance(adjustment.project, IDS.shot, fixture.instance.id).project;
+  expect(unwrapped.shots[0]?.layers.find(row => row.id === adjustment.layer.id)?.adjustment?.scope)
+    .toEqual({ kind: 'below', layerIds: layers.map(row => row.id) });
+});
