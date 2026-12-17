@@ -119,7 +119,6 @@ async function makeNoTargetFla(outPath) {
   const zip = new JSZip();
   zip.file('DOMDocument.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="550" height="400" frameRate="24">
-  <timelines><DOMTimeline name="empty"><layers><DOMLayer name="empty"><frames><DOMFrame index="0"><elements/></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
 </DOMDocument>`);
   const bytes = await zip.generateAsync({ type: 'nodebuffer' });
   writeFileSync(outPath, bytes);

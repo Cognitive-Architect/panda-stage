@@ -17,6 +17,7 @@ const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
 const { openFlaImport } = require('./lib/verification-menus.cjs');
 const { unifiedReview, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
 const { FlaImportService } = require('../dist-electron/main/services/FlaImportService.js');
+const { HiddenWindowManager } = require('../dist-electron/main/windows/hidden-window-manager.js');
 const { FlaStaticSnapshotRenderSession } = require('../dist-electron/main/services/fla-static-snapshot-render-session.js');
 
 function parseArgs(argv) {
@@ -79,7 +80,13 @@ const waitForSelector = (window, selector, timeout) =>
   waitForExpression(window, `Boolean(document.querySelector(${JSON.stringify(selector)}))`, timeout);
 
 function observeProductionCalls() {
-  const observation = { inspection: null, catalogs: [], releases: [] };
+  const observation = { inspection: null, catalogs: [], releases: [], hiddenReady: false };
+  const markReady = HiddenWindowManager.prototype.markReady;
+  HiddenWindowManager.prototype.markReady = function (...args) {
+    const result = markReady.apply(this, args);
+    observation.hiddenReady = true;
+    return result;
+  };
   const inspect = FlaImportService.prototype.inspectSource;
   FlaImportService.prototype.inspectSource = async function (...args) {
     observation.inspection = await inspect.apply(this, args);
@@ -150,6 +157,10 @@ async function main() {
 
   const sourceSha256Before = sha256(sourcePath);
   const response = await inspectAndRoute(userData, observation);
+  // Do not tear down Main while it still awaits the normal hidden-window handshake.
+  const readyDeadline = Date.now() + 30_000;
+  while (!observation.hiddenReady && Date.now() < readyDeadline) await delay(50);
+  if (!observation.hiddenReady) throw new Error('Export renderer startup handshake did not finish.');
   const sourceSha256After = sha256(sourcePath);
   const result = {
     originalSha256: String(args.originalSha256 || sourceSha256Before).toLowerCase(),
