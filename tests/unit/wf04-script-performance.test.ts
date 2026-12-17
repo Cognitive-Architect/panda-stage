@@ -1400,6 +1400,32 @@ it('flags a facing discontinuity at a real adjacent cut even when actor position
   expect(directed.shots.find(row => row.id === secondId)?.direction?.continuityWarnings).toEqual([expect.stringContaining('朝向改变')]);
 });
 
+it('limits director blocking to named actors and measures actual movement at a cut', () => {
+  const base = buildWf04Project();
+  const script = ['镜头：出画', '出场：师兄、小师妹', '对白：', '师兄：前一镜。', '---',
+    '镜头：入画', '出场：师兄、小师妹', '对白：', '小师妹：后一镜。'].join('\n');
+  const plan = planScriptPerformance(base, script);
+  const [firstId, secondId] = plan.createdShotIds;
+  const staged = ProjectSchema.parse({ ...plan.candidateProject, shots: plan.candidateProject!.shots.map(shot => {
+    if (shot.id !== firstId && shot.id !== secondId) return shot;
+    const cast = shot.layers.filter(layer => layer.source.kind === 'character');
+    const actor = cast[0]!;
+    return { ...shot, layers: shot.layers.map(layer => layer.id === actor.id ? { ...layer, x: 200 }
+      : layer.id === cast[1]?.id ? { ...layer, x: 600 } : layer), timelineEvents: shot.id === firstId
+      ? [...shot.timelineEvents, { id: crypto.randomUUID(), type: 'move', layerId: actor.id, startMs: 100, endMs: 300,
+        easing: 'linear', from: { x: 200, y: actor.y }, to: { x: base.width + 200, y: actor.y } }] : shot.timelineEvents };
+  }) });
+  const actorName = staged.shots.find(row => row.id === secondId)!.layers.find(row => row.source.kind === 'character')!.id;
+  const directed = applyDirectorStylePass(staged, plan.createdShotIds, script,
+    { styleId: 'exaggerated', intent: { focus: '只调整师兄', roles: [{ actor: actorName, mode: 'accent' }] } },
+    BUILTIN_DIRECTOR_STYLES.find(row => row.id === 'exaggerated')!, plan.dialogues, () => crypto.randomUUID()).project;
+  const next = directed.shots.find(row => row.id === secondId)!;
+  const cast = next.layers.filter(layer => layer.source.kind === 'character');
+  expect(cast[0]!.x).not.toBe(200);
+  expect(cast[1]!.x).toBe(600);
+  expect(next.direction?.continuityWarnings).toContainEqual(expect.stringContaining('在画状态改变'));
+});
+
 it('previews a native multi-actor handoff with its prop, sound and effect in both director takes', () => {
   const base = buildWf04Project();
   const handoff = crypto.randomUUID(), propId = crypto.randomUUID();
@@ -1454,10 +1480,33 @@ it('previews a native multi-actor handoff with its prop, sound and effect in bot
   const source = saved.genesisScriptSources!.at(-1)!;
   expect(source.shots[0]?.performances.some(row => row.events.some(event => performance!.eventIds.includes(event.id)))).toBe(false);
   const revised = planScriptPerformance({ ...saved, shots: [] }, script, options);
-  const patch = planGenesisScriptUpdate(saved, revised, { sourceId: source.id, blocks: { 1: id },
+  const mapping = { sourceId: source.id, blocks: { 1: id },
+    dialogues: Object.fromEntries(source.shots[0]!.dialogues.map((line, index) => [index + 1, line.dialogueId])) };
+  const patch = planGenesisScriptUpdate(saved, revised, { ...mapping,
     scope: { shotIds: [id] } });
-  expect(patch.rows.find(row => row.kind === 'performance' && row.label.includes('多人递包裹'))).toMatchObject({ status: 'conflict' });
-  expect(patch.project.shots.find(row => row.id === id)?.effectCues).toEqual(saved.shots.find(row => row.id === id)?.effectCues);
+  const ensemble = (result: typeof patch) => result.rows.find(row => row.kind === 'performance' && row.label.includes('多人递包裹'));
+  expect(ensemble(patch)).toMatchObject({ status: 'noop' });
+  const revisedBindings = planScriptPerformance({ ...saved, shots: [] }, script
+    .replace('giver:角色1', 'giver:角色2').replace('receiver:角色2', 'receiver:角色1'), options);
+  const changedGroup = planGenesisScriptUpdate(saved, revisedBindings, { ...mapping, scope: { shotIds: [id] } });
+  expect(ensemble(changedGroup)).toMatchObject({ status: 'conflict' });
+  const pickupPlan = planScriptPerformance({ ...saved, shots: [] }, script, { ...options,
+    previousDialogueRows: revised.dialogueDraftRows, previousDialogueRowsAreMapped: true,
+    overrides: { audioByDraftRowId: { [revised.dialogueDraftRows[0]!.draftRowId]: { audioAssetId: AUDIO_IDS.a1 } } },
+  });
+  const pickupOnly = planGenesisScriptUpdate(saved, pickupPlan, { ...mapping,
+    scope: { shotIds: [id], properties: ['dialogue'] } });
+  expect(ensemble(pickupOnly)).toMatchObject({ status: 'retained' });
+  expect(pickupOnly.hasIssues).toBe(false);
+  const originalShot = saved.shots.find(row => row.id === id)!;
+  const newShot = pickupOnly.project.shots.find(row => row.id === id)!;
+  expect(newShot.audioClips.find(clip => clip.id === newShot.dialogues[0]!.audioClipId)?.assetId).toBe(AUDIO_IDS.a1);
+  expect(newShot.camera).toEqual(originalShot.camera);
+  expect(newShot.timelineMarkers).toEqual(originalShot.timelineMarkers);
+  expect(newShot.layers.map(layer => layer.parentKeys)).toEqual(originalShot.layers.map(layer => layer.parentKeys));
+  for (const result of [patch, changedGroup, pickupOnly]) {
+    expect(result.project.shots.find(row => row.id === id)?.effectCues).toEqual(saved.shots.find(row => row.id === id)?.effectCues);
+  }
   const bad = planScriptPerformance(project, script.replace('receiver:角色2', 'receiver:角色1'), options);
   expect(bad.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'issue', issueCode: 'TARGET_LAYER_UNRESOLVED' });
   expect(bad.candidateProject?.shots.find(row => row.id === bad.createdShotIds[0])?.timelineMarkers ?? []).toHaveLength(0);

@@ -185,6 +185,12 @@ function performanceBaseline(plan: ScriptPerformancePlan, shot: Shot, row: Plann
   };
 }
 
+function ensembleSignature(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string | null,
+  slots: Readonly<Record<string, string>>) {
+  const recipe = plan.baseProject.actionRecipes?.find(item => item.id === row.recipeId);
+  return snapshot([recipe?.id, recipe?.ensemble, performanceIntent(plan, row, dialogueId), slots]);
+}
+
 function scriptDurationIntent(plan: ScriptPerformancePlan, block: ScriptPerformanceBlockSummary): number | null {
   return plan.overrides.scene?.[block.scene.blockIndex]?.durationMs ??
     (block.scene.draft.durationExplicit ? block.scene.draft.durationMs : null);
@@ -207,6 +213,8 @@ function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlock
       (row.eventIds.length && !row.cameraKeyTimes?.length && !row.motionKeys?.length && !row.motionKeyTimes?.length)))
       .map(row => ({ ...performanceBaseline(plan, shot, row, crypto.randomUUID()), ...(revisionKey
         ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'performance:' + row.directiveId]) } : {}) })),
+    ensembleGroups: block.performances.flatMap(row => row.ensembleGroup && row.status === 'ready'
+      ? [ensembleSignature(plan, row, row.ensembleGroup.triggerDialogueId, row.ensembleGroup.slots)] : []),
     ...(creationReceipt ? { creationReceipt } : {}),
     ...(revisionKey ? { confirmationReceipt: snapshot([revisionKey, 'block:' + block.scene.blockIndex]) } : {}),
   };
@@ -246,6 +254,23 @@ function resolveMappedLayer(temporary: Shot, target: Shot, base: GenesisScriptSh
       ? layer.source.kind === 'character' && layer.source.characterId === source.characterId
       : layer.source.kind === 'asset' && layer.source.assetId === source.assetId));
   return generated.length === 1 ? generated[0]!.id : undefined;
+}
+
+function resolveEnsembleSlot(temporary: Shot, target: Shot, base: GenesisScriptShotBaseline, id: string) {
+  const unique = resolveMappedLayer(temporary, target, base, id);
+  if (unique) return unique;
+  const source = temporary.layers.find(layer => layer.id === id)?.source;
+  if (source?.kind !== 'asset' && source?.kind !== 'character') return undefined;
+  const sourceId = (layer: Layer) => layer.source.kind === 'asset' ? layer.source.assetId :
+    layer.source.kind === 'character' ? layer.source.characterId : undefined;
+  const same = (layer: Layer) => layer.source.kind === source.kind &&
+    sourceId(layer) === (source.kind === 'asset' ? source.assetId : source.characterId);
+  const incoming = temporary.layers.filter(layer => layer.id !== temporary.backgroundLayerId && same(layer));
+  const originals = base.layerIds.flatMap(layerId => target.layers.filter(layer =>
+    layer.id === layerId && layer.id !== target.backgroundLayerId && same(layer)));
+  // A recipe may duplicate a source prop. Use the saved generation ordering,
+  // never current stack order, and only when all generated occurrences match.
+  return incoming.length === originals.length ? originals[incoming.findIndex(layer => layer.id === id)]?.id : undefined;
 }
 
 function sourceSpeaker(temporary: Shot, target: Shot, base: GenesisScriptShotBaseline, desired: Dialogue) {
@@ -784,6 +809,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     }
 
     const claimedPerformances = new Set<string>();
+    const unclaimedEnsembles = [...shotSource.ensembleGroups ?? []];
     for (const row of block.performances) {
       const rowKey = 'performance:' + row.directiveId;
       if (row.status === 'skipped') continue;
@@ -806,9 +832,33 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           id: item.id, label: item.events.map(event => shotAt(next, found)!.timelineEvents.find(entry => entry.id === event.id)?.type).filter(Boolean).join(' / ') || '运镜／关键帧',
         })) } : {}),
       });
+      if (selected && !selected.has(rowKey) || scope && !includesProperty(row.property ?? 'other')) {
+        addRow('retained');
+        continue;
+      }
       if (row.property === 'ensemble-recipe') {
+        const group = row.ensembleGroup;
+        const trigger = group?.triggerDialogueId;
+        const triggerId = trigger ? mappedDialogues.get(trigger) : null;
+        const current = shotAt(next, found)!;
+        const mappedSlots = Object.entries(group?.slots ?? {}).map(([slot, layerId]) =>
+          [slot, resolveEnsembleSlot(temporary, current, shotSource, layerId)] as const);
+        if (scope && ((scope.dialogueIds && triggerId !== undefined && !inList(scope.dialogueIds, triggerId)) ||
+          (scope.layerIds && mappedSlots.some(([, layerId]) => layerId !== undefined && !inList(scope.layerIds, layerId))) ||
+          (row.startMs != null && row.endMs != null && !within(row.startMs, row.endMs)))) {
+          addRow('retained');
+          continue;
+        }
+        const signature = group && triggerId !== undefined && mappedSlots.every(([, layerId]) => !!layerId)
+          ? ensembleSignature(fresh, row, triggerId, Object.fromEntries(mappedSlots.map(([slot, layerId]) => [slot, layerId!]))) : null;
+        const index = signature === null ? -1 : unclaimedEnsembles.indexOf(signature);
+        if (index >= 0) {
+          unclaimedEnsembles.splice(index, 1);
+          addRow('noop');
+          continue;
+        }
         // A single-layer receipt cannot safely remove or replace a whole marker group.
-        addRow('conflict', [row.issueMessage ?? '续作不会覆盖多人配方的跨图层联动；请在镜头中编辑原配方组。']);
+        addRow('conflict', [row.issueMessage ?? '此多人配方变更或缺少原组归属；请在原镜头编辑配方组。']);
         continue;
       }
       if (row.status !== 'ready' || lineId === undefined) {

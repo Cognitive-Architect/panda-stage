@@ -42,6 +42,8 @@ const ScriptShotBaselineSchema = z.object({
   layerIds: z.array(IdSchema),
   dialogues: z.array(ScriptDialogueBaselineSchema),
   performances: z.array(ScriptPerformanceBaselineSchema),
+  // Read-only provenance for multi-object groups, not ownership of individual timeline events.
+  ensembleGroups: z.array(z.string()).optional(),
   /** Equality guard for an explicitly requested whole-Shot removal. */
   snapshot: z.string().optional(),
   creationReceipt: z.string().optional(),

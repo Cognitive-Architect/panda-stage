@@ -80,6 +80,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   script: z.string().max(32000).refine(script => Boolean(script.trim()), '剧本不能为空。'),
   defaultDurationMs: Ms.optional(),
   direction: ScriptDirectionSchema.optional(),
+  directorBaseline: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   extendShotForPerformance: z.boolean().optional(),
   pendingUnvoiced: z.boolean().optional(),

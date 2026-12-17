@@ -50,8 +50,12 @@ export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: re
       warnings.push({ reason: `「${shot.name}」有未配音对白。`, correction: '选择已有音频并用 audioByOrdinal 绑定，再试听。' });
     const alternate = directorPreviewProject(project, shotId, 'alternate');
     const comparison = alternate?.shots.find(row => row.id === shotId);
-    const candidates = [summarizeCandidate(shot, project, shot.direction?.style.name ?? '当前', samples)];
-    if (alternate && comparison) candidates.push(summarizeCandidate(comparison, alternate, comparison.direction?.style.name ?? '替代方案', samples));
+    const set = project.shotTakes?.find(row => row.shotId === shotId);
+    const active = set?.takes.find(row => row.id === set.activeId);
+    const other = set?.takes.find(row => row.id !== set.activeId);
+    const candidates = [summarizeCandidate(shot, project, active?.name ?? shot.direction?.style.name ?? '当前', samples)];
+    if (alternate && comparison) candidates.push(summarizeCandidate(comparison, alternate,
+      other?.name ?? comparison.direction?.style.name ?? '替代方案', samples));
     return [{ shotId, title: shot.name, actors, candidates }];
   });
   for (const role of intent.roles ?? []) if (!matchingActors.has(role.actor))

@@ -1187,7 +1187,8 @@ it('commits an alternate director take through Main, with materialized images af
   expect(reopened.shotTakes).toEqual(saved.project.shotTakes);
 });
 
-it('previews a structured director candidate without writing and commits only its live token', async () => {
+it.each([['restrained', '克制'], [undefined, '无风格基准']] as const)(
+  'previews director alternate %s without writing and commits only its live token', async (alternateStyleId, label) => {
   const { root, projects, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
   try {
     const controller = new GenesisActorCreationController(editor);
@@ -1204,7 +1205,7 @@ it('previews a structured director candidate without writing and commits only it
       requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000, command: { ...command, session },
     }), actions);
     const script = TWO_SHOTS.replaceAll('1s', '3s');
-    const direction = { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true,
+    const direction = { styleId: 'exaggerated', alternateStyleId, keepTake: true,
       intent: { focus: '张三抢笑点，李四只探身', preserve: ['camera'],
         roles: [{ actor: '张三', mode: 'accent' }, { actor: '李四', mode: 'lean' }] } };
     const planned = await run({ name: 'script.plan', script, direction,
@@ -1212,7 +1213,7 @@ it('previews a structured director candidate without writing and commits only it
     if (!planned.ok) throw new Error(planned.message);
     expect(planned.data).toMatchObject({ changed: false, previewed: true, selectedCandidate: 'alternate',
       director: { shots: expect.arrayContaining([expect.objectContaining({ candidates: expect.arrayContaining([
-        expect.objectContaining({ style: '克制', poses: expect.any(Array), cameraKeys: [] }),
+        expect.objectContaining({ style: label, poses: expect.any(Array), cameraKeys: [] }),
         expect.objectContaining({ style: '夸张', poses: expect.any(Array), cameraKeys: [] }),
       ]) })]) } });
     expect(preview).toHaveBeenCalledOnce();
@@ -1221,10 +1222,11 @@ it('previews a structured director candidate without writing and commits only it
     const applied = await run({ name: 'script.apply', script, planToken: token, allowPartialConfirm: true, expectedRevision: 0 });
     if (!applied.ok) throw new Error(applied.message);
     const reopened = (await projects.openReadOnly(root)).project;
-    expect(reopened.shots.every(shot => shot.direction?.style.id === 'restrained' && !shot.camera?.keys.length)).toBe(true);
+    expect(reopened.shots.every(shot => shot.direction?.style.id === alternateStyleId && !shot.camera?.keys.length)).toBe(true);
     const [shown, shotId] = preview.mock.calls[0]!;
     const original = shown.shots.find(row => row.id === shotId)!;
     const saved = reopened.shots.find(row => row.id === shotId)!;
+    expect(saved.camera).toEqual(original.camera);
     expect(saved.dialogues).toEqual(original.dialogues);
     expect(saved.audioClips).toEqual(original.audioClips);
     expect(saved.timelineEvents).toEqual(original.timelineEvents);

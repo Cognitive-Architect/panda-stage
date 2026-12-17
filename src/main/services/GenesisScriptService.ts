@@ -90,6 +90,10 @@ export class GenesisScriptService {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
     }
     try {
+      if (request.directorBaseline && (request.update || !request.direction?.keepTake ||
+        request.direction.alternateStyleId && request.direction.alternateStyleId !== request.direction.styleId)) {
+        throw new Error('无风格基准只适用于保留备选且未指定其他导演规则的新建镜头。');
+      }
       const arts = new Map<string, Art>();
       const sharedActorArt = new Map<string, ImageAsset>();
       // Updating matches authoritative formal IDs later; the creation planner must
@@ -153,6 +157,7 @@ export class GenesisScriptService {
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         direction: request.direction ?? scriptSource?.direction,
+        directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: updateDraftPrefix

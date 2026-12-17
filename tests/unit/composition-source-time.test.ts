@@ -113,7 +113,7 @@ it.each([true, false])('uses the accumulated direction at every nested frame bou
   const project = setCompositionTiming(outside.project, IDS.shot, outside.layer.id, timing);
   const decoded = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
   const shot = decoded.shots[0]!, path = [outside.layer.id, inside.layer.id];
-  const pathFrames: (number | undefined)[] = [], renderedPositions: (number | undefined)[] = [];
+  const pathFrames: (number | null | undefined)[] = [], renderedPositions: (number | undefined)[] = [];
   for (let i = 0; i < 24; i++) {
     const time = frameTimeMs(i, 24);
     pathFrames.push(observeCompositionPath(decoded, IDS.shot, time, path).samples.at(-1)?.frameIndex);

@@ -1,7 +1,8 @@
 import { DirectorStyleSchema, type DirectorStyle, type ScriptDirection } from '../models/directorStyle';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
-import { frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import type { PlannedScriptDialogueRow } from './scriptPerformancePlanner';
 
 export const BUILTIN_DIRECTOR_STYLES: readonly DirectorStyle[] = [
@@ -32,18 +33,21 @@ function sourceKey(raw: string) {
 }
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
-function continuityCast(shot: Shot, layers: Shot['layers'], timeMs: number) {
-  const cast = new Map<string, { name: string; x: number; flipX: boolean }>();
+function continuityCast(project: Project, shot: Shot, timeMs: number) {
+  const cast = new Map<string, { name: string; x: number; flipX: boolean; visible: boolean }>();
   const repeated = new Set<string>();
-  for (const layer of layers) {
-    if (!layer.visible || layer.source.kind !== 'character') continue;
+  const frames = new Map(evaluateShotAtTime(shot, timeMs, project).layers.map(layer => [layer.id, layer]));
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
     const { characterId } = layer.source;
-    if (repeated.has(characterId)) continue;
+    const frame = frames.get(layer.id);
+    if (!frame || repeated.has(characterId)) continue;
     if (cast.has(characterId)) { cast.delete(characterId); repeated.add(characterId); continue; }
-    const orientation = shot.timelineEvents.filter(event => event.type === 'flip' && event.axis === 'horizontal' &&
-      event.layerId === layer.id && event.startMs <= timeMs).sort((a, b) => a.startMs - b.startMs).at(-1);
-    cast.set(characterId, { name: layer.name, x: layer.x,
-      flipX: orientation?.type === 'flip' ? orientation.flipped : layer.flipX });
+    const matrix = frame.parentSpace;
+    const x = matrix ? matrix.a * frame.x + matrix.c * frame.y + matrix.tx : frame.x;
+    const y = matrix ? matrix.b * frame.x + matrix.d * frame.y + matrix.ty : frame.y;
+    cast.set(characterId, { name: layer.name, x, flipX: frame.flipX,
+      visible: frame.visible && frame.opacity > 0 && x >= 0 && x <= project.width && y >= 0 && y <= project.height });
   }
   return cast;
 }
@@ -72,7 +76,7 @@ export function applyDirectorStylePass(
     const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
       (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
     if (intent && (intent.blocks || intent.ordinals) && !belongs.length) {
-      priorCast = continuityCast(shot, shot.layers, Math.max(0, shot.durationMs - 1));
+      priorCast = continuityCast(project, shot, lastValidFrameTime(shot.durationMs - 1, project.fps));
       return shot;
     }
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
@@ -85,27 +89,17 @@ export function applyDirectorStylePass(
     }));
     const midpoint = cast.length ? cast.reduce((sum, layer) => sum + layer.x, 0) / cast.length : project.width / 2;
     const castIds = new Set(cast.map(layer => layer.id));
-    const nextLayers = shot.layers.map(layer => castIds.has(layer.id) && !layer.parentLayerId && roleByLayer.get(layer.id)?.mode !== 'retain' &&
+    const directsRole = (layerId: string) => (!intent?.roles?.length || roleByLayer.has(layerId)) &&
+      roleByLayer.get(layerId)?.mode !== 'retain';
+    const nextLayers = shot.layers.map(layer => castIds.has(layer.id) && !layer.parentLayerId && directsRole(layer.id) &&
       !retain.has('blocking') && !intent?.ordinals ? {
       ...layer, x: clamp(midpoint + (layer.x - midpoint) * style.spacing, 0, project.width),
     } : layer);
-    const currentCast = continuityCast(shot, nextLayers, 0);
-    const common = [...currentCast.keys()].filter(id => priorCast.has(id));
-    const continuityWarnings: string[] = [];
-    for (let i = 0; i < common.length; i++) for (let j = i + 1; j < common.length; j++) {
-      const a = common[i]!, b = common[j]!;
-      if (Math.sign(priorCast.get(a)!.x - priorCast.get(b)!.x) !== Math.sign(currentCast.get(a)!.x - currentCast.get(b)!.x))
-        if (!continuityWarnings.length) continuityWarnings.push('相邻镜头的同组演员左右次序翻转，请检查视线与出入画方向。');
-    }
-    const turned = common.filter(id => priorCast.get(id)!.flipX !== currentCast.get(id)!.flipX)
-      .map(id => currentCast.get(id)!.name);
-    if (turned.length) continuityWarnings.push(`相邻镜头中${turned.join('、')}朝向改变，请检查视线与出入画衔接。`);
-    priorCast = continuityCast(shot, nextLayers, Math.max(0, shot.durationMs - 1));
     const existingEvents: Shot['timelineEvents'] = shot.timelineEvents.map(event => {
       if (!castIds.has(event.layerId) || intent?.ordinals && !belongs.some(line =>
         event.startMs < line.endMs! && event.endMs > line.startMs!)) return event;
       const role = roleByLayer.get(event.layerId);
-      if (role?.mode === 'retain' || intent?.roles?.length && !role) return event;
+      if (!directsRole(event.layerId)) return event;
       const strength = role?.mode === 'lean' ? role.amount ?? 0.38 :
         (role?.amount ?? 1) * style.intensity * moodScale;
       if (!retain.has('blocking') && role?.mode === 'lean' && event.type === 'move') return { ...event,
@@ -177,7 +171,24 @@ export function applyDirectorStylePass(
       camera = { mode: 'manual', keys: [...keys.values()].sort((a, b) => a.timeMs - b.timeMs)
         .map(key => ({ ...key, interpolationToNext: 'ease-in-out' as const })) };
     }
-    return { ...shot, durationMs, layers: nextLayers, timelineEvents: existingEvents, ...(camera ? { camera } : {}),
+    const evaluatedShot = { ...shot, durationMs, layers: nextLayers, timelineEvents: existingEvents, ...(camera ? { camera } : {}) };
+    const currentCast = continuityCast(project, evaluatedShot, 0);
+    const common = [...currentCast.keys()].filter(id => priorCast.has(id));
+    const present = common.filter(id => priorCast.get(id)!.visible && currentCast.get(id)!.visible);
+    const continuityWarnings: string[] = [];
+    for (let i = 0; i < present.length; i++) for (let j = i + 1; j < present.length; j++) {
+      const a = present[i]!, b = present[j]!;
+      if (Math.sign(priorCast.get(a)!.x - priorCast.get(b)!.x) !== Math.sign(currentCast.get(a)!.x - currentCast.get(b)!.x))
+        if (!continuityWarnings.length) continuityWarnings.push('相邻镜头的同组演员左右次序翻转，请检查视线与出入画方向。');
+    }
+    const turned = present.filter(id => priorCast.get(id)!.flipX !== currentCast.get(id)!.flipX)
+      .map(id => currentCast.get(id)!.name);
+    if (turned.length) continuityWarnings.push(`相邻镜头中${turned.join('、')}朝向改变，请检查视线与出入画衔接。`);
+    const crossed = common.filter(id => priorCast.get(id)!.visible !== currentCast.get(id)!.visible)
+      .map(id => currentCast.get(id)!.name);
+    if (crossed.length) continuityWarnings.push(`相邻镜头中${crossed.join('、')}的在画状态改变，请检查出入画衔接。`);
+    priorCast = continuityCast(project, evaluatedShot, lastValidFrameTime(durationMs - 1, project.fps));
+    return { ...evaluatedShot,
       direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}), beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
         continuityWarnings: continuityWarnings.length ? continuityWarnings : undefined } };
   });

@@ -120,6 +120,7 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
   readonly extendShotForPerformance?: boolean;
   readonly speechPace?: number;
   readonly direction?: ScriptDirection;
+  readonly directorBaseline?: boolean;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
   /** Pin audition and offstage dialogue to the staged occurrences. */
@@ -196,6 +197,8 @@ export interface PlannedPerformanceRow {
   readonly cameraKeyTimes?: readonly number[];
   readonly cameraPreset?: string;
   readonly recipeId?: string;
+  /** Preview-only metadata; the marker still owns the generated group. */
+  readonly ensembleGroup?: { readonly slots: Readonly<Record<string, string>>; readonly triggerDialogueId: string | null };
   /** Real root-motion key times written by a recipe motion step. */
   readonly motionKeyTimes?: readonly number[];
   /** Per-property identities actually created at those times. */
@@ -1351,6 +1354,7 @@ function planScriptPerformanceStyle(
           layerId: null, characterId: null, speakerName: null, action: directive.action,
           actionLabel: `多人配方：${matchedRecipe.name}`, endMs, requiredShotDurationMs: null, status: 'ready',
           eventIds: planned.steps.flatMap(step => step.eventIds ?? []),
+          ensembleGroup: { slots, triggerDialogueId: targetDialogue?.dialogueId ?? null },
           issueCode: null, issueMessage: messages.length ? [...new Set(messages)].join('；') : null,
         });
       } catch (error) {
@@ -1894,6 +1898,19 @@ function planScriptPerformanceStyle(
       : null;
   if (finalCandidate && comparison) {
     const alternate = comparison;
+    const chooseBaseline = options.directorBaseline && alternate.name === '无风格基准';
+    if (chooseBaseline) {
+      const nonDirector = plannedPerformances.filter(row => !row.directiveId.startsWith('director:'));
+      plannedPerformances.splice(0, plannedPerformances.length, ...nonDirector);
+      anchorCoverage.clear();
+      const baseline = ProjectSchema.parse(captureScriptDialogueAnchors(alternate.project,
+        nonDirector.map(row => ({ ...row, anchor: anchors.get(row.directiveId) ?? 'start' })), createId,
+        (row, coverage) => anchorCoverage.set(row.directiveId, coverage)));
+      const styled = finalCandidate;
+      finalCandidate = baseline;
+      alternate.project = styled;
+      [alternate.name, alternate.primaryName] = [alternate.primaryName, alternate.name];
+    }
     const prepared = retainAlternateRetargetActions(finalCandidate, alternate.project, scenePlan.createdShotIds);
     const primary = prepared.primary;
     const takes = scenePlan.createdShotIds.flatMap(shotId => {
