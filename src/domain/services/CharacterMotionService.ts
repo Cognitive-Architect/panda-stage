@@ -134,8 +134,10 @@ function context(project: Project, input: CharacterMotionInput) {
 
 export function characterMotionValues(project: Project, input: CharacterMotionInput): CharacterMotionValues {
   const { layer, character } = context(project, input);
-  const actionEdit = input.autoKey ? instanceActionEditFor(project, input, input.timeMs) : undefined;
-  if (!actionEdit || input.actionEdit !== undefined) return motionValuesForPart(layer, character, input, actionEdit);
+  if (!input.autoKey || input.actionEdit !== undefined) {
+    const edit = input.autoKey ? instanceActionEditFor(project, input, input.timeMs) : undefined;
+    return motionValuesForPart(layer, character, input, edit);
+  }
   const values = motionValuesForPart(layer, character, input, undefined);
   for (const property of CHARACTER_MOTION_PROPERTIES) {
     const owner = instanceActionEditFor(project, input, input.timeMs, property);

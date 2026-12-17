@@ -14,6 +14,7 @@ import {
   characterActionInstanceHasOutgoingIntervalAtShotTime,
   characterActionInstanceKeyRefs,
   characterActionSourceFrameShotTime,
+  characterActionSourceFrameIndexForTimeMs,
   deleteCharacterActionInstanceKeyAtSourceFrame,
   deleteMouthCueEvent,
   previewCharacterActionSourceKeyGroupShift,
@@ -41,6 +42,7 @@ import {
   hasCharacterNodeCompositeKeyOutgoingInterval,
   hasCompositeKeyOutgoingInterval,
   resolveCharacterActionInstanceEditForInput,
+  refreshCharacterActionPlayheadEdit,
   resolveCharacterEndEffectorBoneCoverage,
   TIMELINE_FPS,
   type AnimationInterpolation,
@@ -1141,7 +1143,17 @@ export function CharacterMotionLane({
             : null;
         });
       }
-      timelineUiStore.seek(timeMs, shot.durationMs);
+      // The marker is an inverse source projection; the playhead is snapped
+      // separately. Near a repetition boundary, prefer a frame in its own cycle.
+      const ordinal = characterActionSourceFrameIndexForTimeMs(timeMs);
+      const nearby = [ordinal, ...[ordinal - 1, ordinal + 1].filter(i => i >= 0)
+        .sort((a, b) => Math.abs(frameTimeMs(a) - timeMs) - Math.abs(frameTimeMs(b) - timeMs))];
+      const focus = nearby.map(i => frameTimeMs(i)).find(at => {
+        if (at > shot.durationMs) return false;
+        const edit = refreshCharacterActionPlayheadEdit(project, { shotId: shot.id, layerId: layer.id, timeMs: at }, instanceRef);
+        return edit?.mapping && !edit.holding;
+      });
+      timelineUiStore.seek(focus ?? timeMs, shot.durationMs);
       return;
     }
     if (!baseSelected) selectionStore.selectCharacterAction(null);
@@ -1200,10 +1212,9 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const currentSource = sourceClipboardEdit && resolveCharacterActionInstanceEditForInput(snapshot.project, {
-        shotId: shot.id, layerId: layer.id, timeMs: timelineUiStore.getSnapshot().currentTimeMs,
-        actionEdit: sourceClipboardEdit,
-      });
+      const currentSource = sourceClipboardEdit && refreshCharacterActionPlayheadEdit(snapshot.project, {
+        shotId: shot.id, layerId: layer.id, timeMs: currentTimeMs,
+      }, { ...sourceClipboardEdit, eventId: sourceClipboardEdit.event.id });
       if (sourceClipboardEdit && !currentSource?.mapping) {
         reportStale();
         return;

@@ -211,6 +211,32 @@ describe('instance-scoped editable action copy (#1449)', () => {
     },
   );
 
+  it('reads each implicit gesture channel from its owner without rewriting the untouched axis', () => {
+    const rig = instanceRig();
+    const first = copyForA(rig).project;
+    const eventB = crypto.randomUUID(), actionB = crypto.randomUUID();
+    const placed = upsertCharacterActionEvent(first, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 0, endMs: 1000,
+    }, () => eventB);
+    const copied = duplicateCharacterActionForInstance(placed, { shotId: IDS.shot, layerId: rig.layerA, eventId: eventB }, () => actionB).project;
+    const project = ProjectSchema.parse({ ...copied, characters: copied.characters.map(ch =>
+      ch.id !== rig.characterId || ch.mode !== 'adaptive-parts' ? ch : { ...ch, actions: ch.actions?.map(action =>
+        !('kind' in action) || action.id !== COPY_ID && action.id !== actionB ? action : { ...action, tracks: [{
+          partId: rig.armId, property: action.id === COPY_ID ? 'transform.offsetX' : 'transform.offsetY',
+          keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' },
+            { timeMs: 1000, value: action.id === COPY_ID ? 20 : 60, interpolationToNext: 'linear' }],
+        }] }) }) });
+    const address = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 500, autoKey: true };
+    const values = characterMotionValues(project, address);
+    expect(values).toMatchObject({ 'transform.offsetX': 10, 'transform.offsetY': 30 });
+    const service = new CharacterMotionService();
+    const updated = service.apply(project, address, { 'transform.offsetX': values['transform.offsetX'] + 1,
+      'transform.offsetY': values['transform.offsetY'] });
+    expect(characterMotionValues(updated, address)).toMatchObject({ 'transform.offsetX': 11, 'transform.offsetY': 30 });
+    expect(layeredActions(updated, rig.characterId).find(row => row.id === actionB))
+      .toEqual(layeredActions(project, rig.characterId).find(row => row.id === actionB));
+  });
+
   it('rebinds private segments when saving and instantiating a named template', () => {
     const rig = instanceRig();
     const original = copyForA(rig).project;
@@ -526,9 +552,10 @@ describe('instance-scoped editable action copy (#1449)', () => {
     expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(partVisual(project, rig.layerB, rig.armId, 500));
   });
 
-  it.each([false, true])('reaches the solved wrist while writing half-speed source channels (both joints: %s)', both => {
+  it.each([[false, 42], [true, 42], [true, 208]] as const)(
+    'reaches the wrist while writing half-speed keys (both joints: %s, time: %i)', (both, timeMs) => {
     const rig = instanceRig();
-    const address = { shotId: IDS.shot, layerId: rig.layerA, timeMs: 42 };
+    const address = { shotId: IDS.shot, layerId: rig.layerA, timeMs };
     const chain = {
       segments: [
         { partId: rig.armId, joint: { x: 0, y: 0 }, minDeg: -180, maxDeg: 180 },
@@ -551,6 +578,11 @@ describe('instance-scoped editable action copy (#1449)', () => {
     const from = characterArmTipOnStage(half, address);
     const goal = { x: from.x - 45, y: from.y + 30 };
     const plan = planCharacterArmIk(half, address, goal);
+    if (timeMs === 208) {
+      const tracks = layeredActions(plan.project, rig.characterId).find(action => action.id === COPY_ID)!.tracks;
+      expect(tracks.filter(track => track.property === 'transform.rotationDeg').map(track => track.keys.map(key => key.timeMs)))
+        .toEqual([[0, 125, 1000], [0, 125, 1000]]);
+    }
     const displayed = evaluateShotAtTime(plan.project.shots[0]!, address.timeMs, plan.project).layers.find(row => row.id === rig.layerA)!;
     const rotation = displayed.layeredCharacterAction?.mixedPartValues?.find(row =>
       row.target.kind === 'character-part' && row.target.partId === rig.armId && row.property === 'transform.rotationDeg');

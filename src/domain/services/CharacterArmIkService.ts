@@ -19,6 +19,7 @@ import { isValidFrameTime } from '../timeline/frame-grid';
 import { CHARACTER_MOTION_PROPERTIES, CharacterMotionService, type CharacterMotionValues } from './CharacterMotionService';
 import {
   resolveCharacterActionInstanceEditForInput,
+  refreshCharacterActionPlayheadEdit,
   writeCharacterActionInstanceValues,
   type ResolvedCharacterActionInstanceEdit,
 } from './CharacterActionCopyService';
@@ -327,7 +328,7 @@ export function planCharacterArmIk(
       if (edit && Math.abs(edit.sourceTimeMs - edit.sourceFrameTimeMs) > 1e-8) {
         // Earlier writes in this same transaction may have changed the tracks.
         // Refresh only the original event/action on our own staged snapshot.
-        const current = resolveCharacterActionInstanceEditForInput(next, { ...address, eventId: edit.event.id, actionEdit: edit });
+        const current = refreshCharacterActionPlayheadEdit(next, address, { ...edit, eventId: edit.event.id });
         if (!current) throw new Error('动作段编辑目标已失效，请重新选择后再操作。');
         next = writeInBetweenIkValue(next, current, instance.character.id, segment.partId, property, planned[i]!);
         inverted = true;

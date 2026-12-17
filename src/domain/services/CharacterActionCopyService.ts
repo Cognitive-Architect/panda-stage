@@ -463,6 +463,17 @@ export function resolveCharacterActionInstanceEditForInput(
   };
 }
 
+/** Refresh a playhead edit, not an explicitly selected source key. Keeping
+ * the authored event/cycle identity avoids re-rounding its continuous sample. */
+export function refreshCharacterActionPlayheadEdit(
+  project: Project,
+  address: { shotId: string; layerId: string; timeMs: number },
+  identity: Pick<CharacterActionSourceKeyIdentity, 'eventId' | 'actionId' | 'loopIndex'>,
+): ResolvedCharacterActionInstanceEdit | undefined {
+  const current = resolveCharacterActionInstanceEditForInput(project, { ...address, eventId: identity.eventId });
+  return current?.actionId === identity.actionId && current.loopIndex === identity.loopIndex ? current : undefined;
+}
+
 /** Persisted 24 fps source frame index for a source time. */
 function actionSourceFrameIndex(sourceTimeMs: number): number {
   return Math.round((sourceTimeMs * TIMELINE_FPS) / 1_000);
