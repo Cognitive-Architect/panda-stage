@@ -390,6 +390,7 @@ export function RightInspector({
   const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
+  const partActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const motionUi = useTimelineUi();
   const dialogueMode = Boolean(selectedDialogueId);
   const selection = getRightInspectorSelection(
@@ -1110,7 +1111,7 @@ export function RightInspector({
                   <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
                     <summary>变换</summary>
                     <CharacterPartTransformPanel
-                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey, editingCharacterInstance])}
+                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey, editingCharacterInstance, partActionTarget === undefined ? false : partActionTarget])}
                       revision={snapshot.revision}
                       input={motionPanelInput}
                       capabilities={motionNode.capabilities}

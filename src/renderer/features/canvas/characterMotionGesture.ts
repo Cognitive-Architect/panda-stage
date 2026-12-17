@@ -8,11 +8,18 @@ import {
   characterNodeMotionScaleBounds,
   characterNodeMotionValues,
   NEUTRAL_CHARACTER_MOTION,
+  resolveCharacterActionInstanceEditForInput,
+  STALE_CHARACTER_ACTION_EDIT_MESSAGE,
   type CharacterMotionInput,
   type CharacterMotionValues,
   type CharacterNodeMotionInput,
 } from '../../../domain';
 import type { EditorProjectStore, EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
+
+export function selectedPartActionTarget(layerId: string): string | null | undefined {
+  return selectionStore.getSelectedLayerId() === layerId ? selectionStore.getCharacterPartActionTarget() : undefined;
+}
 
 export type CharacterMotionGestureInput = CharacterMotionInput | CharacterNodeMotionInput;
 
@@ -26,6 +33,9 @@ export function isCharacterNodeMotionInput(
 export class CharacterMotionGesture {
   private readonly before: EditorProjectSnapshot;
   private readonly instanceId;
+  private readonly input: CharacterMotionGestureInput;
+  private readonly selectionAtStart: string | null | undefined;
+  private readonly observesSelection: boolean;
   private finished = false;
   readonly values: CharacterMotionValues;
   readonly minScale: number;
@@ -33,13 +43,23 @@ export class CharacterMotionGesture {
   readonly resetValues: CharacterMotionValues;
   constructor(
     private readonly editor: EditorProjectStore,
-    private readonly input: CharacterMotionGestureInput,
+    input: CharacterMotionGestureInput,
     private readonly isCurrent: () => boolean,
   ) {
     const before = editor.getSnapshot();
     if (!before) throw new Error('请先打开项目。');
     this.before = before;
     this.instanceId = editor.getProjectInstanceId();
+    this.observesSelection = !isCharacterNodeMotionInput(input) && input.autoKey && input.actionEdit === undefined;
+    this.selectionAtStart = this.observesSelection ? selectedPartActionTarget(input.layerId) : undefined;
+    if (this.selectionAtStart === null && !isCharacterNodeMotionInput(input)) {
+      input = { ...input, actionEdit: null };
+    } else if (this.selectionAtStart && !isCharacterNodeMotionInput(input)) {
+      const actionEdit = resolveCharacterActionInstanceEditForInput(before.project, { ...input, eventId: this.selectionAtStart });
+      if (!actionEdit || !actionEdit.mapping || actionEdit.holding) throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+      input = { ...input, actionEdit };
+    }
+    this.input = input;
     if (isCharacterNodeMotionInput(input)) {
       this.values = characterNodeMotionValues(this.before.project, input);
       const bounds = characterNodeMotionScaleBounds(this.before.project, input);
@@ -54,7 +74,8 @@ export class CharacterMotionGesture {
     }
   }
   preview(changes: Partial<CharacterMotionValues>) {
-    if (this.editor.getSnapshot() !== this.before || this.instanceId !== this.editor.getProjectInstanceId() || !this.isCurrent()) {
+    if (this.editor.getSnapshot() !== this.before || this.instanceId !== this.editor.getProjectInstanceId() || !this.isCurrent() ||
+      (this.observesSelection && selectedPartActionTarget(this.input.layerId) !== this.selectionAtStart)) {
       throw new Error('工程、镜头、部件或时间已变化，操作已取消。');
     }
     return isCharacterNodeMotionInput(this.input)

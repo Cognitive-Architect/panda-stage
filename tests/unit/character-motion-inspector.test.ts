@@ -2,7 +2,7 @@
 import { act, createElement, Fragment, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ProjectSchema, upsertCharacterActionEvent } from '../../src/domain';
+import { duplicateCharacterActionForInstance, ProjectSchema, upsertCharacterActionEvent } from '../../src/domain';
 import { RightInspector, getRightInspectorLayerSummary, getRightInspectorSelection, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { LayerBackgroundControl, type LayerBackgroundControlProps } from '../../src/renderer/features/properties/LayerBackgroundControl';
 import { LayerTransformPanel, type LayerTransformPanelProps } from '../../src/renderer/features/properties/LayerTransformPanel';
@@ -73,12 +73,12 @@ it.each([{ compact: true, presentation: 'landscape' as const }, { compact: true,
     expect(element.querySelector('[data-testid="layer-transform-guidance"]')!.textContent).toBe('背景已锁定。');
   } finally { vi.restoreAllMocks(); await act(async () => root.unmount()); element.remove(); }
 });
-function Harness() {
+function Harness({ toolbarHost }: { toolbarHost?: HTMLElement } = {}) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
   const ui = useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   return createElement(Fragment, null,
-    createElement(CharacterMotionLane, { project: snapshot.project, shot: snapshot.project.shots[0]!, layerId, currentTimeMs: ui.currentTimeMs, pixelsPerMs: 1 }),
+    createElement(CharacterMotionLane, { project: snapshot.project, shot: snapshot.project.shots[0]!, layerId, currentTimeMs: ui.currentTimeMs, pixelsPerMs: 1, toolbarHost }),
     createElement<RightInspectorProps>(RightInspector, {  }),
   );
 }
@@ -220,6 +220,79 @@ it('puts root and part transforms before optional actions and retains the select
   } finally {
     await act(async () => root.unmount());
     element.remove();
+  }
+});
+
+it('keeps the chosen private segment in Stage, Inspector and timeline instead of editing the first overlapping copy', async () => {
+  const data = characterPartAnimationFixture();
+  const shared = crypto.randomUUID();
+  const eventA = crypto.randomUUID(), eventB = crypto.randomUUID();
+  let project = ProjectSchema.parse({ ...data.project, characters: data.project.characters.map(character =>
+    character.id !== data.characterId ? character : { ...character, actions: [{
+      id: shared, name: 'Wave', kind: 'layered', tracks: [{
+        partId: data.imagePartId, property: 'transform.rotationDeg',
+        keys: [0, 500, 1000].map(timeMs => ({ timeMs, value: timeMs / 50, interpolationToNext: 'linear' })),
+      }],
+    }] }) });
+  project = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId: shared, startMs: 0, endMs: 1500 }, () => eventA);
+  project = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId: shared, startMs: 0, endMs: 1000 }, () => eventB);
+  const first = duplicateCharacterActionForInstance(project, { shotId: IDS.shot, layerId: data.layerId, eventId: eventA });
+  const second = duplicateCharacterActionForInstance(first.project, { shotId: IDS.shot, layerId: data.layerId, eventId: eventB });
+  const actions = () => editorProjectStore.getSnapshot()!.project.characters.find(character => character.id === data.characterId)!.actions!;
+  editorProjectStore.open('D:/selected-part-source', second.project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(data.layerId);
+  selectionStore.selectCharacterAction(eventB);
+  selectionStore.selectCharacterPart(data.imagePartId);
+  timelineUiStore.seek(500, 3000);
+  timelineUiStore.setCharacterMotionAutoKey(true);
+  const before = actions();
+  const address = { shotId: IDS.shot, layerId: data.layerId, partId: data.imagePartId, timeMs: 500, autoKey: true };
+  const host = document.createElement('div'), toolbar = document.createElement('div');
+  document.body.append(host, toolbar);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(Harness, { toolbarHost: toolbar })));
+    expect(host.querySelector(`[data-event-id="${eventB}"][data-source-frame-time-ms="500"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-event-id="${eventA}"][data-source-frame-time-ms="500"]`)).toBeNull();
+    const stale = new CharacterMotionGesture(editorProjectStore, address, () => true);
+    await act(async () => selectionStore.selectCharacterAction(eventA));
+    expect(() => stale.commit({ 'transform.rotationDeg': 70 })).toThrow(/已变化/);
+    expect(actions()).toBe(before);
+    await act(async () => selectionStore.selectCharacterAction(eventB));
+    expect(() => new CharacterMotionGesture(editorProjectStore, { ...address, timeMs: 1250 }, () => true)).toThrow();
+    await act(async () => new CharacterMotionGesture(editorProjectStore, address, () => true)
+      .commit({ 'transform.rotationDeg': 70 }));
+    const input = host.querySelector<HTMLInputElement>('[aria-label="旋转 °"]')!;
+    expect(input.value).toBe('70');
+    await act(async () => { input.focus(); props(input).onChange!({ target: { value: '80' } }); });
+    await act(async () => input.blur());
+    const privateId = second.actionId;
+    expect(actions().find(action => action.id === privateId)).toMatchObject({ tracks: [{ keys: [
+      expect.objectContaining({ timeMs: 0 }),
+      expect.objectContaining({ timeMs: 500, value: 80 }),
+      expect.objectContaining({ timeMs: 1000 }),
+    ] }] });
+    expect(actions().filter(action => action.id !== privateId)).toEqual(before.filter(action => action.id !== privateId));
+    const key = host.querySelector<HTMLButtonElement>(`button[data-event-id="${eventB}"][data-source-frame-time-ms="500"]`)!;
+    await act(async () => key.click());
+    const remove = toolbar.querySelector<HTMLButtonElement>('[data-testid="character-motion-delete-key"]:not(:disabled)')!;
+    await act(async () => remove.click());
+    expect(actions().find(action => action.id === privateId)).toMatchObject({ tracks: [{ keys: [
+      expect.objectContaining({ timeMs: 0 }), expect.objectContaining({ timeMs: 1000 }),
+    ] }] });
+    expect(actions().filter(action => action.id !== privateId)).toEqual(before.filter(action => action.id !== privateId));
+    await act(async () => { expect(editorProjectStore.undo()).toBe(true); });
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '基础轨')!.click());
+    const base = new CharacterMotionGesture(editorProjectStore, address, () => true);
+    await act(async () => base.commit({ 'transform.rotationDeg': 35 }));
+    expect(actions().find(action => action.id === privateId)).toMatchObject({ tracks: [{ keys: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 500, value: 80 }),
+    ]) }] });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    toolbar.remove();
   }
 });
 

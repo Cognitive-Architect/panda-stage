@@ -27,7 +27,7 @@ import {
 } from 'react';
 import type Konva from 'konva';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
-import { CharacterMotionGesture } from './characterMotionGesture';
+import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
 import {
   captureCharacterPartInstanceEditTarget,
@@ -540,6 +540,7 @@ export function CanvasStage({
   const showScopedBoneGuides = !characterInstanceScope || boneGuideHiddenScope !== characterInstanceScope;
   const konvaStageRef = useRef<Konva.Stage>(null);
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedCharacterActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const armDraft = useCharacterArmAssembly();
@@ -2273,7 +2274,7 @@ export function CanvasStage({
   const canPickParent = shot && selectedStageLayer && !selectedStageLayer.layer.locked &&
     shot.backgroundLayerId !== selectedLayerId && !cameraViewActive && !cameraTool && !armAssembly &&
     !flaGraphicEditActive && !activeCharacterInstanceScope && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
-  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, Boolean(activeCharacterInstanceScope), characterInstanceSelection?.ids, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
+  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedCharacterActionTarget === undefined ? false : selectedCharacterActionTarget, Boolean(activeCharacterInstanceScope), characterInstanceSelection?.ids, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
   const groupPartDragSelection = characterInstanceSelection?.kind === 'part' && characterInstanceSelection.ids.length > 1
     ? characterInstanceSelection : null;
   const scopedBatchPartCanvasIssue = snapshot && shot && selectedStageLayer && activeCharacterInstanceScope && groupPartDragSelection
@@ -2403,6 +2404,10 @@ export function CanvasStage({
         const node = nodeForTarget(targetId);
         if (activeParts && activeParts.ids.length > 1 && activeCharacterInstanceScope) {
           if (scopedBatchPartCanvasIssue) throw new Error(scopedBatchPartCanvasIssue);
+          if (timelineUi.characterMotionAutoKey && selectedPartActionTarget(motionLayer.id) !== undefined) {
+            throw new Error('已指定动作段或基础轨，请逐个编辑部件。');
+          }
+          const selectedAction = selectedPartActionTarget(motionLayer.id);
           const selected = activeParts;
           const scope = activeCharacterInstanceScope;
           const address = {
@@ -2416,6 +2421,7 @@ export function CanvasStage({
             editorProjectStore.getProjectInstanceId() === projectInstanceId &&
             selectionStore.getCharacterInstanceEditScope() === scope &&
             selectionStore.getCharacterInstanceSelection() === selected &&
+            selectedPartActionTarget(motionLayer.id) === selectedAction &&
             latestInstanceDropSession.current === instanceDropSession &&
             shotStore.getCurrentShotId() === address.shotId &&
             timelineUiStore.getSnapshot().currentTimeMs === address.timeMs &&

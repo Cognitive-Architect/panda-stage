@@ -266,7 +266,7 @@ export class LayerSelectionStore {
     this.selectedCharacterNodeId = next?.kind === 'part' ? characterPartNodeId(next.primaryId) : null;
     this.selectedBoneId = next?.kind === 'bone' ? next.primaryId : null;
     this.selectedRootKeyTimes = [];
-    if (next?.kind !== 'bone') this.selectedCharacterActionId = null;
+    if (next?.kind !== 'bone' && (next?.kind !== 'part' || !this.isPrivateActionSelection())) this.selectedCharacterActionId = null;
     for (const listener of this.listeners) listener();
   }
 
@@ -333,6 +333,7 @@ export class LayerSelectionStore {
     this.selectedCharacterNodeId = null;
     this.selectedBoneId = null;
     this.selectedCharacterActionId = null;
+    this.baseMotionLayerId = null;
     this.selectedRootKeyTimes = [];
     this.clearTimeSelection();
     for (const listener of this.listeners) listener();
@@ -352,6 +353,7 @@ export class LayerSelectionStore {
     this.selectedCharacterNodeId = null;
     this.selectedBoneId = null;
     this.selectedCharacterActionId = null;
+    this.baseMotionLayerId = null;
 
     const context = this.currentContext();
     if (outer && context?.projectInstanceId === scope.projectInstanceId && context.shotId === scope.shotId) {
@@ -383,6 +385,7 @@ export class LayerSelectionStore {
     if (next.length) {
       this.characterInstanceSelection = null;
       this.selectedCharacterActionId = null;
+      this.baseMotionLayerId = null;
       this.selectedBoneId = null;
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
     }
@@ -390,14 +393,38 @@ export class LayerSelectionStore {
   };
 
   private selectedCharacterActionId: string | null = null;
+  private baseMotionLayerId: string | null = null;
   readonly getSelectedCharacterActionId = (): string | null => this.selectedCharacterActionId;
+  // undefined = automatic, null = explicit layer clip, string = explicit event.
+  readonly getCharacterPartActionTarget = (): string | null | undefined =>
+    this.baseMotionLayerId && this.baseMotionLayerId === this.selectedLayerId ? null : this.selectedCharacterActionId ?? undefined;
+  readonly selectCharacterBaseMotion = (active: boolean): void => {
+    const next = active ? this.selectedLayerId : null;
+    if (this.baseMotionLayerId === next && (!active || !this.selectedCharacterActionId)) return;
+    this.baseMotionLayerId = next;
+    if (active) this.selectedCharacterActionId = null;
+    for (const listener of this.listeners) listener();
+  };
+  private isPrivateActionSelection(): boolean {
+    if (!this.selectedCharacterActionId || !this.selectedLayerId) return false;
+    const shot = this.currentShotValue();
+    const layer = shot?.layers.find(entry => entry.id === this.selectedLayerId);
+    const event = shot?.timelineEvents.find(entry => entry.id === this.selectedCharacterActionId && entry.layerId === layer?.id);
+    const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+    const action = event?.type === 'character-action' && this.editorStore.getEditingSnapshot()?.project.characters
+      .find(character => character.id === characterId)?.actions?.find(entry => entry.id === event.actionId);
+    return Boolean(action && 'kind' in action && action.instanceScope?.layerId === layer?.id);
+  }
+
   readonly selectCharacterAction = (eventId: string | null): void => {
     const next = eventId && this.currentShotValue()?.timelineEvents.some(event =>
       event.type === 'character-action' && event.id === eventId && event.layerId === this.selectedLayerId) ? eventId : null;
-    if (next === this.selectedCharacterActionId) return;
+    if (next === this.selectedCharacterActionId && !this.baseMotionLayerId) return;
+    this.baseMotionLayerId = null;
     this.selectedCharacterActionId = next;
     if (next) this.selectedRootKeyTimes = [];
-    if (next && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+    if (next && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root' &&
+      (!adaptivePartIdForNodeId(this.selectedCharacterNodeId) || !this.isPrivateActionSelection())) {
       this.characterInstanceSelection = null;
       this.selectedCharacterNodeId = null;
     }
@@ -432,7 +459,7 @@ export class LayerSelectionStore {
     if (nodeId === this.selectedCharacterNodeId && this.selectedBoneId === null) return;
     this.selectedCharacterNodeId = nodeId;
     if (nodeId && nodeId !== 'root') this.selectedRootKeyTimes = [];
-    if (nodeId && nodeId !== 'root') this.selectedCharacterActionId = null;
+    if (nodeId && nodeId !== 'root' && (!adaptivePartIdForNodeId(nodeId) || !this.isPrivateActionSelection())) this.selectedCharacterActionId = null;
     // Selecting a Character node leaves direct Bone posing.
     this.selectedBoneId = null;
     for (const listener of this.listeners) listener();
@@ -1182,6 +1209,7 @@ export class LayerSelectionStore {
     if (primaryChanged) {
       this.selectedRootKeyTimes = [];
       this.selectedCharacterActionId = null;
+      this.baseMotionLayerId = null;
       this.selectedCharacterNodeId = primaryLayerId && this.characterNodeExists('root') ? 'root' : null;
       this.selectedBoneId = null;
       this.pinWarpEditActive = false;

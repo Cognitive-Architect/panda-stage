@@ -1,6 +1,6 @@
 import { NumericField } from '../../ui/NumericField';
-import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
-import { useEffect, useLayoutEffect, useContext, useRef, useState } from 'react';
+import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
+import { useEffect, useLayoutEffect, useContext, useRef, useState, useSyncExternalStore } from 'react';
 import { RotateCcw } from 'lucide-react';
 import {
   CHARACTER_NODE_MOTION_CAPABILITIES,
@@ -54,9 +54,11 @@ export function CharacterPartTransformPanel({
   revision: number;
 }) {
   const instance = editorProjectStore.getProjectInstanceId();
+  const selectedActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const targetId = isCharacterNodeMotionInput(input) ? input.nodeId : input.partId;
   const isCurrent = () =>
     selectionStore.getSelectedLayerId() === input.layerId &&
+    selectionStore.getCharacterPartActionTarget() === selectedActionTarget &&
     shotStore.getCurrentShotId() === input.shotId &&
     timelineUiStore.getSnapshot().currentTimeMs === input.timeMs &&
     timelineUiStore.getSnapshot().characterMotionAutoKey === input.autoKey &&
@@ -86,6 +88,12 @@ export function CharacterPartTransformPanel({
     }
   };
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
+  const ownedPreview = useRef<CanvasPropertyPreview | null>(null);
+  useLayoutEffect(() => () => {
+    const previous = ownedPreview.current;
+    ownedPreview.current = null;
+    if (previous) setCanvasPreview?.(current => current === previous ? null : current);
+  }, [setCanvasPreview, selectedActionTarget]);
   const [context, setContext] = useState(readContext);
   const committed = draftFromValues(context.values ?? NEUTRAL_CHARACTER_MOTION);
   const gesture = useRef<CharacterMotionGesture | null>(null);
@@ -154,14 +162,17 @@ export function CharacterPartTransformPanel({
 
   const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey, suspended, resetEpoch]);
   const preview = (key: FieldKey, value: number) => {
+    if (!isCurrent()) return;
     try {
       const session = gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);
       const ratio = value / 100 / session.values['transform.scaleX'];
       const changes = key === 'scale'
         ? { 'transform.scaleX': value / 100, 'transform.scaleY': session.values['transform.scaleY'] * ratio }
         : { [key === 'x' ? 'transform.offsetX' : key === 'y' ? 'transform.offsetY' : 'transform.rotationDeg']: value };
-      setCanvasPreview?.({ project: session.preview(changes), instance, revision, shotId: input.shotId,
-        layerId: input.layerId, timeMs: input.timeMs });
+      const draft = { project: session.preview(changes), instance, revision, shotId: input.shotId,
+        layerId: input.layerId, timeMs: input.timeMs };
+      ownedPreview.current = draft;
+      setCanvasPreview?.(draft);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '部件预览失败。'); }
   };
   const cancel = () => {
