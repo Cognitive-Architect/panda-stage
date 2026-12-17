@@ -279,6 +279,50 @@ describe('Expansion #1777 axis retargeting', () => {
     }));
   });
 
+  it('keeps selected source axes through a rotated replacement without changing another placement', () => {
+    const { project, characterId, shotId, layerId } = rig();
+    const source = project.characters.find(item => item.id === characterId);
+    if (source?.mode !== 'adaptive-parts') throw new Error('Missing source rig.');
+    const [targetId, targetRoot, targetHand, voiceId] = Array.from({ length: 4 }, () => crypto.randomUUID()) as [string, string, string, string];
+    const voice = project.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+    const ready = ProjectSchema.parse({ ...project, characters: [...project.characters, {
+      ...source, id: targetId, name: '旋转目标父骨', defaultVoiceProfileId: voiceId,
+      parts: source.parts.map(part => ({ ...part, partId: crypto.randomUUID() })),
+      bones: [
+        { ...source.bones![0]!, id: targetRoot, restLocal: { x: 0, y: 0, rotationDeg: 90 } },
+        { ...source.bones![1]!, id: targetHand, parentBoneId: targetRoot, partId: undefined, semanticSlot: undefined },
+      ],
+    }], voiceProfiles: [...project.voiceProfiles, { ...voice, id: voiceId, characterId: targetId }],
+    universalMotions: project.universalMotions?.map(motion => ({ ...motion, channels: motion.channels.map(channel => ({
+      ...channel, keys: channel.keys.map(key => ({ ...key, interpolationToNext: 'linear',
+        value: channel.property === 'transform.offsetX' ? key.value * 2 : key.value })),
+    })) })) });
+    const first = applyUniversalMotionRetarget(ready, motionId, { shotId, layerId, startMs: 0, endMs: 1000 }).project;
+    const both = applyUniversalMotionRetarget(first, motionId, { shotId, layerId, startMs: 1000, endMs: 2000 }).project;
+    const masked = ProjectSchema.parse({ ...both, shots: both.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+      event.type === 'character-action' && event.startMs === 0 ? { ...event, mask: { boneIds: [pelvis],
+        properties: ['transform.offsetY'] } } : event),
+    })) });
+    const replacement = replaceCharacterDefinitionInPlace(masked, { shotId, layerId, targetCharacterId: targetId,
+      targetOverrides: { boneMap: { [pelvis]: targetRoot, [torso]: targetHand } },
+    }).project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replacement)));
+    const sample = (p: Project, time: number, boneId: string) => evaluateShotAtTime(p.shots[0]!, time, p)
+      .layers.find(l => l.id === layerId)?.characterBonePose?.find(row => row.boneId === boneId)?.values;
+    const chosen = sample(reopened, 500, targetHand)!;
+    expect(chosen.offsetX).toBeCloseTo(5);
+    expect(chosen.offsetY).toBeCloseTo(0);
+    const full = sample(reopened, 1500, targetHand)!;
+    expect(full.offsetX).toBeCloseTo(5);
+    expect(full.offsetY).toBeCloseTo(-10);
+    const returned = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: characterId,
+      targetOverrides: { boneMap: { [targetRoot]: pelvis, [targetHand]: torso } },
+    }).project;
+    const roundTrip = sample(returned, 500, torso)!;
+    expect(roundTrip.offsetX).toBeCloseTo(0);
+    expect(roundTrip.offsetY).toBeCloseTo(5);
+  });
+
   it('converts a native bone offset into the rotated and shorter target parent frame', () => {
     const { project, characterId, shotId, layerId } = rig();
     const source = project.characters.find(item => item.id === characterId);

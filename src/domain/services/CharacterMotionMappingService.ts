@@ -66,8 +66,8 @@ export function suggestCharacterBoneMotionMapping(source: AdaptivePartsCharacter
 }
 
 /** Map the native bone IDs using the same parent-space conversion as universal motions. */
-function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterAction, target: AdaptivePartsCharacter,
-  rules: readonly CharacterBoneMotionMappingRule[], fps: number) {
+export function retargetNativeActionBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterAction, target: AdaptivePartsCharacter,
+  rules: readonly CharacterBoneMotionMappingRule[], fps: number, allowExaggeration = false) {
   const sourceTree = resolveCharacterBoneTree(source);
   const targetTree = resolveCharacterBoneTree(target);
   const authored = action.boneTracks ?? [];
@@ -91,7 +91,7 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
       targetParentRest: characterBoneParentRestFrame(targetWorlds, targetBone),
       proportion: rule.translationScaleMode !== 'explicit' && sourceBone.length && targetBone.length
         ? targetBone.length / sourceBone.length : rule.translationScale,
-      mirror: rule.mirror, preserveNeutralOffsets: true,
+      mirror: rule.mirror, preserveNeutralOffsets: true, allowExaggeration,
     };
     let mapped = retargetCharacterBoneChannels(input);
     if (mapped.mixedTranslationProperties.length) {
@@ -170,7 +170,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     tracks.push({ ...track, partId: rule.targetPartId, keys: track.keys.map(key => ({ ...key, value: key.value * multiplier })) });
   }
   const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], skippedSourceBoneProperties: [], warnings: [] }
-    : mapBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
+    : retargetNativeActionBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
   if (!tracks.length && !bones.boneTracks.length) throw new Error(bones.warnings.join('；') || '没有可应用的身体部件或骨骼属性。');
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
   const headAnchorPartId = tracks.some(track => track.partId === mappedAnchor) ? mappedAnchor : undefined;

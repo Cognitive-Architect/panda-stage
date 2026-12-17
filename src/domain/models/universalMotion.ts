@@ -134,6 +134,9 @@ export const CharacterUniversalMotionMappingSchema = z
   .strictObject({
     universalMotionId: IdSchema,
     generatedActionId: IdSchema,
+    // A replacement has materialized a source-local channel subset. Its
+    // stored tracks, not the full catalog motion, are the next retarget source.
+    nativeChannelSubset: z.literal(true).optional(),
     rules: z.array(UniversalMotionRetargetRuleSchema).min(1),
     rootMotionMode: z.enum(['preserve', 'in-place']).default('preserve'),
     allowExaggeration: z.boolean().default(false),
