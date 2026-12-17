@@ -1342,8 +1342,13 @@ function evaluatePreparedShot(
             const partId = target.partId;
             for (const contributor of contributors) {
               const segment = segments.get(contributor.eventId)!;
-              const incumbent = drivers.get(partId);
-              if (!incumbent || compareCharacterActionMixSegments(incumbent, segment) < 0) drivers.set(partId, segment);
+              // Translation follows the combined pose but does not define a
+              // pivot. A mask that leaves only offsets cannot seize rotation's basis.
+              if ((property === 'transform.rotationDeg' || property === 'transform.scaleX' || property === 'transform.scaleY') &&
+                  segment.action.partPivotOffsets?.some(entry => entry.partId === partId)) {
+                const incumbent = drivers.get(partId);
+                if (!incumbent || compareCharacterActionMixSegments(incumbent, segment) < 0) drivers.set(partId, segment);
+              }
               if (segment.action.headAnchorPartId === partId &&
                   (!anchor || compareCharacterActionMixSegments(anchor, segment) < 0)) anchor = segment;
             }

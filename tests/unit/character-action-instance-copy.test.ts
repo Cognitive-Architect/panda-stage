@@ -14,6 +14,7 @@ import {
   duplicateCharacterActionForInstance,
   evaluateShotAtTime,
   planCharacterArmIk,
+  resolveCharacterActionInstanceEditForInput,
   resolveCharacterArmAssemblyParts,
   resolveLayerVisualParts,
   revertCharacterActionForInstance,
@@ -354,6 +355,54 @@ describe('instance-scoped editable action copy (#1449)', () => {
     expect(partVisual(reverted, rig.layerA, rig.armId, 500).imageTransform).toEqual(
       partVisual(reverted, rig.layerB, rig.armId, 500).imageTransform,
     );
+  });
+
+  it('retimes an explicit overlapping copy in its own clock and will not leave its occurrence', () => {
+    const rig = instanceRig();
+    const first = copyForA(rig);
+    const secondEvent = crypto.randomUUID();
+    const twoEvents = upsertCharacterActionEvent(first.project, IDS.shot, rig.layerA,
+      { actionId: ACTION_ID, startMs: 125, endMs: 1000 }, () => secondEvent);
+    const second = duplicateCharacterActionForInstance(twoEvents, { shotId: IDS.shot, layerId: rig.layerA, eventId: secondEvent });
+    const address = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 500, autoKey: true };
+    const actionEdit = resolveCharacterActionInstanceEditForInput(second.project, { ...address, eventId: secondEvent })!;
+    const motion = new CharacterMotionService();
+    const seeded = motion.apply(second.project, { ...address, actionEdit }, { 'transform.rotationDeg': 40 });
+    const property = 'transform.rotationDeg';
+    const keys = (project: Project, id: string) => layeredActions(project, rig.characterId).find(action => action.id === id)!
+      .tracks.find(track => track.partId === rig.armId && track.property === property)!.keys;
+    const after = motion.retimeCompositeKey(seeded, { ...address, fromTimeMs: 500, toTimeMs: 583, actionEdit });
+    expect(keys(after, second.actionId)).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 458, value: 40 })]));
+    expect(keys(after, COPY_ID)).toEqual(keys(seeded, COPY_ID));
+    expect(() => motion.retimeCompositeKey(seeded,
+      { ...address, fromTimeMs: 500, toTimeMs: 1000, actionEdit })).toThrow(/目标时间不在当前动作段内/);
+  });
+
+  it('does not give the pivot to a higher-priority action whose mask only passes translation', () => {
+    const rig = instanceRig();
+    const copy = copyForA(rig);
+    const offset = 'transform.offsetX';
+    const withPivots = ProjectSchema.parse({ ...copy.project, characters: copy.project.characters.map(character =>
+      character.id !== rig.characterId ? character : { ...character, actions: character.actions?.map(action => {
+        if (!('kind' in action)) return action;
+        return { ...action, partPivotOffsets: [{ partId: rig.armId, offset: { x: action.id === COPY_ID ? 20 : 90, y: 0 } }],
+          tracks: action.id === COPY_ID ? action.tracks : [...action.tracks, {
+            partId: rig.armId, property: offset, keys: [
+              { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+              { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
+            ],
+          }] };
+      }) }) });
+    const project = upsertCharacterActionEvent(withPivots, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 0, endMs: 1000,
+      blend: { priority: 10, mask: { partIds: [rig.armId], properties: [offset] } },
+    });
+    const displayed = evaluateShotAtTime(project.shots[0]!, 500, project, { observeActionMix: true })
+      .layers.find(entry => entry.id === rig.layerA)!;
+    expect(displayed.layeredCharacterAction?.mixedPartActions?.get(rig.armId)?.id).toBe(COPY_ID);
+    expect(displayed.layeredCharacterAction?.channelMix).toEqual(expect.arrayContaining([
+      expect.objectContaining({ property: offset, contributors: [expect.objectContaining({ actionId: ACTION_ID })] }),
+    ]));
   });
 
   it('routes an overlapped wrist solve by Part and channel, ignoring masked and zero-fade owners', () => {

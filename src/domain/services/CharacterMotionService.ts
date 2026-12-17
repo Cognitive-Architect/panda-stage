@@ -445,7 +445,11 @@ export class CharacterMotionService {
         shotId: input.shotId,
         layerId: input.layerId,
         timeMs: input.toTimeMs,
+        eventId: actionEdit.event.id,
       });
+      if (input.actionEdit && (!toEdit || toEdit.holding || !toEdit.mapping)) {
+        throw new Error('目标时间不在当前动作段内，无法按该段源时间改时。');
+      }
       const sourceDeltaFrames = Number.isInteger(input.sourceDeltaFrames)
         ? input.sourceDeltaFrames!
         : (toEdit ? toEdit.sourceFrameIndex - actionEdit.sourceFrameIndex : 0);

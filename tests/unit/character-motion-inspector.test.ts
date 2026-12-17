@@ -73,7 +73,7 @@ it.each([{ compact: true, presentation: 'landscape' as const }, { compact: true,
     expect(element.querySelector('[data-testid="layer-transform-guidance"]')!.textContent).toBe('背景已锁定。');
   } finally { vi.restoreAllMocks(); await act(async () => root.unmount()); element.remove(); }
 });
-function Harness({ toolbarHost }: { toolbarHost?: HTMLElement } = {}) {
+function Harness({ toolbarHost }: { toolbarHost?: HTMLElement }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
   const ui = useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
