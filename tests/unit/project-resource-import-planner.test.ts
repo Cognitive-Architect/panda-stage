@@ -433,9 +433,12 @@ describe('ProjectResourceImportPlanner', () => {
         projectRoot: request.projectRoot, residualPaths: ['assets/residue.png'] },
     }) } });
     expect(rollback).toMatchObject({ ok: false, recovery: { reason: 'rollback', residualPaths: ['assets/residue.png'] } });
+    expect(store.getSnapshot()).toBe(snapshot);
+    store.open('target.pandastage', snapshot!.project);
+    const reopened = store.getSnapshot();
     const unknown = await commitCrossProjectResourceImport({ ...options, api: { apply: async () => { throw new Error('Receipt lost'); } } });
     expect(unknown).toMatchObject({ ok: false, outcomeUnknown: true, recovery: { reason: 'unknown' } });
-    expect(store.getSnapshot()).toBe(snapshot);
+    expect(store.getSnapshot()).toBe(reopened);
     expect(store.undo()).toBe(false);
   });
 

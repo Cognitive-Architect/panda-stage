@@ -1,9 +1,7 @@
 import type { Project } from '../../../domain/models/project';
 import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import type { EditorProjectStore, EditorProjectSnapshot } from '../../stores/EditorProjectStore';
-import { commitCrossProjectResourceImport, type ProjectResourceImportApi } from './projectResourceImportFlow';
-
-const blockedInstances = new WeakMap<EditorProjectStore, number>();
+import { commitCrossProjectResourceImport, isProjectResourceImportBlocked, settleProjectResourceImport, type ProjectResourceImportApi } from './projectResourceImportFlow';
 
 type FollowSubscription = (listener: () => void) => () => void;
 
@@ -70,13 +68,13 @@ export async function autoFollowLibrary({
   // The formal import preserves final-shot structures and signs only the
   // dependencies of each shot. An unrelated approval is not a project lock.
   const canWrite = (snapshot: EditorProjectSnapshot) => !snapshot.dirty;
-  if (!initial || !canWrite(initial) || instance === null || blockedInstances.get(store) === instance ||
+  if (!initial || !canWrite(initial) || instance === null || isProjectResourceImportBlocked(store) ||
     !followed(initial.project).length || !stillOpen()) return result;
   const catalog = await library({ kind: 'resume' });
   if (catalog.status !== 'catalog') return result;
   const snapshotIfSafe = () => {
     const current = store.getSnapshot();
-    return stillOpen() && store.getProjectInstanceId() === instance && current?.projectRoot === initial.projectRoot &&
+    return stillOpen() && !isProjectResourceImportBlocked(store) && store.getProjectInstanceId() === instance && current?.projectRoot === initial.projectRoot &&
       current.project.id === initial.project.id && canWrite(current) ? current : undefined;
   };
   for (const item of followed(initial.project)) {
@@ -104,7 +102,7 @@ export async function autoFollowLibrary({
     if (applied.ok) result.updated++;
     else if (applied.outcomeUnknown || applied.recovery) {
       // A release notification or effect remount is not a new project session.
-      blockedInstances.set(store, instance);
+      settleProjectResourceImport(store, instance, applied);
       result.uncertain = true;
       break;
     }

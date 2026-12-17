@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../src/shared/resource-library-api';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../../src/renderer/features/assets/autoFollowLibrary';
-import type { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
+import { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -106,6 +106,25 @@ it('does not automatically retry a rollback with residual files until the projec
   fixture.store.open('/library-project', fixture.raw);
   expect(await poll()).toEqual({ updated: 1, uncertain: false });
   expect(fixture.commit).toHaveBeenCalledTimes(2);
+});
+
+it('blocks manual and automatic resource submissions after a manual rollback until a real reopen', async () => {
+  const fixture = setup();
+  const fail = vi.fn<import('../../src/renderer/features/assets/projectResourceImportFlow').ProjectResourceImportApi['apply']>();
+  fail.mockResolvedValue({ ok: false, error: { code: 'PROJECT_RESOURCE_ROLLBACK_FAILED',
+    message: '清理失败', projectRoot: '/library-project', residualPaths: ['assets/residue.png'] } });
+  const manual = () => commitCrossProjectResourceImport({ store: fixture.store, api: { apply: fail }, sourceToken: crypto.randomUUID(),
+    resources: [{ kind: 'image', id: fixture.installs[0]!.sourceId }], reuseIdenticalAssets: false });
+  expect(await manual()).toMatchObject({ ok: false, recovery: { reason: 'rollback' } });
+  const unrelated = setup();
+  expect(await autoFollowLibrary({ ...fixture, stillOpen: () => true })).toEqual({ updated: 0, uncertain: false });
+  expect(fixture.library).not.toHaveBeenCalled();
+  expect(fixture.commit).not.toHaveBeenCalled();
+  expect(await manual()).toMatchObject({ ok: false, message: expect.stringContaining('重开') });
+  expect(fail).toHaveBeenCalledOnce();
+  expect(await autoFollowLibrary({ ...unrelated, stillOpen: () => true })).toMatchObject({ updated: 1 });
+  fixture.store.open('/library-project', fixture.raw);
+  expect(await autoFollowLibrary({ ...fixture, stillOpen: () => true })).toMatchObject({ updated: 1 });
 });
 
 it('defers an open or publication check until a user save, coalescing publications without polling', async () => {
