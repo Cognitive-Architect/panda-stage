@@ -1500,7 +1500,7 @@ it('keeps complementary bone offsets after formal save, reopen and export evalua
   }] });
   const placed = applyUniversalMotionRetarget(prepared, motionId, { shotId, layerId, startMs: 0, endMs: 1000 });
   const project = ProjectSchema.parse({ ...placed.project, shots: placed.project.shots.map(shot => ({
-    ...shot, timelineEvents: shot.timelineEvents.flatMap(event => event.id !== placed.eventId ? [event] : [
+    ...shot, timelineEvents: shot.timelineEvents.flatMap<TimelineEvent>(event => event.type !== 'character-action' || event.id !== placed.eventId ? [event] : [
       { ...event, mask: { properties: ['transform.offsetX'] } },
       { ...event, id: randomUUID(), mask: { properties: ['transform.offsetY'] }, priority: 1 },
     ]),
