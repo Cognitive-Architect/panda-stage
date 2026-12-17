@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { ProjectSchema } = require('../dist-electron/domain/index.js');
 
 const PROJECT_ID = '84800000-0000-4000-8000-000000000001';
@@ -269,7 +270,7 @@ function buildProject(assetHashes) {
   });
 
   return ProjectSchema.parse({
-    schemaVersion: 8,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     id: PROJECT_ID,
     name: 'Issue 848 O1 comparison sample',
     width: 1_920,
@@ -285,6 +286,8 @@ function buildProject(assetHashes) {
         width: 1_920,
         height: 1_080,
         sha256: assetHashes.background,
+        usage: 'background',
+        keywords: [],
       },
       {
         id: ASSET_IDS.body,
@@ -295,6 +298,8 @@ function buildProject(assetHashes) {
         width: 640,
         height: 640,
         sha256: assetHashes.body,
+        usage: 'character',
+        keywords: [],
       },
       {
         id: ASSET_IDS.faceNormal,
@@ -305,6 +310,8 @@ function buildProject(assetHashes) {
         width: 640,
         height: 640,
         sha256: assetHashes.faceNormal,
+        usage: 'character',
+        keywords: [],
       },
       {
         id: ASSET_IDS.faceAngry,
@@ -315,6 +322,8 @@ function buildProject(assetHashes) {
         width: 640,
         height: 640,
         sha256: assetHashes.faceAngry,
+        usage: 'character',
+        keywords: [],
       },
       {
         id: ASSET_IDS.mouthOpen,
@@ -325,6 +334,8 @@ function buildProject(assetHashes) {
         width: 640,
         height: 640,
         sha256: assetHashes.mouthOpen,
+        usage: 'character',
+        keywords: [],
       },
       {
         id: ASSET_IDS.dialogue,
@@ -336,6 +347,7 @@ function buildProject(assetHashes) {
         sha256: assetHashes.dialogue,
       },
     ],
+    animations: [],
     characters: [{
       id: CHARACTER_ID,
       mode: 'composite',

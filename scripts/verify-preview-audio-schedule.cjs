@@ -1,4 +1,4 @@
-const { openProductPreview } = require('./lib/verification-menus.cjs');
+const { openProductPreview, selectProductPreviewProjectRange } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const {
   existsSync,
@@ -652,12 +652,7 @@ async function run() {
     assert(receipt.futureCancellation.activeSourcesAfterPause === 0 && receipt.futureCancellation.rmsAfterCancelledBoundary < 0.0001,
       'A future source produced native output after pause/cancellation.');
 
-    await evaluate(window, `(() => {
-      const tab = [...document.querySelectorAll('[data-testid="product-preview-range"] [role="tab"]:enabled')]
-        .find(button => button.textContent.trim() === '整个项目');
-      if (!tab) throw new Error('Entire Project preview range is unavailable.');
-      tab.click();
-    })()`);
+    await selectProductPreviewProjectRange(window);
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'project' &&
         Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,

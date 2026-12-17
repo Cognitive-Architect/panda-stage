@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { app, BrowserWindow, dialog } = require('electron');
+const { openProductPreview, selectProductPreviewProjectRange } = require('./lib/verification-menus.cjs');
 
 const root = path.resolve(__dirname, '..');
 const base = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-preview-audio');
@@ -259,24 +260,16 @@ async function run() {
   const before = await state();
 
   if (scenario === 'long-wav') await observeNativeAudio();
-  await js(() => {
-    const trigger = [...document.querySelectorAll('[data-testid="workbench-command-bar"] button')]
-      .find(node => node.textContent.trim() === '视图');
-    if (!trigger) return false;
-    trigger.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    trigger.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    trigger.click();
-    return true;
-  });
-  await waitFor(() => Boolean(document.querySelector('[data-testid="quick-action-preview"]')), 'preview menu item');
-  await js(() => {
-    const item = document.querySelector('[data-testid="quick-action-preview"]');
-    item?.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, button: 0, pointerType: 'mouse' }));
-    item?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    return true;
-  });
+  await openProductPreview(win);
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-overlay"]')), 'product preview overlay');
-  if (scenario === 'long-wav') return verifyLongWave(before);
+  if (scenario === 'long-wav') {
+    await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-range"] [role="tab"]:enabled')),
+      'preview range controls');
+    await selectProductPreviewProjectRange(win);
+    await waitFor(() => document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'project',
+      'Entire Project preview range');
+    return verifyLongWave(before);
+  }
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'preview playback control');
 
   const wasPlaying = await js(() => Boolean(document.querySelector('[data-testid="product-preview-pause"]')));

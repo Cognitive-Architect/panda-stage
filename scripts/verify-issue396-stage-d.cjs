@@ -1013,12 +1013,12 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         return null;
       };
 
-      const waitForNativeKeyboardUntil = async (markerPrefix, selector, maxTabs = 24) => {
+      const waitForNativeKeyboardUntil = async (markerPrefix, selector, maxTabs = 24, scope = visibleUnifiedSequenceReview) => {
         delete document.documentElement.dataset.issue398KeyboardResult;
         for (let index = 0; index < maxTabs; index += 1) {
           const marker = markerPrefix + '-' + (index + 1);
           await waitForNativeKeyboard(marker);
-          const target = visibleUnifiedSequenceReview()?.querySelector(selector) ?? null;
+          const target = scope()?.querySelector(selector) ?? null;
           if (target instanceof HTMLElement && target.getClientRects().length > 0 &&
             !target.matches(':disabled') && document.activeElement === target) {
             const result = { prefix: markerPrefix, reached: true, tabs: index + 1, targetTestId: target.getAttribute('data-testid') };
@@ -1178,25 +1178,25 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
       const cancelDuringScan = async () => {
         const before = readProjectState();
         await clickStageDAction();
-        await waitFor('[data-testid="fla-snapshot-review"]', (element) => {
-          const progressText = element.querySelector('[data-testid="fla-snapshot-scan-progress"]')?.textContent ?? '';
-          const progressValues = progressText.match(/[0-9]+/gu) ?? [];
-          return element.getAttribute('data-preview-state') === 'rendering' &&
-            progressValues.length >= 2 && Number(progressValues[1]) > 0 && Number(progressValues[0]) < Number(progressValues[1]);
-        });
-        const review = document.querySelector('[data-testid="fla-snapshot-review"]');
-        const scanReviewState = review?.getAttribute('data-preview-state') ?? '';
-        const scanProgressText = review?.querySelector('[data-testid="fla-snapshot-scan-progress"]')?.textContent?.trim() ?? '';
-        const scanProgressValues = scanProgressText.match(/[0-9]+/gu) ?? [];
-        if (scanProgressValues.length < 2) throw new Error('Stage D scan progress did not expose completed/total counts before cancellation.');
-        const scanProgress = Number(scanProgressValues[0]);
-        const scanTotal = Number(scanProgressValues[1]);
-        const scanInProgress = scanReviewState === 'rendering' && scanTotal > 0 && scanProgress < scanTotal;
+        const progress = await waitFor(
+          '[data-testid="fla-c03-catalog-progress"][data-phase="scanning"], [data-testid="fla-c03-catalog-progress"][data-phase="loading"]',
+          (element) => element.checkVisibility({ visibilityProperty: true }),
+        );
+        const scanReviewState = progress.getAttribute('data-phase') ?? '';
+        const scanProgressText = progress.textContent?.trim() ?? '';
+        // The unified progress indicator can be indeterminate; record the
+        // production phase rather than inventing completed/total values.
+        const progressValues = scanProgressText.match(/[0-9]+/gu) ?? [];
+        const scanProgress = progressValues.length >= 2 ? Number(progressValues[0]) : null;
+        const scanTotal = progressValues.length >= 2 ? Number(progressValues[1]) : null;
+        const scanInProgress = scanReviewState === 'scanning' || scanReviewState === 'loading';
         const candidateCount = document.querySelectorAll(
           '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"]',
         ).length;
         click('[data-testid="fla-review-cancel"]');
-        const assetBrowser = await waitFor('[data-testid="asset-browser-view"]');
+        const assetBrowser = await waitFor('[data-testid="asset-browser-view"]', (element) =>
+          element.checkVisibility({ visibilityProperty: true }) &&
+          !document.querySelector('[data-testid="fla-review-session"]'));
         const exitedToAssetBrowser = Boolean(assetBrowser);
         const after = readProjectState();
         return {
@@ -1318,9 +1318,10 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         document.addEventListener('keydown', recordSequenceInteraction);
         document.addEventListener('keyup', recordSequenceInteraction);
         document.addEventListener('click', recordSequenceInteraction);
-        await waitForNativeKeyboard('sequence-generate-tab');
+        const generateSelector = '[data-testid="fla-frame-sequence-render"]';
+        const focusHop = await waitForNativeKeyboardUntil('sequence-generate-tab', generateSelector, 8, () => sequenceRange);
         const generateButton = sequenceRange.querySelector('[data-testid="fla-frame-sequence-render"]');
-        const keyboardFocusedGenerate = generateButton instanceof HTMLButtonElement &&
+        const keyboardFocusedGenerate = focusHop.reached && generateButton instanceof HTMLButtonElement &&
           document.activeElement === generateButton && generateButton.getClientRects().length > 0 &&
           keyboardEvents.some((event) => event.type === 'keydown' && event.key === 'Tab' && event.isTrusted);
         if (!keyboardFocusedGenerate) {
@@ -2078,6 +2079,9 @@ async function runStageDPath(mainWindow, acceptanceRoot, projectName, {
         };
       };
 
+      const firstSnapshotFocus = '[data-testid="fla-c03-candidate-grid"] li[data-candidate-kind="snapshot"][data-selectable="true"] .fla-c03-candidate-focus';
+      await waitFor(firstSnapshotFocus, (element) => element.checkVisibility({ visibilityProperty: true }));
+      click(firstSnapshotFocus);
       await waitForFullPreview();
       const stageFactsText = document.querySelector('[data-testid="fla-snapshot-source-facts"]')?.textContent ?? '';
       const stageDimensions = stageFactsText.trim().split(/[×x]/u).map((value) => Number(value.trim()));
@@ -2878,10 +2882,10 @@ async function main() {
           [],
           '[data-testid="fla-frame-sequence-start"]',
         );
-        layoutEvidence.nativeKeyboardGenerateFocus = await driveKeyboardAtMarker(
+        layoutEvidence.nativeKeyboardGenerateFocus = await driveKeyboardUntilTargetAtMarker(
           mainWindow,
           'sequence-generate-tab',
-          'Tab',
+          '[data-testid="fla-frame-sequence-render"]',
           pathState,
         );
         layoutEvidence.nativeKeyboardGenerateAction = await driveKeyboardAtMarker(

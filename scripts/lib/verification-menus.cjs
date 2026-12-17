@@ -47,4 +47,11 @@ const openProductPreview = windowHandle => openMenu(
   windowHandle, '[data-testid="workbench-command-bar"] button',
   '[role="menuitem"][data-testid="quick-action-preview"]', '视图',
 );
-module.exports = { openProjectCenter, closeCurrentProject, openFlaImport, openProductPreview, openFlaImportInRenderer };
+const selectProductPreviewProjectRange = windowHandle =>
+  windowHandle.webContents.executeJavaScript(`(() => {
+    const tabs = globalThis.document.querySelectorAll('[data-testid="product-preview-range"] [role="tab"]:enabled');
+    const tab = [...tabs].find(button => button.textContent.trim() === '整个项目');
+    if (!tab) throw new Error('Entire Project preview range is unavailable.');
+    if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+  })()`);
+module.exports = { openProjectCenter, closeCurrentProject, openFlaImport, openProductPreview, selectProductPreviewProjectRange, openFlaImportInRenderer };
