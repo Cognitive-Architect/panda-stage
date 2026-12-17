@@ -470,6 +470,59 @@ it('keeps an exterior emitter at the original composition origin and redirects a
   expect(pass(IDS.layerAsset)).toEqual([]);
 });
 
+it('preserves detached particle position and keeps a same-z grade off the unwrapped actor', async () => {
+  const { setParticleEmitter } = await import('../../src/domain/services/ParticleEmitterService');
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
+  const { layerAdjustmentPasses } = await import('../../src/domain/adjustment-layer-effects');
+  const sealed = sealComposition(buildProject(), IDS.shot, { name: '脱离父层的演员', layerIds: [IDS.layerChar] });
+  const emitter = setParticleEmitter(sealed.project, IDS.shot, { emitter: {
+    ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' },
+    anchor: { layerId: sealed.instance.id, target: { kind: 'object' }, offset: { x: 11, y: -7 } },
+  } });
+  const grade = setAdjustmentLayer(emitter.project, IDS.shot, { adjustment: { enabled: true, scope: { kind: 'below' } },
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1.5, contrast: 1 } }] });
+  const detached = ProjectSchema.parse({ ...grade.project, shots: grade.project.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === sealed.instance.id ? { ...layer, zIndex: 1,
+      parentSpaceOffset: { a: 1, b: 0, c: 0, d: 1, tx: 40, ty: 0 } } : layer.id === grade.layer.id ? { ...layer, zIndex: 1 }
+      : layer.id === IDS.layerBg ? { ...layer, zIndex: 0 } : { ...layer, zIndex: 3 }),
+  })) });
+  const sample = (project: typeof detached) => {
+    const shot = project.shots[0]!;
+    const layer = shot.layers.find(row => row.id === emitter.layer.id)!;
+    const frame = evaluateShotAtTime(shot, 83, project).layers.find(row => row.id === layer.id)!;
+    return sampleAttachedParticles(project, shot, layer, frame, 83);
+  };
+  const passes = (project: typeof detached, id: string) => {
+    const shot = project.shots[0]!;
+    return layerAdjustmentPasses(shot, shot.layers.find(row => row.id === id)!, 83).map(pass => pass.id);
+  };
+  expect(passes(detached, sealed.instance.id)).toEqual([]);
+  expect(passes(detached, IDS.layerBg)).toEqual([grade.layer.id]);
+  const flat = unwrapCompositionInstance(detached, IDS.shot, sealed.instance.id).project;
+  expect(sample(detached).length).toBeGreaterThan(0);
+  expect(sample(flat)).toEqual(sample(detached));
+  expect(flat.shots[0]?.layers.find(row => row.id === IDS.layerChar)?.parentSpaceOffset).toMatchObject({ tx: 40 });
+  expect(passes(flat, IDS.layerChar)).toEqual([]);
+  expect(passes(flat, IDS.layerBg)).toEqual([grade.layer.id]);
+});
+
+it('rejects moving an outside spatial shadow from composition space into a rotated layer', async () => {
+  const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
+  const sealed = sealComposition(buildProject(), IDS.shot, { name: '旋转图块', layerIds: [IDS.layerAsset] });
+  const aimed = saveCompositionContent(sealed.project, sealed.definition.id, { ...sealed.definition.content,
+    layers: sealed.definition.content.layers.map(layer => ({ ...layer, rotationDeg: 90 })),
+  });
+  const effect = setAdjustmentLayer(aimed, IDS.shot, { title: '右侧红影',
+    adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [sealed.instance.id] } },
+    effectStack: [{ id: randomUUID(), enabled: true, settings: { kind: 'shadow', radius: 0, color: '#ff0000', x: 8, y: 0, strength: 1 } }],
+  });
+  expect(planCompositionUnwrap(effect.project, IDS.shot, sealed.instance.id).blockers)
+    .toContainEqual(expect.stringContaining('右侧红影'));
+  expect(() => unwrapCompositionInstance(effect.project, IDS.shot, sealed.instance.id)).toThrow(/合成坐标/);
+});
+
 it.each([64, 65])('preserves a below adjustment on %i flattened internal layers without leaking to the outside', async count => {
   const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
   const fixture = sealComposition(buildProject(), IDS.shot, { name: '内调色', layerIds: [IDS.layerAsset] });

@@ -310,7 +310,20 @@ export function forkCompositionInstance(project: Project, shotId: string, layerI
 }
 
 function inheritedAdjustmentTargets(source: Shot, adjustment: Layer) {
-  return source.layers.filter(layer => layer.zIndex < adjustment.zIndex && layer.source.kind !== 'control').map(layer => layer.id);
+  const scope = adjustment.adjustment?.scope;
+  if (scope?.kind === 'mask' && !source.layers.some(layer => layer.id === scope.maskLayerId && layer.source.kind !== 'control'))
+    return [];
+  return source.layers.filter(layer => layer.zIndex < adjustment.zIndex && layer.source.kind !== 'control' &&
+    (!scope?.layerIds || scope.layerIds.includes(layer.id)) && (scope?.kind !== 'mask' || scope.maskLayerId !== layer.id))
+    .map(layer => layer.id);
+}
+
+function flattenAdjustmentTargets(layer: Layer, layerIds: readonly string[]) {
+  if (!layer.adjustment) return layer;
+  // A scope which hit nothing before flattening must not pick up newly
+  // separated layers after the stable sort is renumbered.
+  if (!layerIds.length) return { ...layer, adjustment: { enabled: false, scope: { kind: 'below' as const } } };
+  return { ...layer, adjustment: { ...layer.adjustment, scope: { ...layer.adjustment.scope, layerIds: [...layerIds] } } };
 }
 
 export function planCompositionUnwrap(project: Project, shotId: string, layerId: string) {
@@ -329,6 +342,12 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     blockers.add('实例有独立变形、时间范围、裁剪画幅或效果，当前不能无损展开；可保留合成。');
   }
   if (source.camera || source.backgroundLayerId) blockers.add('合成有独立机位或背景规则，当前不能无损展开。');
+  const residual = layer.parentSpaceOffset;
+  const hasResidual = !!residual && (residual.a !== 1 || residual.b !== 0 || residual.c !== 0 || residual.d !== 1 ||
+    residual.tx !== 0 || residual.ty !== 0);
+  if (hasResidual && (residual.a !== 1 || residual.b !== 0 || residual.c !== 0 || residual.d !== 1 ||
+      source.layers.some(child => child.parentKeys?.length) || source.retainedBeyondDuration?.parentKeys?.length))
+    blockers.add('实例解除父层后仍有非平移变换，或内部有动态父层；保留合成以免改变锚点。');
   const restoredBindings = new Set(shot.layers.filter(item => item.parentLayerId === layerId &&
     item.parentAttachment?.target.kind === 'composition-child'
     && source.layers.some(inner => item.parentAttachment?.target.kind === 'composition-child' && inner.id === item.parentAttachment.target.layerId))
@@ -341,7 +360,7 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     blockers.add('外层仍有事件、层级、时间链接或遮罩指向此实例；请处理这些关系后再展开。');
   const single = source.layers.length === 1 ? source.layers[0] : undefined;
   const redirectGrade = single && (single.source.kind === 'character' || single.source.kind === 'asset') ? single.id : undefined;
-  const adjustmentBindings = new Set<string>();
+  const outsideAdjustmentTargets = new Map<string, readonly string[]>();
   let keepParticleOrigin = false;
   for (const outside of shot.layers) {
     if (outside.id === layerId) continue;
@@ -351,15 +370,27 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
       else blockers.add(`粒子「${outside.name}」引用合成内部锚点；请保留合成或先重新绑定。`);
     }
     const scope = outside.adjustment?.scope;
-    if (scope?.kind === 'mask' && scope.maskLayerId === layerId) {
+    if (!scope) continue;
+    if (scope.kind === 'mask' && scope.maskLayerId === layerId) {
       blockers.add(`调整层「${outside.name}」使用合成作为遮罩；请保留合成或先更换遮罩。`);
-    } else if (scope?.layerIds?.includes(layerId)) {
-      if (redirectGrade) adjustmentBindings.add(outside.id);
-      else blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);
-    } else if (scope && !scope.layerIds && outside.adjustment?.enabled && outside.zIndex > layer.zIndex &&
-      source.layers.length > 1) {
-      blockers.add(`调整层「${outside.name}」对下层合成整体生效，展开会改变作用方式。`);
+      continue;
     }
+    const targetIds = inheritedAdjustmentTargets(shot, outside);
+    if (targetIds.includes(layerId)) {
+      if (!redirectGrade) {
+        blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);
+        continue;
+      }
+      if (outside.effectStack?.some(effect => effect.settings.kind !== 'grade' && effect.settings.kind !== 'silhouette')) {
+        blockers.add(`调整层「${outside.name}」的空间效果使用合成坐标；请保留合成，避免展开后改变方向或范围。`);
+        continue;
+      }
+    }
+    if (targetIds.length > MAX_FLATTENED_ADJUSTMENT_TARGETS) {
+      blockers.add(`调整层「${outside.name}」作用范围过大，请保留合成或分组后再展开。`);
+      continue;
+    }
+    outsideAdjustmentTargets.set(outside.id, targetIds.map(id => id === layerId ? redirectGrade! : id));
   }
   for (const row of source.layers) {
     const scope = row.adjustment?.scope;
@@ -382,14 +413,14 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
     const external = outsideMarkers.get(row.id);
     return external && (external.name !== row.name || external.timeMs !== row.timeMs);
   })) blockers.add('同一时间标记在内外已有不同修改，请保留合成或先统一标记。');
-  return { parent, shot, layer, definition, source, restoredBindings, redirectGrade, adjustmentBindings,
-    keepParticleOrigin, blockers: [...blockers] };
+  return { parent, shot, layer, definition, source, restoredBindings, outsideAdjustmentTargets,
+    residual: hasResidual ? residual : undefined, keepParticleOrigin, blockers: [...blockers] };
 }
 
 export function unwrapCompositionInstance(project: Project, shotId: string, layerId: string, dependencies: CompositionDependencies = {}) {
   const planned = planCompositionUnwrap(project, shotId, layerId);
   if (planned.blockers.length) throw new Error(planned.blockers.join('；'));
-  const { shot, parent, source, restoredBindings, adjustmentBindings, redirectGrade, keepParticleOrigin } = planned;
+  const { shot, parent, source, restoredBindings, outsideAdjustmentTargets, residual, keepParticleOrigin } = planned;
   const at = (dependencies.now ?? (() => new Date()))().toISOString();
   const rawTail = (shot.retainedBeyondDuration || source.retainedBeyondDuration) ? {
     timelineEvents: [...shot.retainedBeyondDuration?.timelineEvents ?? [], ...source.retainedBeyondDuration?.timelineEvents ?? []],
@@ -401,24 +432,19 @@ export function unwrapCompositionInstance(project: Project, shotId: string, laye
     controllerKeys: [...shot.retainedBeyondDuration?.controllerKeys ?? [], ...source.retainedBeyondDuration?.controllerKeys ?? []],
   } : undefined;
   const inside = [...source.layers].sort((a, b) => a.zIndex - b.zIndex).map(item => {
-    const scope = item.adjustment?.scope;
-    if (!item.adjustment || !scope || scope.kind === 'objects' || scope.layerIds) return item;
-    const ids = inheritedAdjustmentTargets(source, item);
-    return { ...item, adjustment: { ...item.adjustment,
-      enabled: item.adjustment.enabled && ids.length > 0, scope: { ...scope, ...(ids.length ? { layerIds: ids } : {}) } } };
+    const rooted = residual && !item.parentLayerId ? { ...item, parentSpaceOffset: item.parentSpaceOffset
+      ? multiplyAffineMatrices(residual, item.parentSpaceOffset) : residual } : item;
+    return item.adjustment ? flattenAdjustmentTargets(rooted, inheritedAdjustmentTargets(source, item)) : rooted;
   });
   const origin = keepParticleOrigin ? LayerSchema.parse({ id: planned.layer.id, name: `${planned.layer.name} · 粒子锚点`,
     source: { kind: 'control' }, anchor: planned.layer.anchor, x: planned.layer.x, y: planned.layer.y,
-    zIndex: planned.layer.zIndex, visible: true, locked: planned.layer.locked, flipX: false }) : undefined;
+    parentSpaceOffset: residual, zIndex: planned.layer.zIndex, visible: true, locked: planned.layer.locked, flipX: false }) : undefined;
   const outerMarkerIds = new Set(shot.timelineMarkers?.map(row => row.id));
   const updated = (parent ? CompositionContentSchema : ShotSchema).parse({ ...shot,
     layers: [...shot.layers].sort((a, b) => a.zIndex - b.zIndex).flatMap(item => {
       if (item.id === layerId) return origin ? [...inside, origin] : inside;
-      const scopeIds = item.adjustment?.scope.layerIds;
-      if (!adjustmentBindings.has(item.id) || !redirectGrade || !scopeIds || !item.adjustment) return [item];
-      const scope = item.adjustment.scope;
-      return [{ ...item, adjustment: { ...item.adjustment, scope: { ...scope,
-        layerIds: scopeIds.map(id => id === layerId ? redirectGrade : id) } } }];
+      const targetIds = outsideAdjustmentTargets.get(item.id);
+      return [targetIds ? flattenAdjustmentTargets(item, targetIds) : item];
     }).map((item, zIndex) => {
         const target = item.parentAttachment?.target;
         if (!restoredBindings.has(item.id) || target?.kind !== 'composition-child') return { ...item, zIndex };
