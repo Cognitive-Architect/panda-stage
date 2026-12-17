@@ -5,12 +5,13 @@ import { bakeLayerMotionRange } from '../../src/domain/services/ProceduralMotion
 import { LayerService } from '../../src/domain/services/LayerService';
 import { sampleCompositionSource } from '../../src/domain/composition-source-time';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
-import { addCompositionInstance, saveCompositionContent, sealComposition } from '../../src/domain/services/CompositionService';
+import { addCompositionInstance, saveCompositionContent, sealComposition, setCompositionTiming } from '../../src/domain/services/CompositionService';
 import { effectiveCompositionContent, exposeCompositionParameter, setCompositionParameterOverride } from '../../src/domain/services/CompositionParameterService';
 import { buildImportedProjectCandidate, collectEffectiveImportScope, collectProjectResourceClosure } from '../../src/domain/services/ProjectResourceImportPlanner';
 import { editNativeLibraryMode } from '../../src/domain/services/NativeResourceLibraryInstallation';
 import { packLibraryResource } from '../../src/domain/services/ResourceLibraryCharacterPackage';
 import { installNativeLibraryDefinition, nativeLibraryUpgradeReason, upgradeNativeLibraryDefinition } from '../../src/main/services/NativeLibraryInstallationService';
+import { collectExportPreparationMedia as collectDeliveryMedia } from '../../src/domain/export-preparation';
 import { collectCompositionAudioOccurrences } from '../../src/domain/composition-audio-occurrences';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -27,6 +28,23 @@ function prepareImport(sourceProject: Project, targetProject: Project, id: strin
     createId: randomUUID, updatedAtIso: when });
   return { selection: selections[0]!, candidate };
 }
+
+it('does not require a nested recording that is outside the formal occurrence trim', () => {
+  const root = buildProject();
+  const voice = randomUUID(), clipId = randomUUID();
+  const fixture = ProjectSchema.parse({ ...root, assets: [...root.assets, { id: voice, name: '离线配音', kind: 'audio',
+    relativePath: 'missing-voice.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: 'a'.repeat(64) }],
+    shots: root.shots.map(shot => ({ ...shot, audioClips: [{ id: clipId, assetId: voice, name: '离线配音',
+      role: 'dialogue', startMs: 500, endMs: 750, offsetMs: 0, volume: 1 }] })) });
+  const leaf = sealComposition(fixture, IDS.shot, { name: '对白', layerIds: [IDS.layerChar], audioClipIds: [clipId] });
+  const outer = sealComposition(leaf.project, IDS.shot, { name: '嵌套对白', layerIds: [leaf.instance.id] });
+  const cropped = setCompositionTiming(outer.project, IDS.shot, outer.instance.id, { startMs: 0, firstFrame: 0,
+    endFrameExclusive: 6, rate: 1, reverse: false, loop: false, endBehavior: 'hold' });
+  expect(collectCompositionAudioOccurrences(cropped, cropped.shots[0]!)).toEqual([]);
+  expect(collectDeliveryMedia(cropped).map(row => row.asset.id)).not.toContain(voice);
+  expect(collectCompositionAudioOccurrences(outer.project, outer.project.shots[0]!).map(clip => clip.assetId)).toContain(voice);
+  expect(collectDeliveryMedia(outer.project).map(row => row.asset.id)).toContain(voice);
+});
 
 it('packages editable nested choreography once, remapping both actors and sound while retaining per-instance values', () => {
   const raw = buildProject();

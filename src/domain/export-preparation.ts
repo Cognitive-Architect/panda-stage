@@ -612,7 +612,11 @@ export function collectExportPreparationMedia(
       addUsage(entries, asset, ['镜头“' + shot.name + '”的视频图层“' + layer.name + '”']);
     });
 
-    shot.audioClips.forEach((clip) => {
+    // Visual dependencies still follow reachable definitions. Audio comes
+    // from the formal root occurrence windows, not untrimmed definitions.
+    if (shotIndex >= project.shots.length) return;
+    resolveCompositionAudioClips(project, shot).forEach((clip) => {
+      if (isolatedLayer && clip.instancePath && clip.instancePath[0]?.layerId !== isolatedLayer) return;
       const asset = project.assets.find(
         (candidate) => candidate.id === clip.assetId,
       );
