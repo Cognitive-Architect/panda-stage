@@ -288,7 +288,7 @@ export class SeriesProductionService {
         const pending = planned.plan.dialogues.find(line => line.ordinal === slot.ordinal);
         return { ...slot, shotId: pending?.shotId ?? undefined, dialogueId: pending?.dialogueId ?? undefined };
       });
-      const projected = planned.update?.project ?? planned.plan.candidateProject;
+      const projected = planned.plan.candidateProject;
       const missingPickups = voicePickups.flatMap(pickup => {
         const shot = projected?.shots.find(item => item.id === pickup.shotId);
         const line = shot?.dialogues.find(item => item.id === pickup.dialogueId);

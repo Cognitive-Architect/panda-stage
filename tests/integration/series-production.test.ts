@@ -271,7 +271,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         expect.objectContaining({ projectName: '分集副本', conflict: false }),
         expect.objectContaining({ projectName: '分集副本', conflict: false }),
       ] });
-      if (!('results' in copyPreview)) throw new Error('Missing delivery preview');
+      if (!('results' in copyPreview) || !copyPreview.results) throw new Error('Missing delivery preview');
       expect(new Set(copyPreview.results.map(row => row.jobId)).size).toBe(4);
       const badSelection = await delivery.command({ kind: 'preview', batch: { ...copyBatch, sources: [{
         ...copyBatch.sources[1]!, presets: [{ ...originalDelivery.presets[0]!, profileId: randomUUID() }],
