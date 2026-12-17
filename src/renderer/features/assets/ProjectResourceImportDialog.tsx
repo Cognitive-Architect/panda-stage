@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Film, Grid2X2, Image, List, SquarePlay, UserRound, X } from 'lucide-react';
+import { AlertCircle, Film, Grid2X2, Image, List, Music2, SquarePlay, UserRound, X } from 'lucide-react';
 import type {
   ProjectResourceImportOption,
   ProjectResourceImportPreviewResponse,
@@ -23,6 +23,8 @@ export interface ProjectResourceImportSessionState {
   sourceToken: string;
   sourceProjectName: string;
   items: readonly ProjectResourceImportOption[];
+  recommendedResource?: ProjectResourceImportSelection;
+  preferVerifiedAssetReuse?: true;
 }
 
 export interface ProjectResourceImportDialogProps {
@@ -78,7 +80,7 @@ function buildPreviewRequestKey(input: {
     projectId: input.projectId,
     revision: input.revision,
     openInstanceId: input.openInstanceId,
-    resources: input.resources.map((item) => `${item.kind}:${item.id}:${item.templateMode ?? ''}`),
+    resources: input.resources,
     reuseIdenticalAssets: input.reuseIdenticalAssets,
     reuseDefinitions: input.reuseDefinitions
       .map((item) => `${item.kind}:${item.sourceId}->${item.targetId}`)
@@ -86,12 +88,23 @@ function buildPreviewRequestKey(input: {
   });
 }
 
+const usesActorBinding = (kind: ProjectResourceImportOption['kind']) =>
+  kind === 'character-action' || kind === 'character-pose' || kind === 'character-skin';
+
 function optionTypeLabel(option: ProjectResourceImportOption): string {
   if (option.kind === 'character') {
     if (option.mode === 'adaptive-parts') return '分件角色';
     if (option.mode === 'composite') return '组合角色';
     return '单图角色';
   }
+  if (option.kind === 'shared-scene') return '共享布景';
+  if (option.kind === 'composition') return '可编辑合成';
+  if (option.kind === 'whole-shot') return '完整镜头';
+  if (option.kind === 'universal-motion') return '通用动作';
+  if (option.kind === 'character-pose') return '身体姿态';
+  if (option.kind === 'character-skin') return '角色皮肤';
+  if (option.kind === 'character-action') return '角色动作';
+  if (option.kind === 'audio') return '声音';
   if (option.kind === 'animation-segment') return '动画片段';
   if (option.kind === 'motion-preset') return '运动预设';
   if (option.kind === 'action-recipe') return '表演配方';
@@ -126,7 +139,7 @@ function dependencyLabel(option: ProjectResourceImportOption): string {
 
 const resourceCategories = [
   ['all', '全部'], ['character', '角色'], ['animation', '元件与动画'],
-  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['shot-template', '镜头模板'],
+  ['performance', '预设与配方'], ['background', '背景'], ['prop', '道具'], ['audio', '声音'], ['shot-template', '镜头模板'], ['composition', '合成'], ['shared-scene', '共享布景'],
 ] as const;
 type ResourceCategory = (typeof resourceCategories)[number][0];
 function inCategory(item: ProjectResourceImportOption, category: ResourceCategory): boolean {
@@ -134,17 +147,25 @@ function inCategory(item: ProjectResourceImportOption, category: ResourceCategor
   if (category === 'background' || category === 'prop') {
     return item.kind === 'image' && (category === 'background' ? item.usage === 'background' : item.usage !== 'background');
   }
-  if (category === 'performance') return item.kind === 'motion-preset' || item.kind === 'action-recipe';
+  if (category === 'performance') return item.kind === 'motion-preset' || item.kind === 'action-recipe' || item.kind === 'universal-motion' || usesActorBinding(item.kind);
   return item.kind === category || (category === 'animation' && item.kind === 'animation-segment');
 }
 
 function resourceIcon(item: ProjectResourceImportOption) {
   switch (item.kind) {
     case 'character': return UserRound;
+    case 'audio': return Music2;
     case 'animation':
     case 'animation-segment': return Film;
     case 'motion-preset':
     case 'action-recipe':
+    case 'character-pose':
+    case 'character-skin':
+    case 'character-action':
+    case 'universal-motion':
+    case 'shared-scene':
+    case 'composition':
+    case 'whole-shot':
     case 'shot-template': return SquarePlay;
     default: return Image;
   }
@@ -169,9 +190,12 @@ export function ProjectResourceImportDialog({
   const rangeAnchor = useRef<string | null>(null);
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
-    () => new Set(),
+    () => new Set(initialSession.recommendedResource ? [optionKey(initialSession.recommendedResource)] : []),
   );
 
+  const [actionBindings, setActionBindings] = useState<Record<string, NonNullable<ProjectResourceImportSelection['actionTarget']>>>(
+    () => initialSession.recommendedResource?.actionTarget ? { [initialSession.recommendedResource.id]: initialSession.recommendedResource.actionTarget } : {},
+  );
   const [choosing, setChoosing] = useState(false);
   const [cannotContinue, setCannotContinue] = useState(false);
   const [recovery, setRecovery] = useState<Extract<CrossProjectResourceImportCommitResult, { ok: false }>['recovery']>();
@@ -227,7 +251,7 @@ export function ProjectResourceImportDialog({
   }, [cannotContinue, focus, session.sourceToken, snapshot.projectRoot, visualKey]);
 
   const [reuseIdenticalAssets, setReuseIdenticalAssets] = useState(
-    () =>
+    () => initialSession.preferVerifiedAssetReuse ??
       resolveDefaultPriority({
         projectDefault: snapshot.project.projectDefaults?.importReuseIdenticalAssets,
         userPreference: operationPreferences.read().importReuseIdenticalAssets,
@@ -245,18 +269,22 @@ export function ProjectResourceImportDialog({
   const [committing, setCommitting] = useState(false);
   const previewRequestId = useRef(0);
 
+  const selectedOptions = useMemo(() => {
+    const checked = session.items.filter(item => item.supported && selectedKeys.has(optionKey(item)));
+    return !checked.length && selectedKeys.size === 0 && focus?.supported ? [focus] : checked;
+  }, [focus, selectedKeys, session.items]);
   const selectedResources = useMemo<ProjectResourceImportSelection[]>(() => {
     const out: ProjectResourceImportSelection[] = [];
-    for (const item of session.items) {
-      if (item.supported && selectedKeys.has(optionKey(item))) {
-        out.push({ kind: item.kind, id: item.id });
-      }
-    }
-    if (!out.length && selectedKeys.size === 0 && focus?.supported) {
-      out.push({ kind: focus.kind, id: focus.id });
+    for (const item of selectedOptions) {
+      if (usesActorBinding(item.kind)) {
+        const actionTarget = actionBindings[item.id];
+        if (!actionTarget?.characterId || !(item.requiredPartIds ?? []).every(id => actionTarget.partMap[id]) ||
+            !(item.requiredBoneIds ?? []).every(id => actionTarget.boneMap?.[id])) return [];
+        out.push({ kind: item.kind, id: item.id, actionTarget });
+      } else out.push({ kind: item.kind, id: item.id });
     }
     return out;
-  }, [focus, selectedKeys, session.items]);
+  }, [actionBindings, selectedOptions]);
 
   const activeReuseDefinitions = useMemo<ProjectResourceImportReuseChoice[]>(
     () => Object.values(reuseChoiceByKey),
@@ -417,6 +445,7 @@ export function ProjectResourceImportDialog({
       setCategory('all');
       setSelectedOnly(false);
       setSelectedKeys(new Set());
+      setActionBindings({});
       setReuseChoiceByKey({});
       setProcessed(new Set());
       setVisual(null);
@@ -604,6 +633,43 @@ export function ProjectResourceImportDialog({
               {currentVisual?.message ? <p>{currentVisual.message}</p> : null}
               {!currentVisual && !cannotContinue ? <p role="status">正在读取来源预览…</p> : null}
               <p>{focus.supported ? dependencyLabel(focus) : focus.reason ?? '暂不支持导入'}</p>
+              {usesActorBinding(focus.kind) && focus.supported && (() => {
+                const binding = actionBindings[focus.id];
+                const target = snapshot.project.characters.find(actor => actor.id === binding?.characterId);
+                const parts = target?.mode === 'adaptive-parts' ? target.parts : [];
+                const bones = target?.mode === 'adaptive-parts' ? target.bones ?? [] : [];
+                const options = focus.mode ? snapshot.project.characters.filter(actor => actor.mode === focus.mode)
+                  : (focus.requiredPartIds?.length || focus.requiredBoneIds?.length)
+                    ? snapshot.project.characters.filter(actor => actor.mode === 'adaptive-parts') : snapshot.project.characters;
+                return <fieldset disabled={committing || cannotContinue || outcomeUnknown}>
+                  <legend>目标角色与对应关系</legend>
+                  <label>目标角色<select value={binding?.characterId ?? ''} onChange={event => {
+                    const id = event.target.value;
+                    setActionBindings(previous => ({ ...previous, [focus.id]: { characterId: id, partMap: {}, boneMap: {} } }));
+                  }}>
+                    <option value="">选择角色</option>
+                    {options.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}
+                  </select></label>
+                  {binding?.characterId && (focus.requiredPartIds ?? []).map((id, index) => <label key={id}>
+                    {focus.sourcePartNames?.[id] ?? `来源部件 ${index + 1}`}<select value={binding.partMap[id] ?? ''}
+                      onChange={event => {
+                        const value = event.target.value;
+                        setActionBindings(previous => ({ ...previous, [focus.id]: { ...binding, partMap: { ...binding.partMap, [id]: value } } }));
+                      }}>
+                      <option value="">对应部件</option>
+                      {parts.map(part => <option key={part.partId} value={part.partId}>{part.displayName ?? part.source.sourceId}</option>)}
+                    </select></label>)}
+                  {binding?.characterId && (focus.requiredBoneIds ?? []).map((id, index) => <label key={id}>
+                    {focus.sourceBoneNames?.[id] ?? `来源骨骼 ${index + 1}`}<select value={binding.boneMap?.[id] ?? ''}
+                      onChange={event => {
+                        const value = event.target.value;
+                        setActionBindings(previous => ({ ...previous, [focus.id]: { ...binding, boneMap: { ...binding.boneMap, [id]: value } } }));
+                      }}>
+                      <option value="">对应骨骼</option>
+                      {bones.map(bone => <option key={bone.id} value={bone.id}>{bone.name}</option>)}
+                    </select></label>)}
+                </fieldset>;
+              })()}
             </> : <p>选择资源查看来源预览。</p>}
           </section>
         </div>
@@ -623,7 +689,7 @@ export function ProjectResourceImportDialog({
               </ul></details> : null}
             </div>
           ) : selectedResources.length === 0 ? (
-            <div>勾选需要复用的角色、Graphic、背景或道具以预览依赖。</div>
+            <div>{selectedOptions.some(item => usesActorBinding(item.kind)) ? '请为已选资源指定目标角色与对应关系。' : '勾选需要复用的资源以预览依赖。'}</div>
           ) : previewPending ? (
             <div
               data-testid="project-resource-import-preview-pending"

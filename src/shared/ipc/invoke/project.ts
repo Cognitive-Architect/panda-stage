@@ -1,3 +1,4 @@
+import { SeriesBatchActionSchema, SeriesBatchResponseSchema } from '../../series-production-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   ProjectChooseDirectoryRequestSchema,
@@ -70,6 +71,7 @@ export const projectInvoke = {
     request: ProjectSaveCopyRequestSchema,
     response: ProjectOperationResponseSchema,
   },
+  seriesProduction: { channel: IPC_CHANNELS.PROJECT_SERIES_PRODUCTION, request: SeriesBatchActionSchema, response: SeriesBatchResponseSchema },
   inspectTemplate: {
     channel: IPC_CHANNELS.PROJECT_INSPECT_TEMPLATE,
     request: ProjectInspectTemplateRequestSchema,

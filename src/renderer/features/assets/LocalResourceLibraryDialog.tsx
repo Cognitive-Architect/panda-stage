@@ -1,0 +1,454 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
+import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
+import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
+import { setResourceLibraryCharacterMode } from '../../../domain/services/ResourceLibraryCharacterSync';
+import { DEFAULT_RESOURCE_LIBRARY_MODE, type ResourceLibraryMode } from '../../../domain/models/importProvenance';
+import { Button, useConfirmDialog } from '../../ui';
+import { trapDialogTabKey } from '../../ui/dialogFocus';
+import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
+
+type PurgePlan = Extract<ResourceLibraryNativeResponse, { status: 'purge-plan' }>['plan'];
+type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; name: string; versionNumber: number };
+const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
+  !!a && !!b && a.libraryToken === b.libraryToken && a.entryId === b.entryId && a.versionId === b.versionId;
+
+type Catalog = { libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
+
+const resourceNames: Record<ResourceLibraryResourceKind, string> = {
+  character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头', composition: '可编辑合成',
+  'shot-template': '镜头模板', 'shared-scene': '共享布景', 'animation-segment': '动画片段', 'motion-preset': '运动预设',
+  'action-recipe': '表演配方', 'universal-motion': '通用动作', 'character-action': '角色动作', 'character-pose': '身体姿态', 'character-skin': '角色皮肤',
+};
+type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
+
+export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
+  snapshot: EditorProjectSnapshot;
+  onClose(): void;
+  onSelect(session: ProjectResourceImportSessionState): void;
+}) {
+  const [catalog, setCatalog] = useState<Catalog>();
+  const [selected, setSelected] = useState('');
+  const [importMode, setImportMode] = useState<ResourceLibraryMode | ''>('');
+  const [installation, setInstallation] = useState<Extract<ResourceLibraryNativeResponse, { status: 'installation' }>['installation']>();
+  const [versionId, setVersionId] = useState('');
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('');
+  const [tag, setTag] = useState('');
+  const [showRetired, setShowRetired] = useState(false);
+  const [checkedPurge, setCheckedPurge] = useState<{ plan: PurgePlan; target: PurgeTarget }>();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const purgeGeneration = useRef(0);
+  const purgeSelection = useRef<PurgeTarget | undefined>(undefined);
+  const invalidatePurge = () => {
+    purgeGeneration.current += 1;
+    setCheckedPurge(undefined);
+  };
+  const [notice, setNotice] = useState('');
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
+  const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
+  const [resourceChoice, setResourceChoice] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
+  const [publishTags, setPublishTags] = useState('');
+  const [publishCategory, setPublishCategory] = useState('角色');
+  const [editName, setEditName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
+  const [syncSelection, setSyncSelection] = useState<ProjectResourceImportSessionState>();
+  const [partChoices, setPartChoices] = useState<Record<string, string>>({});
+  const pendingPublication = useRef<{ key: string; id: string } | null>(null);
+  const currentInstance = useRef(editorProjectStore.getProjectInstanceId()).current;
+  const alive = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const entry = catalog?.entries.find(item => item.id === selected);
+  const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
+    ? [{ character, link: character.importProvenance.library }] : []);
+  const { project } = snapshot;
+  const typedSources: NamedResource[] = [
+    ...nativeActorResources(project).map(({ kind, actor, definition }) => ({ kind, id: definition.id, name: `${actor.name} · ${definition.name}` })),
+    ...project.characters.flatMap(actor => (actor.actions ?? []).flatMap(action =>
+      'instanceScope' in action && action.instanceScope ? [] : [{ id: action.id, name: `${actor.name} · ${action.name}`, kind: 'character-action' as const }])),
+    ...project.assets.filter(asset => asset.kind === 'audio' || asset.kind === 'image' &&
+      !asset.flaGraphicFrame && (asset.usage === 'background' || asset.usage === 'prop'))
+      .map(asset => ({ id: asset.id, name: asset.name, kind: asset.kind === 'audio' ? 'audio' as const : 'image' as const })),
+    ...([
+      ['animation', project.animations], ['whole-shot', project.shots], ['composition', project.compositions], ['shot-template', project.shotTemplates], ['shared-scene', project.sharedScenes],
+      ['animation-segment', project.animationSegments], ['motion-preset', project.userMotionPresets],
+      ['action-recipe', project.actionRecipes], ['universal-motion', project.universalMotions],
+    ] as const).flatMap(([kind, rows]) => (rows ?? []).map(({ id, name }) => ({ id, name, kind }))),
+  ];
+  const query = search.normalize('NFKC').trim().toLowerCase();
+  const entries = catalog?.entries.filter(item =>
+    (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
+    (!category || item.category === category) && (!tag || item.tags.includes(tag)) && (!favoriteOnly || item.favorite)) ?? [];
+  const visibleVersion = entry?.versions.findIndex(version => version.id === (versionId || entry.versions.at(-1)?.id)) ?? -1;
+  const purgeTarget = catalog && entry?.retired && entries.some(item => item.id === entry.id) && visibleVersion >= 0
+    ? { libraryToken: catalog.libraryToken, entryId: entry.id, versionId: entry.versions[visibleVersion]!.id,
+      name: entry.name, versionNumber: visibleVersion + 1 } : undefined;
+  useLayoutEffect(() => { purgeSelection.current = purgeTarget; });
+  const purgePlan = samePurgeTarget(checkedPurge?.target, purgeTarget) ? checkedPurge?.plan : undefined;
+  const isCurrent = () => alive.current && editorProjectStore.getProjectInstanceId() === currentInstance &&
+    editorProjectStore.getSnapshot()?.project.id === snapshot.project.id;
+  const scope = () => {
+    const current = editorProjectStore.getSnapshot();
+    if (!current || currentInstance === null || !isCurrent()) throw new Error('工程已切换，请重新打开资源库。');
+    return { projectRoot: current.projectRoot, project: current.project, baseRevision: current.revision, openInstanceId: currentInstance };
+  };
+  useEffect(() => {
+    alive.current = true;
+    const opener = document.activeElement;
+    dialog.current?.querySelector<HTMLElement>('button')?.focus();
+    let cancelled = false;
+    const api = window.pandaStage.projectResourceImport.library;
+    void api?.({ kind: 'resume' }).then(result => {
+      if (!cancelled && isCurrent() && result.status === 'catalog') setCatalog(previous => previous ?? result);
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+      alive.current = false;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
+
+  async function operate(build: () => ResourceLibraryNativeRequest) {
+    const api = window.pandaStage.projectResourceImport.library;
+    if (!api || busy || !isCurrent()) return;
+    setBusy(true);
+    setCheckedPurge(undefined);
+    setInstallation(undefined);
+    setNotice('');
+    setSyncResult(undefined);
+    setSyncSelection(undefined);
+    setError('');
+    try {
+      const request = build();
+      const generation = purgeGeneration.current;
+      const target = request.kind === 'purge-plan' ? purgeSelection.current : undefined;
+      if (request.kind === 'purge-plan' && (!target || request.libraryToken !== target.libraryToken ||
+          request.entryId !== target.entryId || request.versionId !== target.versionId)) return;
+      const response = await api(request);
+      if (!isCurrent()) return;
+      if (response.status === 'error') setError(response.message);
+      if (response.status === 'catalog') {
+        setCatalog(response);
+        setSelected('');
+        setVersionId('');
+        setCategory('');
+        setTag('');
+      }
+      if (response.status === 'entry') {
+        if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
+        const updated = response.entry;
+        setCatalog(previous => previous ? {
+          ...previous,
+          entries: [...previous.entries.filter(item => item.id !== updated.id), updated],
+        } : previous);
+        setSelected(updated.id);
+        setEditName(updated.name);
+        setVersionId('');
+      }
+      if (response.status === 'sync-plan') {
+        setSyncResult(response.sync);
+        if (response.retired) setNotice('此来源已退役，保持当前版本，不会同步。');
+      }
+      if (response.status === 'installation') setInstallation(response.installation);
+      if (response.status === 'purge-plan' && target && generation === purgeGeneration.current &&
+          samePurgeTarget(target, purgeSelection.current) && response.plan.entryId === target.entryId &&
+          response.plan.versionId === target.versionId) setCheckedPurge({ plan: response.plan, target });
+      if (response.status === 'purged') {
+        setCatalog(previous => previous ? { ...previous, entries: previous.entries.flatMap(item =>
+          item.id === response.entryId ? response.entry ? [response.entry] : [] : [item]) } : previous);
+        setSelected(response.entry?.id ?? '');
+        setVersionId('');
+        setNotice(response.residual ? '已从目录移除，但磁盘上仍有文件未能清理。' : '已永久清理资源版本。');
+      }
+      if (response.status === 'source') {
+        const result = response.selection;
+        if (!result.ok) setError(result.error.message);
+        else if (result.status === 'selected') {
+          const selection = { sourceToken: result.sourceToken, sourceProjectName: result.sourceProjectName, items: result.items, ...(result.recommendedResource ? { recommendedResource: result.recommendedResource } : {}),
+            ...(result.preferVerifiedAssetReuse ? { preferVerifiedAssetReuse: result.preferVerifiedAssetReuse } : {}) };
+          if (response.sync) {
+            setSyncResult(response.sync);
+            setSyncSelection(selection);
+          } else onSelect(selection);
+        }
+      }
+    } catch (cause) {
+      if (isCurrent()) setError(cause instanceof Error ? cause.message : '资源库操作失败。');
+    } finally {
+      if (isCurrent()) setBusy(false);
+    }
+  }
+
+  async function confirmPurge() {
+    if (!checkedPurge?.plan.canPurge || busy || !isCurrent() ||
+        !samePurgeTarget(checkedPurge.target, purgeSelection.current)) return;
+    const { target } = checkedPurge;
+    const generation = purgeGeneration.current;
+    const confirmed = await requestConfirm({
+      title: '永久删除资源版本',
+      description: `永久删除「${target.name}」第 ${target.versionNumber} 版的库文件？此操作无法撤销。`,
+      confirmLabel: '永久删除',
+      danger: true,
+    });
+    if (!confirmed || !isCurrent() || generation !== purgeGeneration.current ||
+        !samePurgeTarget(target, purgeSelection.current)) return;
+    await operate(() => ({ kind: 'purge', libraryToken: target.libraryToken, entryId: target.entryId,
+      versionId: target.versionId, confirmPermanent: true }));
+  }
+
+  const choose = () => void operate(() => ({ kind: 'choose' }));
+  const publish = (event: FormEvent) => {
+    event.preventDefault();
+    if (!catalog || !characterId) return;
+    void operate(() => {
+      const context = scope();
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags]);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId,
+        category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
+    });
+  };
+
+  function publicationId(parts: Array<string | number>) {
+    const key = JSON.stringify(parts);
+    if (pendingPublication.current?.key !== key) pendingPublication.current = { key, id: crypto.randomUUID() };
+    return pendingPublication.current.id;
+  }
+
+  const publishResource = (event: FormEvent) => {
+    event.preventDefault();
+    if (!catalog) return;
+    const current = typedSources.find(item => `${item.kind}:${item.id}` === resourceChoice);
+    if (!current) return;
+    void operate(() => {
+      const context = scope();
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, current.kind, current.id]);
+      return { kind: 'publish-resource', libraryToken: catalog.libraryToken, scope: context,
+        resource: { kind: current.kind, id: current.id }, category: resourceNames[current.kind], requestId };
+    });
+  };
+
+  const changeMode = (characterId: string, entryId: string, versionId: string, mode: ResourceLibraryMode) => {
+    if (!isCurrent()) return;
+    const current = editorProjectStore.getSnapshot();
+    if (!current) return;
+    try {
+      const updated = setResourceLibraryCharacterMode(current.project, characterId, entryId, versionId, mode);
+      if (updated !== current.project) editorProjectStore.updateProject(updated, '设置角色与资源库的关联');
+      setSyncResult(undefined);
+      setSyncSelection(undefined);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法更改关联状态。');
+    }
+  };
+
+  return createPortal(<div className="project-resource-import-backdrop" role="presentation">
+    <div ref={dialog} className="project-resource-import-dialog" data-testid="local-resource-library-dialog"
+      role="dialog" aria-modal="true" aria-labelledby={titleId} onKeyDown={event => {
+        if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
+        else trapDialogTabKey(dialog.current, event);
+      }}>
+      <header className="project-resource-import-header">
+        <h2 id={titleId}>{catalog ? `本地资源库 · ${catalog.directoryName}` : '本地资源库'}</h2>
+        <Button disabled={busy} variant="secondary" onClick={onClose}>关闭</Button>
+      </header>
+      <div className="project-resource-import-body">
+        <div className="animation-curve-fields">
+          <Button disabled={busy} variant="secondary" onClick={choose}>{catalog ? '重新定位目录' : '选择资源库目录'}</Button>
+          {catalog && <>
+            <label>搜索<input type="search" value={search} onChange={event => { invalidatePurge(); setSearch(event.target.value); }} /></label>
+            <label>类型<select value={typeFilter} onChange={event => { invalidatePurge(); setTypeFilter(event.target.value); }}>
+              <option value="">全部类型</option>
+              {(Object.entries(resourceNames) as Array<[ResourceLibraryResourceKind, string]>).map(([kind, name]) =>
+                <option key={kind} value={kind}>{name}</option>)}
+            </select></label>
+            <label>分类<select value={category} onChange={event => { invalidatePurge(); setCategory(event.target.value); }}>
+              <option value="">全部分类</option>
+              {[...new Set(catalog.entries.map(item => item.category).filter(Boolean))].map(value => <option key={value}>{value}</option>)}
+            </select></label>
+            <label>标签<select value={tag} onChange={event => { invalidatePurge(); setTag(event.target.value); }}>
+              <option value="">全部标签</option>
+              {[...new Set(catalog.entries.flatMap(item => item.tags))].map(value => <option key={value}>{value}</option>)}
+            </select></label>
+            <label><input type="checkbox" checked={favoriteOnly} onChange={event => { invalidatePurge(); setFavoriteOnly(event.target.checked); }} />仅收藏</label>
+            <label><input type="checkbox" checked={showRetired} onChange={event => {
+              setShowRetired(event.target.checked);
+              invalidatePurge();
+              if (!event.target.checked && entry?.retired) setSelected('');
+            }} />显示退役</label>
+          </>}
+        </div>
+        {catalog && <>
+          <ul aria-label="资源条目">
+            {entries.map(item => <li key={item.id}>
+              <Button variant="secondary" aria-pressed={selected === item.id} disabled={busy} onClick={() => {
+                invalidatePurge();
+                setImportMode('');
+                setSelected(item.id);
+                setVersionId('');
+                setEditName(item.name);
+              }}>{item.name}{item.retired ? '（已退役）' : ''}{item.favorite ? '（已收藏）' : ''}</Button>
+              <span> {resourceNames[item.kind]}{item.category && item.category !== resourceNames[item.kind] ? ` · ${item.category}` : ''}</span>
+            </li>)}
+          </ul>
+          {entries.length === 0 && <p>没有匹配的资源。</p>}
+          {entry && <div className="animation-curve-fields">
+            <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
+              {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
+            </select></label>
+            <label>导入关系<select value={importMode || DEFAULT_RESOURCE_LIBRARY_MODE} disabled={busy || !!entry.retired}
+              onChange={event => setImportMode(event.target.value as ResourceLibraryMode)}>
+              <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
+            </select></label>
+            <Button disabled={busy || !!entry.retired} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
+              scope: scope(), entryId: entry.id, mode: importMode || DEFAULT_RESOURCE_LIBRARY_MODE, ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
+              entryId: entry.id, patch: { favorite: !entry.favorite } }))}>{entry.favorite ? '取消收藏' : '收藏'}</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => {
+              if (!entry.retired) setShowRetired(true);
+              void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
+                entryId: entry.id, patch: { retired: !entry.retired } }));
+            }}>{entry.retired ? '恢复条目' : '退役条目'}</Button>
+            {purgeTarget && <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+              kind: 'purge-plan', libraryToken: purgeTarget.libraryToken, entryId: purgeTarget.entryId, versionId: purgeTarget.versionId,
+            }))}>检查永久清理</Button>}
+            <label>名称<input value={editName} maxLength={200} onChange={event => setEditName(event.target.value)} /></label>
+            <Button variant="secondary" disabled={busy || !editName.trim() || editName.trim() === entry.name}
+              onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
+                entryId: entry.id, patch: { name: editName } }))}>保存名称</Button>
+          </div>}
+          {purgePlan && <section aria-label="永久清理预检">
+            <p>{purgeTarget?.name} · 第 {purgeTarget?.versionNumber} 版</p>
+            <p>已核对 {purgePlan.knownProjectCount - purgePlan.unavailableProjectCount} 个已登记的工程。其他设备和未登记工程不在检查范围内。</p>
+            {purgePlan.activeSelection && <p>此版本还有未结束的预览，未允许清理。</p>}
+            {!purgePlan.registryAvailable && <p>此设备没有可核对的登记记录，未允许清理。</p>}
+            {purgePlan.unavailableProjectCount > 0 && <p>{purgePlan.unavailableProjectCount} 个工程不可用，未允许清理。</p>}
+            <ul>{purgePlan.references.map((row, index) => <li key={index}>{row.projectName} · {row.characterName}（{row.mode === 'frozen' ? '冻结' : '跟随'}）</li>)}</ul>
+            {purgePlan.canPurge && <Button disabled={busy} onClick={() => void confirmPurge()}>确认永久删除此版本</Button>}
+          </section>}
+          <details className="animation-key-selection">
+            <summary>发布当前工程的角色</summary>
+            <form className="animation-curve-fields" onSubmit={publish}>
+              <label>角色<select value={characterId} disabled={busy} onChange={event => setCharacterId(event.target.value)}>
+                {snapshot.project.characters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select></label>
+              <label>分类<input maxLength={80} value={publishCategory} onChange={event => setPublishCategory(event.target.value)} /></label>
+              <label>标签（用逗号分隔）<input value={publishTags} onChange={event => setPublishTags(event.target.value)} /></label>
+              <Button type="submit" disabled={busy || !characterId || snapshot.dirty}>发布新版本</Button>
+              {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
+            </form>
+          </details>
+          {typedSources.length > 0 && <details className="animation-key-selection">
+            <summary>发布当前工程的其他资源</summary>
+            <form className="animation-curve-fields" onSubmit={publishResource}>
+              <label>源资源<select value={resourceChoice} disabled={busy} onChange={event => setResourceChoice(event.target.value)}>
+                <option value="">选择类型和资源</option>
+                {typedSources.map(item => <option key={`${item.kind}:${item.id}`} value={`${item.kind}:${item.id}`}>
+                  {resourceNames[item.kind]} · {item.name}
+                </option>)}
+              </select></label>
+              <Button type="submit" disabled={busy || !resourceChoice || snapshot.dirty}>发布所选资源</Button>
+            </form>
+          </details>}
+        </>}
+        {installed.length > 0 && <details className="animation-key-selection">
+          <summary>已安装角色</summary>
+          <ul>
+            {installed.map(({ character, link }) => {
+              const source = catalog?.entries.find(item => item.id === link.entryId);
+              const update = source?.versions.at(-1);
+              return <li key={character.id}>
+                <span>{character.name}</span>
+                <label>版本关系<select value={link.mode} disabled={busy || link.mode === 'independent'}
+                  onChange={event => changeMode(character.id, link.entryId, link.versionId, event.target.value as ResourceLibraryMode)}>
+                  <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
+                </select></label>
+                {link.mode !== 'independent' && (source ? <Button variant="secondary" disabled={busy || !catalog}
+                  onClick={() => { setPartChoices({}); void operate(() => ({ kind: 'sync', libraryToken: catalog!.libraryToken, scope: scope(), characterId: character.id })); }}>
+                  {update?.id !== link.versionId ? '查看新版差异' : '检查版本'}
+                </Button> : <span>来源未挂载，保留本地版本</span>)}
+              </li>;
+            })}
+          </ul>
+        </details>}
+        {!!snapshot.project.libraryInstallations?.length && <details className="animation-key-selection">
+          <summary>已安装的其他资源</summary>
+          <ul>{snapshot.project.libraryInstallations.map(row => {
+            const local = nativeLibraryDefinitions(snapshot.project, row.kind, row.actorId).find(definition => definition.id === row.targetId);
+            const source = catalog?.entries.find(entry => entry.id === row.entryId);
+            return <li key={row.id}>
+              <span>{local?.name ?? source?.name ?? '已移除资源'} · {resourceNames[row.kind]}</span>
+              <label>版本关系<select value={row.mode} disabled={busy || row.mode === 'independent'}
+                onChange={event => {
+                  try {
+                    const current = scope();
+                    const updated = editNativeLibraryMode(current.project, row.id, row.versionId, event.target.value as ResourceLibraryMode);
+                    if (updated !== current.project) editorProjectStore.updateProject(updated, '设置资源库版本关系');
+                    setInstallation(undefined);
+                  } catch (cause) {
+                    setError(cause instanceof Error ? cause.message : '无法更改资源的版本关系。');
+                  }
+                }}>
+                <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
+              </select></label>
+              <Button disabled={busy || !catalog} variant="secondary" onClick={() => void operate(() => ({
+                kind: 'inspect-installation', libraryToken: catalog!.libraryToken, installationId: row.id, scope: scope(),
+              }))}>查看安装版本与差异</Button>
+            </li>;
+          })}</ul>
+        </details>}
+        {installation && <section aria-label="已安装资源的版本差异">
+          <p>{installation.name}：{!installation.localPresent ? '本地定义已移除。' : installation.localChanged ? '本地定义已修改。' : '本地定义与安装时一致。'}</p>
+          <p>{installation.retired ? '来源已退役。' : !installation.sourceAvailable ? '原始来源不可用；保留本地内容。'
+            : installation.availableVersionId !== installation.installedVersionId ? '来源已有新版。' : '已安装版本与库中最新版本相同。'}</p>
+          {installation.reason && <p>{installation.reason}</p>}
+          {installation.canUpgrade && catalog && <Button disabled={busy} onClick={() => void operate(() => ({
+            kind: 'sync-installation', libraryToken: catalog.libraryToken, installationId: installation.installationId, scope: scope(),
+          }))}>预检新版并同步</Button>}
+        </section>}
+        {syncResult && <section aria-label="资源版本差异">
+          <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')
+            ? '已是所选版本' : syncResult.mode === 'frozen' ? '此角色保持冻结；切回跟随后可同步。' : '同步将保留本地覆盖。'}</p>
+          {syncResult.structuralChange && <p>部分结构不兼容；将保留原结构。</p>}
+          <ul>{syncResult.changes.filter(row => row.status !== 'unchanged').map(row => <li key={`${row.sourcePartId}:${row.skinId ?? 'base'}`}>
+            {row.name}：{row.status === 'update' ? '可同步' : row.status === 'local-override' ? '保留本地覆盖' : row.reason}
+            {row.status === 'local-override' && syncResult.mode === 'follow' && catalog && <Button variant="secondary"
+              disabled={busy} onClick={() => void operate(() => ({ kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(),
+                characterId: syncResult.characterId, versionId: syncResult.availableVersionId,
+                resetSlots: [{ sourcePartId: row.sourcePartId, ...(row.skinId ? { skinId: row.skinId } : {}) }],
+              }))}>预览撤销覆盖</Button>}
+            {row.status === 'conflict' && !row.skinId && syncResult.mode === 'follow' && (() => {
+              const character = installed.find(item => item.character.id === syncResult.characterId)?.character;
+              return character?.mode === 'adaptive-parts' ? <label>对应部件<select
+                value={partChoices[row.sourcePartId] ?? row.localPartId ?? ''} onChange={event => {
+                  const id = event.target.value;
+                  setPartChoices(previous => {
+                    const next = { ...previous };
+                    if (id) next[row.sourcePartId] = id;
+                    else delete next[row.sourcePartId];
+                    return next;
+                  });
+                }}>
+                <option value="">不变</option>
+                {character.parts.map(part => <option key={part.partId} value={part.partId}>{part.displayName ?? '部件'}</option>)}
+              </select></label> : null;
+            })()}
+          </li>)}</ul>
+          {Object.keys(partChoices).length > 0 && catalog && <Button variant="secondary" disabled={busy}
+            onClick={() => void operate(() => ({ kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(),
+              characterId: syncResult.characterId, partMap: partChoices }))}>按此对应重新检查</Button>}
+          {syncSelection && <Button disabled={busy} onClick={() => onSelect(syncSelection)}>预检同步</Button>}
+        </section>}
+        {notice && <p role="status">{notice}</p>}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    </div>
+    {confirmDialog}
+  </div>, document.body);
+}

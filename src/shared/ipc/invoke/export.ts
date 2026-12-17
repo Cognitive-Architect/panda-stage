@@ -1,3 +1,5 @@
+import { SeriesDeliveryActionSchema } from '../../series-delivery-api';
+import { SeriesDeliveryResponseSchema } from '../../series-delivery-response';
 import { ExportResourceRequestSchema, ExportResourceResponseSchema } from '../../export-resources';
 import { QueueControlSchema, QueueResponseSchema } from '../../export-queue';
 import { IPC_CHANNELS } from '../channels';
@@ -54,6 +56,7 @@ export const exportPreparationInvoke = {
   resources: {
     channel: IPC_CHANNELS.EXPORT_RESOURCE_CONTROL, request: ExportResourceRequestSchema, response: ExportResourceResponseSchema,
   },
+  seriesDelivery: { channel: IPC_CHANNELS.EXPORT_SERIES_DELIVERY, request: SeriesDeliveryActionSchema, response: SeriesDeliveryResponseSchema },
   queue: { channel: IPC_CHANNELS.EXPORT_QUEUE_CONTROL, request: QueueControlSchema, response: QueueResponseSchema },
   probe: {
     channel: IPC_CHANNELS.EXPORT_PREPARATION_PROBE,

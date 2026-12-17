@@ -94,6 +94,9 @@ export interface MotionKeyDragSourceIdentity {
     readonly sourceEndMs: number;
     readonly playbackRate: number;
     readonly loop: boolean;
+    readonly reverse?: boolean | undefined;
+    readonly loopCount?: number | undefined;
+    readonly sourceEndBehavior?: 'hold' | 'release' | undefined;
   };
   /** Origin Shot projection -> exact persisted source frame time. */
   readonly sourceFrameTimesByOrigin: ReadonlyMap<number, number>;

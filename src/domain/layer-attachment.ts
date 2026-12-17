@@ -1,3 +1,4 @@
+import { sampleCompositionSource } from './composition-source-time';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { hasAdaptiveBasis } from './models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../shared/affine-matrix';
@@ -13,7 +14,7 @@ import {
   characterBoneProtectedPartIds,
 } from './character-bone-pose';
 import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicNode } from './evaluate-fla-graphic';
-import type { EvaluatedLayer } from './evaluate-shot-at-time';
+import { evaluateShotAtTime, type EvaluatedLayer } from './evaluate-shot-at-time';
 import {
   isFlaGraphicDefinition,
   type FlaGraphicStructure,
@@ -22,10 +23,16 @@ import {
   type LayerAttachmentTarget,
   type Project,
 } from './models';
+import { composeAffineMatrix } from './models/flaGraphicTimeline';
+import { effectiveCompositionContent } from './services/CompositionParameterService';
+import { previewCharacterDefinitionReplacement } from './services/CharacterSkinAndMigrationService';
+import { resolveCharacterActionRenderTransform } from './selectors/visualParts';
 import { resolveFlaGraphicStableNodeIdentity } from './models/flaGraphicTimeline';
 
 export function layerAttachmentTargetKey(target: LayerAttachmentTarget): string {
   if (target.kind === 'character-part') return 'part:' + target.partId;
+  if (target.kind === 'composition-child') return 'composition-child:' + target.layerId + ':' +
+    (target.inner ? layerAttachmentTargetKey(target.inner) : 'root');
   if (target.identityPath?.length) return 'graphic-id:' + JSON.stringify(target.identityPath);
   return 'graphic-path:' + JSON.stringify(target.nodePath ?? []);
 }
@@ -247,6 +254,32 @@ interface AvailableAttachment {
   transform: AffineMatrix2D;
 }
 
+function compositionAttachmentFrame(project: Project, owner: Layer, evaluated: EvaluatedLayer) {
+  if (owner.source.kind !== 'composition') return undefined;
+  const id = owner.source.compositionId;
+  const definition = project.compositions?.find(item => item.id === id);
+  if (!definition) return undefined;
+  const { content } = effectiveCompositionContent(project, definition, owner);
+  const sample = sampleCompositionSource(content.durationMs, project.fps, evaluated.animationTimeMs ?? 0, owner.compositionTiming,
+    !owner.compositionTiming || evaluated.continuousCompositionClock ? 'continuous' : 'frame-sample', evaluated.compositionClockDirection);
+  if (!sample) return undefined;
+  const frame = evaluateShotAtTime(content, owner.compositionTiming ? sample.frameStartMs : sample.sourceTimeMs, project,
+    owner.compositionTiming || evaluated.continuousCompositionClock
+      ? { continuousCompositionClock: true, compositionClockDirection: sample.direction } : undefined);
+  const center = { a: 1, b: 0, c: 0, d: 1, tx: -definition.width / 2, ty: -definition.height / 2 };
+  function locate(id: string) {
+    const inner = content.layers.find(layer => layer.id === id);
+    const evaluation = frame.layers.find(item => item.id === id);
+    if (!inner || !evaluation) return undefined;
+    const pose = resolveCharacterActionRenderTransform(evaluation);
+    const local = composeAffineMatrix({ tx: pose.x, ty: pose.y, rotationDeg: pose.rotationDeg,
+      scaleX: pose.flipX ? -pose.scaleX : pose.scaleX, scaleY: pose.scaleY });
+    const matrix = multiplyAffineMatrices(center, evaluation.parentSpace ? multiplyAffineMatrices(evaluation.parentSpace, local) : local);
+    return { inner, evaluation, matrix };
+  }
+  return { frame, locate, authored: definition.content };
+}
+
 /** Exact owner-local poses, independent of loaded image resources and viewport projection. */
 export function resolveLayerAttachmentTargets(
   project: Project,
@@ -254,6 +287,23 @@ export function resolveLayerAttachmentTargets(
   evaluated: EvaluatedLayer,
 ): AvailableAttachment[] {
   const source = layer.source;
+  if (source.kind === 'composition') {
+    const context = compositionAttachmentFrame(project, layer, evaluated);
+    return context?.frame.layers.flatMap<AvailableAttachment>(item => {
+      const anchored = context.locate(item.id);
+      if (!anchored) return [];
+      const base: AvailableAttachment = { target: { kind: 'composition-child', layerId: item.id },
+        label: anchored.inner.name, transform: anchored.matrix };
+      return anchored.inner.source.kind === 'composition' ? [base] : [base,
+        ...resolveLayerAttachmentTargets(project, anchored.inner, anchored.evaluation).flatMap<AvailableAttachment>(child =>
+          child.target.kind === 'composition-child' ? [] : [{
+            target: { kind: 'composition-child', layerId: item.id, inner: child.target },
+            label: anchored.inner.name + ' · ' + child.label,
+            transform: multiplyAffineMatrices(anchored.matrix, child.transform),
+          }]),
+      ];
+    }) ?? [];
+  }
   if (source.kind === 'character' && !evaluated.characterAction) {
     const character = resolveLayerCharacter(project, layer);
     if (character?.mode !== 'adaptive-parts') return [];
@@ -372,6 +422,26 @@ export function resolveLayerAttachmentLocalMatrix(
   targetLookup?: LayerAttachmentTargetLookup | (() => LayerAttachmentTargetLookup),
 ): AffineMatrix2D | undefined {
   try {
+    if (target.kind === 'composition-child') {
+      const context = compositionAttachmentFrame(project, owner, evaluated);
+      const anchored = context?.locate(target.layerId);
+      if (!anchored) return undefined;
+      if (!target.inner) return anchored.matrix;
+      let leaf = target.inner;
+      const original = context?.authored.layers.find(layer => layer.id === target.layerId);
+      if (leaf.kind === 'character-part' && original?.source.kind === 'character' && anchored.inner.source.kind === 'character' &&
+        original.source.characterId !== anchored.inner.source.characterId) {
+        const originalId = original.source.characterId, nextId = anchored.inner.source.characterId;
+        const sourceActor = project.characters.find(actor => actor.id === originalId);
+        const targetActor = project.characters.find(actor => actor.id === nextId);
+        const mapped = sourceActor && targetActor
+          ? previewCharacterDefinitionReplacement(sourceActor, targetActor).matchedPartIds[leaf.partId] : undefined;
+        if (!mapped) return undefined;
+        leaf = { kind: 'character-part', partId: mapped };
+      }
+      const part = resolveLayerAttachmentLocalMatrix(project, anchored.inner, anchored.evaluation, leaf);
+      return part ? multiplyAffineMatrices(anchored.matrix, part) : undefined;
+    }
     let resolvedTarget: LayerAttachmentTarget = target;
     if (target.kind === 'graphic-node' && !target.identityPath?.length) {
       if (!target.nodePath?.length || owner.source.kind !== 'animation') return undefined;

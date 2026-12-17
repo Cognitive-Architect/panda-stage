@@ -14,6 +14,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ExportPreparationIpcDependencies {
+  getSeriesDelivery?: () => import('../services/SeriesDeliveryService').SeriesDeliveryService | undefined;
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
   resources?: {
@@ -56,6 +57,19 @@ export function registerExportPreparationIpcHandlers(
       return data ? contract.response.parse({ kind: 'cache', data }) : error('BUSY');
     } catch { return error('UNAVAILABLE'); }
   });
+  ipc.handle(exportPreparationInvoke.seriesDelivery, async (event, raw: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.seriesDelivery.channel);
+    const contract = exportPreparationInvoke.seriesDelivery;
+    try {
+      const service = dependencies.getSeriesDelivery?.();
+      if (!service) throw new Error('当前没有系列交付队列。');
+      const value = await service.command(contract.request.parse(raw));
+      return contract.response.parse({ ok: true, value });
+    } catch (error) {
+      return contract.response.parse({ ok: false, message: (error instanceof Error ? error.message : String(error)).slice(0, 1200) });
+    }
+  });
+
   ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
     const { queue, service } = dependencies;
     const contract = exportPreparationInvoke.queue;

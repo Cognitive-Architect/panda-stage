@@ -1,10 +1,19 @@
+import { duplicateCharacterActionForInstance } from '../../src/domain/services/CharacterActionCopyService';
+import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
+import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
+import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
   mkdtemp,
   readdir,
   readFile,
+  realpath,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -12,6 +21,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
+  CharacterMotionService,
   DialogueService,
   LayerService,
   ShotService,
@@ -29,17 +39,25 @@ import {
   findFlaGraphicStructureNodeAtPath,
   resolveLayerVisualParts,
   resizeShotDurationNonDestructive,
+  upsertCharacterSkinEvent,
   type Character,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
-import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
+import { createShotFromSharedScene, extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { applyRecurringPerformanceRule } from '../../src/domain/services/TimelineIntelligenceService';
+import { BUILTIN_UNIVERSAL_MOTIONS } from '../../src/domain/universal-motion-library';
+import { applyUniversalMotionRetarget } from '../../src/domain/services/UniversalMotionService';
+import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { editShotApproval, shotApproval } from '../../src/domain/services/ShotFinalService';
+import { scanAssetReferences } from '../../src/domain/validators/referenceScanner';
+import { readDesktopActionSource } from '../../src/renderer/shell/desktopAutomationActionSource';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/project-resource-import-api';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import {
   ProjectResourceImportService,
@@ -304,12 +322,18 @@ describe('ProjectResourceImportService integration', () => {
     const sourcePart = owner.parts[0]!.partId;
     const targetPart = actor.parts[0]!.partId;
     expect(targetPart).not.toBe(sourcePart);
-    const actionId = randomUUID();
-    const action = (id: string, partId: string) => ({ id, kind: 'layered' as const, name: 'Wave',
+    const actionId = randomUUID(), sourceBone = randomUUID(), targetBone = randomUUID();
+    const bone = (id: string, partId: string) => ({ id, name: '腕骨', partId, parentBoneId: null,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 30 });
+    owner.bones = [bone(sourceBone, sourcePart)];
+    actor.bones = [bone(targetBone, targetPart)];
+    const action = (id: string, partId: string, boneId: string) => ({ id, kind: 'layered' as const, name: 'Wave',
       tracks: [{ partId, property: 'transform.rotationDeg' as const,
-        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 20 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }] });
-    owner.actions = [action(actionId, sourcePart)];
-    actor.actions = [action(randomUUID(), targetPart)];
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 20 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }],
+      boneTracks: [{ boneId, property: 'transform.rotationDeg' as const,
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: 500, value: 25 }].map(key => ({ ...key, interpolationToNext: 'linear' as const })) }] });
+    owner.actions = [action(actionId, sourcePart, sourceBone), { ...action(randomUUID(), sourcePart, sourceBone), name: 'Other' }];
+    actor.actions = [action(randomUUID(), targetPart, targetBone)];
     for (const item of [source, target]) {
       await writeFile(path.join(item.sourceRoot, 'project.json'), JSON.stringify(ProjectSchema.parse(item.sourceProject)));
     }
@@ -319,21 +343,543 @@ describe('ProjectResourceImportService integration', () => {
     const importer = new ProjectResourceImportService({ projectService,
       getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
     const scope = { projectRoot, project, baseRevision: 0, openInstanceId: 8 };
-    const chosen = await importer.selectSourceProject(scope, source.sourceRoot, true);
-    if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected a source token');
-    expect(chosen.items).toContainEqual(expect.objectContaining({ kind: 'character-action', id: actionId, requiredPartIds: [sourcePart] }));
-    const request = (partMap: Record<string, string>) => ({ ...scope, sourceToken: chosen.sourceToken,
-      resources: [{ kind: 'character-action' as const, id: actionId, actionTarget: { characterId: actor.id, partMap } }] });
+    const catalog = await makeTempDir('panda-action-library-');
+    const library = new LocalResourceLibraryService(projectService);
+    const release = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: source.sourceRoot,
+      resource: { kind: 'character-action', id: actionId } });
+    const selection = await runLibraryOperation({ library, resources: importer, readSnapshot: () => ({ ...scope, revision: 0 }) },
+      catalog, { kind: 'select', entryId: release.entry.id }, scope);
+    const chosen = selection.selection;
+    if (!chosen?.ok || chosen.status !== 'selected') throw new Error('Expected a source token');
+    expect(chosen.items).toHaveLength(1);
+    expect(chosen.items).toContainEqual(expect.objectContaining({ kind: 'character-action', id: actionId, requiredPartIds: [sourcePart], requiredBoneIds: [sourceBone] }));
+    const request = (partMap: Record<string, string>, boneMap?: Record<string, string>) => ({ ...scope, sourceToken: chosen.sourceToken,
+      resources: [{ kind: 'character-action' as const, id: actionId, actionTarget: { characterId: actor.id, partMap, boneMap } }] });
     expect(importer.previewImport(request({}))).toMatchObject({ issues: [expect.any(String)] });
-    const input = request({ [sourcePart]: targetPart });
+    expect(importer.previewImport(request({ [sourcePart]: targetPart }))).toMatchObject({ issues: [expect.stringContaining('骨骼')] });
+    const input = request({ [sourcePart]: targetPart }, { [sourceBone]: targetBone });
     expect(importer.previewImport(input)).toMatchObject({ issues: [], newFileCount: 0, actionPlans: [{ name: 'Wave (2)' }] });
     const result = await importer.importResources(input);
     const copied = result.importedActions![0]!;
     expect(copied.actionId).not.toBe(actionId);
     const reopened = (await projectService.openReadOnly(projectRoot)).project;
     expect(reopened.characters).toHaveLength(1);
-    expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart), name: 'Wave (2)' });
+    expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart, targetBone), name: 'Wave (2)' });
     expect(reopened.assets).toEqual(project.assets);
+  });
+
+  it('publishes native body poses and skins and attaches each to a corresponding part on the target rig', async () => {
+    const source = await createSourceFixture(await makeTempDir('panda-pose-skin-source-'));
+    const target = await createSourceFixture(await makeTempDir('panda-pose-skin-target-'));
+    const sourceActor = source.sourceProject.characters[0]!, targetActor = target.sourceProject.characters[0]!;
+    if (sourceActor.mode !== 'adaptive-parts' || targetActor.mode !== 'adaptive-parts') throw new Error('Expected adaptive actors.');
+    const sourcePart = sourceActor.parts[0]!.partId, targetPart = targetActor.parts[0]!.partId;
+    const poseId = randomUUID(), skinId = randomUUID();
+    sourceActor.bodyPoses = [{ id: poseId, name: 'Tilt', parts: [{ partId: sourcePart, properties: { 'transform.rotationDeg': 15 } }] }];
+    sourceActor.skins = [{ id: skinId, name: 'Blue', partImages: { [sourcePart]: { kind: 'image', assetId: source.bgAssetId,
+      imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } } } }];
+    sourceActor.defaultSkinId = skinId;
+    const sourceFile = path.join(source.sourceRoot, 'project.json');
+    const original = JSON.stringify(ProjectSchema.parse(source.sourceProject));
+    await writeFile(sourceFile, original);
+    const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+    const catalog = await makeTempDir('panda-pose-skin-library-');
+    let scope = { projectRoot: target.sourceRoot, project: (await projects.openReadOnly(target.sourceRoot)).project,
+      baseRevision: 0, openInstanceId: 8 };
+    const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+    for (const resource of [{ id: poseId, kind: 'character-pose' }, { id: skinId, kind: 'character-skin' }] as const) {
+      const { entry } = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: source.sourceRoot, resource });
+      const picked = await runLibraryOperation({ library, resources: importer, readSnapshot }, catalog,
+        { kind: 'select', entryId: entry.id }, scope);
+      if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('Expected native resource.');
+      expect(picked.selection.items).toMatchObject([{ ...resource, requiredPartIds: [sourcePart] }]);
+      expect(picked.selection.items).toHaveLength(1);
+      const request = { ...scope, sourceToken: picked.selection.sourceToken, resources: [{ ...resource,
+        actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+      expect(importer.previewImport(request)).toMatchObject({ ok: true, issues: [] });
+      const result = await importer.importResources(request);
+      scope = { ...scope, project: result.project, baseRevision: result.savedRevision };
+    }
+    const reopened = (await projects.openReadOnly(target.sourceRoot)).project;
+    const actor = reopened.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Expected adaptive actor.');
+    expect(actor.bodyPoses?.[0]).toMatchObject({ name: 'Tilt', parts: [{ partId: targetPart }] });
+    const appliedSkin = actor.skins?.[0];
+    expect(appliedSkin?.id).not.toBe(skinId);
+    expect(appliedSkin?.partImages?.[sourcePart]).toBeUndefined();
+    const skinAsset = reopened.assets.find(asset => asset.id === appliedSkin?.partImages?.[targetPart]?.assetId)!;
+    expect(await readFile(path.join(target.sourceRoot, skinAsset.relativePath))).toEqual(TINY_PNG_B);
+    const shotProject = new ShotService().create(reopened, { name: 'Pose output', durationMs: 2000 });
+    const shotId = shotProject.shots[0]!.id;
+    const scene = new LayerService().createFromAdaptiveCharacter(shotProject, shotId, actor.id, { x: 400, y: 300 });
+    const applied = planCharacterBodyPose(scene.project, { shotId, layerId: scene.layer.id, timeMs: 500, autoKey: false }, actor.bodyPoses![0]!.id);
+    expect(applied.targetPartIds).toEqual([targetPart]);
+    expect(applied.project.shots).not.toEqual(scene.project.shots);
+    const saved = await projects.save(target.sourceRoot, applied.project);
+    const exportDirectory = await makeTempDir('panda-pose-skin-output-');
+    const storage = new ExportQueueStore(path.join(exportDirectory, 'queue'), {
+      encryptStringAsync: async value => Buffer.from(value),
+      decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    const jobId = randomUUID();
+    const candidate = await storage.freeze(target.sourceRoot, { project: saved.project, revision: 2,
+      openInstanceId: 8, dirty: false }, { jobId, outputPath: path.join(exportDirectory, 'result.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } }, new AbortController().signal);
+    expect((await storage.acquire(candidate.snapshotId, jobId)).candidate.project.shots).toEqual(saved.project.shots);
+    expect(await readFile(sourceFile, 'utf8')).toBe(original);
+  });
+
+  it('publishes, versions, and imports both named wardrobes of an actor for offline editing', async () => {
+    const dir = await makeTempDir('panda-dual-skin-actor-');
+    const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const actor = sourceProject.characters.find(row => row.id === characterId)!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Missing actor');
+    const part = actor.parts[0]!, summer = randomUUID(), winter = randomUUID();
+    const imageMapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const bitmap = sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+    const source = ProjectSchema.parse({ ...sourceProject, characters: [{ ...actor,
+      parts: [{ ...part, visualSource: { kind: 'image', assetId: bitmap.id, imageMapping } }],
+      defaultSkinId: summer, semanticSlotRoles: { [part.partId]: 'body' },
+      skins: [
+        { id: summer, name: '夏装', partImages: { [part.partId]: { kind: 'image', assetId: bgAssetId, imageMapping } } },
+        { id: winter, name: '冬装', partImages: { [part.partId]: { kind: 'image', assetId: propAssetId, imageMapping } } },
+      ],
+    }] });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(source));
+    const projectService = new ProjectService();
+    const catalogueDirectory = path.join(dir, 'artist-library');
+    const movedLibrary = path.join(dir, 'renamed-library');
+    await mkdir(catalogueDirectory);
+    const library = new LocalResourceLibraryService(projectService);
+    const publication = { libraryDirectory: catalogueDirectory, sourceProjectRoot: sourceRoot, characterId };
+    const a = await library.publishCharacter({ ...publication, category: '演员', tags: ['双皮肤'] });
+    await library.editEntry(catalogueDirectory, a.entry.id, { name: '邮差', favorite: true });
+    const b = await library.publishCharacter({ ...publication, entryId: a.entry.id });
+    expect(b.entry).toMatchObject({ name: '邮差', id: a.entry.id, versions: [a.version, b.version], favorite: true });
+    expect(await library.list(catalogueDirectory, { search: '邮差', tag: '双皮肤', favoriteOnly: true })).toEqual([b.entry]);
+    const winterFile = path.join(sourceRoot, 'assets/prop.png');
+    await rename(winterFile, path.join(sourceRoot, 'assets/offline-prop.png'));
+    await expect(library.publishCharacter({ ...publication, entryId: a.entry.id })).rejects.toThrow();
+    expect((await library.resolveVersion(catalogueDirectory, a.entry.id)).version).toEqual(b.version);
+    expect((await library.resolveVersion(catalogueDirectory, a.entry.id, a.version.id)).version).toEqual(a.version);
+    await rename(catalogueDirectory, movedLibrary);
+    const packaged = await library.resolveVersion(movedLibrary, a.entry.id);
+    expect(packaged.version).toEqual(b.version);
+    await rename(sourceRoot, path.join(dir, 'source-now-offline'));
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '演员与换装' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 6 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 6 }) });
+    const service = { library, resources: importer, readSnapshot: () => ({
+      projectRoot: targetRoot, project, revision: 0, openInstanceId: 6,
+    }) };
+    const response = await runLibraryOperation(service, movedLibrary, { kind: 'select', entryId: a.entry.id }, scope);
+    const sourceChoice = response.selection;
+    if (!sourceChoice?.ok || sourceChoice.status !== 'selected') throw new Error('No actor source.');
+    await importer.importResources({ ...scope, sourceToken: sourceChoice.sourceToken,
+      resources: [{ kind: 'character', id: packaged.characterId }] });
+    await rename(movedLibrary, path.join(dir, 'library-now-offline'));
+    const imported = (await projectService.openReadOnly(targetRoot)).project;
+    const definition = imported.characters[0]!;
+    if (definition.mode !== 'adaptive-parts') throw new Error('Missing imported actor.');
+    const partId = definition.parts[0]!.partId;
+    expect(partId).not.toBe(part.partId);
+    expect(definition).toMatchObject({ defaultSkinId: summer, semanticSlotRoles: { [partId]: 'body' },
+      importProvenance: { library: { entryId: a.entry.id, versionId: b.version.id, mode: 'follow' } } });
+    expect(definition.skins?.map(skin => skin.name)).toEqual(['夏装', '冬装']);
+    const images = definition.skins!.map(skin => skin.partImages![partId]!.assetId);
+    expect(images).not.toContain(bgAssetId);
+    expect(images).not.toContain(propAssetId);
+    expect(images.every(id => imported.assets.some(asset => asset.id === id))).toBe(true);
+    const withShot = new ShotService().create(imported, { name: '换装镜头', durationMs: 2000 });
+    const shotId = withShot.shots[0]!.id;
+    const staged = new LayerService().createFromAdaptiveCharacter(withShot, shotId, definition.id, { x: 400, y: 300 });
+    const animated = new CharacterMotionService().apply(staged.project, { shotId, layerId: staged.layer.id,
+      partId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 20 });
+    const withSwitch = upsertCharacterSkinEvent(animated, shotId, staged.layer.id, 1000, winter).project;
+    await projectService.save(targetRoot, withSwitch);
+    const copy = await projectService.saveAsCopy({ projectRoot: targetRoot, parentDirectory: dir, projectName: '离线归档',
+      project: withSwitch, revision: 0, openInstanceId: 6 }, () => undefined);
+    const reopened = (await projectService.openReadOnly(copy.projectRoot)).project;
+    const shot = reopened.shots[0]!;
+    const assetAt = (timeMs: number) => {
+      const layer = evaluateShotAtTime(shot, timeMs, reopened).layers.find(item => item.id === staged.layer.id)!;
+      return resolveLayerVisualParts(reopened, shot, layer, timeMs).parts[0]?.assetId;
+    };
+    expect(assetAt(0)).toBe(images[0]);
+    expect(assetAt(1000)).toBe(images[1]);
+    for (const id of images) await expect(readFile(path.join(copy.projectRoot, reopened.assets.find(asset => asset.id === id)!.relativePath))).resolves.toBeInstanceOf(Buffer);
+  });
+
+  it('publishes native sound, artwork and Graphic resources through a shared catalog and deduplicates a retried publication', async () => {
+    const dir = await makeTempDir('panda-library-types-');
+    const { sourceRoot, sourceProject, graphicId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const libraryDirectory = path.join(dir, 'catalog');
+    await mkdir(libraryDirectory);
+    const bytes = Buffer.alloc(44 + 8000 * 2);
+    bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32);
+    bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
+    const audioId = randomUUID(), alternateSoundId = randomUUID();
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), bytes);
+    await writeFile(path.join(sourceRoot, 'assets', 'cue-other.wav'), bytes);
+    const source = ProjectSchema.parse({ ...sourceProject, assets: [...sourceProject.assets.map(asset =>
+      asset.id === bgAssetId || asset.id === propAssetId ? { ...asset, name: '同名图' } : asset), {
+      id: audioId, name: '提示音', kind: 'audio', durationMs: 1000, relativePath: 'assets/cue.wav',
+      mimeType: 'audio/wav', sha256: sha256(bytes),
+    }, { id: alternateSoundId, name: '提示音', kind: 'audio', durationMs: 1000,
+      relativePath: 'assets/cue-other.wav', mimeType: 'audio/wav', sha256: sha256(bytes) }] });
+    const sourceFile = path.join(sourceRoot, 'project.json');
+    const original = JSON.stringify(source);
+    await writeFile(sourceFile, original);
+    const projects = new ProjectService();
+    const library = new LocalResourceLibraryService(projects);
+    const input = { libraryDirectory, sourceProjectRoot: sourceRoot };
+    const requestId = randomUUID();
+    const [sound, retry] = await Promise.all([1, 2].map(() => library.publishResource({
+      ...input, resource: { kind: 'audio', id: audioId }, requestId,
+    })));
+    expect(sound!.version.id).toBe(retry!.version.id);
+    expect(retry!.entry.versions).toHaveLength(1);
+    const frozenSound = await library.publishResource({ ...input, resource: { kind: 'audio', id: alternateSoundId } });
+    const graphic = await library.publishResource({ ...input, resource: { kind: 'animation', id: graphicId } });
+    const firstImage = await library.publishResource({ ...input, resource: { kind: 'image', id: bgAssetId } });
+    const secondImage = await library.publishResource({ ...input, resource: { kind: 'image', id: propAssetId } });
+    expect(firstImage.entry.id).not.toBe(secondImage.entry.id);
+    expect((await library.list(libraryDirectory)).map(entry => entry.kind)).toEqual(['audio', 'audio', 'animation', 'image', 'image']);
+    const doc = await projects.createAt(dir, 'target', { name: '目标' });
+    let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 44 };
+    const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+    for (const { entry } of [sound!, frozenSound, graphic, firstImage, secondImage]) {
+      const result = await runLibraryOperation({ library, resources: importer, readSnapshot },
+        libraryDirectory, { kind: 'select', entryId: entry.id, ...(entry.id === sound!.entry.id ? {} :
+          { mode: entry.kind === 'audio' || entry.kind === 'image' ? 'frozen' : 'independent' }) }, scope);
+      if (!result.selection?.ok || result.selection.status !== 'selected') throw new Error('No selected package.');
+      expect(result.selection.items).toMatchObject([{ id: entry.definitionId, kind: entry.kind }]);
+      expect(result.selection.items).toHaveLength(1);
+      const receipt = await importer.importResources({ ...scope, sourceToken: result.selection.sourceToken,
+        resources: [{ kind: entry.kind, id: entry.definitionId }] });
+      scope = { ...scope, project: receipt.project, baseRevision: receipt.savedRevision };
+    }
+    const opened = (await projects.openReadOnly(doc.projectRoot)).project;
+    expect(opened.assets.find(asset => asset.kind === 'audio')?.sha256).toBe(sha256(bytes));
+    const images = opened.libraryInstallations?.filter(row => row.kind === 'image') ?? [];
+    expect(images).toHaveLength(2);
+    expect(images.map(row => opened.assets.find(asset => asset.id === row.targetId)?.sha256)).toEqual([sha256(TINY_PNG_B), sha256(TINY_PNG_A)]);
+    expect(opened.animations[0]).toMatchObject({ kind: 'fla-graphic', name: 'HeroGraphic' });
+    const soundBinding = opened.libraryInstallations?.find(row => row.entryId === sound!.entry.id);
+    const frozenBinding = opened.libraryInstallations?.find(row => row.entryId === frozenSound.entry.id);
+    expect(frozenBinding).toMatchObject({ mode: 'frozen', versionId: frozenSound.version.id });
+    expect(frozenBinding?.targetId).not.toBe(soundBinding?.targetId);
+    expect(soundBinding).toMatchObject({ targetId: opened.assets.find(asset => asset.kind === 'audio')?.id, mode: 'follow' });
+    expect(opened.libraryInstallations?.map(row => row.mode)).toEqual(['follow', 'frozen', 'independent', 'frozen', 'frozen']);
+    const updatedAudio = Buffer.from(bytes);
+    updatedAudio.writeInt16LE(1400, 44);
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), updatedAudio);
+    await writeFile(sourceFile, JSON.stringify(ProjectSchema.parse({ ...source, assets: source.assets.map(asset =>
+      asset.id === audioId ? { ...asset, sha256: sha256(updatedAudio) } : asset),
+    })));
+    const nextSound = await library.publishResource({ ...input, resource: { kind: 'audio', id: audioId } });
+    const access = { library, resources: importer, readSnapshot };
+    const inspect = await runLibraryOperation(access, libraryDirectory,
+      { kind: 'inspect-installation', installationId: soundBinding!.id }, scope);
+    expect(inspect.installation).toMatchObject({ canUpgrade: true, localChanged: false });
+    const requested = await runLibraryOperation(access, libraryDirectory,
+      { kind: 'sync-installation', installationId: soundBinding!.id }, scope);
+    if (!requested.selection?.ok || requested.selection.status !== 'selected' || !requested.selection.recommendedResource) {
+      throw new Error('Expected published update.');
+    }
+    const following = await importer.importResources({ ...scope, sourceToken: requested.selection.sourceToken,
+      resources: [requested.selection.recommendedResource] });
+    expect(following.project.assets.filter(item => item.kind === 'audio')).toMatchObject([
+      { id: soundBinding!.targetId, sha256: sha256(updatedAudio) },
+      { id: frozenBinding!.targetId, sha256: sha256(bytes) },
+    ]);
+    const frozenAsset = following.project.assets.find(asset => asset.id === frozenBinding!.targetId)!;
+    expect(await readFile(path.join(doc.projectRoot, frozenAsset.relativePath))).toEqual(bytes);
+    expect(following.project.libraryInstallations?.find(row => row.id === frozenBinding!.id)).toEqual(frozenBinding);
+    expect(following.project.libraryInstallations?.find(row => row.id === soundBinding!.id)?.versionId).toBe(nextSound.version.id);
+    scope = { ...scope, project: following.project, baseRevision: following.savedRevision };
+
+    await writeFile(path.join(sourceRoot, 'assets', 'cue.wav'), bytes);
+    await writeFile(sourceFile, original);
+    await library.publishResource({ ...input, resource: { kind: 'audio', id: audioId } });
+    const edited = await projects.save(doc.projectRoot, { ...scope.project, assets: scope.project.assets.map(asset =>
+      asset.id === soundBinding?.targetId ? { ...asset, name: '手改提示音' } : asset) }, scope.baseRevision + 1);
+    scope = { ...scope, project: edited.project, baseRevision: scope.baseRevision + 1 };
+    const changed = await runLibraryOperation({ library, resources: importer, readSnapshot }, libraryDirectory,
+      { kind: 'inspect-installation', installationId: soundBinding!.id }, scope);
+    expect(changed.installation).toMatchObject({ name: '手改提示音', localChanged: true,
+      installedVersionId: nextSound.version.id, sourceAvailable: true, canUpgrade: false });
+    await expect(runLibraryOperation(access, libraryDirectory, { kind: 'sync-installation', installationId: soundBinding!.id }, scope))
+      .rejects.toThrow(/本地有修改/);
+    expect(await readFile(sourceFile, 'utf8')).toBe(original);
+  });
+
+  it('uses the canonical preferences parent without trusting redirected library children', async () => {
+    const dir = await makeTempDir('panda-library-preferences-');
+    const stable = path.join(dir, 'preferences');
+    const alias = path.join(dir, 'preferences-alias');
+    const catalog = path.join(dir, 'catalog');
+    await mkdir(stable);
+    await mkdir(catalog);
+    await symlink(stable, alias, 'junction');
+    const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, alias);
+    await library.rememberDirectory(catalog);
+    expect(await library.knownDirectory()).toBe(await realpath(catalog));
+    const entryId = randomUUID();
+    await library.rememberProject(entryId, catalog);
+    const registry = path.join(stable, 'resource-library-projects-v1');
+    expect(JSON.parse(await readFile(path.join(registry, entryId, 'project.json'), 'utf8'))).toEqual([await realpath(catalog)]);
+
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside);
+    const otherId = randomUUID();
+    await symlink(outside, path.join(registry, otherId), 'junction');
+    await expect(library.rememberProject(otherId, catalog)).rejects.toThrow(/不是可信的本地目录/);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {
+    const dir = await makeTempDir('panda-library-follow-');
+    const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
+    const catalog = path.join(dir, 'library');
+    await mkdir(catalog);
+    const base = sourceProject.characters.find(row => row.id === characterId)!;
+    if (base.mode !== 'adaptive-parts') throw new Error('Missing actor');
+    const first = base.parts[0]!, second = randomUUID();
+    const imageMapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const part = (id: string, name: string, assetId: string) => ({ ...first, partId: id, displayName: name,
+      drawOrder: id === second ? 1 : 0, source: { ...first.source, sourceId: id },
+      visualSource: { kind: 'image' as const, assetId, imageMapping } });
+    const sourceAt = (hat: string, coat: string, coatMapping = imageMapping) => ProjectSchema.parse({ ...sourceProject, characters: [
+      { ...base, parts: [part(first.partId, '帽子', hat), { ...part(second, '外套', coat),
+        visualSource: { kind: 'image', assetId: coat, imageMapping: coatMapping } }] },
+    ] });
+    const projects = new ProjectService();
+    const preferences = path.join(dir, 'preferences');
+    await mkdir(preferences);
+    const library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, preferences);
+    const old = sourceAt(bgAssetId, propAssetId);
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(old));
+    const issued = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+
+    const openTarget = async (name: string) => {
+      const doc = await projects.createAt(dir, name, { name });
+      let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 41 };
+      const read = () => ({ ...scope, revision: scope.baseRevision });
+      const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+      const access = { library, resources: importer, readSnapshot: read,
+        readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project };
+      const loaded = await runLibraryOperation(access, catalog, { kind: 'select', entryId: issued.entry.id }, scope);
+      if (!loaded.selection?.ok || loaded.selection.status !== 'selected') throw new Error('No selected version.');
+      const receipt = await importer.importResources({ ...scope, sourceToken: loaded.selection.sourceToken,
+        resources: [{ kind: 'character', id: characterId }] });
+      const installed = receipt.project.characters[0]!;
+      if (installed.mode !== 'adaptive-parts') throw new Error('Not adaptive parts.');
+      scope = { ...scope, project: receipt.project, baseRevision: receipt.savedRevision };
+      const replace = async (project: Project) => {
+        const revision = scope.baseRevision + 1;
+        const saved = await projects.save(doc.projectRoot, project, revision);
+        scope = { ...scope, project: saved.project, baseRevision: revision };
+      };
+      return { doc, installed, importer, access, scope: () => scope, replace };
+    };
+    const follower = await openTarget('跟随');
+    const frozen = await openTarget('冻结');
+    const independent = await openTarget('独立');
+    await frozen.replace(setResourceLibraryCharacterMode(frozen.scope().project, frozen.installed.id, issued.entry.id, issued.version.id, 'frozen'));
+    await independent.replace(setResourceLibraryCharacterMode(independent.scope().project, independent.installed.id, issued.entry.id, issued.version.id, 'independent'));
+    const known = follower.scope().project;
+    const hatId = follower.installed.parts[0]!.partId, coatId = follower.installed.parts[1]!.partId;
+    const originalHat = follower.installed.parts[0]!.visualSource;
+    const localClothAsset = known.assets.find(asset => asset.name === 'HeroFrame0')!;
+    const localCloth = { kind: 'image' as const, assetId: localClothAsset.id, imageMapping: {
+      sourceWidth: 100, sourceHeight: 100, crop: { x: 0, y: 0, width: 100, height: 100 }, exportScale: 1,
+    } };
+    const shotService = new ShotService();
+    const scene = shotService.create(known, { name: '主演', durationMs: 2000 });
+    const shotId = scene.shots[0]!.id;
+    const staged = new LayerService().createFromAdaptiveCharacter(scene, shotId, follower.installed.id, { x: 400, y: 300 });
+    const animated = new CharacterMotionService().apply(staged.project, { shotId, layerId: staged.layer.id,
+      partId: hatId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 20 });
+    const handmade = ProjectSchema.parse({ ...animated, characters: animated.characters.map(row => row.mode !== 'adaptive-parts' ? row : {
+      ...row, parts: row.parts.map(part => part.partId === coatId ? { ...part, visualSource: localCloth } : part),
+    }) });
+    const bothShots = shotService.create(handmade, { name: '无关镜头', durationMs: 1000 });
+    const unrelatedShot = bothShots.shots.find(row => !handmade.shots.some(earlier => earlier.id === row.id))!;
+    const finalized = editShotApproval(editShotApproval(bothShots, shotId, 'finalize'), unrelatedShot.id, 'finalize');
+    await follower.replace(finalized);
+    expect(shotApproval(follower.scope().project, unrelatedShot.id)?.status).toBe('approved');
+    expect(shotApproval(follower.scope().project, shotId)?.status).toBe('approved');
+    const queueStorage = () => new ExportQueueStore(path.join(dir, 'queue'), {
+      encryptStringAsync: async content => Buffer.from(content),
+      decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => null });
+    const jobId = randomUUID();
+    const exportTicket = await queueStorage().freeze(follower.doc.projectRoot, {
+      project: follower.scope().project, revision: follower.scope().baseRevision, dirty: false, openInstanceId: follower.scope().openInstanceId,
+    }, { jobId, outputPath: path.join(dir, 'old-costume.mp4'), target: { format: 'mp4', scope: { kind: 'project' } } },
+    new AbortController().signal);
+
+
+    const equalCoat = sourceProject.assets.find(asset => asset.name === localClothAsset.name)!;
+    const newer = sourceAt(propAssetId, equalCoat.id, localCloth.imageMapping);
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(newer));
+    const published = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const frozenPreview = await runLibraryOperation(frozen.access, catalog, { kind: 'sync', characterId: frozen.installed.id }, frozen.scope());
+    expect(frozenPreview).toMatchObject({ sync: { mode: 'frozen', availableVersionId: published.version.id } });
+    expect(frozenPreview.selection).toBeUndefined();
+    await expect(runLibraryOperation(independent.access, catalog, { kind: 'sync', characterId: independent.installed.id }, independent.scope()))
+      .rejects.toThrow(/独立/);
+    const requested = await runLibraryOperation(follower.access, catalog,
+      { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(requested.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'update' }, { localPartId: coatId, status: 'local-override' },
+    ]);
+    if (!requested.selection?.ok || requested.selection.status !== 'selected') throw new Error('No sync source');
+    const scope = { ...follower.scope(), sourceToken: requested.selection.sourceToken, resources: [{ kind: 'character' as const, id: characterId }] };
+    const result = await follower.importer.importResources(scope);
+    expect(result.project.shots).toEqual(follower.scope().project.shots);
+    const reopened = (await projects.openReadOnly(follower.doc.projectRoot)).project;
+    expect(reopened.characters).toHaveLength(1);
+    const current = reopened.characters[0]!;
+    if (current.mode !== 'adaptive-parts') throw new Error('Missing following actor.');
+    expect(current.id).toBe(follower.installed.id);
+    expect(current.parts.find(row => row.partId === hatId)?.visualSource).not.toEqual(originalHat);
+    expect(current.parts.find(row => row.partId === coatId)?.visualSource).toEqual(localCloth);
+    expect(current.importProvenance?.library?.versionId).toBe(published.version.id);
+    const shot = reopened.shots[0]!;
+    const layer = evaluateShotAtTime(shot, 500, reopened).layers.find(item => item.id === staged.layer.id)!;
+    expect(resolveLayerVisualParts(reopened, shot, layer, 500).parts.find(item => item.partId.endsWith(hatId))?.assetId)
+      .toBe(current.parts.find(row => row.partId === hatId)?.assetId);
+    expect(shotApproval(reopened, shotId)?.status).toBe('review');
+    expect(shotApproval(reopened, unrelatedShot.id)?.status).toBe('approved');
+    expect((await projects.openReadOnly(frozen.doc.projectRoot)).project.characters[0])
+      .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'frozen' } } });
+    expect((await projects.openReadOnly(independent.doc.projectRoot)).project.characters[0])
+      .toMatchObject({ importProvenance: { library: { versionId: issued.version.id, mode: 'independent' } } });
+    await follower.replace(reopened);
+
+    // The second release happened to match the local coat exactly; this must not
+    // turn the local choice into an ordinary follow slot when a third release arrives.
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(sourceAt(bgAssetId, propAssetId)));
+    const sourcePublished = (await projects.openReadOnly(sourceRoot)).project;
+    const onPublished = vi.fn();
+    const publicationScope = { projectRoot: sourceRoot, project: sourcePublished, baseRevision: 0, openInstanceId: 41 };
+    const publishedThird = await runLibraryOperation({ ...follower.access, onPublished,
+      readSnapshot: () => ({ ...publicationScope, revision: 0 }) }, catalog, { kind: 'publish', characterId }, publicationScope);
+    expect(onPublished).toHaveBeenCalledOnce();
+    if (!publishedThird.entry) throw new Error('Missing publication result.');
+    const thirdVersionId = publishedThird.entry.versions.at(-1)!.id;
+    const thirdSync = await runLibraryOperation(follower.access, catalog,
+      { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(thirdSync.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'update' }, { localPartId: coatId, status: 'local-override' },
+    ]);
+    if (!thirdSync.selection?.ok || thirdSync.selection.status !== 'selected') throw new Error('No third sync source.');
+    await follower.importer.importResources({ ...follower.scope(), sourceToken: thirdSync.selection.sourceToken,
+      resources: [{ kind: 'character', id: characterId }] });
+    const afterThird = (await projects.openReadOnly(follower.doc.projectRoot)).project;
+    const afterThirdActor = afterThird.characters[0]!;
+    if (afterThirdActor.mode !== 'adaptive-parts') throw new Error('Missing following actor.');
+    expect(afterThirdActor.parts.find(row => row.partId === coatId)?.visualSource).toEqual(localCloth);
+    expect(afterThirdActor.importProvenance?.library?.versionId).toBe(thirdVersionId);
+    await follower.replace(afterThird);
+
+    const reset = await runLibraryOperation(follower.access, catalog, {
+      kind: 'sync', characterId: follower.installed.id, resetSlots: [{ sourcePartId: second }],
+    }, follower.scope());
+    expect(reset.sync?.changes).toMatchObject([
+      { localPartId: hatId, status: 'unchanged' }, { localPartId: coatId, status: 'update' },
+    ]);
+    if (!reset.selection?.ok || reset.selection.status !== 'selected') throw new Error('No override reset source.');
+    const resetResult = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: reset.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    const resetActor = resetResult.project.characters[0]!;
+    if (resetActor.mode !== 'adaptive-parts') throw new Error('Missing reset actor.');
+    expect(resetActor.parts.find(row => row.partId === coatId)?.visualSource).not.toEqual(localCloth);
+    await follower.replace(resetResult.project);
+
+    // Upstream replaces a part identity. Other changes still proceed, and the old baseline remains available to remap.
+    const replacementId = randomUUID();
+    const reordered = sourceAt(propAssetId, bgAssetId);
+    const sourceActor = reordered.characters.find(row => row.id === characterId)!;
+    if (sourceActor.mode !== 'adaptive-parts') throw new Error('Missing source actor.');
+    const replaced = ProjectSchema.parse({ ...reordered, characters: [{ ...sourceActor, parts: [
+      sourceActor.parts[0], { ...part(replacementId, '新外套', bgAssetId), drawOrder: 1 },
+    ] }] });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(replaced));
+    const replacedRelease = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const partial = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(partial.sync?.changes).toMatchObject([
+      { sourcePartId: first.partId, status: 'update' }, { sourcePartId: second, status: 'conflict' },
+      { sourcePartId: replacementId, status: 'conflict' },
+    ]);
+    if (!partial.selection?.ok || partial.selection.status !== 'selected') throw new Error('No partial source.');
+    const savedPartial = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: partial.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    await follower.replace(savedPartial.project);
+    expect(savedPartial.project.characters[0]?.importProvenance?.library?.pendingSlots?.[second]).toBe(thirdVersionId);
+
+    const remap = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id,
+      partMap: { [replacementId]: coatId } }, follower.scope());
+    expect(remap.sync?.changes).toMatchObject([
+      { sourcePartId: first.partId, status: 'unchanged' }, { sourcePartId: replacementId, status: 'update', localPartId: coatId },
+    ]);
+    if (!remap.selection?.ok || remap.selection.status !== 'selected') throw new Error('No remapped source.');
+    const savedRemap = await follower.importer.importResources({ ...follower.scope(),
+      sourceToken: remap.selection.sourceToken, resources: [{ kind: 'character', id: characterId }] });
+    await follower.replace(savedRemap.project);
+    expect(savedRemap.project.characters[0]?.importProvenance?.partIdMap?.[replacementId]).toBe(coatId);
+    expect(savedRemap.project.characters[0]?.importProvenance?.library?.pendingSlots).toBeUndefined();
+
+    const spare = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
+    const beforeRetireFrozen = await readFile(path.join(frozen.doc.projectRoot, 'project.json'));
+    await library.editEntry(catalog, issued.entry.id, { retired: true });
+    expect(await library.list(catalog)).toEqual([]);
+    expect(await library.list(catalog, { includeRetired: true })).toMatchObject([{ retired: true }]);
+    await expect(runLibraryOperation(follower.access, catalog, { kind: 'select', entryId: issued.entry.id }, follower.scope()))
+      .rejects.toThrow(/退役/);
+    const retired = await runLibraryOperation(follower.access, catalog, { kind: 'sync', characterId: follower.installed.id }, follower.scope());
+    expect(retired).toMatchObject({ retired: true, sync: { availableVersionId: spare.version.id } });
+    expect(retired.selection).toBeUndefined();
+    const frozenPlan = await runLibraryOperation(follower.access, catalog, {
+      kind: 'purge-plan', entryId: issued.entry.id, versionId: issued.version.id,
+    }, follower.scope());
+    expect(frozenPlan.plan).toMatchObject({ canPurge: false, knownProjectCount: 4,
+      references: [{ projectName: '冻结', mode: 'frozen' }] });
+    const followingPlan = await library.planPurge(catalog, issued.entry.id, replacedRelease.version.id);
+    expect(followingPlan).toMatchObject({ canPurge: false, references: [{ projectName: '跟随', mode: 'follow' }] });
+    await expect(library.purgeVersion(catalog, issued.entry.id, issued.version.id)).rejects.toThrow(/未永久清理/);
+    const unavailablePath = `${independent.doc.projectRoot}.offline`;
+    await rename(independent.doc.projectRoot, unavailablePath);
+    expect(await library.planPurge(catalog, issued.entry.id, spare.version.id)).toMatchObject({
+      canPurge: false, unavailableProjectCount: 1,
+    });
+    await rename(unavailablePath, independent.doc.projectRoot);
+    expect(await library.planPurge(catalog, issued.entry.id, spare.version.id)).toMatchObject({ canPurge: true, references: [] });
+    const removed = await runLibraryOperation(follower.access, catalog, {
+      kind: 'purge', entryId: issued.entry.id, versionId: spare.version.id, confirmPermanent: true,
+    }, follower.scope());
+    expect(removed.purged).toMatchObject({ entryId: issued.entry.id, residual: false });
+    await expect(library.resolveVersion(catalog, issued.entry.id, spare.version.id)).rejects.toThrow(/找不到/);
+    expect(await readFile(path.join(frozen.doc.projectRoot, 'project.json'))).toEqual(beforeRetireFrozen);
+    const oldExport = await queueStorage().acquire(exportTicket.snapshotId, jobId);
+    const oldShot = oldExport.candidate.project.shots[0]!;
+    const oldLayer = evaluateShotAtTime(oldShot, 500, oldExport.candidate.project).layers.find(item => item.id === staged.layer.id)!;
+    const oldHatId = resolveLayerVisualParts(oldExport.candidate.project, oldShot, oldLayer, 500).parts
+      .find(item => item.partId.endsWith(hatId))?.assetId;
+    expect(oldHatId).not.toBe(current.parts.find(row => row.partId === hatId)?.assetId);
+    const oldHatMedia = oldExport.media.find(item => item.assetId === oldHatId);
+    expect(oldHatMedia).toBeDefined();
+    expect(sha256(Buffer.from(await readFrozenMediaBytes(oldHatMedia!)))).toBe(sha256(TINY_PNG_B));
+
+
   });
 
   it('imports a mixed ordered template batch and preserves audio referenced only by hidden tails', async () => {
@@ -804,6 +1350,121 @@ describe('ProjectResourceImportService integration', () => {
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
   });
 
+  it('round-trips both v63 writers and imports editable takes with their own assets and universal motions', async () => {
+    const dir = await makeTempDir('panda-whole-shot-takes-');
+    const { sourceRoot, sourceProject, characterId, bgAssetId } = await createSourceFixture(dir);
+    const projectService = new ProjectService();
+    const shotService = new ShotService();
+    const layers = new LayerService();
+    const actor = sourceProject.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Rig fixture is missing.');
+    const boneId = randomUUID();
+    const rigged = ProjectSchema.parse({ ...sourceProject, characters: [{ ...actor,
+      bones: [{ id: boneId, name: 'Torso', partId: actor.parts[0]!.partId, parentBoneId: null,
+        semanticSlot: 'torso', restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 76 }],
+      bindPose: { [boneId]: { x: 0, y: 0, rotationDeg: 0 } },
+    }] });
+    const original = shotService.create(rigged, { name: '同一场戏', durationMs: 3000 });
+    const shotId = original.shots[0]!.id;
+    const lead = layers.createFromAdaptiveCharacter(original, shotId, characterId, { x: 300, y: 300 });
+    const { builtInKey, ...idle } = BUILTIN_UNIVERSAL_MOTIONS[0]!;
+    expect(builtInKey).toBe('builtin:idle');
+    const motion = { ...idle, id: randomUUID(), name: '自定义呼吸', channels: idle.channels.filter(channel => channel.slot === 'torso') };
+    const primary = applyUniversalMotionRetarget({ ...lead.project, universalMotions: [motion] }, motion.id,
+      { shotId, layerId: lead.layer.id, startMs: 0, rules: [{ sourceSlot: 'torso', targetBoneId: boneId, mirror: false, translationScale: 1, translationScaleMode: 'auto-proportion', amplitudeScale: 1 }] }).project;
+    const fork = editShotTake(primary, shotId, { kind: 'fork', name: '换背景的演法' });
+    const forkId = fork.shotTakes![0]!.activeId;
+    const originalId = fork.shotTakes![0]!.takes.find(take => take.id !== forkId)!.id;
+    const withAsset = layers.createFromAsset(fork, shotId, { version: 2, type: 'asset-image', assetId: bgAssetId,
+      position: { x: 240, y: 240 } }).project;
+    const acted = applyUniversalMotionRetarget(withAsset, motion.id,
+      { shotId, layerId: lead.layer.id, startMs: 1000, weight: 0.5 }).project;
+    const secondPlacement = acted.shots[0]!.timelineEvents.find(event => event.type === 'character-action' && event.startMs === 1000)!;
+    const privateCopy = duplicateCharacterActionForInstance(acted, { shotId, layerId: lead.layer.id, eventId: secondPlacement.id });
+    const privateEvent = privateCopy.project.shots[0]!.timelineEvents.find(event => event.id === secondPlacement.id)!;
+    if (privateEvent.type !== 'character-action') throw new Error('Expected a private bone action.');
+    const retuned = ProjectSchema.parse({ ...privateCopy.project, characters: privateCopy.project.characters.map(owner =>
+      owner.mode === 'adaptive-parts' ? { ...owner, actions: owner.actions?.map(action =>
+        action.id === privateEvent.actionId && 'kind' in action ? { ...action, boneTracks: action.boneTracks?.map(track => ({
+          ...track, keys: track.keys.map(frame => track.property === 'transform.rotationDeg' ? { ...frame, value: 65 } : frame),
+        })) } : action) } : owner) });
+    const alternate = preserveShotTakes(fork, retuned);
+    const mixed = editShotTake(alternate, shotId, { kind: 'switch', takeId: originalId });
+    const locked = editShotApproval(mixed, shotId, 'finalize');
+    const fixtures = [
+      { ...lead.project, schemaVersion: 62 },
+      { ...primary, schemaVersion: 63 },
+      { ...fork, characters: lead.project.characters, shots: lead.project.shots, universalMotions: undefined, schemaVersion: 63 },
+      { ...editShotApproval(lead.project, shotId, 'finalize'), schemaVersion: 64 },
+    ];
+    for (const fixture of fixtures) {
+      const bytes = JSON.stringify(fixture);
+      await writeFile(path.join(sourceRoot, 'project.json'), bytes);
+      const migrated = (await projectService.openReadOnly(sourceRoot)).project;
+      expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+      expect(migrated.universalMotions).toEqual(fixture.universalMotions);
+      expect(migrated.shotTakes).toEqual('shotTakes' in fixture ? fixture.shotTakes : undefined);
+      expect(migrated.shotFinals).toEqual(fixture.shotFinals);
+      expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(bytes);
+    }
+
+    const sourceBytes = JSON.stringify(locked);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceBytes);
+    const reloaded = (await projectService.openReadOnly(sourceRoot)).project;
+    expect(shotApproval(reloaded, shotId)?.status).toBe('approved');
+    expect(() => editShotTake(reloaded, shotId, { kind: 'switch', takeId: forkId })).toThrow(/解除定稿/);
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '异项目演法' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const library = new LocalResourceLibraryService(projectService);
+    const catalog = path.join(dir, 'scene-library');
+    await mkdir(catalog);
+    const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'whole-shot', id: shotId } });
+    const selected = await runLibraryOperation({ library, resources: importer,
+      readSnapshot: () => ({ ...scope, revision: 0 }) }, catalog, { kind: 'select', entryId: published.entry.id }, scope);
+    const choice = selected.selection;
+    if (!choice?.ok || choice.status !== 'selected') throw new Error('No formal library source.');
+    const input = { ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'whole-shot' as const, id: shotId }] };
+    expect(importer.previewImport(input)).toMatchObject({ ok: true, wholeShotCount: 1, issues: [] });
+    const receipt = await importer.importResources(input);
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    const copied = reopened.shots[0]!;
+    const copySet = reopened.shotTakes![0]!;
+    const copyAlternate = copySet.takes.find(take => take.id !== copySet.activeId)!;
+    expect(copyAlternate.name).toBe('换背景的演法');
+    expect(copyAlternate.id).not.toBe(forkId);
+    expect(copied.id).not.toBe(shotId);
+    expect(copied.layers).toHaveLength(1);
+    const outActor = reopened.characters[0]!;
+    const outMotion = reopened.universalMotions![0]!;
+    expect(outActor.id).not.toBe(characterId);
+    expect(outMotion.id).not.toBe(motion.id);
+    expect(outActor).toMatchObject({ bones: [{ id: boneId, semanticSlot: 'torso' }],
+      bindPose: { [boneId]: { x: 0, y: 0, rotationDeg: 0 } },
+      universalMotionMappings: [{ universalMotionId: outMotion.id }] });
+    const switched = editShotTake(reopened, copied.id, { kind: 'switch', takeId: copyAlternate.id });
+    const changed = switched.shots[0]!;
+    const importedBg = receipt.importedAssets.find(asset => asset.name === 'MountainBg')!;
+    expect(importedBg.id).not.toBe(bgAssetId);
+    expect(scanAssetReferences(reopened, importedBg.id)).toEqual([expect.objectContaining({ path: expect.stringContaining('shotTakes') })]);
+    expect(changed.layers).toMatchObject([copied.layers[0], { source: { kind: 'asset', assetId: importedBg.id } }]);
+    expect(changed.timelineEvents[0]?.id).toBe(copied.timelineEvents[0]?.id);
+    const evt = changed.timelineEvents.find(event => event.startMs === 1000)!;
+    expect(readDesktopActionSource(switched, { shotId: changed.id, layerId: changed.layers[0]!.id, eventId: evt.id }))
+      .toMatchObject({ characterId: outActor.id, editable: true, shotRange: { startMs: 1000 },
+        action: { instanceScope: { layerId: changed.layers[0]!.id } },
+        source: { boneTracks: expect.arrayContaining([expect.objectContaining({ boneId, property: 'transform.rotationDeg',
+          keys: expect.arrayContaining([expect.objectContaining({ value: 65 })]) })]) } });
+    expect(copied.timelineEvents).not.toContainEqual(expect.objectContaining({ startMs: 1000 }));
+    await projectService.save(targetRoot, switched);
+    const saved = (await projectService.openReadOnly(targetRoot)).project;
+    expect(editShotTake(saved, copied.id, { kind: 'switch', takeId: copySet.activeId }).shots[0]).toEqual(copied);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceBytes);
+  });
+
   it('copies editable recurring expression and action rules to disk with independent complete Shot identities', async () => {
     const dir = await makeTempDir('panda-whole-shot-recurring-');
     const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
@@ -1045,6 +1706,49 @@ describe('ProjectResourceImportService integration', () => {
       memberOverrides: { [targetMember.memberId]: ['source', 'transform'] } });
     const updated = updateSharedSceneMember(reopened, targetScene.id, targetMember.memberId, { x: 540 });
     expect(updated.project.shots.map(shot => shot.layers[0]!.x)).toEqual([540, 810]);
+    const library = new LocalResourceLibraryService(projectService);
+    const catalog = path.join(dir, 'library');
+    await mkdir(catalog);
+    const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'shared-scene', id: scene.id } });
+    const standalone = await projectService.createAt(dir, 'standalone', { name: '独立片场' });
+    let libraryScope = { projectRoot: standalone.projectRoot, project: standalone.project, baseRevision: 0, openInstanceId: 9 };
+    const readSnapshot = () => ({ ...libraryScope, revision: libraryScope.baseRevision });
+    const libraryImporter = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: readSnapshot });
+    const picked = await runLibraryOperation({ library, resources: libraryImporter, readSnapshot }, catalog,
+      { kind: 'select', entryId: published.entry.id, mode: 'follow' }, libraryScope);
+    if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('No standalone scene.');
+    const sceneInput = { ...libraryScope, sourceToken: picked.selection.sourceToken, resources: [{ kind: 'shared-scene' as const, id: scene.id }] };
+    expect(libraryImporter.previewImport(sceneInput)).toMatchObject({ ok: true, assetCount: 1 });
+    const imported = await libraryImporter.importResources(sceneInput);
+    const standaloneScene = (await projectService.openReadOnly(standalone.projectRoot)).project;
+    expect(standaloneScene.shots).toEqual([]);
+    const standaloneArt = standaloneScene.assets[0]!;
+    expect(standaloneArt.name).toBe('MountainBg');
+    expect(standaloneScene.sharedScenes?.[0]?.members[0]?.source).toMatchObject({ kind: 'asset', assetId: standaloneArt.id });
+    expect(standaloneScene.sharedScenes?.[0]?.id).not.toBe(scene.id);
+    const fresh = standaloneScene.sharedScenes![0]!;
+    const linked = createShotFromSharedScene(standaloneScene, fresh.id, { name: '实例' });
+    const editedSource = updateSharedSceneMember(source, scene.id, member.memberId, { x: 620 }).project;
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(editedSource));
+    const newer = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'shared-scene', id: scene.id } });
+    const localRevision = imported.savedRevision + 1;
+    const stored = await projectService.save(standalone.projectRoot, linked.project, localRevision);
+    libraryScope = { ...libraryScope, baseRevision: localRevision, project: stored.project };
+    const lease = stored.project.libraryInstallations?.find(item => item.kind === 'shared-scene');
+    if (!lease) throw new Error('Missing persisted scene installation.');
+    const update = await runLibraryOperation({ library, resources: libraryImporter, readSnapshot }, catalog,
+      { kind: 'sync-installation', installationId: lease.id }, libraryScope);
+    if (!update.selection?.ok || update.selection.status !== 'selected' || !update.selection.recommendedResource)
+      throw new Error('No compatible scene update.');
+    const upgraded = await libraryImporter.importResources({ ...libraryScope, sourceToken: update.selection.sourceToken,
+      resources: [update.selection.recommendedResource] });
+    expect(upgraded.project.sharedScenes).toMatchObject([{ id: fresh.id, members: [{ memberId: fresh.members[0]!.memberId, x: 620 }] }]);
+    expect(upgraded.project.shots[0]?.layers[0]).toMatchObject({ id: linked.shot.layers[0]!.id, x: 620 });
+    expect(upgraded.project.assets).toHaveLength(1);
+    expect(upgraded.project.libraryInstallations?.[0]?.versionId).toBe(newer.version.id);
+    await writeFile(path.join(sourceRoot, 'project.json'), original);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(original);
   });
 
@@ -1863,4 +2567,91 @@ describe('ProjectResourceImportService integration', () => {
       errB.residualPaths.some((p) => path.basename(p).includes('bg')),
     ).toBe(true);
   });
+});
+
+it('publishes a real reusable composition package once even when retry arrives after a later save', async () => {
+  const { createBlankComposition, saveCompositionContent } = await import('../../src/domain/services/CompositionService');
+  const { LayerSchema } = await import('../../src/domain/models/layer');
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  const dir = await makeTempDir('panda-publish-effect-preset-');
+  const source = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library');
+  await mkdir(folder);
+  const blank = createBlankComposition(source.sourceProject, { name: 'Smoke preset', durationMs: 2400, width: 600, height: 400 });
+  const particle = LayerSchema.parse({ id: randomUUID(), name: 'Smoke', source: { kind: 'asset', assetId: source.propAssetId },
+    x: 120, y: 200, anchor: 'center', zIndex: 0, locked: false, flipX: false,
+    particleEmitter: { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', seed: 71 },
+  });
+  const snapshot = saveCompositionContent(blank.project, blank.definition.id, { ...blank.definition.content, layers: [particle] });
+  const file = path.join(source.sourceRoot, 'project.json');
+  await writeFile(file, JSON.stringify(snapshot));
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+  const operation = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+    resource: { kind: 'composition' as const, id: blank.definition.id }, requestId: randomUUID(), expectedProject: snapshot };
+  const published = await library.publishResource(operation);
+  const edited = saveCompositionContent(snapshot, blank.definition.id, {
+    ...snapshot.compositions![0]!.content, layers: [{ ...particle, opacity: 0.4 }],
+  });
+  await writeFile(file, JSON.stringify(edited));
+  const retry = await library.publishResource(operation);
+  expect(retry.version.id).toBe(published.version.id);
+  expect(retry.entry.versions).toHaveLength(1);
+  await expect(library.publishResource({ ...operation, requestId: randomUUID() })).rejects.toThrow(/保存当前工程/);
+
+  const destination = await projects.create(path.join(dir, 'episode-two.pandastage'), { name: 'Episode two' });
+  const scope = { projectRoot: destination.projectRoot, project: destination.project, baseRevision: 0, openInstanceId: 44 };
+  const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+  const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+  const selected = await runLibraryOperation({ library, resources: importer, readSnapshot }, folder,
+    { kind: 'select', entryId: published.entry.id, mode: 'follow' }, scope);
+  if (!selected.selection?.ok || selected.selection.status !== 'selected') throw new Error('No selected composition package.');
+  const receipt = await importer.importResources({ ...scope, sourceToken: selected.selection.sourceToken,
+    resources: [{ kind: 'composition', id: blank.definition.id }] });
+  const reopened = (await projects.openReadOnly(destination.projectRoot)).project;
+  expect(reopened.compositions?.[0]?.content.layers[0]).toMatchObject({ opacity: 1, particleEmitter: { seed: 71 } });
+  expect(receipt.compositionResults).toMatchObject([{ sourceId: blank.definition.id }]);
+  expect(reopened.libraryInstallations?.[0]).toMatchObject({ kind: 'composition', mode: 'follow', versionId: published.version.id });
+  const media = reopened.assets.find(row => row.name === source.sourceProject.assets.find(asset => asset.id === source.propAssetId)?.name)!;
+  expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
+});
+
+it('publishes the same ensemble recipe operation only once and transfers effect media independently', async () => {
+  const { saveActionRecipe } = await import('../../src/domain/actions/action-recipe');
+  const { EnsembleRecipeSchema } = await import('../../src/domain/models/actionRecipe');
+  const dir = await makeTempDir('panda-publish-ensemble-');
+  const source = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library');
+  await mkdir(folder);
+  const ensemble = EnsembleRecipeSchema.parse({
+    roles: [{ id: 'first', label: '递出者', kind: 'actor' }, { id: 'second', label: '接收者', kind: 'actor' }],
+    markers: [{ id: 'hit', label: '交接', offsetMs: 500 }],
+    steps: [{ id: randomUUID(), slot: 'second', kind: 'effect', style: 'flash', templateAssetId: source.propAssetId,
+      durationMs: 250, radius: 22, syncId: 'hit' }],
+  });
+  const snapshot = saveActionRecipe(source.sourceProject, { name: 'Portable ensemble', steps: [], ensemble });
+  const definition = snapshot.actionRecipes!.at(-1)!;
+  await writeFile(path.join(source.sourceRoot, 'project.json'), JSON.stringify(snapshot));
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects);
+  const operation = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+    resource: { kind: 'action-recipe' as const, id: definition.id }, requestId: randomUUID(), expectedProject: snapshot };
+  const published = await library.publishResource(operation);
+  const retry = await library.publishResource(operation);
+  expect(retry.version.id).toBe(published.version.id);
+  expect(retry.entry.versions).toHaveLength(1);
+  const destination = await projects.create(path.join(dir, 'next-ensemble.pandastage'), { name: 'Next ensemble' });
+  const scope = { projectRoot: destination.projectRoot, project: destination.project, baseRevision: 0, openInstanceId: 45 };
+  const readSnapshot = () => ({ ...scope, revision: scope.baseRevision });
+  const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+  const selected = await runLibraryOperation({ library, resources, readSnapshot }, folder,
+    { kind: 'select', entryId: published.entry.id, mode: 'independent' }, scope);
+  if (!selected.selection?.ok || selected.selection.status !== 'selected') throw new Error('No selected ensemble package.');
+  await resources.importResources({ ...scope, sourceToken: selected.selection.sourceToken, resources: [operation.resource] });
+  const reopened = (await projects.openReadOnly(destination.projectRoot)).project;
+  const imported = reopened.actionRecipes?.find(row => row.name === definition.name);
+  if (!imported) throw new Error('No imported ensemble recipe.');
+  const effect = imported.ensemble?.steps[0];
+  if (effect?.kind !== 'effect') throw new Error('No imported ensemble effect.');
+  expect(effect.templateAssetId).not.toBe(source.propAssetId);
+  const media = reopened.assets.find(row => row.id === effect.templateAssetId)!;
+  expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
 });

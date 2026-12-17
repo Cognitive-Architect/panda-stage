@@ -44,6 +44,19 @@ export type CrossProjectResourceImportCommitResult =
       recovery?: ProjectResourceImportRecovery;
     };
 
+const quarantinedInstances = new WeakMap<EditorProjectStore, number>();
+
+export function isProjectResourceImportBlocked(store: EditorProjectStore): boolean {
+  return quarantinedInstances.get(store) === store.getProjectInstanceId();
+}
+
+export function settleProjectResourceImport(store: EditorProjectStore, instance: number,
+  result: CrossProjectResourceImportCommitResult): CrossProjectResourceImportCommitResult {
+  if (!result.ok && (result.outcomeUnknown || result.recovery) && store.getProjectInstanceId() === instance)
+    quarantinedInstances.set(store, instance);
+  return result;
+}
+
 /**
  * One wording for both consumers (resource library and Shot workspace) built
  * only from the formal apply result. Counts are actual outcomes, not preview
@@ -102,6 +115,7 @@ export async function commitCrossProjectResourceImport(options: {
   expectedSourceProjectId?: string;
   expectedSourceRoot?: string;
   expectedSourceUpdatedAt?: string;
+  historyLabel?: string;
   api?: ProjectResourceImportApi;
   store?: EditorProjectStore;
 }): Promise<CrossProjectResourceImportCommitResult> {
@@ -112,6 +126,11 @@ export async function commitCrossProjectResourceImport(options: {
   if (!snapshot || openInstanceId === null) {
     return { ok: false, message: '请先打开目标项目。' };
   }
+
+  if (isProjectResourceImportBlocked(store)) {
+    return { ok: false, message: '上一次资源导入结果待核对，请先重开项目并检查，不要重复提交。' };
+  }
+  const settle = (result: CrossProjectResourceImportCommitResult) => settleProjectResourceImport(store, openInstanceId, result);
 
   let lease: ReturnType<EditorProjectStore['acquireProjectOperationLease']>;
   try {
@@ -144,13 +163,13 @@ export async function commitCrossProjectResourceImport(options: {
     });
     if (!response.ok) {
       const { code, message, residualPaths } = response.error;
-      return {
+      return settle({
         ok: false,
         message,
         ...(code === 'PROJECT_RESOURCE_ROLLBACK_FAILED' || residualPaths?.length
           ? { recovery: { reason: 'rollback', residualPaths } }
           : {}),
-      };
+      });
     }
     if (
       response.projectRoot !== lease.projectRoot ||
@@ -158,21 +177,21 @@ export async function commitCrossProjectResourceImport(options: {
       response.baseRevision !== lease.revision ||
       (response.openInstanceId !== undefined && response.openInstanceId !== lease.openInstanceId)
     ) {
-      return {
+      return settle({
         ok: false,
         message: '导入结果与当前打开的项目会话不匹配。请先检查目标项目，不要重复提交。',
         outcomeUnknown: true,
         recovery: { reason: 'unknown' },
-      };
+      });
     }
     if (response.savedRevision !== lease.revision) {
       store.acceptSavedProjectCommand(
         lease,
         response.project,
         response.savedRevision,
-        (response.createdShotIds?.length ?? 0) > 0
+        options.historyLabel ?? ((response.createdShotIds?.length ?? 0) > 0
           ? '从其他工程导入镜头模板'
-          : '从其他工程导入素材',
+          : '从其他工程导入素材'),
       );
     }
     const reusedCharacterIds = new Set(response.reusedCharacterIds ?? []);
@@ -202,12 +221,12 @@ export async function commitCrossProjectResourceImport(options: {
       ...(response.continuation ? { continuation: response.continuation } : {}),
     };
   } catch (error) {
-    return {
+    return settle({
       ok: false,
       message: error instanceof Error ? `导入结果无法确认：${error.message}` : '导入结果无法确认，请先检查目标项目。',
       outcomeUnknown: true,
       recovery: { reason: 'unknown' },
-    };
+    });
   } finally {
     store.releaseProjectOperationLease(lease);
   }

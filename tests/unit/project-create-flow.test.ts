@@ -102,7 +102,8 @@ describe('renderer project creation flow', () => {
 
     expect(source).not.toMatch(/\+\s*['"`]\.pandastage/u);
     expect(source).not.toMatch(/\$\{[^}]*\}\.pandastage/u);
-    expect(source).not.toMatch(/\bjoin\s*\(/u);
+    // A joined list of validation messages is not a filesystem path.
+    expect(source.replace("plan.issues.join('；')", '')).not.toMatch(/\bjoin\s*\(/u);
     expect(source).not.toContain('node:path');
     expect(source).not.toContain('PathService');
     expect(source).not.toMatch(
@@ -110,7 +111,7 @@ describe('renderer project creation flow', () => {
     );
   });
 
-  it('submits only parentDirectory, projectName, and metadata over IPC', () => {
+  it('submits only destination parts, metadata and typed template options over IPC', () => {
     const shell = readFileSync('src/renderer/shell/EditorShell.tsx', 'utf8');
 
     // Read only the arguments, never the projectRoot in the response.
@@ -123,31 +124,38 @@ describe('renderer project creation flow', () => {
       ts.forEachChild(node, visit);
     }
     visit(ast);
-    expect(createCalls.length).toBeGreaterThan(0);
+    expect(createCalls).toHaveLength(2);
+    const optionalSignatures: string[][] = [];
     for (const call of createCalls) {
       expect(call.arguments).toHaveLength(1);
       const [payload] = call.arguments;
       if (!payload || !ts.isObjectLiteralExpression(payload)) throw new Error('Expected a single create-at request object');
       const fields = [];
+      const optionalFields: string[] = [];
       for (const property of payload.properties) {
         if (ts.isSpreadAssignment(property)) {
-          // The GUI conditionally adds only templateRoot. No unknown object
-          // spread can smuggle a destination path into the request.
+          // Optional template inputs must be explicit; an unknown spread
+          // must not be able to smuggle in the destination project root.
           const spread = ts.isParenthesizedExpression(property.expression)
             ? property.expression.expression : property.expression;
           if (!ts.isConditionalExpression(spread) ||
               !ts.isObjectLiteralExpression(spread.whenTrue) ||
               !ts.isObjectLiteralExpression(spread.whenFalse)) {
-            throw new Error('Expected a conditional templateRoot-only request spread');
+            throw new Error('Expected an explicit conditional template option');
           }
-          expect(spread.whenTrue.properties.map((part) => part.name?.getText(ast))).toEqual(['templateRoot']);
+          expect(spread.whenTrue.properties).toHaveLength(1);
+          const field = spread.whenTrue.properties[0]?.name?.getText(ast);
+          if (!field) throw new Error('Expected a named template option');
+          optionalFields.push(field);
           expect(spread.whenFalse.properties).toHaveLength(0);
         } else {
           fields.push(property.name?.getText(ast));
         }
       }
       expect(fields.sort()).toEqual(['metadata', 'parentDirectory', 'projectName']);
+      optionalSignatures.push(optionalFields.sort());
     }
+    expect(optionalSignatures).toEqual([['seriesEpisode', 'templateRoot'], []]);
     expect(shell).toMatch(
       /await\s+switchToProject\(\s*response\.value\.projectRoot/u,
     );

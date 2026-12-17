@@ -1,3 +1,4 @@
+import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Project } from '../domain';
 import { ProductionCheckSchema, type ProductionCheck } from './export-production-check';
@@ -109,7 +110,10 @@ export type SpriteSheetAtlasOptions = z.infer<typeof SpriteSheetAtlasOptionsSche
 export const ExportScopeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('project') }).strict(),
   z.object({ kind: z.literal('shot'), shotId: ProjectIdSchema }).strict(),
-  z.object({ kind: z.literal('range'), startMs: z.number().int().nonnegative().safe(), endMs: z.number().int().positive().safe() }).strict(),
+  z.strictObject({ kind: z.literal('sequence'), sequenceId: ProjectIdSchema, selectedRange: z.boolean().optional(), profileId: ProjectIdSchema.optional() }),
+  z.strictObject({ kind: z.literal('range'), startMs: z.number().int().nonnegative().safe(), endMs: z.number().int().positive().safe(),
+    // Isolated composition ranges retain the actual half-open duration for frame scheduling.
+    sampleDurationMs: z.number().finite().positive().optional() }),
 ]);
 export type ExportScope = z.infer<typeof ExportScopeSchema>;
 
@@ -218,6 +222,7 @@ export const ExportPreparationRequestSchema = z
     scope: ExportScopeSchema.optional(),
     output: ExportOutputConfigurationSchema.optional(),
     checkProduction: z.boolean().optional(),
+    composition: CompositionExportSelectionSchema.optional(),
     project: z.unknown(),
   })
   .strict();
@@ -397,6 +402,8 @@ export const ExportPreparationCandidateSchema = z
     openInstanceId: OpenInstanceIdSchema,
     revision: RevisionSchema,
     dirtyAtCapture: z.boolean(),
+    composition: CompositionExportSelectionSchema.optional(),
+    stageSize: CompositionExportStageSizeSchema.optional(),
     pngSequence: PngSequenceOptionsSchema.optional(),
     scope: ExportScopeSchema.optional(),
     capturedAt: z.string().datetime(),

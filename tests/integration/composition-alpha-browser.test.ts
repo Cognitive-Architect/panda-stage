@@ -1,0 +1,182 @@
+import { spawn } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { expect, it } from 'vitest';
+
+async function canvasReport(url: string, directory: string) {
+  const processHandle = spawn(process.env.CHROMIUM_PATH ?? 'chromium',
+    ['--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server', '--remote-debugging-pipe'],
+    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: directory, XDG_CACHE_HOME: directory } });
+  const requests = processHandle.stdio[3] as Writable;
+  const responses = processHandle.stdio[4] as Readable;
+  let sequence = 0, pending = '';
+  const waiting = new Map<number, (data: Record<string, unknown>) => void>();
+  responses.on('data', (chunk: Buffer) => {
+    pending += chunk.toString('utf8');
+    const packets = pending.split('\0');
+    pending = packets.pop() ?? '';
+    for (const packet of packets) {
+      if (!packet) continue;
+      const message = JSON.parse(packet) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+      if (message.id === undefined) continue;
+      waiting.get(message.id)?.(message.result ?? { failure: message.error?.message });
+      waiting.delete(message.id);
+    }
+  });
+  const failed = new Promise<never>((_, reject) => {
+    processHandle.once('error', reject);
+    processHandle.once('exit', code => reject(new Error(`Alpha test Chromium exited (${code}).`)));
+  });
+  async function call<T>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    const id = ++sequence;
+    const response = new Promise<Record<string, unknown>>(resolve => waiting.set(id, resolve));
+    requests.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+    const result = await Promise.race([response, failed]);
+    if (result.failure) throw new Error(String(result.failure));
+    return result as T;
+  }
+  try {
+    const { targetId } = await call<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await call<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+    await call('Page.navigate', { url }, sessionId);
+    for (let i = 0; i < 80; i++) {
+      const result = await call<{ result: { value?: string } }>('Runtime.evaluate',
+        { expression: "document.querySelector('pre')?.textContent", returnByValue: true }, sessionId);
+      const value = result.result.value;
+      if (value && value !== 'pending') return value;
+      await delay(100);
+    }
+    throw new Error('The Chromium canvas did not produce its reported pixels.');
+  } finally { processHandle.kill(); }
+}
+
+it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered layer group before applying its half opacity', async () => {
+  const { build } = await import('vite');
+  const result = await build({
+    configFile: false, mode: 'development', logLevel: 'silent', define: { 'process.env.NODE_ENV': JSON.stringify('development') },
+    build: { write: false, minify: false, lib: { entry: path.resolve('tests/fixtures/composition-alpha-harness.tsx'),
+      name: 'CompositionAlphaHarness', formats: ['iife'] },
+    },
+  });
+  const output = Array.isArray(result) ? result[0] : result;
+  if (!output || !('output' in output)) throw new Error('No browser alpha harness.');
+  const chunk = output.output.find(item => item.type === 'chunk');
+  if (!chunk || chunk.type !== 'chunk') throw new Error('No browser alpha module.');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'panda-composition-alpha-'));
+  try {
+    const page = path.join(dir, 'alpha.html');
+    await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
+    const report = await canvasReport(pathToFileURL(page).href, dir);
+    expect(report).toMatch(/^\{/);
+    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const { transitions } = JSON.parse(report!) as { transitions: Record<string, number[]> };
+    expect(transitions.dissolve?.[0]).toBeGreaterThan(120);
+    expect(transitions.dissolve?.[2]).toBeGreaterThan(120);
+    expect(transitions.wipeLeft).toEqual([0, 0, 255, 255]);
+    expect(transitions.wipeRight).toEqual([255, 0, 0, 255]);
+    expect(transitions.flash).toEqual([255, 255, 255, 255]);
+    expect(pixels.nativeWarp).toEqual({ moved: [37, 187, 238, 255], vacated: [0, 0, 0, 0] });
+    expect(pixels.nativeTrace).toEqual({ left: [255, 0, 0, 255], right: [0, 0, 255, 255], hole: [0, 0, 0, 0], elements: 2 });
+    expect(pixels.nativeSvg).toEqual({ outer: [230, 119, 34, 255], hole: [0, 0, 0, 0], warnings: 1, size: [64, 48] });
+    expect(pixels.nativeBoolean).toEqual({ kept: [37, 187, 238, 255], removed: [0, 0, 0, 0], curves: true });
+    expect(pixels.nativeArt).toEqual({ mid: [37, 187, 238, 255], corner: [0, 0, 0, 0], noRasterSource: true });
+    expect(pixels.adjusted.halo[3]).toBeGreaterThan(0);
+    expect(pixels.adjusted.halo[0]).toBeGreaterThan(245);
+    expect(pixels.adjusted.croppedHalo).toEqual([0, 0, 0, 0]);
+    expect(pixels.adjusted.inside[2]).toBeGreaterThan(245);
+    expect(pixels.adjusted.outside).toEqual(pixels.top);
+    expect(pixels.trail.absent).toEqual([0, 0, 0, 0]);
+    expect(pixels.trail.historic).toEqual(pixels.trail.backwards);
+    expect(pixels.trail.historic[2]).toBeGreaterThan(245);
+    expect(pixels.trail.historic[3]).toBe(128);
+    expect(pixels.effects.declared).not.toEqual(pixels.effects.swapped);
+    expect(pixels.effects.declared).not.toEqual(pixels.effects.swapsBlends);
+    const { backdropBlend } = JSON.parse(report!) as { backdropBlend: Record<string, Record<string, number[]>> };
+    expect(backdropBlend.zero?.exported).toEqual([255, 255, 255, 255]);
+    expect(backdropBlend.low?.exported).toEqual([253, 253, 254, 255]);
+    expect(backdropBlend.full?.exported).toEqual([32, 64, 128, 255]);
+    expect(backdropBlend.ordered?.exported).not.toEqual(backdropBlend.reversed?.exported);
+    for (const row of Object.values(backdropBlend)) {
+      expect(row.exported).toEqual(row.displayed);
+      expect(row.uncovered).toEqual([255, 255, 255, 255]);
+    }
+    expect(pixels.particles).toEqual({ same: true, differs: true, translucent: true, corner: [0, 0, 0, 0] });
+    const { nestedAlpha } = JSON.parse(report!) as { nestedAlpha: Record<string, number[]> };
+    expect(nestedAlpha.single?.[3]).toBe(128);
+    expect(nestedAlpha.overlap?.[3]).toBe(128);
+    expect(nestedAlpha.overlap).toEqual(nestedAlpha.top);
+    expect(nestedAlpha.outsideCrop).toEqual([0, 0, 0, 0]);
+    const { temporalOrder } = JSON.parse(report!) as { temporalOrder: Record<string, Record<string, number[]>> };
+    const temporal = temporalOrder;
+    expect(temporal.bare?.inside?.[0]).toBeGreaterThan(230);
+    expect(temporal.bare?.inside?.[3]).toBe(128);
+    expect(temporal.before?.inside).toEqual(temporal.bare?.inside);
+    expect(temporal.before?.current?.[2]).toBe(255);
+    expect(temporal.after?.inside?.[2]).toBe(255);
+    expect(temporal.after?.inside?.[3]).toBe(128);
+    expect(temporal.formal).toEqual(temporal.after);
+    expect(temporal.mask?.inside).toEqual(temporal.bare?.inside);
+    expect(temporal.mask?.outside).toEqual([0, 0, 0, 0]);
+    expect(temporal.adjustment?.inside).toEqual(temporal.after?.inside);
+    expect(temporal.adjustment?.outside).toEqual(temporal.bare?.outside);
+    const { multiplyTrail, controlTrail, additiveAlpha } = JSON.parse(report!) as {
+      multiplyTrail: Record<string, Record<string, number[]>>;
+      controlTrail: Record<string, Record<string, number[]>>;
+      additiveAlpha: Record<string, Record<string, number[]>>;
+    };
+    expect(controlTrail.preview?.inside).toEqual([128, 128, 128, 255]);
+    expect(multiplyTrail.preview?.inside).toEqual([0, 0, 0, 255]);
+    expect(multiplyTrail.preview?.current).toEqual([0, 0, 0, 255]);
+    expect(multiplyTrail.exported).toEqual(multiplyTrail.preview);
+    for (const row of Object.values(additiveAlpha)) {
+      expect(row.displayed).toEqual(row.exported);
+      expect(row.exported?.[3]).toBe(255);
+      expect(row.uncovered?.[3]).toBe(128);
+    }
+    const { geometricParticle } = JSON.parse(report!) as { geometricParticle: { fill: number[]; blank: number[]; media: number } };
+    expect(geometricParticle).toEqual({ fill: [238, 119, 68, 255], blank: [0, 0, 0, 0], media: 0 });
+    expect(pixels.bottom?.[3]).toBe(128);
+    expect(pixels.overlap?.[3]).toBe(128);
+    expect(pixels.top?.[3]).toBe(128);
+    expect(pixels.blank).toEqual([0, 0, 0, 0]);
+    expect(pixels.overlap).toEqual(pixels.top);
+    const { decodeRgbaPng, StreamingSpriteSheetPacker, trimRgbaImage } = await import('../../src/main/services/sprite-sheet-atlas');
+    const png = decodeRgbaPng(Buffer.from(pixels.png.split(',')[1]!, 'base64'));
+    const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
+    expect(read(png, 16, 8)).toEqual(pixels.top);
+    const packer = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });
+    packer.addFrame({ index: 0, name: 'Composition', timeMs: 0, durationMs: 42 }, trimRgbaImage(png, true));
+    const atlasPage = packer.flushCurrentPage()!;
+    const packed = atlasPage.frames[0]!;
+    const sprite = decodeRgbaPng(atlasPage.pngBytes);
+    expect(read(sprite, packed.frame.x + 16 - packed.spriteSourceSize.x, packed.frame.y + 8 - packed.spriteSourceSize.y)).toEqual(pixels.top);
+    // Pack the rendered effect, not its source PNG. Compare a genuine semi-transparent
+    // orange halo against Chromium's white and black background compositing.
+    const glowPng = decodeRgbaPng(Buffer.from(pixels.adjusted.renderedGlow.png.split(',')[1]!, 'base64'));
+    const sourceHalo = read(glowPng, 29, 10);
+    expect(sourceHalo).toEqual(pixels.adjusted.halo);
+    expect(sourceHalo[3]).toBeLessThan(255);
+    const glowPacker = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });
+    glowPacker.addFrame({ index: 0, name: 'Glow', timeMs: 0, durationMs: 42 }, trimRgbaImage(glowPng, true));
+    const glowAtlas = glowPacker.flushCurrentPage()!;
+    const glowSprite = decodeRgbaPng(glowAtlas.pngBytes);
+    const glowFrame = glowAtlas.frames[0]!;
+    const atlasHalo = read(glowSprite, glowFrame.frame.x + 29 - glowFrame.spriteSourceSize.x,
+      glowFrame.frame.y + 10 - glowFrame.spriteSourceSize.y);
+    expect(atlasHalo).toEqual(sourceHalo);
+    for (const [backdrop, level] of [[pixels.adjusted.renderedGlow.black, 0], [pixels.adjusted.renderedGlow.white, 255]] as const) {
+      const blend = atlasHalo[3]! / 255;
+      expect(backdrop[3]).toBe(255);
+      atlasHalo.slice(0, 3).forEach((channel, index) => {
+        expect(Math.abs(backdrop[index]! - Math.round(channel * blend + level * (1 - blend)))).toBeLessThanOrEqual(1);
+      });
+    }
+    // A premultiplied dark fringe would make the foreground blue visibly darker on white.
+    expect(pixels.top[2]).toBeGreaterThan(195);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 30000);

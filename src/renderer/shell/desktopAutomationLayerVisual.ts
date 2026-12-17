@@ -1,25 +1,37 @@
+import { legacyCharacterBakeExpressions } from '../../domain/services/CharacterControllerService';
+import { bakeLayerMotionRange, editLayerMotionBake } from '../../domain/services/ProceduralMotionBakeService';
 import { LayerService, evaluateShotAtTime, type Layer, type Project, type Shot } from '../../domain';
 import { removeLayerDepthKey, setLayerDepth, setLayerDepthKey } from '../../domain/layer-depth';
-import { resolvePinWarpAuthoringTimeMs } from '../../domain/pin-warp';
+import { listPinWarpHandles, readPinWarpTopology, resolvePinWarpAuthoringTimeMs } from '../../domain/pin-warp';
 import { resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'layer.visual.edit' }>;
 
 export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer: Layer, timeMs?: number) {
-  const sampled = timeMs === undefined ? undefined : evaluateShotAtTime(shot, timeMs, project);
+  const sampled = timeMs === undefined ? undefined : evaluateShotAtTime(shot, timeMs, project, { observeActionMix: true });
   const active = sampled?.layers.find(item => item.id === layer.id);
   const warp = active?.pinWarp;
   return {
     shotId: shot.id, layerId: layer.id,
     authored: { maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
+      proceduralMotion: layer.proceduralMotion ?? [],
+      characterBakeRanges: (layer.controllerUnboundRanges ?? []).map(range => ({ ...range,
+        legacyExpressions: legacyCharacterBakeExpressions(project, shot, layer, range.controllerId, range.startMs),
+      })),
       depth: layer.depth ?? null, cameraSpace: layer.cameraSpace ?? null, depthKeys: layer.depthKeys ?? [],
-      warp: layer.pinWarp ? { density: layer.pinWarp.mesh, restPins: layer.pinWarp.restPins,
+      warp: layer.pinWarp ? { density: layer.pinWarp.mesh, restPins: listPinWarpHandles(layer.pinWarp).map(handle => handle.rest),
+        topologyVersion: readPinWarpTopology(layer.pinWarp).version, handles: listPinWarpHandles(layer.pinWarp).map((handle, index) => ({ ...handle, index })),
         poseTimesMs: layer.pinWarp.poses.map(pose => pose.timeMs) } : null },
     ...(active ? { timeDomain: 'shot-local', timeMs: sampled?.timeMs,
-      evaluated: { coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
+      evaluated: { proceduralMotion: active.proceduralMotion ?? null, coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
         depth: active.effectiveDepth ?? 0, cameraSpace: active.effectiveCameraSpace ?? 'world',
-        warp: warp?.status === 'valid' ? { status: warp.status, pins: warp.pins, poseMode: warp.mode,
+        ...(active.layeredCharacterAction?.mix ? {
+          actionContributions: active.layeredCharacterAction.mix.map(({ action, eventId, weight, localTimeMs }) =>
+            ({ actionId: action.id, eventId, weight, localTimeMs })),
+        } : {}),
+        ...(active.layeredCharacterAction?.channelMix ? { actionChannels: active.layeredCharacterAction.channelMix } : {}),
+        warp: warp?.status === 'valid' && layer.pinWarp ? { status: warp.status, pins: listPinWarpHandles(layer.pinWarp).map(handle => warp.pins[handle.index]), poseMode: warp.mode,
           flippedTriangleCount: warp.mesh.flippedTriangleCount } : warp ?? null } } : {}),
   };
 }
@@ -32,6 +44,7 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
   const service = new LayerService();
   let updated: Project;
   let timeMs: number | undefined;
+  let bakeReport: { keyCount: number; ranges: unknown } | undefined;
   switch (edit.kind) {
     case 'coverage-mask':
       updated = service.setMaskTargets(project, shotId, layerId, edit.targetLayerIds);
@@ -53,13 +66,44 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
       timeMs = edit.timeMs;
       updated = removeLayerDepthKey(project, shotId, layerId, timeMs);
       break;
+    case 'motion.bake': {
+      const baked = bakeLayerMotionRange(project, { ...edit, shotId, layerId });
+      updated = baked.project;
+      timeMs = edit.startMs;
+      bakeReport = { keyCount: baked.keyCount, ranges: baked.ranges };
+      break;
+    }
+    case 'motion.bake.key':
+    case 'motion.bake.restore':
+      updated = editLayerMotionBake(project, { ...edit, shotId, layerId });
+      timeMs = edit.kind === 'motion.bake.key' ? edit.key.timeMs : edit.startMs;
+      break;
+    case 'motion.controllers':
+      updated = service.setProceduralMotion(project, shotId, layerId, edit.controllers);
+      break;
     case 'warp.bind':
       timeMs = resolvePinWarpAuthoringTimeMs(edit.timeMs, shot.durationMs);
       updated = service.bindPinWarp(project, shotId, layerId, timeMs);
       break;
-    case 'warp.pin':
+    case 'warp.pin': {
       timeMs = resolvePinWarpAuthoringTimeMs(edit.timeMs, shot.durationMs);
-      updated = service.setPinWarpPin(project, shotId, layerId, timeMs, edit.pinIndex, edit.point);
+      const warp = layer.pinWarp;
+      if (!warp) throw new Error('No active pin warp on this layer.');
+      const version = readPinWarpTopology(warp).version;
+      if (edit.topologyVersion !== undefined && edit.topologyVersion !== version ||
+        edit.pinIndex !== undefined && version !== (edit.topologyVersion ?? 0)) {
+        throw new Error('The pin list changed. Read the current topology version and stable pin ID.');
+      }
+      const pinId = edit.pinId ?? listPinWarpHandles(warp)[edit.pinIndex!]?.id;
+      if (!pinId) throw new Error('This point ordinal is no longer present.');
+      updated = service.setPinWarpControl(project, shotId, layerId, timeMs, pinId, edit.point);
+      break;
+    }
+    case 'warp.pin.add':
+      updated = service.addPinWarpControl(project, shotId, layerId, edit.rest);
+      break;
+    case 'warp.pin.remove':
+      updated = service.removePinWarpControl(project, shotId, layerId, edit.pinId);
       break;
     case 'warp.add-pose':
       timeMs = resolvePinWarpAuthoringTimeMs(edit.timeMs, shot.durationMs);
@@ -82,5 +126,5 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
   }
   const resultShot = updated.shots.find(item => item.id === shotId)!;
   const resultLayer = resultShot.layers.find(item => item.id === layerId)!;
-  return { project: updated, value: { editKind: edit.kind, ...summarizeDesktopLayerVisual(updated, resultShot, resultLayer, timeMs) } };
+  return { project: updated, value: { editKind: edit.kind, ...(bakeReport ? { bake: bakeReport } : {}), ...summarizeDesktopLayerVisual(updated, resultShot, resultLayer, timeMs) } };
 }

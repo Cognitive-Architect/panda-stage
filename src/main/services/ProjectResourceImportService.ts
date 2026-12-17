@@ -1,4 +1,8 @@
+import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
+import type { ResourceLibraryMode, ResourceLibraryResourceKind } from '../../domain/models/importProvenance';
+import { DEFAULT_RESOURCE_LIBRARY_MODE } from '../../domain/models/importProvenance';
+import { installNativeLibraryDefinition, upgradeNativeLibraryDefinition } from './NativeLibraryInstallationService';
 import type { BorrowedRig } from '../../domain/models/character';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
   ExternalAppearancePlanRequest, ExternalAppearancePlanResponse } from '../../shared/character-appearance-api';
@@ -118,6 +122,7 @@ export interface ProjectResourceImportOperation {
   createdShotIds: string[];
   shotTemplateResults?: Array<{ sourceId: string; targetId: string; mode: 'instantiate' | 'retain' }>;
   importedShotTemplateIds?: string[];
+  compositionResults?: { sourceId: string; targetId: string }[];
   wholeShotResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
   importedActions?: { sourceId: string; characterId: string; actionId: string }[];
@@ -143,6 +148,18 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
+  library?: { entryId: string; versionId: string; characterId: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
+}
+
+function canShareAssetIdentity(project: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+  const installed = project.libraryInstallations?.find(row => row.targetId === target.id && row.kind === target.kind);
+  const direct = publication?.resource?.id === source.id &&
+    (publication.resource.kind === 'audio' || publication.resource.kind === 'image');
+  if (!direct) return !installed;
+  // Identical bytes only qualify for the same installed relationship. In
+  // particular, a following A and a frozen B must not share an editable asset ID.
+  return installed?.entryId === publication.entryId && installed.versionId === publication.versionId &&
+    installed.sourceId === source.id && installed.mode === (publication.mode ?? DEFAULT_RESOURCE_LIBRARY_MODE);
 }
 
 interface PreflightSourceAsset {
@@ -211,6 +228,7 @@ export class ProjectResourceImportService {
     rawSourceRoot: string,
     includeActions = false,
     includeWholeShots = false,
+    library?: SelectionSession['library'],
   ): Promise<ProjectResourceImportChooseResponse> {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
@@ -260,11 +278,9 @@ export class ProjectResourceImportService {
     }
 
     const options = buildProjectResourceImportCatalog(
-      sourceProject,
-      target.project,
-      includeActions,
-      includeWholeShots,
-    );
+      sourceProject, target.project, includeActions, includeWholeShots,
+    ).filter(item => library?.resource ? item.kind === library.resource.kind && item.id === library.resource.id
+      : !library?.sync || item.kind === 'character' && item.id === library.characterId);
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
       const oldest = this.selections.keys().next().value;
@@ -306,6 +322,7 @@ export class ProjectResourceImportService {
       sourceRoot,
       sourceProject,
       sourceProjectName: sourceProject.name,
+      ...(library ? { library } : {}),
       options,
       ...(request.forAppearance ? { appearanceImages, appearanceRigs } : {}),
     };
@@ -317,6 +334,8 @@ export class ProjectResourceImportService {
       sourceToken,
       sourceProjectName: session.sourceProjectName,
       items: options,
+      ...(session.library?.resource && session.library.resource.kind !== 'character' ? { preferVerifiedAssetReuse: true } : {}),
+      ...(session.library?.nativeUpgrade ? { recommendedResource: session.library.nativeUpgrade.recommendation } : {}),
       ...(request.forAppearance ? {
         appearanceImages: [...appearanceImages.values()].map(row => row.preview),
         appearanceRoles: sourceProject.characters.flatMap(character => {
@@ -379,7 +398,7 @@ export class ProjectResourceImportService {
     session: SelectionSession,
     operation: ProjectResourceImportOperation,
   ): Promise<ProjectResourceImportContinuation | undefined> {
-    if (session.appearanceImages || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
+    if (session.appearanceImages || session.library?.sync || session.library?.resource || this.now().getTime() - session.createdAt > SELECTION_TTL_MS) return;
     const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
     if (!projectsEqual(source, session.sourceProject)) return;
     const tracked = this.getCurrentProjectSnapshot(operation.projectRoot);
@@ -388,7 +407,7 @@ export class ProjectResourceImportService {
         (tracked.revision !== operation.savedRevision && tracked.revision !== operation.baseRevision)) return;
     const sourceToken = this.createUniqueId(new Set([...this.selections.keys(), session.sourceToken]));
     const items = buildProjectResourceImportCatalog(source, operation.project,
-      session.options.some(item => item.kind === 'character-action'),
+      session.options.some(item => ['character-action', 'character-pose', 'character-skin'].includes(item.kind)),
       session.options.some(item => item.kind === 'whole-shot'));
     const continuation = ProjectResourceImportContinuationSchema.parse({ sourceToken, items, sourceProjectName: session.sourceProjectName });
     this.pruneSelections();
@@ -564,12 +583,18 @@ export class ProjectResourceImportService {
       request.baseRevision,
       request.openInstanceId ?? session.targetOpenInstanceId ?? undefined,
     );
+    if (session.library?.sync) {
+      const preview = previewResourceLibraryCharacterSync(target.project, session.library.sync.installedCharacterId,
+        session.library.sync.previous, session.sourceProject, session.library.sync.context);
+      if (preview.mode !== 'follow') throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '只有跟随来源的角色可以同步。');
+    }
     const plan = buildProjectResourceImportPreview(
       session.sourceProject,
       target.project,
       request.resources,
-      request.reuseIdenticalAssets ?? false,
+      request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
+      (source, candidate) => canShareAssetIdentity(target.project, session.library, source, candidate),
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
       ok: true,
@@ -641,6 +666,10 @@ export class ProjectResourceImportService {
     }
 
     const selected = this.resolveSelection(session, request.resources);
+    if (session.library?.sync && (selected.length !== 1 || selected[0]?.kind !== 'character' ||
+        selected[0]?.id !== session.library.characterId || request.reuseDefinitions?.length)) {
+      throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '同步只能使用已选定的角色和版本，不复用其他角色定义。');
+    }
     const closure = collectProjectResourceClosure(session.sourceProject, selected);
     if (closure.issues.length > 0) {
       throw this.error(
@@ -786,13 +815,14 @@ export class ProjectResourceImportService {
 
           for (const item of effectivePreflight) {
             let reusable: Asset | null = null;
-            if (request.reuseIdenticalAssets) {
+            if (request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character')) {
               const candidates = findProvablyReusableTargetAssets(
                 current.project,
                 item.sourceAsset,
                 item.sha256,
               );
               for (const candidateAsset of candidates) {
+                if (!canShareAssetIdentity(current.project, session.library, item.sourceAsset, candidateAsset)) continue;
                 const verified = await this.verifyReusableTargetAsset(
                   transaction.projectRoot,
                   candidateAsset,
@@ -859,6 +889,35 @@ export class ProjectResourceImportService {
             selections: selected,
           });
 
+          let syncFiles: Set<string> | undefined;
+          if (session.library?.sync) {
+            const stagedCharacter = candidate.importedCharacters[0];
+            if (!stagedCharacter) throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '同步版本没有可用角色。');
+            const updated = applyResourceLibraryCharacterSync(current.project, session.library.sync.previous, session.sourceProject,
+              candidate.project, session.library.sync.installedCharacterId, stagedCharacter, session.library.sync.context);
+            candidate.project = updated.project;
+            const existing = new Set(current.project.assets.map(item => item.id));
+            candidate.importedAssets = updated.project.assets.filter(asset => !existing.has(asset.id));
+            syncFiles = new Set(candidate.importedAssets.map(asset => path.basename(asset.relativePath)));
+            candidate.importedCharacters = [];
+            candidate.importedAnimations = [];
+            candidate.importedVoiceProfiles = [];
+            candidate.reusedAssetIds = [];
+            candidate.nameConflicts = [];
+          } else if (session.library?.nativeUpgrade) {
+            candidate.project = upgradeNativeLibraryDefinition(current.project, candidate, selected[0]!, session.library, session.library.nativeUpgrade.installationId, session.sourceProject);
+          } else if (session.library?.resource && session.library.resource.kind !== 'character') {
+            candidate.project = installNativeLibraryDefinition(current.project, candidate, session.library.resource.kind, selected[0]!, session.library, session.sourceProject);
+          } else if (session.library && candidate.importedCharacters.length) {
+            const { entryId, versionId, characterId, mode } = session.library;
+            const installed = candidate.importedCharacters.map(character => character.importProvenance?.sourceDefinitionId === characterId
+              ? { ...character, importProvenance: { ...character.importProvenance, library: { entryId, versionId, mode: mode ?? DEFAULT_RESOURCE_LIBRARY_MODE } } }
+              : character);
+            candidate.importedCharacters = installed;
+            candidate.project = ProjectSchema.parse({ ...candidate.project, characters: candidate.project.characters.map(character =>
+              installed.find(row => row.id === character.id) ?? character) });
+          }
+
           // If every selected definition was reused with zero new assets or
           // definitions, avoid writing a no-op project revision to disk.
           if (candidate.project === current.project) {
@@ -882,7 +941,8 @@ export class ProjectResourceImportService {
               importedVoiceProfiles: candidate.importedVoiceProfiles,
               createdShotIds: candidate.createdShotIds,
               ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
-              ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
+              ...(candidate.compositionResults?.length ? { compositionResults: candidate.compositionResults } : {}),
+            ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
               ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
               ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
               ...(candidate.importedMotionPresetIds?.length ? { importedMotionPresetIds: candidate.importedMotionPresetIds } : {}),
@@ -893,6 +953,7 @@ export class ProjectResourceImportService {
           }
 
           for (const file of filesToCopy) {
+            if (syncFiles && !syncFiles.has(file.fileName)) continue;
             const targetPath = await this.fileSystem.copyIntoAssetsAtomically(
               transaction.projectRoot,
               file.sourcePath,
@@ -944,6 +1005,7 @@ export class ProjectResourceImportService {
             importedVoiceProfiles: candidate.importedVoiceProfiles,
             createdShotIds: candidate.createdShotIds,
             ...(candidate.shotTemplateResults.length ? { shotTemplateResults: candidate.shotTemplateResults } : {}),
+            ...(candidate.compositionResults?.length ? { compositionResults: candidate.compositionResults } : {}),
             ...(candidate.wholeShotResults?.length ? { wholeShotResults: candidate.wholeShotResults } : {}),
             ...(candidate.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: candidate.importedAnimationSegmentIds } : {}),
             ...(candidate.importedActions?.length ? { importedActions: candidate.importedActions } : {}),
@@ -1019,7 +1081,7 @@ export class ProjectResourceImportService {
     const unsupported: string[] = [];
     for (const selection of selections) {
       const key = resourceKey(selection);
-      const mode = selection.templateMode ?? 'instantiate';
+      const mode = session.library?.resource?.kind === 'shot-template' ? 'retain' : selection.templateMode ?? 'instantiate';
       if (seen.has(key)) {
         if (selection.kind === 'character-action') unsupported.push('Select each action only once.');
         if (selection.kind === 'whole-shot') unsupported.push('Select each complete Shot only once.');
@@ -1033,7 +1095,7 @@ export class ProjectResourceImportService {
       } else if (!option.supported) {
         unsupported.push(`${option.name}：${option.reason ?? '无法导入'}`);
       } else {
-        selected.push(selection);
+        selected.push(session.library?.resource?.kind === 'shot-template' ? { ...selection, templateMode: 'retain' } : selection);
       }
     }
     if (unsupported.length > 0) {
@@ -1294,6 +1356,13 @@ export class ProjectResourceImportService {
       revision: snapshot.revision,
       openInstanceId: snapshot.openInstanceId,
     };
+  }
+
+  hasActiveLibrarySelection(entryId: string, versionId: string) {
+    this.pruneSelections();
+    return [...this.selections.values()].some(({ library }) =>
+      library?.entryId === entryId && (library.versionId === versionId ||
+        library.sync?.previous.id === versionId || library.sync?.context?.earlierVersions?.has(versionId)));
   }
 
   private getSelection(sourceToken: string): SelectionSession | null {

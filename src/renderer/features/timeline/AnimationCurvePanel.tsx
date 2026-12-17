@@ -7,6 +7,7 @@ import {
   characterFaceAndMouthPartIds, editAnimationPropertyKey, editOpacityEventKey, evaluateAnimationEase,
   evaluateRichEasing, inspectAnimationCurve, getRichEasingPropertyApplicability, keySelectedAnimationTargets,
   resolveTimelineFrameTime, retimeAnimationPropertyRange, richEasingPresetId, saveLayeredCharacterAction,
+  upsertCharacterActionEvent,
   type AnimationBezier, type AnimationInterpolation, type AnimationKey, type Layer, type RichEasingDirection,
   type RichEasingFamily, type RichEasingPresetId, type Shot, type AnimationTargetRef, type AnimationTrack,
 } from '../../../domain';
@@ -58,6 +59,7 @@ type CurveTrack = AnimationTrack | {
   property: 'opacity';
   target: AnimationTargetRef;
   eventId: string;
+  fade?: 'fadeInCurve' | 'fadeOutCurve';
   keys: AnimationKey[];
 };
 type RichEasingSelection = {
@@ -82,7 +84,8 @@ type RichEasingDraftBinding = {
 
 export function hasAnimationCurveTracks(shot: Shot, layer: Layer): boolean {
   return Boolean(layer.shotMotion?.tracks.length || shot.timelineEvents.some(
-    (event) => event.layerId === layer.id && event.type === 'opacity' && event.endMs > event.startMs,
+    (event) => event.layerId === layer.id && (event.type === 'opacity' && event.endMs > event.startMs ||
+      event.type === 'character-action' && Boolean(event.fadeInMs || event.fadeOutMs)),
   ));
 }
 
@@ -98,9 +101,24 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     selectionStore.subscribe,
     selectionStore.getSelectedTimeItems,
   );
-  const selectedBatchKeys = selectedTimeItems.filter((item) => item.kind === 'property-key');
+  const batchKeys = selectedTimeItems.filter((item) => item.kind === 'property-key');
   for (const event of shot.timelineEvents) {
-    if (event.layerId !== layer.id || event.type !== 'opacity' || event.endMs <= event.startMs) continue;
+    if (event.layerId !== layer.id || event.endMs <= event.startMs) continue;
+    if (event.type === 'character-action') {
+      for (const [fade, duration] of [['fadeInCurve', event.fadeInMs], ['fadeOutCurve', event.fadeOutMs]] as const) {
+        if (!duration) continue;
+        const edge = fade === 'fadeInCurve' ? event.startMs : event.endMs;
+        const start = fade === 'fadeInCurve' ? edge : Math.max(event.startMs, edge - duration);
+        const end = fade === 'fadeInCurve' ? Math.min(event.endMs, edge + duration) : edge;
+        tracks.push({ property: 'opacity', target: { kind: 'layer', layerId: layer.id }, eventId: event.id, fade,
+          keys: [
+            { timeMs: start, value: 0, interpolationToNext: event[fade]?.interpolation ?? 'linear', curveToNext: event[fade]?.curve },
+            { timeMs: end, value: 1, interpolationToNext: 'linear' },
+          ] });
+      }
+      continue;
+    }
+    if (event.type !== 'opacity') continue;
     tracks.push({
       property: 'opacity', target: { kind: 'layer', layerId: layer.id }, eventId: event.id,
       keys: [
@@ -128,10 +146,12 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
   const instance = editorProjectStore.getProjectInstanceId();
-  const trackKey = (entry: CurveTrack) => entry.property === 'opacity' ? entry.eventId
+  const trackKey = (entry: CurveTrack) => entry.property === 'opacity' ? (entry.fade ? `${entry.eventId}:${entry.fade}` : entry.eventId)
     : JSON.stringify([entry.property, animationTargetIdentity(entry.target)]);
   const track = tracks.find((entry) => trackKey(entry) === trackId) ?? tracks[0];
   const currentTrackKey = track ? trackKey(track) : '';
+  const fadeTrack = track?.property === 'opacity' ? track.fade : undefined;
+  const selectedBatchKeys = fadeTrack ? [] : batchKeys;
   const targets = [...(layer.shotMotion?.adaptiveBasis?.parts ?? []), ...(layer.shotMotion?.nodeBases ?? []), ...(layer.shotMotion?.graphicBasis ? [layer.shotMotion.graphicBasis] : [])].map(({ target }) => target);
   const selected = targets.filter((target) => selectedTargets.includes(animationTargetIdentity(target)));
   const index = Math.max(0, track?.keys.findIndex(({ timeMs }) => timeMs === keyTime) ?? 0);
@@ -250,6 +270,16 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
 
   function edit(change: Partial<AnimationKey>, project = snapshot.project) {
     if (!key || !track) return project;
+    if (track.property === 'opacity' && track.fade) {
+      const event = shot.timelineEvents.find(row => row.id === track.eventId && row.type === 'character-action');
+      if (event?.type !== 'character-action') return project;
+      const interpolation = change.interpolationToNext ?? key.interpolationToNext;
+      const curve = Object.hasOwn(change, 'curveToNext') ? change.curveToNext : key.curveToNext;
+      return upsertCharacterActionEvent(project, shot.id, layer.id, { eventId: event.id,
+        actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
+        blend: { [track.fade]: { interpolation, ...(curve ? { curve } : {}) } },
+      });
+    }
     if (track.property === 'opacity') return editOpacityEventKey(project, shot.id, layer.id, track.eventId, key.timeMs, change);
     return editAnimationPropertyKey(project, {
       shotId: shot.id, target: track.target, property: track.property, keyTimeMs: key.timeMs,
@@ -498,12 +528,13 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         }}>
           {trackMissing ? <option value="" disabled>原属性已失效</option> : null}
           {tracks.map((entry) => <option key={trackKey(entry)} value={trackKey(entry)}>
-            {targetLabel(entry.target)} · {properties[entry.property]}
+            {targetLabel(entry.target)} · {entry.property === 'opacity' && entry.fade
+              ? (entry.fade === 'fadeInCurve' ? '动作淡入' : '动作淡出（剩余权重）') : properties[entry.property]}
             {entry.property === 'opacity' ? ` ${formatTimecode(entry.keys[0]!.timeMs)}` : ''}
           </option>)}
         </select></label>
         {track && key && !trackMissing ? <>
-        <label>关键帧<select value={key.timeMs} onChange={(event) => {
+        {!fadeTrack && <><label>关键帧<select value={key.timeMs} onChange={(event) => {
           cancel(); setKeyTime(Number(event.target.value)); setRichSelection(null);
         }}>
           {track.keys.map(({ timeMs }) => <option key={timeMs} value={timeMs}>{formatTimecode(timeMs)}</option>)}
@@ -514,7 +545,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
           }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} /></label>
         <label>值<input key={`value-${key.timeMs}-${key.value}`} type="number" step="any" disabled={layer.locked}
           defaultValue={key.value} onBlur={(event) => { if (event.target.value !== '') commit({ value: Number(event.target.value) }); }}
-          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} /></label>
+          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} /></label></>}
         {next ? <label>插值<select disabled={layer.locked} value={curve ? 'custom' : key.interpolationToNext}
           onChange={(event) => commit({ interpolationToNext: event.target.value as AnimationInterpolation, curveToNext: undefined })}>
           {curve ? <option value="custom" disabled>自定义</option> : null}
@@ -652,7 +683,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
             onCancel={() => { if (handles) cancel(); }} />)}
         </div>
       </details>}
-      {rangeKeys.length > 1 ? <details className="animation-key-selection" open data-testid="rich-easing-section"
+      {!fadeTrack && rangeKeys.length > 1 ? <details className="animation-key-selection" open data-testid="rich-easing-section"
         data-rich-easing-draft={richDraftStatus}>
         <summary>丰富缓动</summary>
         {!richApplicability.applicable ? (

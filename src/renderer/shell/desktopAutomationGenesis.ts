@@ -1,3 +1,4 @@
+import { directorPreviewProject, summarizeDirectorIntent } from '../../domain/scene/director-intent-report';
 import type { ProductionSavedSlot } from '../../shared/structured-script-input';
 import type { GenesisScriptCommitResponse } from '../../shared/genesis-script-api';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -72,9 +73,22 @@ async function executeGenesisScript(
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
+    const alternatePreview = command.directorPreview?.variant === 'alternate';
+    const chooseAlternate = alternatePreview && command.directorPreview?.choose === true;
+    const wantsAlternate = alternatePreview && (chooseAlternate || command.name === 'script.plan');
+    const namedAlternate = command.direction?.alternateStyleId &&
+      command.direction.alternateStyleId !== command.direction.styleId;
+    const baselineChosen = wantsAlternate && !namedAlternate && command.direction?.keepTake === true;
+    if (!existing && wantsAlternate && (!namedAlternate && !baselineChosen || baselineChosen && command.update))
+      return fail('INVALID_REQUEST', '没有可提交的替代方案；新建镜头可开启保留备选以使用无风格基准。');
+    // A preview with a named alternate returns that candidate's own token,
+    // even before confirmation. Applying that token does not re-run scheduling.
+    const alternateChosen = Boolean(wantsAlternate && (namedAlternate || baselineChosen));
+    const direction = wantsAlternate && namedAlternate && command.direction?.alternateStyleId ? { ...command.direction,
+      styleId: command.direction.alternateStyleId, alternateStyleId: command.direction.styleId, keepTake: true } : command.direction;
     const planned = existing ? undefined : await actions.plan({
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
-      speechPace: command.speechPace, extendShotForPerformance: command.extendShotForPerformance,
+      speechPace: command.speechPace, direction, ...(baselineChosen ? { directorBaseline: true } : {}), extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
     });
@@ -88,7 +102,17 @@ async function executeGenesisScript(
     }
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
-      return { ok: true, data: { command: command.name, planToken: planned.token,
+      const candidate = planned.plan.candidateProject;
+      const shotIds = planned.update?.changedShotIds ?? planned.plan.createdShotIds;
+      const first = command.directorPreview?.shotId ?? shotIds[0];
+      if (first && !shotIds.includes(first)) return fail('INVALID_REQUEST', '预览镜头不属于这个候选。');
+      const display = candidate && first ? directorPreviewProject(candidate, first, alternateChosen ? 'primary' : command.directorPreview?.variant ?? 'primary') : null;
+      if (baselineChosen && first && !candidate?.shotTakes?.some(row => row.shotId === first))
+        return fail('INVALID_REQUEST', '这个镜头没有可提交的无风格基准。');
+      const previewed = (command.previewCandidate || command.directorPreview) && display && first ? actions.preview(display, first) : false;
+      const director = summarizeDirectorIntent(planned.plan, shotIds, command.directorPreview?.sampleTimesMs);
+      return { ok: true, data: { command: command.name, planToken: planned.token, previewed,
+        ...(director ? { director } : {}), selectedCandidate: alternateChosen ? 'alternate' : 'primary',
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
@@ -121,6 +145,7 @@ async function executeGenesisScript(
       return { ok: true, data: { command: command.name, ...(request.productionSlotAliases ? { slotAliases } : {}), ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
         ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
         firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
+        ...(result.receiptId ? { receiptId: result.receiptId } : {}), ...(result.replayed ? { replayed: true } : {}),
         ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
     };
     const token = existing ?? (planned?.ok ? planned.token : '');

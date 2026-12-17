@@ -1,3 +1,8 @@
+import type { NativeSvgPlan } from '../native-graphic-svg';
+import { computeNativeGraphicBoolean, type NativeGraphicBooleanOperation } from '../native-graphic-boolean';
+import { NativeGraphicDrawingSchema, type NativeGraphicDrawing, type NativeGraphicPaintEdit } from '../models/nativeGraphicDrawing';
+import { editNativeGraphicRegion, nativeGraphicContours } from '../native-graphic-drawing';
+import { CharacterService } from './CharacterService';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -10,6 +15,8 @@ import {
 } from '../evaluate-fla-graphic';
 import {
   cloneFlaEditableShapeRegion,
+  computeFlaShapeRegionBounds,
+  transformCommands,
   unionFlaShapeRegionBounds,
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
@@ -883,6 +890,200 @@ function replaceSiblingsInStructure(
 
 function reindexDrawOrder(nodes: readonly FlaGraphicStructureNode[]): FlaGraphicStructureNode[] {
   return nodes.map((node, index) => (node.drawOrder === index ? node : { ...node, drawOrder: index }));
+}
+
+/** A true authoring canvas: no external FLA, bitmap, or synthetic file. */
+export function createBlankNativeGraphicDefinition(project: Project, input: {
+  name?: string; width: number; height: number; createId?: () => string;
+}): CreateNativeGraphicResult {
+  const createId = input.createId ?? (() => crypto.randomUUID());
+  const name = uniqueDefinitionName(project, input.name?.trim() || NATIVE_GRAPHIC_DEFAULT_NAME);
+  const { width, height } = input;
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || width > 8192 || height > 8192)
+    throw new Error('画布宽高须为 1–8192 的整数。');
+  const canvas = { width, height };
+  const durationMs = 1000 / NATIVE_GRAPHIC_SOURCE_FPS;
+  const definition = FlaGraphicDefinitionSchema.parse({
+    id: createId(), kind: 'fla-graphic', name, durationMs,
+    source: { origin: 'native', targetKind: 'graphic-symbol', targetName: name,
+      startFrameIndex: 0, endFrameIndex: 0, sourceFps: NATIVE_GRAPHIC_SOURCE_FPS,
+      canvas, anchor: { x: 0, y: 0 }, documentCanvas: canvas },
+    frames: [{ ordinal: 0, sourceFrameIndex: 0, sourceViewport: { x: 0, y: 0, ...canvas },
+      offset: { x: 0, y: 0 }, startMs: 0, durationMs, createdBySequenceImport: false }],
+    structure: { version: 1, frames: [{ ordinal: 0, layers: [{ name: NATIVE_GRAPHIC_LAYER_NAME, nodes: [] }] }] },
+  });
+  return { animationId: definition.id, name, project: ProjectSchema.parse({ ...project, animations: [...project.animations, definition] }) };
+}
+
+/** Install a checked SVG plan as one native authoring change. The source file is never retained. */
+export function createNativeGraphicFromSvgPlan(project: Project, plan: NativeSvgPlan, input: {
+  name?: string; createId?: () => string;
+} = {}): CreateNativeGraphicResult {
+  if (!plan.shapes.length) throw new Error('没有兼容的 SVG 几何，工程未更改。');
+  const created = createBlankNativeGraphicDefinition(project, { ...input, width: plan.width, height: plan.height });
+  const { definition } = resolveNativeEditableDefinition(created.project, created.animationId);
+  const createId = input.createId ?? (() => crypto.randomUUID());
+  const structure = definition.structure!;
+  const frame = structure.frames[0]!;
+  const byPath: Record<string, FlaGraphicShapeNodeOverride> = {};
+  const nodes = plan.shapes.map((shape, drawOrder) => {
+    const id = newNativeNodeId(createId);
+    const region = shape.region;
+    const baseViewBox = { ...region.bounds, width: Math.max(1, region.bounds.width), height: Math.max(1, region.bounds.height) };
+    const built = buildNativeNodeFromLeaf({ kind: 'vector', label: shape.label, worldTransform: shape.matrix,
+      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, drawOrder, shape.matrix, IDENTITY_MATRIX);
+    byPath[JSON.stringify([id])] = built.shapeOverride!;
+    return built.node;
+  });
+  const next = FlaGraphicStructureSchema.parse({ ...structure, frames: [{ ...frame, layers: [{ ...frame.layers[0], nodes }] }] });
+  return { ...created, project: commitNativeStructure(created.project, created.animationId, next, { '0': byPath }) };
+}
+
+export function setNativeGraphicDrawing(project: Project, input: { animationId: string; frameOrdinal: number; layerIndex?: number;
+  nodePath?: readonly string[]; regionRef?: string; drawing: NativeGraphicDrawing;
+  geometryOnly?: boolean; paintEdits?: readonly NativeGraphicPaintEdit[]; createId?: () => string }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const { frame, authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
+  const structure = definition.structure!;
+  const layerIndex = input.layerIndex ?? 0;
+  const drawing = NativeGraphicDrawingSchema.parse(input.drawing);
+  const contours = nativeGraphicContours(drawing.geometry);
+  const shapeId = input.nodePath?.at(-1) ?? newNativeNodeId(input.createId ?? (() => crypto.randomUUID()));
+  const previous = input.nodePath && locateNodeInFrame(structure, authoredOrdinal, input.nodePath);
+  if (input.nodePath && (!previous || previous.siblings[previous.index]?.type !== 'opaque'))
+    throw new Error('所选作者帧的形状已不存在。');
+  const original = previous ? previous.siblings[previous.index] : undefined;
+  const existing = definition.flaGraphicSharedShapeOverrides?.[String(authoredOrdinal)]?.[JSON.stringify(input.nodePath)];
+  const authored = input.regionRef ? existing?.regions.find(row => row.regionRef === input.regionRef) :
+    existing?.regions.length === 1 ? existing.regions[0] : undefined;
+  if (previous && (!authored || existing?.extractedRegions.length))
+    throw new Error('此节点不是可直接重画的原生轮廓，请用现有的区域钢笔和顶点工具。');
+  if (!previous && (input.regionRef || input.geometryOnly || input.paintEdits !== undefined))
+    throw new Error('改点或局部改色前，请先选定现有的样式区。');
+  if (!previous && !frame.layers[layerIndex]) throw new Error('找不到当前作者帧的图形图层。');
+  const region: FlaEditableShapeRegion = authored && (input.geometryOnly || input.paintEdits !== undefined) ?
+    editNativeGraphicRegion(authored, drawing, input.geometryOnly ? [] : input.paintEdits ?? []) : {
+    regionRef: authored?.regionRef ?? 'native-outline',
+    fill: { kind: 'solid', color: drawing.fill ?? '#000000', opacity: drawing.fill ? drawing.opacity : 0, fillRule: 'nonzero' },
+    contours,
+    strokes: drawing.stroke ? contours.map(contour => ({ color: drawing.stroke!.color, lineWidth: drawing.stroke!.width,
+      opacity: drawing.opacity, lineCap: 'round', lineJoin: 'round', miterLimit: 4, closed: contour.closed, commands: contour.commands })) : [],
+    bounds: { x: 0, y: 0, width: 1, height: 1 },
+  };
+  const calculated = computeFlaShapeRegionBounds(region);
+  region.bounds = calculated ? { ...calculated, width: Math.max(1, calculated.width), height: Math.max(1, calculated.height) } : region.bounds;
+  const nodePath = input.nodePath ?? [shapeId];
+  if (previous && original && existing && authored) {
+    const regions = existing.regions.map(row => row.regionRef === authored.regionRef ? region : row);
+    const baseViewBox = unionFlaShapeRegionBounds(regions) ?? existing.baseViewBox;
+    const next = replaceSiblingsInStructure(structure, authoredOrdinal, previous, previous.siblings.map((row, index) =>
+      index === previous.index ? { ...original, fallbackViewBox: baseViewBox } : row));
+    const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, {
+      ...existing, baseViewBox, regions,
+    });
+    return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath,
+      project: commitNativeStructure(project, definition.id, next, overrides) };
+  }
+  const built = buildNativeNodeFromLeaf({ kind: 'vector', label: '原生轮廓', worldTransform: IDENTITY_MATRIX,
+    baseViewBox: region.bounds, regions: [region], residueStrokes: [], clipPaths: [] },
+    shapeId, frame.layers[layerIndex]!.nodes.length, IDENTITY_MATRIX, IDENTITY_MATRIX);
+  const nextStructure = FlaGraphicStructureSchema.parse({ ...structure, frames: structure.frames.map(row => row.ordinal === authoredOrdinal ? {
+      ...row, layers: row.layers.map((layer, i) => i === layerIndex ? { ...layer, nodes: [...layer.nodes, built.node] } : layer),
+    } : row) });
+  const overrides = insertShapeOverride(definition.flaGraphicSharedShapeOverrides ?? {}, authoredOrdinal, nodePath, built.shapeOverride!);
+  return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath, project: commitNativeStructure(project, definition.id, nextStructure, overrides) };
+}
+
+export function nativeGraphicBoolean(project: Project, input: { animationId: string; frameOrdinal: number;
+  leftPath: readonly string[]; rightPath: readonly string[]; operation: NativeGraphicBooleanOperation; apply?: boolean }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const { authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
+  const structure = definition.structure!;
+  if (doFlaGraphicNodePathsOverlap(input.leftPath, input.rightPath)) throw new Error('请选择两条不同的轮廓，不要选择存在包含关系的节点。');
+  const operand = (nodePath: readonly string[]) => {
+    const location = locateNodeInFrame(structure, authoredOrdinal, nodePath);
+    const node = location?.siblings[location.index];
+    const shape = definition.flaGraphicSharedShapeOverrides?.[String(authoredOrdinal)]?.[JSON.stringify(nodePath)];
+    if (!location || node?.type !== 'opaque' || node.opaqueKind !== 'shape' || !shape?.regions.length ||
+      node.clipPaths?.length || shape.extractedRegions.length || shape.excludedRegionRefs.length || shape.residueStrokes?.length) {
+      throw new Error('布尔运算只接受同一作者帧内没有遮罩或提取区域的可编辑闭合形状。');
+    }
+    const world = multiplyAffineMatrices(authoredParentWorld(structure, authoredOrdinal, location.parentPath), node.localTransform);
+    return { location, node, shape, world };
+  };
+  const a = operand(input.leftPath), b = operand(input.rightPath);
+  const inverse = invertAffineMatrix(a.world);
+  if (!inverse || !invertAffineMatrix(b.world)) throw new Error('所选轮廓的变换不可反算，请使用非零缩放。');
+  const inLeft = multiplyAffineMatrices(inverse, b.world);
+  const right = b.shape.regions.map(region => {
+    const contours = region.contours.map(contour => ({ ...contour, commands: transformCommands(contour.commands, inLeft) }));
+    const strokes = region.strokes.map(stroke => ({ ...stroke, commands: transformCommands(stroke.commands, inLeft) }));
+    return { ...region, contours, strokes, bounds: computeFlaShapeRegionBounds({ contours, strokes }) };
+  });
+  const result = computeNativeGraphicBoolean(a.shape.regions, right, input.operation);
+  const bounds = result.length ? unionFlaShapeRegionBounds(result) : undefined;
+  const changesLeft = JSON.stringify(result) !== JSON.stringify(a.shape.regions);
+  const track = (path: readonly string[]) => resolveFlaGraphicTimelineTarget(structure, authoredOrdinal, path);
+  const first = track(input.leftPath), second = track(input.rightPath);
+  const invalidated = (structure.shapeTweenTracks ?? []).filter(row => {
+    if ((resolveFlaGraphicStructureFrame(structure, row.target.sourceFrameOrdinal)?.authoredOrdinal ??
+      row.target.sourceFrameOrdinal) !== authoredOrdinal) return false;
+    const matches = (target: typeof first) => target?.trackId === row.target.nodeTrackId &&
+      target?.ownerKind === row.target.ownerKind && (target.ownerSymbolDefId ?? undefined) === (row.target.ownerSymbolDefId ?? undefined);
+    if (matches(second)) return true;
+    if (!matches(first) || !changesLeft) return false;
+    const previous = a.shape.regions.find(region => region.regionRef === row.target.regionRef);
+    const after = result.find(region => region.regionRef === row.target.regionRef);
+    return JSON.stringify(previous?.contours) !== JSON.stringify(after?.contours);
+  }).map(row => row.tweenId);
+  const report = { authoredFrameOrdinal: authoredOrdinal, leftPath: [...input.leftPath], rightPath: [...input.rightPath],
+    regions: result, invalidatedTweenIds: invalidated, empty: result.length === 0 };
+  if (!input.apply || !bounds || !result.length) return { ...report, project };
+  const nextNode = { ...a.node, fallbackViewBox: bounds };
+  let nextStructure = replaceSiblingsInStructure(structure, authoredOrdinal, a.location,
+    a.location.siblings.map((node, i) => i === a.location.index ? nextNode : node));
+  const nextRight = locateNodeInFrame(nextStructure, authoredOrdinal, input.rightPath);
+  if (!nextRight) throw new Error('第二条路径在预演后失效；原图未改。');
+  nextStructure = replaceSiblingsInStructure(nextStructure, authoredOrdinal, nextRight,
+    reindexDrawOrder(nextRight.siblings.filter((_, i) => i !== nextRight.index)));
+  if (invalidated.length && nextStructure.shapeTweenTracks) {
+    nextStructure = { ...nextStructure, shapeTweenTracks: nextStructure.shapeTweenTracks.filter(row => !invalidated.includes(row.tweenId)) };
+  }
+  const previous = definition.flaGraphicSharedShapeOverrides ?? {};
+  const withoutRight = removeShapeOverridePathsInFrame(previous, authoredOrdinal, input.rightPath);
+  const overrides = insertShapeOverride(withoutRight, authoredOrdinal, input.leftPath, {
+    ...a.shape, baseViewBox: bounds, regions: result,
+  });
+  let clean = pruneReplacedPathInstanceOverrides(project, definition.id, authoredOrdinal, input.rightPath);
+  if (changesLeft) clean = pruneReplacedPathInstanceOverrides(clean, definition.id, authoredOrdinal, input.leftPath);
+  return { ...report, project: commitNativeStructure(clean, definition.id, nextStructure, overrides) };
+}
+
+export function attachNativeGraphicPart(project: Project, input: { animationId: string; characterId: string; partName: string;
+  x: number; y: number; partId?: string; createId?: () => string }) {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const actor = project.characters.find(row => row.id === input.characterId);
+  if (actor?.mode !== 'adaptive-parts') throw new Error('请选择已装配的分件角色。');
+  if (!definition.structure?.frames.some(frame => frame.layers.some(layer => layer.nodes.length))) {
+    throw new Error('请至少画好一个可装配的图形。');
+  }
+  const service = new CharacterService();
+  const authored = service.getAdaptivePartsDefinition(project, actor.id);
+  const existing = input.partId ? authored.parts.find(row => row.partId === input.partId) : undefined;
+  if (input.partId && !existing) throw new Error('该装配槽不属于所选演员。');
+  const id = existing?.partId ?? (input.createId ?? (() => crypto.randomUUID()))();
+  const transform = { ...IDENTITY_MATRIX, tx: input.x, ty: input.y };
+  const part = {
+    ...existing, partId: id, assetId: undefined, imageMapping: undefined,
+    source: existing?.source ?? { kind: 'manual' as const, sourceId: 'native-graphic:' + id },
+    displayName: input.partName, visualSource: { kind: 'fla-graphic' as const, animationId: definition.id },
+    restTransform: existing?.restTransform ?? transform, sourceRestTransform: existing?.sourceRestTransform ?? transform,
+    drawOrder: existing?.drawOrder ?? Math.max(-1, ...authored.parts.map(row => row.drawOrder)) + 1,
+    visible: existing?.visible ?? true,
+  };
+  return { partId: id, project: service.applyAdaptivePartsDefinition(project, actor.id, {
+    ...authored, parts: existing ? authored.parts.map(row => row.partId === id ? part : row) : [...authored.parts, part],
+  }) };
 }
 
 /**

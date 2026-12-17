@@ -29,7 +29,11 @@ export function deliveryProject(project: Project, options?: DeliveryOptions): Pr
     ids.add(layerId);
     hidden.set(shotId, ids);
   }
-  return { ...project, shots: project.shots.map(shot => {
+  return { ...project,
+    editorialSequences: options.hideSubtitles || options.subtitleAnchorY !== undefined ? project.editorialSequences?.map(sequence => ({
+      ...sequence, subtitleCues: options.hideSubtitles ? [] : sequence.subtitleCues?.map(cue => ({ ...cue, anchorY: options.subtitleAnchorY })),
+    })) : project.editorialSequences,
+    shots: project.shots.map(shot => {
     const ids = hidden.get(shot.id);
     return { ...shot,
       layers: ids ? shot.layers.map(layer => ids.has(layer.id) ? { ...layer, visible: false } : layer) : shot.layers,

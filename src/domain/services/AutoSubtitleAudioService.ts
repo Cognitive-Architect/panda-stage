@@ -196,6 +196,7 @@ export interface DialogueAudioMatchReport {
 
 export interface DialogueAudioScheduleRowInput {
   readonly draftRowId: string;
+  readonly pauseAfterMs?: number;
   readonly sourceLineNumber: number;
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
@@ -1139,7 +1140,8 @@ export class AutoSubtitleAudioService {
         startMs: cursor,
         endMs,
       });
-      cursor = input.overlap ? input.startMs : occupiedEndMs + gapMs;
+      const pauseAfter = Number.isSafeInteger(row.pauseAfterMs) ? Math.max(0, Math.min(3_000, row.pauseAfterMs ?? 0)) : 0;
+      cursor = input.overlap ? input.startMs : occupiedEndMs + gapMs + pauseAfter;
     }
 
     const ready =

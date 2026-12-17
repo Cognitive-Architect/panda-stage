@@ -1,3 +1,4 @@
+import { effectDrivers, generateLinkedRadialBurst, linkedEffectNames, type LinkedEffectKind } from '../../../domain/services/EffectCueService';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import {
   clampLayerPosition,
@@ -310,6 +311,12 @@ export function RadialBurstPanel({
     buildInitialDraft(activeTarget, draftTimeMs),
   );
   const [status, setStatus] = useState('');
+  const [driverKey, setDriverKey] = useState('');
+  const [soundIds, setSoundIds] = useState<string[]>([]);
+  const [style, setStyle] = useState<LinkedEffectKind>('burst');
+  const [shakeStrength, setShakeStrength] = useState(0);
+  const drivers = activeTarget ? effectDrivers(activeTarget.shot) : [];
+  const driver = drivers.find(row => JSON.stringify(row.driver) === driverKey)?.driver;
 
   const effectiveDraft =
     activeTarget && draft.targetKey !== activeTargetKey
@@ -377,8 +384,17 @@ export function RadialBurstPanel({
     try {
       if (onPreview && isDynamicToolPreviewSubmission(event)) {
         const { project, shot, layer } = live.target;
-        const candidate = previewService.generateRadialBurst(project, shot.id, layer.id, validated.input);
+        const candidate = driver ? generateLinkedRadialBurst(project, shot.id, layer.id, validated.input, driver, soundIds, style, shakeStrength)
+          : previewService.generateRadialBurst(project, shot.id, layer.id, validated.input);
         onPreview(candidate.project, frameTimeMs(validated.input.startFrame));
+      } else if (driver) {
+        const { shot, layer } = live.target;
+        const result = editorProjectStore.editProjectWithResult(project => {
+          const linked = generateLinkedRadialBurst(project, shot.id, layer.id, validated.input, driver, soundIds, style, shakeStrength);
+          return { project: linked.project, value: linked.layers };
+        }, '生成并关联径向爆炸');
+        onInvalidatePreview?.();
+        onApplied?.(result.value);
       } else {
         const layers = layerStore.generateRadialBurst(live.target.layer.id, validated.input);
         onInvalidatePreview?.();
@@ -410,6 +426,21 @@ export function RadialBurstPanel({
             if (x !== null && y !== null) updateDraft({ radius: String(Math.max(1, Math.hypot(point.x - x, point.y - y))) });
           })}>拾取半径</Button>
       </div>}
+      {drivers.length > 0 && <label>时间驱动<select value={driverKey} onChange={event => {
+        setDriverKey(event.target.value);
+        setSoundIds([]);
+      }}><option value="">独立编辑（不跟随）</option>{drivers.map(row => <option value={JSON.stringify(row.driver)}
+        key={JSON.stringify(row.driver)}>{row.label} · {row.timeMs} ms</option>)}</select></label>}
+      {driver && <div className="grid-array-fields">
+        <label>效果<select value={style} onChange={event => setStyle(event.target.value as LinkedEffectKind)}>
+          {Object.entries(linkedEffectNames).map(([id, title]) => <option key={id} value={id}>{title}</option>)}</select></label>
+        <label>镜头震动（像素）<input type="number" min={0} max={96} value={shakeStrength}
+          onChange={event => setShakeStrength(Number(event.target.value))} /></label></div>}
+      {driver && activeTarget && <label>一同跟随的音效<select multiple value={soundIds}
+        onChange={event => setSoundIds(Array.from(event.currentTarget.selectedOptions, row => row.value))}>
+        {activeTarget.shot.audioClips.filter(clip => clip.role === 'sfx' && !(driver.kind === 'audio' && driver.id === clip.id))
+          .map(clip => <option key={clip.id} value={clip.id}>{clip.name}</option>)}
+      </select></label>}
       <div className="grid-array-fields">
         <label className="grid-array-field">
           <span>数量</span>

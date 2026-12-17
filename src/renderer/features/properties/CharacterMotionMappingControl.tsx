@@ -1,12 +1,13 @@
 import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
-  suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule, type Layer,
+  suggestCharacterBoneMotionMapping, suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterBoneMotionMappingRule, type CharacterMotionMappingRule, type Layer,
   type LayeredCharacterAction, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
+import { characterBoneDisplayName } from '../characters/characterView';
 import { Button } from '../../ui/Button';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
@@ -40,7 +41,7 @@ export function CharacterMotionMappingControl(props: CharacterMotionMappingContr
       <option value="">选择动作</option>
       {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}</option>)}
     </select></label>
-    {source ? <MappingForm key={sourceKey(source)} {...props} taskActive={formActive} source={source} target={target} /> : null}
+    {source ? <MappingForm key={`${editorProjectStore.getProjectInstanceId()}:${target.id}:${sourceKey(source)}`} {...props} taskActive={formActive} source={source} target={target} /> : null}
   </>;
   if (embedded) {
     return <div className="animation-key-selection" data-testid="character-motion-mapping">{body}</div>;
@@ -62,6 +63,8 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const saved = target.motionMappings?.find(entry => entry.sourceCharacterId === source.character.id && entry.sourceActionId === source.action.id);
   const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
+  const [boneRules, setBoneRules] = useState(() => structuredClone(saved?.boneRules ??
+    suggestCharacterBoneMotionMapping(source.character, source.action, target)));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<{
@@ -107,6 +110,17 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     setRules(values => values.map(entry => entry.sourcePartId === rule.sourcePartId ? rule : entry));
   }
 
+  function editBoneRule(rule: CharacterBoneMotionMappingRule): void {
+    cancel();
+    setError('');
+    setBoneRules(values => values.map(entry => entry.sourceBoneId === rule.sourceBoneId ? rule : entry));
+  }
+
+  function boneLabel(id: string): string {
+    const index = source.character.bones?.findIndex(bone => bone.id === id) ?? -1;
+    return index < 0 ? '已缺失的骨骼' : characterBoneDisplayName(source.character.bones![index]!, index);
+  }
+
   function partLabel(id: string): string {
     return source.character.parts.find(({ partId }) => partId === id)?.displayName ?? id;
   }
@@ -116,14 +130,15 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     cancel();
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
-        sourceCharacterId: source.character.id, sourceActionId: source.action.id, rules,
+        sourceCharacterId: source.character.id, sourceActionId: source.action.id, rules, boneRules,
       });
       activeDraft.current = true;
       const previewTime = Math.floor((mapped.startMs + mapped.endMs) / 2);
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
       setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance, shotId: shot.id, layerId: layer.id });
-      setNotice(mapped.missingSourcePartIds.length ? `保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}` : '');
+      const missing = [...mapped.missingSourcePartIds.map(partLabel), ...mapped.missingSourceBoneIds.map(boneLabel)];
+      setNotice([missing.length ? `未迁移：${missing.join('、')}` : '', ...mapped.boneMappingWarnings].filter(Boolean).join(' '));
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法预览动作映射。');
@@ -173,10 +188,25 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
         </div>
       </details> : null}
     </fieldset>)}
+    {boneRules.length ? <details className="animation-key-selection">
+      <summary>骨骼对应</summary>
+      {boneRules.map(rule => <div className="animation-curve-fields" key={rule.sourceBoneId}>
+        <label>{boneLabel(rule.sourceBoneId)} <select value={target.bones?.some(bone => bone.id === rule.targetBoneId) ? rule.targetBoneId : ''}
+          disabled={layer.locked} onChange={event => editBoneRule({ ...rule, targetBoneId: event.target.value || undefined })}>
+          <option value="">不迁移</option>
+          {(target.bones ?? []).map((bone, index) => <option key={bone.id} value={bone.id}
+            disabled={boneRules.some(entry => entry.sourceBoneId !== rule.sourceBoneId && entry.targetBoneId === bone.id)}>
+            {characterBoneDisplayName(bone, index)}
+          </option>)}
+        </select></label>
+        {rule.targetBoneId ? <label><input type="checkbox" disabled={layer.locked} checked={rule.mirror}
+          onChange={event => editBoneRule({ ...rule, mirror: event.target.checked })} />镜像方向</label> : null}
+      </div>)}
+    </details> : null}
     {preview ? <>
       <Button disabled={layer.locked} onClick={apply}>应用到当前实例</Button>
       <Button variant="secondary" onClick={cancel}>取消预览</Button>
-    </> : <Button disabled={layer.locked || !dispatch || !rules.some(rule => rule.targetPartId)} onClick={beginPreview}>预览映射</Button>}
+    </> : <Button disabled={layer.locked || !dispatch || !(rules.some(rule => rule.targetPartId) || boneRules.some(rule => rule.targetBoneId))} onClick={beginPreview}>预览映射</Button>}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
   </div>;

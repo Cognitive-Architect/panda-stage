@@ -45,6 +45,16 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const actions = snapshot.project.characters.find(character => character.id === characterId)?.actions;
 
+  const isLayered = (event: CharacterActionEvent) => actions?.some(action => action.id === event.actionId && 'kind' in action);
+  const rows = new Map<string, number>();
+  const rowEnds: number[] = [];
+  for (const event of [...events].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id))) {
+    const free = rowEnds.findIndex(end => end <= event.startMs);
+    const row = free < 0 ? rowEnds.length : free;
+    rows.set(event.id, row);
+    rowEnds[row] = event.endMs;
+  }
+
   const finish = (commit: boolean) => {
     const active = drag.current;
     if (!active) return;
@@ -82,7 +92,7 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
 
   function preview(event: CharacterActionEvent, mode: ActionDrag['mode'], deltaPx: number, scale: number) {
     return previewBoundedRangeDrag({
-      override: event, overrides: events, mode, deltaPx, pixelsPerMs: scale, durationMs: shot.durationMs,
+      override: event, overrides: isLayered(event) ? events.filter(other => !isLayered(other)) : events, mode, deltaPx, pixelsPerMs: scale, durationMs: shot.durationMs,
     });
   }
 
@@ -127,7 +137,11 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
         data-group-selected={groupSelected}
         data-action-id={event.id} data-start-ms={range.startMs} data-end-ms={range.endMs}
         data-selected={selectedActionId === event.id} data-draft={draft?.id === event.id || undefined}
-        style={{ left: timeToPx(range.startMs, pixelsPerMs), width: Math.max(12, timeToPx(range.endMs - range.startMs, pixelsPerMs)) }}>
+        style={{ left: timeToPx(range.startMs, pixelsPerMs), width: Math.max(12, timeToPx(range.endMs - range.startMs, pixelsPerMs)),
+          ...(rowEnds.length > 1 ? {
+            top: `${(rows.get(event.id) ?? 0) * 100 / rowEnds.length}%`,
+            bottom: `${(rowEnds.length - (rows.get(event.id) ?? 0) - 1) * 100 / rowEnds.length}%`,
+          } : {}) }}>
         <button type="button" aria-label={title} title={title} aria-pressed={selectedActionId === event.id || groupSelected} disabled={disabled}
           onPointerDown={pointer => begin(pointer, event)} onPointerMove={move}
           onPointerUp={pointer => {

@@ -35,7 +35,7 @@ export function resolveDirectExportViewport(
   const bitmaps = new Set(request.media.filter(({ mimeType }) => mimeType === 'image/png' || mimeType === 'image/jpeg')
     .map(({ assetId }) => assetId));
   if (shot.layers.some(layer => layer.source.kind !== 'asset' || !bitmaps.has(layer.source.assetId) ||
-      layer.visualPlaceholder || layer.pinWarp || layer.visualEffects || layer.maskTargets || layer.parentAttachment ||
+      layer.visualPlaceholder || layer.particleEmitter || layer.pinWarp || layer.visualEffects || layer.effectStack?.length || layer.maskTargets || layer.parentAttachment ||
       layer.parentKeys?.some(key => key.parentAttachment))) return undefined;
   return { width, height, x: Math.round(x), y: Math.round(y), scale, fill: transparent ? null : background ?? 'black' };
 }

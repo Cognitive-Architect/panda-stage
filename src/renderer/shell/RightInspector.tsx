@@ -1,3 +1,6 @@
+import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
+import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
+import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
 import { GenesisVisualControls } from '../features/properties/GenesisVisualControls';
 import { characterPartInstanceBaseVisualSource } from '../../domain/services/CharacterPartInstanceService';
 import { hasAdaptiveBasis } from '../../domain/models/animationCore';
@@ -153,6 +156,7 @@ export function getRightInspectorLayerSummary(
   }
 
   const source = layer.source;
+  if (source.kind === 'composition') return { asset: null, typeLabel: '合成' };
   if (source.kind === 'control') return { asset: null, typeLabel: '控制层' };
   if (source.kind === 'asset') {
     const asset =
@@ -185,6 +189,7 @@ export function getRightInspectorLayerSummary(
       ) ?? null;
     return { asset, typeLabel: '内嵌视频图层' };
   }
+  if (source.kind === 'particle') return { asset: null, typeLabel: '几何粒子发射器' };
 
   const character =
     snapshot.project.characters?.find(
@@ -352,7 +357,7 @@ export function RightInspector({
 }: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
@@ -385,6 +390,7 @@ export function RightInspector({
   const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
+  const partActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const motionUi = useTimelineUi();
   const dialogueMode = Boolean(selectedDialogueId);
   const selection = getRightInspectorSelection(
@@ -818,8 +824,10 @@ export function RightInspector({
   );
 
   const effectsControl = snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
-        <LayerEffectsPreviewControl key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} /> : null;
+        <div key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}>
+          <LayerEffectsPreviewControl snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />
+          {(selection.layer.source.kind !== 'control' || selection.layer.adjustment) && <LayerEffectStackControl shotId={currentShot.id} layer={selection.layer} />}
+        </div> : null;
   const parentControl = snapshot && currentShot && selection.layer ? (
     <div id="layer-parent-control-anchor">
       <LayerParentControl
@@ -906,6 +914,8 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
+      <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl
         key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         layer={selection.layer}
@@ -1101,7 +1111,7 @@ export function RightInspector({
                   <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
                     <summary>变换</summary>
                     <CharacterPartTransformPanel
-                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey, editingCharacterInstance])}
+                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey, editingCharacterInstance, partActionTarget === undefined ? false : partActionTarget])}
                       revision={snapshot.revision}
                       input={motionPanelInput}
                       capabilities={motionNode.capabilities}

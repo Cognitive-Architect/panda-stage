@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
-import { AnimationPropertySchema } from './animationKeys';
+import { AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema } from './animationKeys';
 import { CharacterPartInstanceVisualSchema } from './character';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
 
@@ -17,9 +17,15 @@ export type CharacterActionBlendMode = z.infer<typeof CharacterActionBlendModeSc
 export const CharacterActionChannelMaskSchema = z.strictObject({
   partIds: z.array(IdSchema).max(128).optional(),
   boneIds: z.array(IdSchema).max(64).optional(),
+  includeBoneDescendants: z.boolean().optional(),
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length).optional(),
 });
 export type CharacterActionChannelMask = z.infer<typeof CharacterActionChannelMaskSchema>;
+
+export const CharacterActionFadeCurveSchema = z.strictObject({
+  interpolation: AnimationInterpolationSchema,
+  curve: AnimationCurveSchema.optional(),
+});
 
 export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -42,6 +48,9 @@ export const CharacterActionEventSchema = z.object({
     .optional(),
   /** Half-open loop over the source window while the event is on screen. */
   loop: z.boolean().optional(),
+  /** Source-clock direction, independent of motion directionSign. */
+  reverse: z.boolean().optional(),
+  sourceEndBehavior: z.enum(['hold', 'release']).optional(),
   /** Q53: Optional finite cycle termination count for rule-based loops. */
   loopCount: z.number().int().positive().max(1_000).optional(),
   /** Q63: Optional instance-level motion amplitude multiplier (never mutates shared source action). */
@@ -54,10 +63,14 @@ export const CharacterActionEventSchema = z.object({
   weight: FiniteNumberSchema.min(0).max(1).optional(),
   /** V5 / #1522 NLA blend mode (`override` or `additive`). */
   blendMode: CharacterActionBlendModeSchema.optional(),
+  /** Explicit source pose for additive deltas; absent uses each track's first key. */
+  referenceTimeMs: MillisecondsSchema.optional(),
   /** Optional transition fade-in duration inside this event range (ms). */
   fadeInMs: MillisecondsSchema.optional(),
   /** Optional transition fade-out duration inside this event range (ms). */
   fadeOutMs: MillisecondsSchema.optional(),
+  fadeInCurve: CharacterActionFadeCurveSchema.optional(),
+  fadeOutCurve: CharacterActionFadeCurveSchema.optional(),
   /** V5.03 / #1522 Body-part / Bone channel mask (e.g. upper-body wave + lower-body walk). */
   mask: CharacterActionChannelMaskSchema.optional(),
 }).strict().superRefine((event, context) => {
@@ -107,3 +120,16 @@ export const CharacterPartAttachmentEventSchema = z.strictObject({
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character Part attachment switches are point events.' });
   }
 });
+
+/** The ordinary action editor and Animator patch just these authored mixing settings. */
+export const CharacterActionBlendEditSchema = z.strictObject({
+  priority: CharacterActionEventSchema.shape.priority,
+  blendMode: CharacterActionEventSchema.shape.blendMode,
+  mask: CharacterActionChannelMaskSchema.nullable().optional(),
+  referenceTimeMs: MillisecondsSchema.nullable().optional(),
+  fadeInMs: CharacterActionEventSchema.shape.fadeInMs,
+  fadeOutMs: CharacterActionEventSchema.shape.fadeOutMs,
+  fadeInCurve: CharacterActionFadeCurveSchema.nullable().optional(),
+  fadeOutCurve: CharacterActionFadeCurveSchema.nullable().optional(),
+});
+export type CharacterActionBlendEdit = z.infer<typeof CharacterActionBlendEditSchema>;

@@ -1,3 +1,7 @@
+import { rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
+import { reachableCompositionShots, resolveCompositionAudioClips } from '../../domain/composition-playback';
+import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
+import type { Project } from '../../domain/models/project';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
@@ -276,6 +280,17 @@ export class ExportJobError extends Error {
 
 type JobListener = (update: ExportJobUpdate) => void;
 
+/** Cache routing only needs potential sound sources. Do not expand looping
+ * compositions or build a mix just to decide whether to reuse picture data.
+ * A conservative hit is safe: the actual encoded checkpoint is verified. */
+function hasAuthoredExportAudio(project: Project, shots: Project['shots']) {
+  const sequence = editorialSequence(project);
+  if (sequence?.audioMix?.clips?.length || shots.some(shot => shot.audioClips.length)) return true;
+  const roots = sequence ? [...new Set([...shots, ...editorialClock(project).spans.map(span => span.shot)])] : shots;
+  return roots.some(shot => shot.audioClips.length) ||
+    reachableCompositionShots(project, roots).some(shot => shot.audioClips.length);
+}
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
@@ -325,12 +340,12 @@ export class ExportService {
     hints?: IdleShotHints): Promise<IdleRenderResult> {
     const { candidate } = input;
     const { project, scope, renderSettings: settings } = candidate;
-    const { shots, durationMs } = scope ? resolveExportScope(project, scope) :
-      { shots: project.shots, durationMs: projectDurationMs(project) };
-    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const { shots, durationMs, sampleDurationMs } = scope ? resolveExportScope(project, scope) :
+      { shots: project.shots, durationMs: projectDurationMs(project), sampleDurationMs: undefined };
+    const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
     const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames, elapsedMs: 0,
       renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0 });
-    if (!this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
+    if (project.activeEditorialSequenceId || candidate.stageSize || !this.visualIntermediate?.active || !this.mediaAdapter || !this.renderer.loadFormal ||
         this.renderer.directTargetOutput || !('format' in settings) || settings.format !== 'mp4' ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') return skip('unsupported-route');
     const frozen = { ...input, allowFrozenDraftReuse: true as const };
@@ -339,7 +354,7 @@ export class ExportService {
     if (!(await this.cacheBudget?.plan())?.writable) return skip('low-space');
     signal.throwIfAborted();
     if (this.activeJob || this.foregroundOwnsRenderer || this.foregroundRequest || this.cacheChange) return skip('busy');
-    const active = this.createJob({ durationMs, fps: settings.fps, idleProgress: progress });
+    const active = this.createJob({ durationMs, fps: settings.fps, totalFrames, idleProgress: progress });
     active.idleHints = hints;
     const abort = () => this.cancelJob(active.jobId);
     signal.addEventListener('abort', abort, { once: true });
@@ -373,25 +388,25 @@ export class ExportService {
     const { project, renderSettings: settings } = candidate;
     const storage = this.visualIntermediate;
     const adapter = this.mediaAdapter;
-    if (!storage?.active || !adapter || this.renderer.directTargetOutput ||
+    if (candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
         settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined)) {
       return { status: 'unavailable', reason: 'unsupported-profile' };
     }
     const scope = candidate.scope ?? { kind: 'project' as const };
-    const { shots, durationMs } = resolveExportScope(project, scope);
+    const { shots, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
     const visual = visualManifest(candidate, shots, storage.subtitleEnvironment);
     if (visual.reason) return { status: 'unavailable', reason: visual.reason };
     const encoder = await adapter.getResumeEncoderIdentity?.();
     if (!encoder) return { status: 'unavailable', reason: 'encoder-identity' };
     const renderer = JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity]);
-    const totalFrames = formalFrameCount(durationMs, settings.fps);
+    const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
     const raw = this.supportsRawFrames(settings);
     const directory = storage.checkpointDirectory;
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
     if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
-    if ('audio' in settings && shots.some(shot => shot.audioClips.length)) {
+    if ('audio' in settings && hasAuthoredExportAudio(project, shots)) {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
@@ -399,7 +414,7 @@ export class ExportService {
       }
     }
     const preference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
-    if (!visual.complex || preference === '0' || (!raw && preference !== '1') ||
+    if (project.activeEditorialSequenceId || !visual.complex || preference === '0' || (!raw && preference !== '1') ||
         !adapter.encodeIndependentMp4Segment || !adapter.inspectIndependentMp4 || !adapter.joinIndependentMp4Segments ||
         !supportsIndependentMp4(candidate, totalFrames)) return { status: 'unavailable', reason: 'no-segment-plan' };
     const frames = iterateScopedExportFrames(project, scope, settings.fps);
@@ -634,19 +649,21 @@ export class ExportService {
     if (project.shots.length === 0) {
       throw new Error('Formal export candidate has no Shot.');
     }
-    const durationMs = input.candidate.scope ? resolveExportScope(project, input.candidate.scope).durationMs : projectDurationMs(project);
+    const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : undefined;
+    const durationMs = range?.durationMs ?? projectDurationMs(project);
     const settings = input.candidate.renderSettings;
     if (
       (!('format' in settings) || settings.format !== 'gif') &&
       (!('audio' in settings) || settings.audio) &&
-      project.shots.some((shot) => shot.audioClips.length > 0) &&
-      (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix)
+      (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix) &&
+      project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0)
     ) {
       throw new Error('Formal export requires audio preflight and mixing.');
     }
     const active = this.createJob({
       durationMs,
-      fps: input.candidate.renderSettings.fps,
+      fps: settings.fps,
+      totalFrames: formalFrameCount(durationMs, settings.fps, range?.sampleDurationMs),
       attemptId: input.candidate.attemptId,
       snapshotId: input.candidate.snapshotId,
     });
@@ -828,7 +845,7 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
+    const visualReuse = !input.candidate.stageSize && !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
@@ -836,6 +853,7 @@ export class ExportService {
       directory, () => this.renderer.loadFormal!({
         jobId: active.jobId, project: sourceProject, initialSourceTimeMs: this.firstPngSourceTime(schedule), cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
+        ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(observationRegion ? { observationRegion } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
@@ -874,7 +892,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
+      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       record.phase = 'preparing';
@@ -893,6 +911,7 @@ export class ExportService {
         initialSourceTimeMs: this.firstPngSourceTime(schedule),
         cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
         renderSettings: input.candidate.renderSettings,
+        ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
         ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
         ...(solidClear ? { solidClear: true } : {}),
         ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
@@ -1074,7 +1093,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
-      const visualReuse = this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
+      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
         prepareFrozenVisualReuse(input, schedule.shots, 'png', false, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
       const sourceProject = input.candidate.scope ? input.candidate.project : scopedProject;
       const anchor =
@@ -1133,7 +1152,8 @@ export class ExportService {
             project: sourceProject,
             initialSourceTimeMs: this.firstPngSourceTime(schedule),
             cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
-        renderSettings: input.candidate.renderSettings,
+            renderSettings: input.candidate.renderSettings,
+            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
             ...(schedule.selectedLayer ? { outputLayerId: schedule.selectedLayer.id } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
@@ -1527,7 +1547,7 @@ export class ExportService {
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
         (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings &&
-        project.shots.some(shot => shot.audioClips.length > 0)
+        hasAuthoredExportAudio(project, range?.shots ?? project.shots)
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;
       const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
@@ -1604,7 +1624,7 @@ export class ExportService {
       const renderDirectory = jobDirectory;
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
-      const createVisualReuse = () => this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
+      const createVisualReuse = () => project.activeEditorialSequenceId || input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
@@ -1613,9 +1633,9 @@ export class ExportService {
       let checkpointStatus = 'inactive';
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
-        if (!this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
+        if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
             process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1') {
-          checkpointStatus = !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
+          checkpointStatus = input.candidate.stageSize ? 'native-composition-stage' : !this.visualIntermediate?.active ? 'inactive' : videoSupply ? 'video-supply' :
             this.renderer.directTargetOutput ? 'direct-target' : 'transport-measurement';
           return undefined;
         }
@@ -1627,10 +1647,10 @@ export class ExportService {
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
-      const warmTrack = 'format' in settings && settings.format === 'mp4' && 'audio' in settings &&
-        (idle || !settings.audio) && (range?.shots ?? project.shots).some(shot => shot.audioClips.length);
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
-      const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
+      const encoderIdentity = checkpoint && !h264Encoder && !webmAlpha &&
+        (audioMixPlan || ('format' in settings && settings.format === 'mp4' && 'audio' in settings &&
+          (idle || !settings.audio) && hasAuthoredExportAudio(project, range?.shots ?? project.shots)))
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
@@ -1763,6 +1783,7 @@ export class ExportService {
             ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
             cameraMode: input.candidate.cameraMode,
             renderSettings: input.candidate.renderSettings,
+            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
             ...(solidClear ? { solidClear: true } : {}),
             ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
             media: ExportService.formalImageMedia(input.media),
@@ -1804,7 +1825,7 @@ export class ExportService {
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!input.candidate.stageSize && !restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
@@ -2182,8 +2203,8 @@ export class ExportService {
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const selectionEnd = range?.endMs ?? durationMs;
-    if (!project.shots.some((shot) => shot.audioClips.length > 0)) return null;
+    const voices = selectExportAudioGroups(project, range ?? undefined);
+    if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
     }
@@ -2197,19 +2218,15 @@ export class ExportService {
     const sourceDurations = new Map<string, number>();
     const mappedClips: Array<{
       shotStartMs: number;
-      clip: (typeof project.shots)[number]['audioClips'][number];
+      clip: EditorialMixClip;
     }> = [];
-    let shotStartMs = 0;
-    for (const shot of project.shots) {
-      if (!Number.isSafeInteger(shotStartMs + shot.durationMs)) {
+    for (const span of voices) {
+      const shotStartMs = span.startMs;
+      if (!Number.isSafeInteger(span.endMs)) {
         throw new Error('Formal export Project duration exceeds the safe range.');
       }
-      for (const inputClip of shot.audioClips) {
+      for (const clip of span.clips) {
         signal.throwIfAborted();
-        const startMs = Math.max(inputClip.startMs, selectionStart - shotStartMs);
-        const endMs = Math.min(inputClip.endMs, selectionEnd - shotStartMs);
-        if (endMs <= startMs) continue;
-        const clip = { ...inputClip, startMs, endMs, offsetMs: inputClip.offsetMs + (startMs - inputClip.startMs) };
         if (
           !Number.isSafeInteger(clip.startMs) ||
           !Number.isSafeInteger(clip.endMs) ||
@@ -2217,7 +2234,7 @@ export class ExportService {
           clip.startMs < 0 ||
           clip.offsetMs < 0 ||
           clip.startMs >= clip.endMs ||
-          clip.endMs > shot.durationMs
+          clip.endMs > span.endMs - span.startMs
         ) {
           throw new Error(`Audio clip ${clip.id} has an invalid Shot range.`);
         }
@@ -2261,7 +2278,7 @@ export class ExportService {
           sourceDurations.set(clip.assetId, probe.durationSeconds * 1_000);
         }
         const requestedSourceEndMs =
-          clip.offsetMs + (clip.endMs - clip.startMs);
+          clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs);
         if (
           !Number.isSafeInteger(requestedSourceEndMs) ||
           requestedSourceEndMs > (sourceDurations.get(clip.assetId) ?? 0)
@@ -2272,7 +2289,6 @@ export class ExportService {
         }
         mappedClips.push({ shotStartMs, clip });
       }
-      shotStartMs += shot.durationMs;
     }
 
     if (mappedClips.length === 0) return null;
@@ -2294,6 +2310,11 @@ export class ExportService {
           endMs,
           offsetMs: clip.offsetMs,
           volume: clip.volume,
+          ...(clip.gainEnvelope ? { gainEnvelope: rangeGainEnvelope(clip.gainEnvelope,
+            prefixMs + clip.startMs, prefixMs + clip.endMs, prefixMs + clip.startMs) } : {}),
+          ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+          ...(clip.reverse ? { reverse: clip.reverse } : {}),
+          ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
         };
       }),
     );
@@ -2432,8 +2453,9 @@ export class ExportService {
           ...(project
             ? {
                 shotId: (frame as ProjectFrameScheduleEntry).shotId,
-                shotLocalTimeMs: (frame as ProjectFrameScheduleEntry)
-                  .shotLocalTimeMs,
+                shotLocalTimeMs: (frame as ProjectFrameScheduleEntry).shotLocalTimeMs,
+                ...((frame as ProjectFrameScheduleEntry).compositionSampleTimeMs !== undefined
+                  ? { compositionSampleTimeMs: (frame as ProjectFrameScheduleEntry).compositionSampleTimeMs } : {}),
               }
             : {}),
           ...(schedule?.rgbaAttemptId ? { rgbaAttemptId: schedule.rgbaAttemptId } : {}),

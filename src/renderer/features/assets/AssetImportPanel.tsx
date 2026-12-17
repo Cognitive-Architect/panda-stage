@@ -26,6 +26,7 @@ export interface AssetImportPanelProps {
   importRequestToken?: number;
   onImportFla: () => void;
   onImportFromProject?: () => void;
+  onOpenLocalLibrary?: () => void;
   compact?: boolean;
   showFlaAction?: boolean;
   onImportedAudioAssets?: (
@@ -64,6 +65,7 @@ export function AssetImportPanel({
   importRequestToken,
   onImportFla,
   onImportFromProject,
+  onOpenLocalLibrary,
   compact = false,
   showFlaAction = true,
   onImportedAudioAssets,
@@ -411,6 +413,8 @@ export function AssetImportPanel({
                 <span>从其他工程导入</span>
               </button>
             ) : null}
+            {onOpenLocalLibrary && <button type="button" className="asset-import-fla-button"
+              disabled={!snapshot || busy} onClick={onOpenLocalLibrary}>本地资源库…</button>}
           </div>
         ) : null}
         {!snapshot ? (

@@ -37,6 +37,8 @@ export function canRetainStagePartNodes(before: LocalStageParts, after: LocalSta
   return before.parts.every((part, index) => {
     const next = after.parts[index]!;
     return sameSource(part, next) && part.slot === next.slot && part.drawOrder === next.drawOrder &&
-      part.flaGraphic === next.flaGraphic && equalValues(part.render, next.render);
+      part.flaGraphic === next.flaGraphic && part.nestedGroup === next.nestedGroup && part.particleBatch?.frameKey === next.particleBatch?.frameKey &&
+      (part.compositionClips === next.compositionClips || JSON.stringify(part.compositionClips) === JSON.stringify(next.compositionClips)) &&
+      equalValues(part.render, next.render);
   }) && leftResources.every((resource, index) => sameSource(resource, rightResources[index]!));
 }

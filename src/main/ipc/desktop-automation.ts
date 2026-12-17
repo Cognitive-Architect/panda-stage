@@ -1,3 +1,4 @@
+import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { RehearsalDraftSchema, RehearsalObservationSourceSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
@@ -143,6 +144,7 @@ type StagedProduction = {
 };
 
 type AssetImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'asset.import' }>;
+type ResourceLibraryCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.library' }>;
 type ResourceSourceCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.source' }>;
 type ScopedFileCommand = AssetImportCommand | ResourceSourceCommand;
 type FailureCode = Extract<DesktopAutomationResult, { ok: false }>['code'];
@@ -228,7 +230,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (name === 'navigate' && context.navigationBlocked) return { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' };
   if (name.startsWith('visual.') && !context.visualAvailable) return { status: 'blocked', reason: 'VISUAL_UNAVAILABLE' };
-  if (name === 'recipe.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
+  if (name === 'recipe.preview' || name === 'recipe.ensemble.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
   if (name === 'character.appearance.source') return { status: 'conditional', reason: 'SOURCE_SELECTION_REQUIRED' };
   return { status: 'available' };
 }
@@ -237,13 +239,13 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
     : name === 'navigate' ? 'interactive'
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
-    : name === 'recipe.preview' || name === 'character.appearance.source' ? 'interactive'
+    : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'character.appearance.source' ? 'interactive'
     : (name.endsWith('.plan') || name.endsWith('.prepare')) ? 'plan' : 'edit';
   return { name, category, requiresProject: name === 'project.save' || name === 'project.save-as' || (!discovery && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status' && name !== 'query' && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !projectLifecycleNames.has(name)),
     requiresEditor: !discovery && name !== 'production.status' && name !== 'production.cancel' && name !== 'production.archive' && name !== 'production.stage' && !isFlaInspectionCommand(name) && !isLibraryCommand(name) && !sessionExport(name) && !isJobControl(name) && name !== 'fla.video.import.status', registered: true,
@@ -301,10 +303,15 @@ export async function startDesktopAutomation(options: {
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
+  seriesDelivery?: import('../services/SeriesDeliveryService').SeriesDeliveryService;
+  seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
+  seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
+    snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
   readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
+  resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
@@ -1636,6 +1643,63 @@ export async function startDesktopAutomation(options: {
           options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
         return;
       }
+      if (command.name === 'series.delivery') {
+        if (!options.seriesDelivery) { reply(failure('UNAVAILABLE', 'Series delivery is unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        void options.seriesDelivery.command(command.action).then(data => {
+          if (!socket.destroyed) reply({ ok: true, data });
+        }, error => {
+          if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
+        });
+        return;
+      }
+      if (command.name === 'series.production') {
+        if (!options.seriesProduction) { reply(failure('UNAVAILABLE', 'Series production is unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        void options.seriesProduction.command(command.action).then(data => {
+          if (!socket.destroyed) reply({ ok: true, data });
+        }, error => {
+          if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
+        });
+        return;
+      }
+      if (command.name === 'series.template') {
+        const service = options.seriesTemplates, { action } = command;
+        if (!service) { reply(failure('UNAVAILABLE', 'Series templates are unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        const perform = async (root?: string): Promise<DesktopAutomationResult> => {
+          try {
+            if (action.kind === 'preview' || action.kind === 'save') {
+              const snapshot = root && service.snapshot(root);
+              if (!snapshot || snapshot.revision !== action.expectedRevision || snapshot.project.id !== action.session.projectId ||
+                snapshot.openInstanceId !== action.session.instanceId) return failure('REVISION_CONFLICT', '请重新读取工程修订。');
+              if (action.kind === 'preview') {
+                const { project: candidate, ...summary } = planSeriesTemplate(snapshot.project, action.series);
+                return { ok: true, data: { ...summary, ready: candidate !== null } };
+              }
+              const document = await service.projects.saveAsTemplate({ projectRoot: root!, project: snapshot.project,
+                revision: snapshot.revision, parentDirectory: action.parentDirectory, templateName: action.name, series: action.series });
+              return { ok: true, data: { templateRoot: document.projectRoot, template: document.project.seriesTemplate } };
+            }
+            const template = await service.projects.readSeriesTemplate(action.templateRoot);
+            if (action.kind === 'inspect') return { ok: true, data: { templateRoot: action.templateRoot, template: template.seriesTemplate,
+              choices: template.seriesTemplate?.spec.slots.map(slot => ({ slotId: slot.id, choices: seriesSlotValues(template, slot.kind) })) } };
+            if (action.kind === 'episode.preview') {
+              const { project: candidate, ...summary } = planSeriesEpisode(template, action.episode);
+              return { ok: true, data: { ...summary, ready: candidate !== null } };
+            }
+            const document = await service.projects.createAt(action.parentDirectory, action.name, { name: action.name },
+              action.templateRoot, action.episode);
+            return { ok: true, data: { projectRoot: document.projectRoot, projectId: document.project.id, episode: document.project.seriesTemplate?.episode } };
+          } catch (error) {
+            return failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200));
+          }
+        };
+        if (action.kind === 'preview' || action.kind === 'save')
+          authorizeProject(readyWindow, action.session, action.expectedRevision, root => perform(root));
+        else void perform().then(result => { if (!socket.destroyed) reply(result); });
+        return;
+      }
       if (command.name === 'export.cache') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
@@ -1665,6 +1729,12 @@ export async function startDesktopAutomation(options: {
           if (!accepted) reply(failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.'));
           else dispatch(readyWindow, command);
         }, () => reply(failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.')));
+        return;
+      }
+      if (command.name === 'resource.library') {
+        const run = options.resourceLibrary;
+        if (!run) reply(failure('UNAVAILABLE', 'The local resource library is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => run(root, command));
         return;
       }
       if (command.name === 'resource.source' && !options.selectResourceSource) {

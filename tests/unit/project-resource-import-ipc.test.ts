@@ -24,6 +24,34 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     handlers.clear();
   });
 
+  it('uses a native directory grant and does not accept raw renderer paths', async () => {
+    const trustedWindow = { isDestroyed: () => false, webContents: { id: 42 } } as unknown as BrowserWindow;
+    const service = {} as ProjectResourceImportService;
+    const browse = vi.fn().mockResolvedValue([]);
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => trustedWindow,
+      projectResourceImportService: service,
+      selectSourceProjectDirectory: vi.fn(),
+      resourceLibrary: {
+        library: { list: browse, rememberDirectory: vi.fn().mockResolvedValue(undefined), knownDirectory: vi.fn().mockResolvedValue(null) } as never, resources: service, readSnapshot: vi.fn(),
+        chooseDirectory: vi.fn().mockResolvedValue('/native-selected-assets'),
+      },
+    });
+    try {
+      const trusted = { sender: { id: 42 } } as unknown as IpcMainInvokeEvent;
+      const untrusted = { sender: { id: 999 } } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      await expect(handle(untrusted, { kind: 'choose' })).rejects.toThrow(/untrusted sender/i);
+      await expect(handle(trusted, { kind: 'choose', directory: '/renderer-picked' })).rejects.toThrow();
+      await expect(handle(trusted, { kind: 'browse', libraryToken: randomUUID() })).resolves.toMatchObject({ status: 'error' });
+      expect(browse).not.toHaveBeenCalled();
+      const catalog = await handle(trusted, { kind: 'choose' }) as { libraryToken: string };
+      await expect(handle(trusted, { kind: 'browse', libraryToken: catalog.libraryToken, filters: { favoriteOnly: true } }))
+        .resolves.toMatchObject({ status: 'catalog' });
+      expect(browse).toHaveBeenLastCalledWith('/native-selected-assets', { favoriteOnly: true });
+    } finally { dispose(); }
+  });
+
   it('rejects untrusted senders and invalid Zod payloads on all channels', async () => {
     const fakeWindow = {
       isDestroyed: () => false,

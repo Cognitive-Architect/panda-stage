@@ -1,4 +1,10 @@
+import { SeriesTemplateStateSchema } from './seriesTemplate';
+import { ShotSplitReceiptSchema } from './shotStructure';
+import { EditorialSequenceSchema } from './editorialSequence';
+import { DirectorStyleSchema } from './directorStyle';
 import { z } from 'zod';
+import { NativeResourceLibraryInstallationSchema } from './importProvenance';
+import { CompositionDefinitionSchema } from './composition';
 import { ShotTakeSetSchema } from './shotTake';
 import { ExportPreferencesSchema } from './exportPreferences';
 import {
@@ -44,6 +50,10 @@ const ProjectDataSchema = z
     voiceProfiles: z.array(VoiceProfileSchema),
     subtitleStyles: z.array(SubtitleStyleSchema).min(1),
     shots: z.array(ShotSchema),
+    editorialSequences: z.array(EditorialSequenceSchema).max(64).optional(),
+    activeEditorialSequenceId: z.uuid().optional(),
+    shotSplitReceipts: z.array(ShotSplitReceiptSchema).max(24).optional(),
+    seriesTemplate: SeriesTemplateStateSchema.optional(),
     shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
       'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,
@@ -62,6 +72,7 @@ const ProjectDataSchema = z
       uniqueIds,
       'Action recipe IDs must be unique.',
     ).optional(),
+    directorStyles: z.array(DirectorStyleSchema).max(24).refine(uniqueIds, 'Director style IDs must be unique.').optional(),
     genesisScriptSources: z.array(GenesisScriptSourceSchema).refine(uniqueIds, 'Script source IDs must be unique.').optional(),
     exportPreferences: ExportPreferencesSchema.optional(),
     shotTemplates: z.array(ShotTemplateSchema).refine(
@@ -73,6 +84,10 @@ const ProjectDataSchema = z
       uniqueIds,
       'Project rule IDs must be unique.',
     ).optional(),
+    libraryInstallations: z.array(NativeResourceLibraryInstallationSchema).refine(uniqueIds,
+      'Library installation IDs must be unique.').optional(),
+    compositions: z.array(CompositionDefinitionSchema).refine(uniqueIds,
+      'Composition definition IDs must be unique.').optional(),
     sharedScenes: z.array(SharedSceneDefinitionSchema).refine(
       uniqueIds,
       'Shared scene IDs must be unique.',
@@ -161,7 +176,7 @@ export function tryParseProjectShotEdit(previous: Project, proposed: Project): P
     const before = previous.shots[index]!;
     const after = proposed.shots[index];
     if (before === after) continue;
-    if (!after || before.id !== after.id) return null;
+    if (!after || before.id !== after.id || before.projectedCompositionId !== after.projectedCompositionId) return null;
     dirty.push({ index, shot: after });
   }
 

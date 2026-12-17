@@ -21,7 +21,7 @@ import {
  * - source -> Shot: {@link resolveShotTimeForCharacterActionSource}
  *
  * Guarantees:
- * - Only positive playback rates are accepted; there is no reverse playback.
+ * - Positive speed and source direction are independent.
  * - Loop ranges are half-open `[sourceStartMs, sourceEndMs)`.
  * - A non-looping event holds the terminal source pose once the window ends.
  * - Source frames are quantized by frame INDEX (`Math.round(index)`), so the
@@ -38,6 +38,9 @@ export interface CharacterActionSourceMapping {
   readonly sourceEndMs: number;
   readonly playbackRate: number;
   readonly loop: boolean;
+  readonly reverse?: boolean;
+  readonly loopCount?: number;
+  readonly sourceEndBehavior?: 'hold' | 'release';
   /** Shot milliseconds one full source pass covers. */
   readonly passDurationMs: number;
   readonly lineage: CharacterActionSourceLineage;
@@ -81,6 +84,7 @@ export interface CharacterActionSourceSample {
   readonly loopIndex: number;
   /** True once a non-looping event holds its terminal source pose. */
   readonly holding: boolean;
+  readonly released?: boolean;
   /** Continuous source clock consumed by formal playback. */
   readonly continuousSourceTimeMs: number;
   /** Nearest source frame index used by edit display and key writes. */
@@ -109,13 +113,13 @@ export function characterActionSourceExtentMs(action: LayeredCharacterAction): n
 }
 
 function eventHasAuthoredSource(
-  event: Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'>,
+  event: Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse' | 'loopCount' | 'sourceEndBehavior'>,
 ): boolean {
   return (
     event.sourceStartMs !== undefined ||
     event.sourceEndMs !== undefined ||
     event.playbackRate !== undefined ||
-    event.loop !== undefined
+    event.loop !== undefined || event.reverse === true || event.sourceEndBehavior === 'release'
   );
 }
 
@@ -157,8 +161,8 @@ function withFrameBoundaries(
     ...base,
     sourceStartFrameIndex,
     sourceEndFrameIndex,
-    lastEditableFrameIndex: base.loop
-      ? Math.max(sourceStartFrameIndex, sourceEndFrameIndex - 1)
+    lastEditableFrameIndex: base.loop || base.reverse
+      ? Math.max(sourceStartFrameIndex, sourceEndFrameIndex - Number(frameTimeMs(sourceEndFrameIndex) >= base.sourceEndMs))
       : sourceEndFrameIndex,
   };
 }
@@ -170,7 +174,7 @@ function withFrameBoundaries(
 export function resolveCharacterActionSourceMapping(
   event: Pick<
     CharacterActionEvent,
-    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'
+    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse' | 'loopCount' | 'sourceEndBehavior'
   >,
   action: LayeredCharacterAction,
 ): CharacterActionSourceMappingResult {
@@ -212,8 +216,7 @@ export function resolveCharacterActionSourceMapping(
   if (!Number.isInteger(sourceEndMs) || !isValidFrameTime(sourceEndMs) || sourceEndMs <= sourceStartMs) {
     return { supported: false, reason: '源片段范围非法。' };
   }
-  const spanMs = sourceEndMs - sourceStartMs;
-  const passDurationMs = spanMs / playbackRate;
+  const passDurationMs = (sourceFrameIndexForMs(sourceEndMs) - sourceFrameIndexForMs(sourceStartMs)) * FRAME_MS / playbackRate;
   if (!(passDurationMs > 0)) {
     return { supported: false, reason: '源片段时长非法。' };
   }
@@ -224,6 +227,9 @@ export function resolveCharacterActionSourceMapping(
       sourceEndMs,
       playbackRate,
       loop,
+      ...(event.reverse ? { reverse: true } : {}),
+      ...(loop && event.loopCount !== undefined ? { loopCount: event.loopCount } : {}),
+      ...(event.sourceEndBehavior ? { sourceEndBehavior: event.sourceEndBehavior } : {}),
       passDurationMs,
       lineage: 'authored',
       usesAuthoredSource: true,
@@ -239,58 +245,73 @@ export function resolveCharacterActionSourceMapping(
 export function resolveCharacterActionSourceSample(
   event: Pick<
     CharacterActionEvent,
-    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'
+    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse' | 'loopCount' | 'sourceEndBehavior'
   >,
   action: LayeredCharacterAction,
   shotTimeMs: number,
 ): CharacterActionSourceSample | null {
   const resolved = resolveCharacterActionSourceMapping(event, action);
   if (!resolved.supported) return null;
-  const { mapping } = resolved;
-  const elapsedMs = Math.max(0, shotTimeMs - event.startMs);
-  const passDurationMs = mapping.passDurationMs;
-  const loopIndex = mapping.loop
-    ? Math.floor(elapsedMs / passDurationMs)
-    : 0;
-  const passElapsedMs = mapping.loop
-    ? elapsedMs - loopIndex * passDurationMs
-    : Math.min(elapsedMs, passDurationMs);
-  const holding = !mapping.loop && elapsedMs >= passDurationMs;
-  const spanMs = mapping.sourceEndMs - mapping.sourceStartMs;
-  const continuousSourceTimeMs = mapping.loop
-    ? mapping.sourceStartMs + Math.min(spanMs - 1e-6, Math.max(0, passElapsedMs * mapping.playbackRate))
-    : holding
-      ? mapping.sourceEndMs
-      : mapping.sourceStartMs + passElapsedMs * mapping.playbackRate;
+  return sampleActionMapping(resolved.mapping, event.startMs, shotTimeMs);
+}
+
+const FRAME_MS = 1000 / TIMELINE_FPS;
+
+/** Persisted frame positions are rounded. Map the space between them too,
+ * so a fractional sample never falls behind a preceding saved frame. */
+function exactFrameClock(timeMs: number) {
+  if (!Number.isFinite(timeMs) || timeMs < 0) return timeMs;
+  let lower = Math.floor(timeMs / FRAME_MS);
+  if (frameTimeMs(lower) > timeMs) lower--;
+  else if (frameTimeMs(lower + 1) <= timeMs) lower++;
+  const before = frameTimeMs(lower), after = frameTimeMs(lower + 1);
+  return (lower + (timeMs - before) / (after - before)) * FRAME_MS;
+}
+
+function savedFrameClock(timeMs: number) {
+  const position = timeMs / FRAME_MS;
+  const nearest = Math.round(position);
+  if (Math.abs(position - nearest) <= 1e-10) return frameTimeMs(nearest);
+  const lower = Math.floor(position);
+  const before = frameTimeMs(lower);
+  const saved = before + (position - lower) * (frameTimeMs(lower + 1) - before);
+  const integer = Math.round(saved);
+  return Math.abs(saved - integer) <= 1e-9 ? integer : saved;
+}
+
+function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs: number, shotTimeMs: number): CharacterActionSourceSample {
+  const clock = mapping.usesAuthoredSource ? exactFrameClock : (timeMs: number) => timeMs;
+  const elapsedMs = Math.max(0, clock(shotTimeMs) - clock(eventStartMs));
   const startFrame = mapping.sourceStartFrameIndex;
-  let sourceFrameIndex: number;
-  if (holding) {
-    // The held pose is the value at the exclusive end, so the persisted terminal
-    // frame (`sourceEndFrameIndex`, e.g. frame 2 = 83ms) is the editable frame.
-    sourceFrameIndex = mapping.sourceEndFrameIndex;
-  } else if (mapping.loop) {
-    // Half-open loop: the persisted terminal frame is never authored; clamp to
-    // the last frame strictly before the boundary (frame 0 for a 42ms end).
-    sourceFrameIndex = Math.min(
-      sourceFrameIndexForMs(continuousSourceTimeMs),
-      mapping.lastEditableFrameIndex,
-    );
-  } else {
-    sourceFrameIndex = Math.min(
-      sourceFrameIndexForMs(continuousSourceTimeMs),
-      mapping.sourceEndFrameIndex,
-    );
-  }
+  const start = clock(mapping.sourceStartMs), end = clock(mapping.sourceEndMs);
+  const passDurationMs = mapping.passDurationMs;
+  const passes = mapping.loop ? mapping.loopCount ?? Number.POSITIVE_INFINITY : 1;
+  const progressed = elapsedMs / passDurationMs;
+  const holding = progressed + 1e-10 >= passes;
+  const loopIndex = mapping.loop ? Math.min(Math.floor(progressed + 1e-10), passes - 1) : 0;
+  const passElapsedMs = holding ? passDurationMs : Math.max(0, elapsedMs - loopIndex * passDurationMs);
+  const lastEditable = clock(frameTimeMs(mapping.lastEditableFrameIndex));
+  const rawSourceTimeMs = mapping.reverse
+    ? Math.max(start, lastEditable - passElapsedMs * mapping.playbackRate)
+    : Math.min(mapping.loop ? holding ? lastEditable : end - 1e-6 : end, start + passElapsedMs * mapping.playbackRate);
+  const nearestFrame = Math.round(rawSourceTimeMs / FRAME_MS + 1e-10);
+  const continuousSourceTimeMs = mapping.usesAuthoredSource ? savedFrameClock(rawSourceTimeMs) : rawSourceTimeMs;
+  let sourceFrameIndex = Math.min(nearestFrame, mapping.lastEditableFrameIndex);
   sourceFrameIndex = Math.max(startFrame, sourceFrameIndex);
   return {
     mapping,
     elapsedMs,
     loopIndex,
     holding,
+    ...(holding && mapping.sourceEndBehavior === 'release' ? { released: true } : {}),
     continuousSourceTimeMs,
     sourceFrameIndex,
     sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
   };
+}
+
+function isPastSourceEnd(mapping: CharacterActionSourceMapping, timeMs: number) {
+  return mapping.loop || mapping.reverse ? timeMs >= mapping.sourceEndMs : timeMs > mapping.sourceEndMs;
 }
 
 /** Source -> Shot inverse for display markers and cross-cycle diagnostics. */
@@ -301,35 +322,54 @@ export function resolveShotTimeForCharacterActionSource(
   loopIndex = 0,
 ): CharacterActionSourceShotTime | null {
   if (!Number.isFinite(sourceTimeMs) || !Number.isInteger(loopIndex) || loopIndex < 0) return null;
-  if (sourceTimeMs < mapping.sourceStartMs) return null;
-  // A non-loop event exposes its terminal hold at the exclusive end; a
-  // half-open loop never owns the end boundary (it belongs to the next cycle).
-  if (mapping.loop ? sourceTimeMs >= mapping.sourceEndMs : sourceTimeMs > mapping.sourceEndMs) {
-    return null;
+  if (sourceTimeMs < mapping.sourceStartMs || (!mapping.loop && loopIndex !== 0) ||
+      (mapping.loopCount !== undefined && loopIndex >= mapping.loopCount)) return null;
+  // A non-loop may display its terminal source pose during a hold, but
+  // neither a loop nor an event owns its exclusive Shot end boundary.
+  if (isPastSourceEnd(mapping, sourceTimeMs)) return null;
+  const clock = mapping.usesAuthoredSource ? exactFrameClock : (timeMs: number) => timeMs;
+  const eventEnd = clock(event.endMs);
+  const passStart = clock(event.startMs) + loopIndex * mapping.passDurationMs;
+  const passEnd = mapping.loop || mapping.sourceEndBehavior === 'release'
+    ? Math.min(eventEnd, passStart + mapping.passDurationMs) : eventEnd;
+  const exact = passStart + (mapping.reverse
+    ? clock(frameTimeMs(mapping.lastEditableFrameIndex)) - clock(sourceTimeMs)
+    : clock(sourceTimeMs) - clock(mapping.sourceStartMs)) / mapping.playbackRate;
+  // Reject trimmed source keys before trying the nearest saved Shot sample.
+  if (exact < passStart - 1e-8 || exact >= passEnd - 1e-8) return null;
+  // Preserve the displayed offset of a saved source key within its pass.
+  // Only the pass start is projected from the precise clock; its rounded
+  // duration is never accumulated. Recheck the proposed marker by playback.
+  const savedPassStart = mapping.usesAuthoredSource ? savedFrameClock(passStart) : passStart;
+  const sourceDelta = mapping.reverse ? frameTimeMs(mapping.lastEditableFrameIndex) - sourceTimeMs
+    : sourceTimeMs - mapping.sourceStartMs;
+  const closest = Math.max(Math.ceil(passStart - 1e-8), Math.round(savedPassStart + sourceDelta / mapping.playbackRate));
+  const frame = sourceFrameIndexForMs(sourceTimeMs);
+  for (const shotTimeMs of new Set([closest, closest + 1, closest - 1, Math.round(exact)])) {
+    if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) continue;
+    const sample = sampleActionMapping(mapping, event.startMs, shotTimeMs);
+    if (sample.loopIndex === loopIndex && !sample.released && sample.sourceFrameIndex === frame)
+      return { shotTimeMs, loopIndex };
   }
-  const shotTimeMs = Math.round(
-    event.startMs +
-      (sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate +
-      loopIndex * mapping.passDurationMs,
-  );
-  if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) return null;
-  return { shotTimeMs, loopIndex };
+  return null;
 }
 
 /** Sorted distinct source frame times that carry a key for `partId` inside `mapping`. */
+export type CharacterActionSourceTarget = string | { readonly boneId: string };
+
 export function characterActionSourceKeyFrameTimes(
   action: LayeredCharacterAction,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   mapping: CharacterActionSourceMapping,
 ): number[] {
   return [
     ...new Set(
-      action.tracks
-        .filter((track) => track.partId === partId)
+      (typeof partId === 'string' ? action.tracks.filter(track => track.partId === partId)
+        : (action.boneTracks ?? []).filter(track => track.boneId === partId.boneId))
         .flatMap((track) => track.keys.map((key) => key.timeMs))
         .filter((timeMs) =>
           timeMs >= mapping.sourceStartMs &&
-          (mapping.loop ? timeMs < mapping.sourceEndMs : timeMs <= mapping.sourceEndMs)),
+          !isPastSourceEnd(mapping, timeMs)),
     ),
   ].sort((left, right) => left - right);
 }
@@ -343,9 +383,6 @@ export function characterActionSourceFrameShotTime(
 ): number | null {
   if (!Number.isInteger(sourceFrameIndex)) return null;
   const frameTime = frameTimeMs(sourceFrameIndex);
-  if (mapping.loop ? frameTime >= mapping.sourceEndMs : frameTime > mapping.sourceEndMs) {
-    return null;
-  }
   return resolveShotTimeForCharacterActionSource(event, mapping, frameTime, loopIndex)?.shotTimeMs ?? null;
 }
 
@@ -453,7 +490,7 @@ export function previewCharacterActionSourceKeyGroupShift(input: {
     };
   }
   const requestedSourceDeltaFrames = Math.round(
-    (deltaPx / pixelsPerMs) * mapping.playbackRate * TIMELINE_FPS / 1_000,
+    (deltaPx / pixelsPerMs) * mapping.playbackRate * (mapping.reverse ? -1 : 1) * TIMELINE_FPS / 1_000,
   );
   const sourceDeltaFrames = Math.max(
     minDeltaFrames,

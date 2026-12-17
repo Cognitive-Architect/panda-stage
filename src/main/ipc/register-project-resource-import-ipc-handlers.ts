@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { runLibraryOperation, type ResourceLibraryAccess } from './resource-library-access';
 import {
   type BrowserWindow,
 } from 'electron';
@@ -15,6 +18,7 @@ import { createIpcRegistrar } from './registration';
 export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   projectResourceImportService: ProjectResourceImportService;
+  resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
     window: BrowserWindow,
   ) => Promise<string | null>;
@@ -53,6 +57,40 @@ export function registerProjectResourceImportIpcHandlers(
   dependencies: ProjectResourceImportIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+
+  const libraryAccess = dependencies.resourceLibrary;
+  if (libraryAccess) {
+    const contract = projectResourceImportInvoke.library;
+    let chosen: { senderId: number; directory: string; token: string } | undefined;
+    ipc.handle(contract, async (event, raw: unknown) => {
+      const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+      const request = contract.request.parse(raw);
+      try {
+        if (request.kind === 'choose' || request.kind === 'resume') {
+          const directory = request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
+          if (!directory) return contract.response.parse({ status: 'cancelled' });
+          const entries = await libraryAccess.library.list(directory, { includeRetired: true });
+          if (request.kind === 'choose') await libraryAccess.library.rememberDirectory(directory).catch(() => undefined);
+          if (chosen?.senderId !== event.sender.id || chosen.directory !== directory) {
+            chosen = { senderId: event.sender.id, directory, token: randomUUID() };
+          }
+          return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries });
+        }
+        if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
+          throw new Error('资源库窗口已变化，请重新选取目录。');
+        const result = await runLibraryOperation(libraryAccess, chosen.directory, request, 'scope' in request ? request.scope : undefined);
+        if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });
+        if ('sync' in result && result.sync) return contract.response.parse({ status: 'sync-plan', sync: result.sync, retired: result.retired });
+        if ('installation' in result && result.installation) return contract.response.parse({ status: 'installation', installation: result.installation });
+        if ('plan' in result && result.plan) return contract.response.parse({ status: 'purge-plan', plan: result.plan });
+        if ('purged' in result && result.purged) return contract.response.parse({ status: 'purged', ...result.purged });
+        if ('entries' in result) return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, ...result });
+        return contract.response.parse({ status: 'entry', entry: result.entry });
+      } catch (error) {
+        return contract.response.parse({ status: 'error', message: String(error instanceof Error ? error.message : error).slice(0, 1000) });
+      }
+    });
+  }
 
   ipc.handle(
     projectResourceImportInvoke.chooseSource,

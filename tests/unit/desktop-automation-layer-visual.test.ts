@@ -68,3 +68,33 @@ it('keys source-pixel pins on the native mesh and leaves a neighbouring layer un
   expect(editorProjectStore.undo()).toBe(true);
   expect(query(IDS.layerAsset, 500)).toMatchObject({ ok: true, data: { evaluated: { warp: { status: 'valid', pins: expect.arrayContaining([point]) } } } });
 });
+
+it('rejects stale point ordinals after a topology edit and accepts the surviving stable identity', () => {
+  const { run, query } = setup();
+  expect(run(IDS.layerAsset, { kind: 'warp.bind', timeMs: 0 })).toMatchObject({ ok: true });
+  const before = editorProjectStore.getSnapshot()!.revision;
+  expect(run(IDS.layerAsset, { kind: 'warp.pin.remove', pinId: 'legacy-pin-2' })).toMatchObject({
+    ok: true, data: { authored: { warp: { topologyVersion: 1, handles: expect.arrayContaining([{ id: 'legacy-pin-3', index: 1, rest: expect.any(Object) }]) } } },
+  });
+  const changed = editorProjectStore.getSnapshot();
+  const point = { x: 6, y: 12 };
+  expect(run(IDS.layerAsset, { kind: 'warp.pin', timeMs: 500, pinIndex: 1, topologyVersion: 0, point }, before))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run(IDS.layerAsset, { kind: 'warp.pin', timeMs: 500, pinIndex: 1, topologyVersion: 0, point }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.getSnapshot()).toBe(changed);
+  expect(run(IDS.layerAsset, { kind: 'warp.pin', timeMs: 500, pinId: 'legacy-pin-3', point })).toMatchObject({ ok: true });
+  expect(query(IDS.layerAsset, 500)).toMatchObject({ ok: true, data: { evaluated: { warp: { pins: expect.arrayContaining([point]) } } } });
+});
+
+it('configures or disables one live contact controller without baking the layer tracks', () => {
+  const { run, query } = setup();
+  const id = '72300000-0000-4000-8000-000000000005';
+  const controller = { kind: 'contact', id, enabled: true, startMs: 250, endMs: 750, anchor: { x: 410, y: 360 } };
+  expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [controller] })).toMatchObject({
+    ok: true, data: { changed: true, authored: { proceduralMotion: [{ id }] } },
+  });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: { activeIds: [id], contactId: id } } } });
+  expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [{ ...controller, enabled: false }] })).toMatchObject({ ok: true });
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: null } } });
+});

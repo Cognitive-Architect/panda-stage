@@ -1,3 +1,10 @@
+import { CompositionCropSchema } from './compositionCrop';
+import { LayerProceduralControllersSchema } from './layerProceduralMotion';
+import { LayerAdjustmentSchema } from './layerAdjustment';
+import { LayerEffectStackSchema } from './layerEffectStack';
+import { ParticleEmitterSchema, isGeometricParticleAppearance } from './particleEmitter';
+import { CompositionPlaybackSchema } from './compositionPlayback';
+import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
@@ -77,6 +84,8 @@ export const LayerSourceSchema = z.discriminatedUnion('kind', [
   CharacterLayerSourceWithOptionalExpressionSchema,
   AnimationLayerSourceSchema,
   VideoLayerSourceSchema,
+  z.strictObject({ kind: z.literal('composition'), compositionId: IdSchema }),
+  z.strictObject({ kind: z.literal('particle') }),
   z.object({ kind: z.literal('control') }).strict(),
 ]);
 
@@ -215,9 +224,17 @@ const GraphicNodeAttachmentTargetSchema = z
     'Graphic attachment target requires a stable identity path or legacy node path.',
   );
 
-export const LayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
+export const LeafLayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character-part'), partId: z.string().min(1) }),
   GraphicNodeAttachmentTargetSchema,
+]);
+
+export const LayerAttachmentTargetSchema = z.discriminatedUnion('kind', [
+  ...LeafLayerAttachmentTargetSchema.options,
+  z.strictObject({ kind: z.literal('composition-child'), layerId: IdSchema,
+    inner: LeafLayerAttachmentTargetSchema.optional(),
+    innerFallback: LayerSpaceMatrixSchema.optional(),
+  }),
 ]);
 
 export const LayerParentAttachmentSchema = z.strictObject({
@@ -348,6 +365,7 @@ const ParkedExpressionEventSchema = z.strictObject({
   startMs: MillisecondsSchema,
   endMs: MillisecondsSchema,
   expressionId: IdSchema,
+  localControllerBakeId: IdSchema.optional(),
 });
 
 const ParkedRigPerformanceSchema = z.strictObject({
@@ -380,6 +398,10 @@ export const LayerSchema = z
     id: IdSchema,
     name: NameSchema,
     source: LayerSourceSchema,
+    compositionOverrides: CompositionParameterOverridesSchema.optional(),
+    compositionTiming: CompositionPlaybackSchema.optional(),
+    compositionCrop: CompositionCropSchema.optional(),
+    compositionVolume: z.number().finite().min(0).max(2).optional(),
     /** Explicit unfinished visual, independent of file availability. */
     visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
@@ -431,6 +453,9 @@ export const LayerSchema = z
     parentKeys: z.array(LayerParentKeySchema).optional(),
     animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
     visualEffects: LayerVisualEffectsSchema.optional(),
+    effectStack: LayerEffectStackSchema.optional(),
+    adjustment: LayerAdjustmentSchema.optional(),
+    particleEmitter: ParticleEmitterSchema.optional(),
     /**
      * Author-level coverage mask targets (#1454). Present (possibly empty) means
      * this Layer is a mask layer: it clips the listed layers and is never drawn as
@@ -439,6 +464,7 @@ export const LayerSchema = z
     maskTargets: LayerCoverageMaskTargetsSchema.optional(),
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
+    proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
     /** Q60/Q61: Per-instance high-level controller base values, keyframed tracks & baked unbound ranges. */
@@ -454,6 +480,15 @@ export const LayerSchema = z
     pinWarp: PinWarpSchema.optional(),
   })
   .superRefine((layer, context) => {
+    if (layer.particleEmitter && ((layer.source.kind !== 'asset' && layer.source.kind !== 'particle') || layer.pinWarp || layer.maskTargets?.length)) {
+      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器不能兼作网格蒙皮或遮罩来源。' });
+    }
+    if (layer.source.kind === 'particle' && !isGeometricParticleAppearance(layer.particleEmitter?.appearance)) {
+      context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '无图片发射器须使用几何外观。' });
+    }
+    if (layer.adjustment && layer.source.kind !== 'control') context.addIssue({
+      code: 'custom', path: ['adjustment'], message: '调整层必须是不可见的控制图层。',
+    });
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
     for (const parked of [layer.parkedRigPerformance, ...(layer.parkedRigBacklog ?? [])]) {
@@ -490,6 +525,12 @@ export const LayerSchema = z
         path: ['animationSourceRange'],
         message: 'Animation source ranges require an animation layer.',
       });
+    }
+    if (layer.compositionOverrides && layer.source.kind !== 'composition') {
+      context.addIssue({ code: 'custom', path: ['compositionOverrides'], message: 'Only a composition instance can override public parameters.' });
+    }
+    if ((layer.compositionTiming || layer.compositionCrop || layer.compositionVolume !== undefined) && layer.source.kind !== 'composition') {
+      context.addIssue({ code: 'custom', path: ['compositionTiming'], message: 'Only a composition instance provides independent playback.' });
     }
     if (layer.animationTimeLink && layer.source.kind !== 'animation') {
       context.addIssue({

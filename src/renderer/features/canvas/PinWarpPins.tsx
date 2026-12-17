@@ -5,6 +5,7 @@ import type { PinWarpPoint } from '../../../domain';
 export interface PinWarpPinsProps {
   /** Evaluated (`at`) pin positions in Layer-local image pixels. */
   readonly pins: readonly PinWarpPoint[];
+  readonly handles?: readonly { id: string; index: number }[];
   readonly radius: number;
   readonly draggable: boolean;
   /** Binds the gesture to its shot/layer/frame before the first drag frame (#1479 G2). */
@@ -25,6 +26,7 @@ export interface PinWarpPinsProps {
  */
 export function PinWarpPins({
   pins,
+  handles,
   radius,
   draggable,
   onBegin,
@@ -36,13 +38,15 @@ export function PinWarpPins({
   };
   return (
     <>
-      {pins.map((pin, index) => (
+      {(handles ?? pins.map((_, index) => ({ id: String(index), index }))).map(({ id, index }) => (
         <Circle
-          key={index}
+          key={id}
           draggable={draggable}
           fill={draggable ? 'rgba(255, 209, 102, 0.35)' : 'rgba(255, 209, 102, 0.18)'}
           name="pin-warp-pin"
           onClick={stop}
+          onDblClick={stop}
+          onDblTap={stop}
           onDragEnd={(event) => {
             stop(event);
             onCommit(index, { x: event.target.x(), y: event.target.y() });
@@ -60,8 +64,8 @@ export function PinWarpPins({
           stroke="#ffd166"
           strokeScaleEnabled={false}
           strokeWidth={2}
-          x={pin.x}
-          y={pin.y}
+          x={pins[index]?.x ?? 0}
+          y={pins[index]?.y ?? 0}
         />
       ))}
     </>

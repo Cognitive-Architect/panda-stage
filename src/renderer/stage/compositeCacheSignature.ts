@@ -1,3 +1,4 @@
+import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import type {
   EvaluatedFlaGraphicVisual,
   EvaluatedPinWarp,
@@ -9,6 +10,7 @@ import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects'
 import type { StageRenderPart, StageRenderResource } from '../../shared/stage/render-model';
 
 export interface StageCompositeCacheSignatureInput {
+  historical?: unknown;
   ownerLayerId: string;
   composite: boolean;
   complete: boolean;
@@ -17,7 +19,8 @@ export interface StageCompositeCacheSignatureInput {
   orderedParts: readonly StageRenderPart[];
   images: ReadonlyMap<string, unknown>;
   layerEffects?: {
-    effects: LayerVisualEffects;
+    effects?: LayerVisualEffects;
+    stack?: readonly EvaluatedLayerEffect[];
     structuredVisual?: EvaluatedFlaGraphicVisual;
     resources: readonly StageRenderResource[];
   };
@@ -105,6 +108,7 @@ function pinWarpCacheInput(
 
 export function createStageCompositeCacheSignature({
   ownerLayerId,
+  historical,
   composite,
   complete,
   visualBounds,
@@ -116,10 +120,12 @@ export function createStageCompositeCacheSignature({
 }: StageCompositeCacheSignatureInput): string {
   return JSON.stringify({
     ownerLayerId,
+    ...(historical ? { historical } : {}),
     composite,
     complete,
     visualBounds,
     effects: layerEffects?.effects,
+    ...(layerEffects?.stack ? { effectStack: layerEffects.stack } : {}),
     graphic: layerEffects && graphicCacheInput(layerEffects.structuredVisual),
     resources: layerEffects?.resources.map(({ id, sourceUrl, asset }) =>
       [id, sourceUrl, asset.sha256, asset.width, asset.height, images.has(id)]),
@@ -136,11 +142,15 @@ export function createStageCompositeCacheSignature({
       slot: part.slot,
       drawOrder: part.drawOrder,
       assetId: part.asset.id,
+      assetSha256: part.asset.sha256,
       assetWidth: part.asset.width,
       assetHeight: part.asset.height,
       sourceUrl: part.sourceUrl,
       flaGraphic: graphicCacheInput(part.flaGraphic),
       ...(part.bitmapSkin ? { bitmapSkin: meshCacheInput(part.bitmapSkin) } : {}),
+      ...(part.compositionClips?.length ? { compositionClips: part.compositionClips } : {}),
+      ...(part.particleBatch ? { particleFrame: part.particleBatch.frameKey } : {}),
+      ...(part.nestedGroup ? { nestedGroup: part.nestedGroup.sample } : {}),
       render: part.render,
       imageReady: images.has(part.id),
     })),

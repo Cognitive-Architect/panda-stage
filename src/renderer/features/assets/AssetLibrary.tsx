@@ -1,3 +1,4 @@
+import { LocalResourceLibraryDialog } from './LocalResourceLibraryDialog';
 import { GenesisCompletionPanel } from './GenesisCompletionPanel';
 import { GenesisVisualControls } from '../properties/GenesisVisualControls';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
@@ -170,6 +171,7 @@ export interface AssetLibraryProps {
   importRequestToken?: number;
   flaReviewRequestToken?: number;
   crossProjectImportRequestToken?: number;
+  localResourceLibraryRequestToken?: number;
   browserRequestToken?: number;
   closeRequestToken?: number;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
@@ -192,6 +194,7 @@ export function AssetLibrary({
   importRequestToken,
   flaReviewRequestToken,
   crossProjectImportRequestToken,
+  localResourceLibraryRequestToken,
   browserRequestToken,
   closeRequestToken,
   onPreviewDraft,
@@ -327,6 +330,39 @@ export function AssetLibrary({
   const [flaReviewOpen, setFlaReviewOpen] = useState(false);
   const [flaInspection, setFlaInspection] =
     useState<FlaInspectionOperation | null>(null);
+  const [localLibraryOpen, setLocalLibraryOpen] = useState(false);
+  const [libraryUpdates, setLibraryUpdates] = useState<number>(0);
+  const linkedVersionKey = [
+    ...(liveSnapshot?.project.characters.flatMap(character => character.importProvenance?.library ? [character.importProvenance.library] : []) ?? []),
+    ...(liveSnapshot?.project.libraryInstallations ?? []),
+  ].filter(link => link.mode === 'follow').map(link => `${link.entryId}:${link.versionId}`).join('|');
+  useEffect(() => {
+    let alive = true;
+    const current = editorProjectStore.getSnapshot();
+    const api = globalThis.window?.pandaStage?.projectResourceImport?.library;
+    const followers = [
+      ...(current?.project.characters.flatMap(character => {
+        const link = character.importProvenance?.library;
+        return link?.mode === 'follow' ? [link] : [];
+      }) ?? []),
+      ...(current?.project.libraryInstallations ?? []).filter(link => link.mode === 'follow'),
+    ];
+    setLibraryUpdates(0);
+    if (api && followers.length) void api({ kind: 'resume' }).then(result => {
+      if (!alive || result.status !== 'catalog') return;
+      setLibraryUpdates(followers.filter(link => {
+        const entry = result.entries.find(item => item.id === link.entryId);
+        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && entry.versions.at(-1)?.id !== link.versionId;
+      }).length);
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [liveSnapshot?.project.id, liveSnapshot?.projectRoot, linkedVersionKey]);
+  const lastLocalLibraryRequest = useRef(localResourceLibraryRequestToken ?? 0);
+  useEffect(() => {
+    if (localResourceLibraryRequestToken === undefined || localResourceLibraryRequestToken === lastLocalLibraryRequest.current) return;
+    lastLocalLibraryRequest.current = localResourceLibraryRequestToken;
+    setLocalLibraryOpen(true);
+  }, [localResourceLibraryRequestToken]);
   const [crossProjectImportSession, setCrossProjectImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
   const lastCrossProjectImportRequest = useRef(
@@ -1761,6 +1797,7 @@ export function AssetLibrary({
         importRequestToken={importRequestToken}
         onImportFla={openFlaReview}
         onImportFromProject={() => void openCrossProjectImport()}
+        onOpenLocalLibrary={globalThis.window?.pandaStage?.projectResourceImport?.library ? () => setLocalLibraryOpen(true) : undefined}
         onImportedAudioAssets={refreshAudioMetadataBatch}
         snapshot={snapshot}
       />
@@ -1845,6 +1882,12 @@ export function AssetLibrary({
           }}
         />
       ) : null}
+      {snapshot && !localLibraryOpen && view === 'browser' && libraryUpdates > 0 && <Button variant="secondary"
+        onClick={() => setLocalLibraryOpen(true)}>资源库：{libraryUpdates} 项资源有新版</Button>}
+      {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
+        onClose={() => setLocalLibraryOpen(false)}
+        onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}
+      /> : null}
       {snapshot && crossProjectImportSession ? (
         <ProjectResourceImportDialog
           onClose={() => setCrossProjectImportSession(null)}

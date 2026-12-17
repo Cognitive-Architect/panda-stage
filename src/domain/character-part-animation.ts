@@ -127,6 +127,8 @@ export function resolveLayeredCharacterPartTransforms(
     action: LayeredCharacterAction;
     localTimeMs: number;
     mixedPartValues?: readonly EvaluatedAnimationValue[];
+    mixedPartActions?: ReadonlyMap<string, LayeredCharacterAction>;
+    mixedHeadAnchorPartId?: string | null;
   },
 ): ReadonlyMap<string, CharacterPartTransform> {
   const layerId = clip.adaptiveBasis.parts[0]?.target.layerId;
@@ -146,9 +148,11 @@ export function resolveLayeredCharacterPartTransforms(
           property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
+    return resolveCharacterActionPartBasis(basis, layered.mixedPartActions
+      ? layered.mixedPartActions.get(basis.target.partId) : layered.action, protectedParts);
   }
-  const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === layered.action.headAnchorPartId);
+  const anchorId = layered.mixedHeadAnchorPartId === undefined ? layered.action.headAnchorPartId : layered.mixedHeadAnchorPartId;
+  const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === anchorId);
   let headDelta: CharacterPartTransform | undefined;
   if (anchor && !protectedParts.has(anchor.target.partId)) {
     const before = composeAnimatedCharacterPartTransform(anchor, clip.adaptiveBasis.fixedCharacterCenter, baseValues);

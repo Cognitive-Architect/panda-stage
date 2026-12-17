@@ -39,7 +39,9 @@ describe('Workbench command ownership', () => {
     expect(bar).toContain('onSelect={onPreview} data-testid="quick-action-preview"');
     expect(preview).toContain('autoPlay = false');
     expect(preview).toContain("initialRange = 'shot'");
-    expect(source('src/renderer/shell/EditorShell.tsx')).toContain('initialRange="shot"');
+    expect(source('src/renderer/shell/EditorShell.tsx')).toMatch(
+      /initialRange=\{productPreviewDraft \? draftPreviewRange\.current : ["']shot["']\}/u,
+    );
     expect(preview).toContain('durationMs: projectDurationMs(project)');
   });
 });

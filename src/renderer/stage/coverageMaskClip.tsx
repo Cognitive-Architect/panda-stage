@@ -1,3 +1,4 @@
+import type { VisualCompositionClip } from '../../domain/selectors/visualParts';
 import { useMemo, type ReactNode } from 'react';
 import { Group } from 'react-konva';
 import type { CoverageMaskClip } from '../../domain';
@@ -74,4 +75,33 @@ export function CoverageMaskClipGroup({
       {children}
     </Group>
   );
+}
+
+
+/** A nested mask is authored in its own stage, so project its path to the
+ * containing composition's local coordinates before applying the clip. */
+export function CompositionPartClipGroup({ coverage, children }: {
+  coverage: VisualCompositionClip;
+  children: ReactNode;
+}): React.JSX.Element {
+  const clipFunc = useMemo<CoverageMaskClipFunc | null>(() => {
+    const path = compileCoveragePath(coverage.clip);
+    if (!path) return null;
+    const { a, b, c, d, tx: e, ty: f } = coverage.matrix;
+    try {
+      const projected = new Path2D();
+      projected.addPath(path, { a, b, c, d, e, f });
+      return () => [projected, coverage.clip.fillRule];
+    } catch { return null; }
+  }, [coverage]);
+  return clipFunc ? <Group name="composition-part-coverage" clipFunc={clipFunc}>{children}</Group> : <>{children}</>;
+}
+
+export function wrapCompositionPartClips(
+  children: ReactNode,
+  clips: readonly VisualCompositionClip[] | undefined,
+  partId: string,
+) {
+  return (clips ?? []).reduceRight<ReactNode>((content, coverage, index) =>
+    <CompositionPartClipGroup key={partId + ':mask:' + index} coverage={coverage}>{content}</CompositionPartClipGroup>, children);
 }

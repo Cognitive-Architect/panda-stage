@@ -1,3 +1,5 @@
+import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
+import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -200,9 +202,14 @@ export class ProjectService {
     rawProjectName: string,
     rawMetadata: ProjectCreateMetadata,
     templateRoot?: string,
+    seriesEpisode?: SeriesEpisodeOptions,
+    episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
-    if (!templateRoot) return this.create(projectRoot, rawMetadata);
+    if (!templateRoot) {
+      if (seriesEpisode) throw new ProjectServiceError('INVALID_TEMPLATE', projectRoot, '建立系列分集需要指定模板。');
+      return this.create(projectRoot, rawMetadata);
+    }
     const source = this.pathService.resolve(templateRoot);
     if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION)) {
       throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择 Panda Stage 模板文件夹。');
@@ -216,7 +223,13 @@ export class ProjectService {
       }
       try {
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
-        return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(template, name), source);
+        const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
+        if (planned && !planned.project) throw new ProjectServiceError('INVALID_TEMPLATE', source,
+          [...planned.issues, ...planned.missing.map(slot => `未绑定“${slot.label}”`)].join('；'));
+        if (template.seriesTemplate?.kind === 'template' && !planned)
+          throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择分集编号与剧情时段后再创建系列工程。');
+        return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
+          source, planned ? { requireAllAssets: true, commitGuard: () => undefined } : undefined);
       } catch (error) {
         throw this.mapError('create', projectRoot, error);
       }
@@ -231,11 +244,24 @@ export class ProjectService {
         const project = ProjectSchema.parse(request.project);
         if (this.getCurrentProjectSnapshot) this.assertAuthoritativeSaveSnapshot(source, project, request.revision);
         await this.fileSystem.assertProjectRoot(source);
-        return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.templateName), source);
+        const draft = request.series ? planSeriesTemplate(project, request.series) : undefined;
+        if (draft && !draft.project) throw new ProjectServiceError('INVALID_TEMPLATE', source, draft.issues.join('；'));
+        return await this.writeNewProject(destination, () => this.createCopySnapshot(draft?.project ?? project, request.templateName), source,
+          draft ? { requireAllAssets: true, commitGuard: () => { if (this.getCurrentProjectSnapshot)
+            this.assertAuthoritativeSaveSnapshot(source, project, request.revision); } } : undefined);
       } catch (error) {
         throw this.mapError('create', destination, error);
       }
     });
+  }
+
+  async readSeriesTemplate(rawTemplateRoot: string): Promise<Project> {
+    const source = this.pathService.resolve(rawTemplateRoot);
+    if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION))
+      throw new ProjectServiceError('INVALID_TEMPLATE', source, '请指定已有 Panda Stage 系列模板。');
+    const project = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+    if (project.seriesTemplate?.kind !== 'template') throw new ProjectServiceError('INVALID_TEMPLATE', source, '此目录不是版本化系列模板。');
+    return project;
   }
 
   /** Read only template metadata for the creation dialog; no recent/session side effects. */
@@ -245,6 +271,8 @@ export class ProjectService {
     shotCount: number;
     assetCount: number;
     characterCount: number;
+    series?: Project['seriesTemplate'];
+    seriesChoices?: { slotId: string; values: { id: string; name: string }[] }[];
   }> {
     const source = this.pathService.resolve(rawTemplateRoot);
     if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION)) {
@@ -263,6 +291,8 @@ export class ProjectService {
         shotCount: template.shots.length,
         assetCount: template.assets.length,
         characterCount: template.characters.length,
+        ...(template.seriesTemplate ? { series: template.seriesTemplate,
+          seriesChoices: template.seriesTemplate.spec.slots.map(slot => ({ slotId: slot.id, values: seriesSlotValues(template, slot.kind) })) } : {}),
       };
     });
   }
@@ -387,7 +417,9 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      return this.document(projectRoot, migrateProject(input), sourceVersion);
+      const project = migrateProject(input);
+      this.assertNoCompositionProjection(projectRoot, project);
+      return this.document(projectRoot, project, sourceVersion);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -436,6 +468,12 @@ export class ProjectService {
         true,
       );
     });
+  }
+
+  /** Read a saved snapshot and its media under the same per-Project lock, without opening an editor session. */
+  async withSavedSnapshot<T>(rawProjectRoot: string, read: (document: ProjectDocument) => Promise<T>): Promise<T> {
+    const projectRoot = this.resolveProjectRoot(rawProjectRoot);
+    return this.coordinator.runExclusive(projectRoot, async () => read(await this.openReadOnly(projectRoot)));
   }
 
   async transact<T>(
@@ -524,6 +562,7 @@ export class ProjectService {
     tracked = false,
   ): Promise<ProjectDocument> {
     try {
+      this.assertNoCompositionProjection(projectRoot, project);
       await this.fileSystem.writeProjectFileAtomically(
         projectRoot,
         tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
@@ -544,6 +583,12 @@ export class ProjectService {
         throw error;
       }
       throw this.mapError('save', projectRoot, error);
+    }
+  }
+
+  private assertNoCompositionProjection(projectRoot: string, project: Project): void {
+    if (project.shots.some(shot => shot.projectedCompositionId)) {
+      throw new ProjectServiceError('INVALID_PROJECT', projectRoot, '临时合成投影视图不能保存为项目镜头。');
     }
   }
 

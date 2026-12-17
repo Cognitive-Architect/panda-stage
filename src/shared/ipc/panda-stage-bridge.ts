@@ -65,6 +65,7 @@ export interface PandaStageBridge {
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;
+    seriesProduction: ContractInvoke<typeof projectInvoke.seriesProduction>;
   };
   readonly assets: {
     createGenesisActor: ContractInvoke<typeof assetsInvoke.createGenesisActor>;
@@ -99,6 +100,8 @@ export interface PandaStageBridge {
     getAudioInfo: ContractInvoke<typeof assetsInvoke.getAudioInfo>;
   };
   readonly projectResourceImport: {
+    library?: ContractInvoke<typeof projectResourceImportInvoke.library>;
+    onLibraryPublished?(callback: () => void): Unsubscribe;
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
     readVisual: ContractInvoke<typeof projectResourceImportInvoke.readVisual>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
@@ -139,6 +142,7 @@ export interface PandaStageBridge {
   readonly exportPreparation: {
     resources: ContractInvoke<typeof exportPreparationInvoke.resources>;
     queue: ContractInvoke<typeof exportPreparationInvoke.queue>;
+    seriesDelivery: ContractInvoke<typeof exportPreparationInvoke.seriesDelivery>;
     probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**

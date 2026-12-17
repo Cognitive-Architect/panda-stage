@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
+import { CHARACTER_ACTION_SOURCE_MIN_RATE, CHARACTER_ACTION_SOURCE_MAX_RATE } from '../constants';
 
 const StepBase = { id: IdSchema, offsetMs: z.number().int().nonnegative() };
 const Duration = { durationMs: z.number().int().positive() };
@@ -29,14 +30,80 @@ export const ActionRecipeStepSchema = z.discriminatedUnion('kind', [
   z.object({ ...StepBase, kind: z.literal('motion'), presetId: IdSchema }).strict(),
 ]);
 
+const EnsembleRoleId = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/u);
+const EnsembleOffset = z.strictObject({ x: FiniteNumberSchema.min(-8192).max(8192), y: FiniteNumberSchema.min(-8192).max(8192) });
+export const EnsembleRoleSchema = z.strictObject({ id: EnsembleRoleId, label: NameSchema, kind: z.enum(['actor', 'prop']),
+  offset: EnsembleOffset.optional() });
+const EnsembleStepBase = { id: IdSchema, slot: EnsembleRoleId,
+  offsetMs: z.number().int().min(-60_000).max(60_000).default(0),
+  syncId: EnsembleRoleId.optional(), requires: z.array(IdSchema).max(20).optional() };
+export const EnsembleRecipeStepSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('action'), preferredName: NameSchema,
+    fallback: BuiltinPresetSchema.optional(), sourceStartMs: z.number().int().nonnegative().optional(),
+    sourceEndMs: z.number().int().positive().optional(), sourceRate: z.number().finite().min(CHARACTER_ACTION_SOURCE_MIN_RATE).max(CHARACTER_ACTION_SOURCE_MAX_RATE).optional(),
+    reverse: z.boolean().optional(), loop: z.boolean().optional() }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('expression'), preferredName: NameSchema }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('preset'), presetId: BuiltinPresetSchema,
+    parameters: ActionRecipePresetParametersSchema.optional(), relativeTarget: EnsembleOffset.optional() }),
+  z.strictObject({ ...EnsembleStepBase, kind: z.literal('mouth'), state: z.enum(['open', 'rest']) }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('dialogue'), text: z.string().trim().min(1).max(8_000),
+    audioAssetId: IdSchema.optional(), sourceOffsetMs: z.number().int().nonnegative().optional() }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('sound'), assetId: IdSchema, sourceOffsetMs: z.number().int().nonnegative().optional(),
+    volume: z.number().finite().min(0).max(2).optional() }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('effect'), style: z.enum(['burst', 'speed-lines', 'flash']),
+    radius: z.number().positive().max(2048), count: z.number().int().min(1).max(32).optional(), templateSlot: EnsembleRoleId.optional(), templateAssetId: IdSchema.optional() }),
+  z.strictObject({ ...EnsembleStepBase, kind: z.literal('prop'), propSlot: EnsembleRoleId }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('camera'),
+    preset: z.enum(['push-in', 'pull-out', 'pan-horizontal', 'pan-vertical', 'a-to-b', 'return-to-full-stage']),
+    fromSlot: EnsembleRoleId.optional(), amplitude: z.number().finite().min(-2048).max(2048).optional() }),
+]);
+export const EnsembleRecipeSchema = z.strictObject({
+  roles: z.array(EnsembleRoleSchema).min(2).max(8),
+  markers: z.array(z.strictObject({ id: EnsembleRoleId, label: NameSchema, offsetMs: z.number().int().nonnegative() })).max(24).default([]),
+  steps: z.array(EnsembleRecipeStepSchema).min(1).max(48),
+}).superRefine((recipe, context) => {
+  const roleIds = new Set(recipe.roles.map(row => row.id)), markerIds = new Set(recipe.markers.map(row => row.id));
+  const stepIds = new Set(recipe.steps.map(row => row.id));
+  if (roleIds.size !== recipe.roles.length || markerIds.size !== recipe.markers.length || stepIds.size !== recipe.steps.length)
+    context.addIssue({ code: 'custom', message: '角色槽、同步点或步骤身份重复。' });
+  for (const [index, row] of recipe.steps.entries()) {
+    if (!roleIds.has(row.slot) || row.syncId && !markerIds.has(row.syncId) || row.requires?.some(id => id === row.id || !stepIds.has(id)) ||
+      row.kind === 'prop' && (row.propSlot === row.slot || recipe.roles.find(role => role.id === row.propSlot)?.kind !== 'prop') ||
+      row.kind === 'camera' && row.fromSlot && !roleIds.has(row.fromSlot) ||
+      row.kind === 'effect' && row.templateSlot && recipe.roles.find(role => role.id === row.templateSlot)?.kind !== 'prop') context.addIssue({ code: 'custom',
+        path: ['steps', index], message: '步骤引用了不存在的角色、道具、同步点或前置步骤。' });
+  }
+});
+export type EnsembleRecipe = z.infer<typeof EnsembleRecipeSchema>;
+export type EnsembleRecipeStep = z.infer<typeof EnsembleRecipeStepSchema>;
+export const EnsembleRecipeRunSchema = z.strictObject({
+  shotId: IdSchema, recipeId: IdSchema, startMs: z.number().int().nonnegative(),
+  slotBindings: z.record(EnsembleRoleId, IdSchema.nullable()),
+  stepBindings: z.record(IdSchema, IdSchema.nullable()).optional(),
+  tempo: z.number().finite().min(0.25).max(4).default(1),
+  strength: z.number().finite().min(0).max(2).default(1),
+  spacing: z.number().finite().min(0.1).max(4).default(1),
+});
+export type EnsembleRecipeRun = z.infer<typeof EnsembleRecipeRunSchema>;
+
+export function ensembleRecipeAssetDependencies(ensemble: EnsembleRecipe | undefined) {
+  return [...new Map((ensemble?.steps ?? []).flatMap((step): Array<[string, { id: string; kind: 'image' | 'audio' }]> => {
+    if (step.kind === 'sound') return [[step.assetId, { id: step.assetId, kind: 'audio' }]];
+    if (step.kind === 'dialogue' && step.audioAssetId) return [[step.audioAssetId, { id: step.audioAssetId, kind: 'audio' }]];
+    if (step.kind === 'effect' && step.templateAssetId) return [[step.templateAssetId, { id: step.templateAssetId, kind: 'image' }]];
+    return [];
+  })).values()];
+}
+
 export const ActionRecipeSchema = z.object({
   id: IdSchema,
   name: NameSchema,
-  steps: z.array(ActionRecipeStepSchema).min(1).max(32).refine(
+  steps: z.array(ActionRecipeStepSchema).max(32).refine(
     (steps) => new Set(steps.map(({ id }) => id)).size === steps.length,
     'Recipe step IDs must be unique.',
   ),
-}).strict();
+  ensemble: EnsembleRecipeSchema.optional(),
+}).strict().refine(recipe => recipe.steps.length > 0 || recipe.ensemble !== undefined, 'A recipe needs at least one step.');
 
 export type ActionRecipe = z.infer<typeof ActionRecipeSchema>;
 export type ActionRecipeStep = z.infer<typeof ActionRecipeStepSchema>;

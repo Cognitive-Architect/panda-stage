@@ -1,3 +1,4 @@
+import { CharacterReplacementMappingOverridesSchema, type CharacterReplacementMappingOverrides } from '../domain/models/characterSkin';
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { AnimationPropertySchema, AnimationTargetRefSchema, CharacterSkinSchema, CharacterControllerDefinitionSchema, type CharacterSkin, type CharacterControllerDefinition } from '../domain/models';
@@ -362,7 +363,7 @@ export type DesktopC02SkinOperation =
   | { kind: 'upsert'; characterId: string; skin: CharacterSkin; setAsDefault?: boolean }
   | { kind: 'assign'; targets: Array<{ shotId: string; layerId: string }>; skinId?: string | null }
   | { kind: 'event'; shotId: string; layerId: string; timeMs: number; skinId: string | null }
-  | { kind: 'replace-character'; shotId: string; layerId: string; targetCharacterId: string; migrateDialogues?: boolean }
+  | { kind: 'replace-character'; shotId: string; layerId: string; targetCharacterId: string; migrateDialogues?: boolean; targetOverrides?: CharacterReplacementMappingOverrides }
   | { kind: 'restore-parked'; shotId: string; layerId: string };
 
 export const DesktopC02SkinOperationSchema: z.ZodType<DesktopC02SkinOperation> =
@@ -386,6 +387,7 @@ export const DesktopC02SkinOperationSchema: z.ZodType<DesktopC02SkinOperation> =
       layerId: z.uuid(),
       targetCharacterId: z.uuid(),
       migrateDialogues: z.boolean().optional(),
+      targetOverrides: CharacterReplacementMappingOverridesSchema.optional(),
     }),
     z.strictObject({
       kind: z.literal('restore-parked'),

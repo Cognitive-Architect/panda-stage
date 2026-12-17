@@ -1,3 +1,5 @@
+import { DirectorStyleControls } from './DirectorStyleControls';
+import type { ScriptDirection } from '../../../domain/models/directorStyle';
 import { Button, useConfirmDialog } from '../../ui';
 import { QuickSceneTemplates } from './QuickSceneTemplates';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
@@ -233,6 +235,7 @@ export function AutoScenePanel({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
+  const [directorDirection, setDirectorDirection] = useState<ScriptDirection>();
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
   useLayoutEffect(() => {
     const selection = selectionAfterRebase.current;
@@ -298,15 +301,17 @@ export function AutoScenePanel({
     setSceneOverrides({});
     setExcludedDirectiveIds([]);
     setPinnedEntry(null);
+    setDirectorDirection(undefined);
     setErrorMessage('');
   }, [projectSessionKey]);
 
   const activeSpeechOptions = speechOptions?.sessionKey === projectSessionKey ? speechOptions : null;
   const inputKey = useMemo(
     () =>
-      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}`,
+      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}::${JSON.stringify(directorDirection)}`,
     [
       activeSpeechOptions,
+      directorDirection,
       audioOverrides,
       excludedDirectiveIds,
       extendShotForPerformance,
@@ -344,9 +349,11 @@ export function AutoScenePanel({
       },
       extendShotForPerformance,
       speechPace: activeSpeechOptions?.pace,
+      direction: directorDirection,
     });
   }, [
     activeSpeechOptions,
+    directorDirection,
     audioOverrides,
     excludedDirectiveIds,
     extendShotForPerformance,
@@ -414,7 +421,7 @@ export function AutoScenePanel({
         retainInvalidHeaderDrafts: quick,
         previousDialogueRows: [...previousDialogueRowsRef.current], previousDialogueRowsAreMapped: quick,
         audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
-        speechPace: activeSpeechOptions?.pace, extendShotForPerformance,
+        speechPace: activeSpeechOptions?.pace, direction: directorDirection, extendShotForPerformance,
         excludedDirectiveIds: [...excludedDirectiveIds],
       }).then(result => {
         if (!live) return;
@@ -426,7 +433,7 @@ export function AutoScenePanel({
       }).catch(() => { if (live) setErrorMessage('无法解析，检查工程是否仍然打开。'); });
     }, 120);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [activeSpeechOptions, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
+  }, [activeSpeechOptions, directorDirection, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
     pinnedEntry?.key, pinnedEntry?.revision, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode, quick, active, panelVisible, playbackActive, submitting]);
 
   const staleCheck = useMemo(() => {
@@ -957,6 +964,8 @@ export function AutoScenePanel({
         ) : null}
       </div>
 
+      {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection}
+        change={setDirectorDirection} plan={activePlan} disabled={workspaceSuspended || submitting} />}
       <textarea
         aria-label="布景或剧本结构化文本"
         className="auto-scene-input"

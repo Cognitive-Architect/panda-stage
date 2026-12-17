@@ -19,6 +19,9 @@ export type AssetReferenceKind =
   | 'character-mouth'
   | 'shot-background'
   | 'shot-layer'
+  | 'shot-storyboard'
+  | 'editorial-audio'
+  | 'editorial-watermark'
   | 'shot-clip-visual'
   | 'shot-template-background'
   | 'shot-template-layer'
@@ -70,6 +73,7 @@ export interface CharacterActionReference {
  * ordinary Shot list, its playback clocks, or its positional edge cache. */
 function visitReferenceShots(project: Project, visit: (shot: Project['shots'][number], path: string, index?: number) => void) {
   project.shots.forEach((shot, index) => visit(shot, 'shots[' + index + ']', index));
+  project.compositions?.forEach((composition, index) => visit(composition.content, 'compositions[' + index + '].content'));
   project.shotTakes?.forEach(({ shotId, activeId, takes }, setIndex) => {
     const shot = project.shots.find(s => s.id === shotId);
     if (!shot) return;
@@ -319,6 +323,9 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
+    if (layer.particleEmitter?.appearance?.kind === 'sequence') add(layer.particleEmitter.appearance.assetIds, {
+      kind: 'shot-layer', path: `${layerPath}.particleEmitter.appearance.assetIds`, label: `${label}的粒子发射器“${layer.name}”`,
+    });
     if (layer.parkedRigPerformance || layer.parkedRigBacklog?.length) {
       add([
         ...[...parkedRigVisualSources(layer)].flatMap(source => source.kind === 'image' ? [source.assetId] : []),
@@ -356,6 +363,12 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   };
 
   const scanShot = (shot: Project['shots'][number], shotPath: string) => {
+    if (shot.storyboard?.sketchAssetId) add(shot.storyboard.sketchAssetId, {
+      kind: 'shot-storyboard', path: `${shotPath}.storyboard.sketchAssetId`, label: `镜头“${shot.name}”的分镜草图`,
+    });
+    shot.storyboard?.referenceAssetIds?.forEach((id, index) => add(id, {
+      kind: 'shot-storyboard', path: `${shotPath}.storyboard.referenceAssetIds[${index}]`, label: `镜头“${shot.name}”的分镜参考`,
+    }));
     scanPartAttachments(shot.timelineEvents, `${shotPath}`, `镜头“${shot.name}”`);
     if (shot.retainedBeyondDuration?.timelineEvents.length) {
       scanPartAttachments(
@@ -475,6 +488,14 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
     for (const [ids, reference] of cached.edges) register(ids, reference);
   });
 
+  project.editorialSequences?.forEach((sequence, i) => sequence.presentations?.forEach((profile, j) => {
+    if (profile.watermark) add(profile.watermark.assetId, { kind: 'editorial-watermark',
+      path: `editorialSequences[${i}].presentations[${j}].watermark.assetId`, label: `序列“${sequence.name}”的“${profile.name}”水印` });
+  }));
+  project.editorialSequences?.forEach((sequence, i) => sequence.audioMix?.clips?.forEach((clip, j) => {
+    add(clip.assetId, { kind: 'editorial-audio', path: `editorialSequences[${i}].audioMix.clips[${j}].assetId`,
+      label: `序列“${sequence.name}”的跨镜头音轨“${clip.name}”` });
+  }));
   project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
     scanPartAttachments(snapshot.timelineEvents, `shotTemplates[${templateIndex}].snapshot`, `镜头模板“${template.name}”`);
@@ -624,6 +645,10 @@ export function scanAnimationDefinitionReferences(
     label: string,
   ): void => {
     content.layers.forEach((layer, layerIndex) => {
+      if (layer.particleEmitter?.appearance?.kind === 'graphic' && layer.particleEmitter.appearance.animationId === animationId) {
+        references.push({ kind: 'shot-layer', path: `${path}.layers[${layerIndex}].particleEmitter.appearance.animationId`,
+          label: `${label}的粒子发射器“${layer.name}”` });
+      }
       if (layer.source.kind === 'animation' && layer.source.animationId === animationId) {
         const isBackground = content.backgroundLayerId === layer.id;
         references.push({

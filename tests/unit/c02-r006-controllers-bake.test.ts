@@ -11,11 +11,154 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { legacyCharacterBakeExpressions } from '../../src/domain/services/CharacterControllerService';
+import { bakeLayerMotionRange, editLayerMotionBake } from '../../src/domain/services/ProceduralMotionBakeService';
+import { IDS } from './domain/testProject';
 
 const BONE_ARM_ID = '40000000-0000-4000-8000-000000000001';
 const POSE_DOWN = '40000000-0000-4000-8000-000000000011';
 const POSE_UP = '40000000-0000-4000-8000-000000000012';
 const CTRL_B = '40000000-0000-4000-8000-000000000022';
+
+it('reopens, restores one character bake, then regenerates from the changed live controller without touching another range', () => {
+  const { project, shotId, layerId, characterId, part0 } = makeControllerProject();
+  const [plain, smile, manualId] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  const withFaces = ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id === characterId ? {
+    ...row, expressions: [{ id: plain, name: 'Rest', assetId: IDS.assetChar }, { id: smile, name: 'Smile', assetId: IDS.assetChar2 }],
+    faceBinding: { targetPartId: part0, replacePartIds: [], anchorRect: { x: 0, y: 0, width: 60, height: 60 },
+      placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } }, defaultExpressionId: plain,
+  } : row), shots: project.shots.map(shot => ({ ...shot, timelineEvents: [...shot.timelineEvents,
+    { id: manualId, type: 'expression', layerId, startMs: 2750, endMs: 2900, expressionId: smile },
+  ] })) });
+  const configured = upsertCharacterController(withFaces, characterId, {
+    id: CTRL_B, name: 'Pose and face', dimension: '1d', priority: 0, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, parts: { [part0]: { rotationDeg: 0 } }, expressionId: plain },
+      { id: crypto.randomUUID(), x: 1, parts: { [part0]: { rotationDeg: 90 } }, expressionId: smile },
+    ],
+  });
+  const ctl = (p: typeof project, timeMs: number, value: number) => setLayerControllerKey(p, shotId, layerId, CTRL_B, 'x', timeMs, value);
+  const live = ctl(ctl(configured, 0, 0), 3000, 1);
+  const bake = (p: typeof project, startMs: number, endMs: number) =>
+    bakeLayerMotionRange(p, { shotId, layerId, startMs, endMs, proceduralIds: [], characterControllerIds: [CTRL_B] });
+  const formal = (p: typeof project, t: number) => {
+    const row = evaluateShotAtTime(p.shots[0]!, t, p).layers.find(l => l.id === layerId)!;
+    return { rot: row.animationValues?.find(value => value.target.kind === 'character-part' && value.target.partId === part0 &&
+      value.property === 'transform.rotationDeg')?.value, expressionId: row.currentExpressionId };
+  };
+  const other = bake(live, 500, 833);
+  const authored = bake(other.project, 1000, 2000);
+  expect(authored.ranges[0]).toMatchObject({ controllerId: CTRL_B, startMs: 1000, endMs: 2000 });
+  const reopen = ProjectSchema.parse(JSON.parse(JSON.stringify(authored.project)));
+  expect(reopen.shots[0]!.timelineEvents.some(event => event.type === 'expression' && event.localControllerBakeId === CTRL_B)).toBe(true);
+  const changed = ctl(reopen, 3000, 0.25);
+  const liveChanged = ctl(live, 3000, 0.25);
+  expect(formal(changed, 1500).rot).toBe(45);
+  expect(formal(changed, 2500)).toEqual(formal(liveChanged, 2500));
+  const restored = editLayerMotionBake(changed, { shotId, layerId, controllerId: CTRL_B, startMs: 1000 });
+  expect(formal(restored, 1500)).toEqual(formal(liveChanged, 1500));
+  expect(formal(restored, 667)).toEqual(formal(changed, 667));
+  expect(restored.shots[0]!.timelineEvents.some(event => event.id === manualId)).toBe(true);
+  expect(restored.shots[0]!.layers.find(row => row.id === layerId)?.controllerUnboundRanges).toEqual([
+    { controllerId: CTRL_B, startMs: 500, endMs: 833 },
+  ]);
+  const insideManual = crypto.randomUUID();
+  const armOnly = crypto.randomUUID();
+  const withArm = upsertCharacterController(changed, characterId, {
+    id: armOnly, name: 'Only the arm', dimension: '1d', priority: 1, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, bones: { [BONE_ARM_ID]: { rotationDeg: 0 } } },
+      { id: crypto.randomUUID(), x: 1, bones: { [BONE_ARM_ID]: { rotationDeg: 15 } } },
+    ],
+  });
+  const legacy = ProjectSchema.parse({ ...withArm, shots: withArm.shots.map(item => item.id !== shotId ? item : {
+    ...item, layers: item.layers.map(row => row.id === layerId ? { ...row, controllerUnboundRanges: [
+      ...row.controllerUnboundRanges ?? [], { controllerId: armOnly, startMs: 1000, endMs: 2000 },
+    ] } : row),
+    timelineEvents: [...item.timelineEvents.map(event =>
+      event.type === 'expression' && event.localControllerBakeId === CTRL_B && event.startMs >= 1000
+        ? { ...event, localControllerBakeId: undefined } : event),
+    { id: insideManual, type: 'expression', layerId, startMs: 1200, endMs: 1350, expressionId: plain }],
+  }) });
+  const legacyShot = legacy.shots.find(row => row.id === shotId)!;
+  const legacyLayer = legacyShot.layers.find(row => row.id === layerId)!;
+  const candidates = legacyCharacterBakeExpressions(legacy, legacyShot, legacyLayer, CTRL_B, 1000);
+  expect(candidates.map(event => event.id)).toContain(insideManual);
+  expect(candidates.map(event => event.id)).not.toContain(manualId);
+  expect(legacyCharacterBakeExpressions(legacy, legacyShot, legacyLayer, armOnly, 1000)).toEqual([]);
+  const request = { shotId, layerId, controllerId: CTRL_B, startMs: 1000 };
+  expect(() => editLayerMotionBake(legacy, request)).toThrow(/旧.*表情/);
+  expect(() => editLayerMotionBake(legacy, { ...request, legacyExpressionIds: [manualId] })).toThrow();
+  const speech = editLayerMotionBake(legacy, { ...request, legacyExpressionIds: candidates
+    .filter(event => event.id !== insideManual).map(event => event.id) });
+  expect(speech.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
+  expect(formal(speech, 2500)).toEqual(formal(liveChanged, 2500));
+
+  const bodyOnly = upsertCharacterController(legacy, characterId, {
+    id: CTRL_B, name: 'Pose and face', dimension: '1d', priority: 0, xRange: { min: 0, max: 1, defaultValue: 0 }, samples: [
+      { id: crypto.randomUUID(), x: 0, parts: { [part0]: { rotationDeg: 0 } } },
+      { id: crypto.randomUUID(), x: 1, parts: { [part0]: { rotationDeg: 90 } } },
+    ],
+  });
+  const changedShot = bodyOnly.shots.find(row => row.id === shotId)!;
+  const changedLayer = changedShot.layers.find(row => row.id === layerId)!;
+  expect(legacyCharacterBakeExpressions(bodyOnly, changedShot, changedLayer, CTRL_B, 1000).map(event => event.id))
+    .toEqual(candidates.map(event => event.id));
+  const picked = editLayerMotionBake(bodyOnly, { ...request, legacyExpressionIds: candidates
+    .filter(event => event.id !== insideManual).map(event => event.id) });
+  expect(picked.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
+
+  const terminalSmile = crypto.randomUUID();
+  const earlierFace = crypto.randomUUID();
+  const withEarlierFace = upsertCharacterController(bodyOnly, characterId, {
+    id: earlierFace, name: 'Earlier face', dimension: '1d', priority: 3, xRange: { min: 0, max: 1, defaultValue: 0 },
+    samples: [{ id: crypto.randomUUID(), x: 0, expressionId: plain }, { id: crypto.randomUUID(), x: 1, expressionId: smile }],
+  });
+  const terminal = ProjectSchema.parse({ ...withEarlierFace, shots: withEarlierFace.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: row.layers.map(l => l.id !== layerId ? l : { ...l, controllerUnboundRanges: [
+      ...l.controllerUnboundRanges ?? [], { controllerId: earlierFace, startMs: 500, endMs: 833 },
+    ] }), timelineEvents: [...row.timelineEvents, {
+      id: terminalSmile, type: 'expression', layerId, expressionId: smile, startMs: 2000, endMs: 2001,
+    }],
+  }) });
+  const terminalShot = terminal.shots.find(row => row.id === shotId)!;
+  const terminalLayer = terminalShot.layers.find(row => row.id === layerId)!;
+  const terminalCandidates = legacyCharacterBakeExpressions(terminal, terminalShot, terminalLayer, CTRL_B, 1000);
+  expect(terminalCandidates.map(row => row.id)).toContain(terminalSmile);
+  const removed = editLayerMotionBake(terminal, { ...request, legacyExpressionIds: terminalCandidates.map(row => row.id) });
+  expect(removed.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === terminalSmile)).toBe(false);
+  expect(removed.shots.find(row => row.id === shotId)?.layers.find(row => row.id === layerId)?.controllerUnboundRanges)
+    .toContainEqual({ controllerId: earlierFace, startMs: 500, endMs: 833 });
+
+  const markedId = crypto.randomUUID();
+  const overlapping = ProjectSchema.parse({ ...withEarlierFace, shots: terminal.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: row.layers.map(l => l.id !== layerId ? l : { ...l, controllerUnboundRanges:
+      l.controllerUnboundRanges!.map(range => range.controllerId === earlierFace ? { ...range, startMs: 1000, endMs: 2000 } : range),
+    }), timelineEvents: [...row.timelineEvents, {
+      id: markedId, type: 'expression', layerId, expressionId: plain, startMs: 1000, endMs: 2000,
+      localControllerBakeId: earlierFace,
+    }],
+  }) });
+  for (const first of [CTRL_B, earlierFace]) {
+    let stage = overlapping;
+    for (const controllerId of [first, first === CTRL_B ? earlierFace : CTRL_B]) {
+      const shot = stage.shots.find(row => row.id === shotId)!;
+      const layer = shot.layers.find(row => row.id === layerId)!;
+      const selected = legacyCharacterBakeExpressions(stage, shot, layer, controllerId, 1000);
+      if (controllerId === CTRL_B) expect(selected.map(row => row.id)).toContain(terminalSmile);
+      else expect(selected).toEqual([]);
+      stage = editLayerMotionBake(stage, { ...request, controllerId,
+        legacyExpressionIds: selected.filter(row => row.id !== insideManual).map(row => row.id) });
+    }
+    const events = stage.shots.find(row => row.id === shotId)!.timelineEvents;
+    expect(events.some(event => event.id === terminalSmile || event.id === markedId)).toBe(false);
+    expect(events.some(event => event.id === insideManual)).toBe(true);
+  }
+
+  const regenerated = bake(restored, 1000, 2000).project;
+  expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
+  // Replacing the exact same bake samples the live value, not its old keys.
+  const rebaked = bake(ctl(regenerated, 3000, 0.5), 1000, 2000).project;
+  expect(formal(rebaked, 1500)).toEqual(formal(ctl(live, 3000, 0.5), 1500));
+});
 
 function makeControllerProject() {
   const fixture = buildBoneFixture();

@@ -1,3 +1,5 @@
+import { resolveCompositionDialogues } from '../../../domain/composition-playback';
+import { enterCompositionEditor } from '../../shell/compositionEditorContext';
 import './creativeStagePick.css';
 import { placeCharacterInCurrentShot } from '../characters/placeCharacterInCurrentShot';
 import { DynamicToolStageGuide, type DynamicToolGuide } from './DynamicToolStageGuide';
@@ -25,7 +27,7 @@ import {
 } from 'react';
 import type Konva from 'konva';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
-import { CharacterMotionGesture } from './characterMotionGesture';
+import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
 import {
   captureCharacterPartInstanceEditTarget,
@@ -452,6 +454,12 @@ export function CanvasStage({
   showToolbar = true,
   onCharacterPartSelected,
 }: CanvasStageProps = {}): React.JSX.Element {
+  const [compositionError, setCompositionError] = useState('');
+  const reportCompositionError = (error: unknown) => setCompositionError(error instanceof Error ? error.message : String(error));
+  const compositionStage = editorProjectStore.getCompositionDefinition();
+  const stageWidth = compositionStage?.width ?? PROJECT_WIDTH;
+  const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
+  const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (layer) {
       configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
@@ -459,7 +467,7 @@ export function CanvasStage({
   }, []);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const { requestConfirm, confirmDialog } = useConfirmDialog();
@@ -532,6 +540,7 @@ export function CanvasStage({
   const showScopedBoneGuides = !characterInstanceScope || boneGuideHiddenScope !== characterInstanceScope;
   const konvaStageRef = useRef<Konva.Stage>(null);
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedCharacterActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const armDraft = useCharacterArmAssembly();
@@ -1670,9 +1679,11 @@ export function CanvasStage({
     timelineUi.currentTimeMs === 0
       ? opacityPreview
       : null;
+  const captionShot = useMemo(() => shot && snapshot ? { ...shot, dialogues: resolveCompositionDialogues(snapshot.project, shot) } : shot,
+    [shot, snapshot]);
   const subtitleCues = useMemo(
-    () => (shot ? buildDialogueSubtitleCues(shot.dialogues) : []),
-    [shot],
+    () => (captionShot ? buildDialogueSubtitleCues(captionShot.dialogues) : []),
+    [captionShot],
   );
   const activeCue = useMemo(
     () => evaluateSubtitleAtTime(subtitleCues, effectivePreviewTimeMs),
@@ -2095,8 +2106,8 @@ export function CanvasStage({
     );
   };
   const activeCaptions = useMemo(() => resolveActiveSubtitleCaptions(
-    snapshot?.project.subtitleStyles ?? [], subtitleCues, effectivePreviewTimeMs, shot ?? undefined, snapshot?.project.characters,
-  ), [snapshot?.project.subtitleStyles, snapshot?.project.characters, subtitleCues, effectivePreviewTimeMs, shot]);
+    snapshot?.project.subtitleStyles ?? [], subtitleCues, effectivePreviewTimeMs, captionShot ?? undefined, snapshot?.project.characters,
+  ), [snapshot?.project.subtitleStyles, snapshot?.project.characters, subtitleCues, effectivePreviewTimeMs, captionShot]);
   const imageForAsset = (asset: {
     id: string;
   }): HTMLImageElement | undefined =>
@@ -2236,7 +2247,7 @@ export function CanvasStage({
   const arrayStageLayer = activeStaticArray
     ? stageModel?.layers.find(({ layer }) => layer.id === activeStaticArray.layerId) : undefined;
   const arrayProjection = arrayStageLayer
-    ? resolveLayerCameraTransform(arrayStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
+    ? resolveLayerCameraTransform(arrayStageLayer.evaluated, displayCamera, stageWidth, stageHeight)
     : null;
   const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
@@ -2244,9 +2255,9 @@ export function CanvasStage({
   const curveStageLayer = activeCurveMotion
     ? stageModel?.layers.find(({ layer }) => layer.id === activeCurveMotion.layerId) : undefined;
   const curveMotionProjection = curveStageLayer
-    ? resolveLayerCameraTransform(curveStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT) : null;
+    ? resolveLayerCameraTransform(curveStageLayer.evaluated, displayCamera, stageWidth, stageHeight) : null;
   const selectedLayerProjection = selectedStageLayer
-    ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
+    ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, stageWidth, stageHeight)
     : null;
   const characterInstanceToolAvailable = !activeCharacterActionPreview && !playbackActive && !rigToolsSuspended && !cameraTool && !displayCamera &&
     !armAssembly && !pickingParent && !flaGraphicEditActive && !positionAuthoringSession &&
@@ -2263,7 +2274,7 @@ export function CanvasStage({
   const canPickParent = shot && selectedStageLayer && !selectedStageLayer.layer.locked &&
     shot.backgroundLayerId !== selectedLayerId && !cameraViewActive && !cameraTool && !armAssembly &&
     !flaGraphicEditActive && !activeCharacterInstanceScope && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
-  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, Boolean(activeCharacterInstanceScope), characterInstanceSelection?.ids, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
+  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedCharacterActionTarget === undefined ? false : selectedCharacterActionTarget, Boolean(activeCharacterInstanceScope), characterInstanceSelection?.ids, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
   const groupPartDragSelection = characterInstanceSelection?.kind === 'part' && characterInstanceSelection.ids.length > 1
     ? characterInstanceSelection : null;
   const scopedBatchPartCanvasIssue = snapshot && shot && selectedStageLayer && activeCharacterInstanceScope && groupPartDragSelection
@@ -2393,6 +2404,10 @@ export function CanvasStage({
         const node = nodeForTarget(targetId);
         if (activeParts && activeParts.ids.length > 1 && activeCharacterInstanceScope) {
           if (scopedBatchPartCanvasIssue) throw new Error(scopedBatchPartCanvasIssue);
+          if (timelineUi.characterMotionAutoKey && selectedPartActionTarget(motionLayer.id) !== undefined) {
+            throw new Error('已指定动作段或基础轨，请逐个编辑部件。');
+          }
+          const selectedAction = selectedPartActionTarget(motionLayer.id);
           const selected = activeParts;
           const scope = activeCharacterInstanceScope;
           const address = {
@@ -2402,10 +2417,11 @@ export function CanvasStage({
           const primary = new CharacterMotionGesture(editorProjectStore, {
             ...address, partId: targetId, editScope: 'instance',
           }, () => true).values;
-          const isCurrent = () => editorProjectStore.getSnapshot() === snapshot &&
+          const isCurrent = () => editorProjectStore.getEditingSnapshot() === snapshot &&
             editorProjectStore.getProjectInstanceId() === projectInstanceId &&
             selectionStore.getCharacterInstanceEditScope() === scope &&
             selectionStore.getCharacterInstanceSelection() === selected &&
+            selectedPartActionTarget(motionLayer.id) === selectedAction &&
             latestInstanceDropSession.current === instanceDropSession &&
             shotStore.getCurrentShotId() === address.shotId &&
             timelineUiStore.getSnapshot().currentTimeMs === address.timeMs &&
@@ -2518,9 +2534,9 @@ export function CanvasStage({
   // The generic Transformer sits above content. Its edge/corner anchors would
   // otherwise cover the bitmap's six Pin Warp handles at those same positions.
   const pinWarpToolActive = Boolean(pinWarpEditActive && !playbackActive && !rigToolsSuspended &&
-    selectedStageLayer?.layer.source.kind === 'asset' && selectedStageLayer.render.visible &&
+    (selectedStageLayer?.layer.source.kind === 'asset' || selectedStageLayer?.visual?.kind === 'fla-graphic') && selectedStageLayer.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer) &&
-    imageForStageLayer(selectedStageLayer) &&
+    (selectedStageLayer.visual?.kind === 'fla-graphic' || imageForStageLayer(selectedStageLayer)) &&
     resolvePinWarpMesh(selectedStageLayer.evaluated, selectedStageLayer.visual, { isBackground: false }) &&
     selectedStageLayer.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
     !displayCamera && !cameraTool && !pickingParent && !armAssembly && !selectedBoneId &&
@@ -2762,6 +2778,7 @@ export function CanvasStage({
         {waitingForArmVisual ? '等待角色画面更新…' : characterArmAssemblyPrompt(armAssembly)}
       </div> : null}
       <CanvasViewport
+        stageSize={compositionViewportSize}
         onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
           const layerId = stageHitLayerId(point);
           if (!layerId || !creativeWorkbench.openPreset(presetId, layerId)) {
@@ -2869,6 +2886,7 @@ export function CanvasStage({
                 {activeScenePreview.shotIndex + 1}/{activeScenePreview.shotCount}）
               </div>
             ) : null}
+            {compositionError ? <p role="alert">{compositionError}</p> : null}
             {showToolbar || shot || selectedFlaGraphicTarget ? (
             <CanvasToolbar
               parentControl={activeCharacterInstanceScope ? (
@@ -3082,8 +3100,8 @@ export function CanvasStage({
                 if (event.button !== 0) return;
                 const rect = event.currentTarget.getBoundingClientRect();
                 if (rect.width <= 0 || rect.height <= 0) return;
-                const point = { x: (event.clientX - rect.left) * PROJECT_WIDTH / rect.width,
-                  y: (event.clientY - rect.top) * PROJECT_HEIGHT / rect.height };
+                const point = { x: (event.clientX - rect.left) * stageWidth / rect.width,
+                  y: (event.clientY - rect.top) * stageHeight / rect.height };
                 event.preventDefault();
                 event.stopPropagation();
                 creativePick.accept({ point, layerId: stageHitLayerId(point) });
@@ -3094,7 +3112,7 @@ export function CanvasStage({
               tabIndex={-1}
             >
               <Stage
-                height={PROJECT_HEIGHT}
+                height={stageHeight}
                 listening={!playbackActive}
                 onMouseMove={(event) => {
                   if (!marqueeDraft) return;
@@ -3141,12 +3159,12 @@ export function CanvasStage({
                   );
                 }}
                 ref={konvaStageRef}
-                width={PROJECT_WIDTH}
+                width={stageWidth}
               >
                 <KonvaLayer listening ref={configureEditorLayer}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
-                    height={PROJECT_HEIGHT}
+                    height={stageHeight}
                     listening
                     onClick={() => {
                       if (marqueeCommittedRef.current) {
@@ -3187,13 +3205,13 @@ export function CanvasStage({
                       });
                     }}
                     onTap={clearCanvasSelection}
-                    width={PROJECT_WIDTH}
+                    width={stageWidth}
                   />
                   <Group listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
                     ? [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated)).map((stageLayer) => {
                         const { layer, render, visual } = stageLayer;
-                        const projection = resolveLayerCameraTransform(stageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT);
+                        const projection = resolveLayerCameraTransform(stageLayer.evaluated, displayCamera, stageWidth, stageHeight);
                         if (!projection) return null;
                         const coverageClip = coverageMaskClips.clips.get(layer.id) ?? null;
                         const maskLayerEditing =
@@ -3222,6 +3240,8 @@ export function CanvasStage({
                           evaluatedPinWarp?.status === 'valid'
                             ? {
                                 mesh: layer.pinWarp.mesh,
+                                authoredWarp: layer.pinWarp,
+                                sampleTimeMs: pinWarpEditingTimeMs ?? undefined,
                                 restPins: layer.pinWarp.restPins,
                                 pins: evaluatedPinWarp.pins,
                                 rect: pinWarpMesh.rect,
@@ -3248,6 +3268,10 @@ export function CanvasStage({
                                 shotId: shot.id,
                                 projectInstanceId,
                                 timeMs: pinWarpEditingTimeMs,
+                                onAddPin: (rest) => {
+                                  try { layerStore.addPinWarpControl(layer.id, rest); setInteractionStatus('已在旧姿态中添加中性控制点。'); }
+                                  catch (error) { setInteractionStatus(error instanceof Error ? error.message : '无法添加控制点。'); }
+                                },
                                 // One owned gesture = at most one write: the
                                 // session descriptor captured at drag start must
                                 // still match the live shot/layer/frame (#1479 G2).
@@ -3308,6 +3332,19 @@ export function CanvasStage({
                                 onSelectRegion: selectionStore.setSelectedStructuredNodeSelection,
                                 onSelectVertex: selectionStore.setSelectedFlaShapeVertex,
                                 onMoveVertex: handleMoveFlaShapeVertex,
+                                showShapeTweenGuides: flaShapeTweenHintEditActive && !selectedFlaGraphicTarget.partOccurrence,
+                                shapeTweenGuideRevision: snapshot?.revision,
+                                onMoveShapeTweenTrajectory: (tweenId: string, startRevision: number, trajectory: import('../../../domain/models/flaShapeTween').FlaShapeTweenTrajectory) => {
+                                  if (!flaShapeTweenHintEditActive || editorProjectStore.getSnapshot()?.revision !== startRevision) return false;
+                                  try {
+                                    layerStore.updateFlaGraphicShapeTween({ layerId: layer.id, tweenId, trajectory });
+                                    setInteractionStatus('形状补间轨迹已更新。');
+                                    return true;
+                                  } catch (error) {
+                                    setInteractionStatus(error instanceof Error ? error.message : '未能更新形状补间轨迹。');
+                                    return false;
+                                  }
+                                },
                                 shapeTweenHintEdit: flaShapeTweenHintAuthoring,
                                 shapeTweenHintDraft: flaShapeTweenHintDraft,
                                 shapeTweenHintGestureIdentity: flaShapeTweenHintGestureKey,
@@ -3338,7 +3375,12 @@ export function CanvasStage({
                             directEditingEnabled={!(pinWarpToolActive && selectedLayerId === layer.id) && !armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
                             inheritedSpace={Boolean(stageLayer.evaluated.parentSpace)}
                             interactionDisabled={outsideInstance || Boolean(activeScenePreview && !canPlaceDraft)}
-                            onEnterCharacterInstance={!activeScenePreview && instanceHasParts && !layer.locked ? enterCharacterInstance : undefined}
+                            onEnterCharacterInstance={!activeScenePreview && !layer.locked
+                              ? layer.source.kind === 'composition' ? (layerId) => {
+                                if (layer.source.kind !== 'composition') return;
+                                try { enterCompositionEditor(layer.source.compositionId, layerId); }
+                                catch (error) { reportCompositionError(error); }
+                              } : instanceHasParts ? enterCharacterInstance : undefined : undefined}
                             image={image}
                             images={currentReadyImages}
                             imagesByResourceKey={imageState.imagesByResourceKey}
@@ -3595,6 +3637,8 @@ export function CanvasStage({
                                  ? temporalCanvasModel?.positionAuthoringShakeOffset
                                  : null
                              }
+                            effectStack={stageLayer.visual?.adjustedEffects ?? stageLayer.evaluated.effectStack}
+                            historyAssets={snapshot?.project.assets}
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
                             pinWarp={pinWarp}
                             pinWarpEditing={pinWarpEditing}
@@ -3784,7 +3828,7 @@ export function CanvasStage({
                   snapshot={snapshot} chainId={scopedArmChain.id} tipLabel={characterArmChainLabels(scopedArmChain.kind).handle}
                   address={{ shotId: shot.id, layerId: selectedLayerId,
                     timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs) }}
-                  isCurrent={() => editorProjectStore.getSnapshot() === snapshot &&
+                  isCurrent={() => editorProjectStore.getEditingSnapshot() === snapshot &&
                     shotStore.getCurrentShotId() === shot.id &&
                     latestInstanceDropSession.current === instanceDropSession &&
                     selectionStore.getCharacterInstanceEditScope() === activeCharacterInstanceScope &&
@@ -3886,7 +3930,7 @@ export function CanvasStage({
       >
         {interactionStatus}
       </output>
-      {subtitleStackNeedsRoom(activeCaptions, PROJECT_HEIGHT) && (
+      {subtitleStackNeedsRoom(activeCaptions, stageHeight) && (
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请调整位置、字号或显示时间。</span>
       )}
       {confirmDialog}

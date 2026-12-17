@@ -12,6 +12,10 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../../../domain/character-action-mix';
+import { BODY_MASK_PRESETS, resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots, type BodyMaskPreset } from '../../../domain/character-semantic-slots';
+import type { CharacterActionBlendEdit } from '../../../domain/models/character-performance-event';
+import { AnimationInterpolationSchema, AnimationPropertySchema } from '../../../domain/models/animationKeys';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
@@ -58,6 +62,8 @@ export function CharacterActionAtTimeControl({
   const actions = allActions.filter((action) =>
     !('instanceScope' in action) || action.instanceScope?.layerId === layer.id);
   const [selectedActionId, setSelectedActionId] = useState(actions[0]?.id ?? '');
+  const [weightDraft, setWeightDraft] = useState<number | undefined>();
+  const [blendDraft, setBlendDraft] = useState<CharacterActionBlendEdit | undefined>();
   const [editing, setEditing] = useState<{ id: string; actionId: string } | null>(null);
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
@@ -74,6 +80,9 @@ export function CharacterActionAtTimeControl({
     sourceEndMs: number;
     playbackRate: number;
     loop: boolean;
+    reverse: boolean;
+    loopCount: number | null;
+    sourceEndBehavior: 'hold' | 'release';
   } | null>(null);
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
@@ -117,6 +126,7 @@ export function CharacterActionAtTimeControl({
       externalEdit.current = null;
       return;
     }
+    if (externalEdit.current !== selectedEvent.id) { setWeightDraft(undefined); setBlendDraft(undefined); }
     externalEdit.current = selectedEvent.id;
     if (section.current) section.current.open = true;
     setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
@@ -148,8 +158,16 @@ export function CharacterActionAtTimeControl({
     : actions;
   const selectedAction = filteredActions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ??
     filteredActions[0] ?? actions[0]!;
+  const weight = 'kind' in selectedAction ? weightDraft : undefined;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
-  const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
+  const layeredDuration = 'kind' in selectedAction ? characterActionSourceExtentMs(selectedAction) : undefined;
+  const blend = 'kind' in selectedAction ? blendDraft : undefined;
+  const existingBlend = events.find(event => event.id === editing?.id && event.actionId === selectedAction.id);
+  const authoredMask = blend?.mask !== undefined ? blend.mask : existingBlend?.mask;
+  const patchBlend = (patch: CharacterActionBlendEdit) => {
+    stopAudition();
+    setBlendDraft(current => ({ ...current, ...patch }));
+  };
   const playhead = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const { startMs, endMs } = manualRange ?? {
     startMs: playhead,
@@ -165,7 +183,7 @@ export function CharacterActionAtTimeControl({
         layer.locked || !validRange || !filteredActions.length || scope.layerId !== layer.id || scope.shotId !== shot.id) return;
     try {
       const candidate = upsertCharacterActionEvent(project, shot.id, layer.id, {
-        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id,
+        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id, ...(weight === undefined ? {} : { weight }), ...(blend ? { blend } : {}),
       });
       clearStagePreview();
       setError('');
@@ -203,13 +221,15 @@ export function CharacterActionAtTimeControl({
     stopAudition();
     if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
+    setWeightDraft(undefined);
+    setBlendDraft(undefined);
     setManualRange(null);
     setAdjusting(false);
     setError('');
   };
   const save = (): void => {
     stopAudition();
-    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id);
+    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id, weight, blend);
     if (result.ok) resetRange();
     else setError(result.error ?? '无法设置角色动作段。');
   };
@@ -244,6 +264,9 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: event.sourceEndMs ?? (authored ? extent : Math.min(extent, eventDuration)),
       playbackRate: event.playbackRate ?? 1,
       loop: event.loop === true,
+      reverse: event.reverse === true,
+      loopCount: event.loopCount ?? null,
+      sourceEndBehavior: event.sourceEndBehavior ?? 'hold' as const,
     };
   };
   const applySourceDraft = (): void => {
@@ -253,6 +276,9 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: sourceDraft.sourceEndMs,
       playbackRate: sourceDraft.playbackRate,
       loop: sourceDraft.loop,
+      reverse: sourceDraft.reverse,
+      loopCount: sourceDraft.loop ? sourceDraft.loopCount : null,
+      sourceEndBehavior: sourceDraft.sourceEndBehavior,
     });
     if (result.ok) setSourceDraft(null);
     setError(result.ok ? '' : result.error ?? '无法调整动作源时间段。');
@@ -355,6 +381,7 @@ export function CharacterActionAtTimeControl({
             value={filteredActions.length ? selectedAction.id : ''}
             onChange={(event) => {
               stopAudition();
+              setBlendDraft(undefined);
               if (editing) setEditing({ ...editing, actionId: event.target.value });
               else setSelectedActionId(event.target.value);
               setError('');
@@ -368,6 +395,95 @@ export function CharacterActionAtTimeControl({
             <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
               disabled={layer.locked} value={endMs} onChange={(event) => { stopAudition(); setManualRange({ startMs, endMs: Number(event.target.value) }); }} /></label>
           </> : null}
+          {'kind' in selectedAction && (editing || adjusting) && <label>占比
+            <input type="number" aria-label="动作占比（百分比）" min={0} max={100} step={1}
+              disabled={layer.locked || suspended}
+              value={Math.round((weight ?? (editing ? events.find(event => event.id === editing.id)?.weight : undefined) ?? 1) * 100)}
+              onChange={event => {
+                stopAudition();
+                setWeightDraft(Math.min(100, Math.max(0, event.currentTarget.valueAsNumber || 0)) / 100);
+              }} />
+          </label>}
+          {'kind' in selectedAction && (editing || adjusting) && character.mode === 'adaptive-parts' && <details className="character-action-blend">
+            <summary>混合与范围</summary>
+            <fieldset disabled={layer.locked || suspended}>
+              <label>混合 <select value={blend?.blendMode ?? existingBlend?.blendMode ?? 'override'}
+                onChange={event => patchBlend({ blendMode: event.currentTarget.value === 'additive' ? 'additive' : 'override' })}>
+                <option value="override">覆盖</option><option value="additive">附加</option>
+              </select></label>
+              <label>优先级 <input type="number" min={-1000} max={1000} step={1}
+                value={blend?.priority ?? existingBlend?.priority ?? 0}
+                onChange={event => patchBlend({ priority: event.currentTarget.valueAsNumber || 0 })} /></label>
+              {(blend?.blendMode ?? existingBlend?.blendMode) === 'additive' && <label>参考姿态（源毫秒）
+                <input type="number" min={0} max={layeredDuration} step={1} placeholder="动作首帧"
+                  value={(blend?.referenceTimeMs !== undefined ? blend.referenceTimeMs : existingBlend?.referenceTimeMs) ?? ''}
+                  onChange={event => patchBlend({ referenceTimeMs: event.currentTarget.value === '' ? null : event.currentTarget.valueAsNumber })} />
+              </label>}
+              <details><summary>交叉淡化</summary>
+                {([
+                  ['淡入', 'fadeInMs', 'fadeInCurve'],
+                  ['淡出', 'fadeOutMs', 'fadeOutCurve'],
+                ] as const).map(([label, timeKey, curveKey]) => {
+                  const timing = blend?.[timeKey] ?? existingBlend?.[timeKey] ?? 0;
+                  const configured = blend?.[curveKey] !== undefined ? blend[curveKey] : existingBlend?.[curveKey];
+                  return <div key={timeKey}>
+                    <label>{label}（毫秒） <input type="number" min={0} max={shot.durationMs} step={1}
+                      value={timing} onChange={event => patchBlend({ [timeKey]: event.currentTarget.valueAsNumber || 0 })} /></label>
+                    {timing > 0 && <label>{label}曲线 <select value={configured?.curve ? 'custom' : configured?.interpolation ?? 'linear'}
+                      onChange={event => {
+                        const easing = AnimationInterpolationSchema.safeParse(event.currentTarget.value);
+                        if (easing.success) patchBlend({ [curveKey]: easing.data === 'linear' ? null : { interpolation: easing.data } });
+                      }}>
+                      <option value="linear">线性</option><option value="ease-in">缓入</option>
+                      <option value="ease-out">缓出</option><option value="ease-in-out">缓入缓出</option>
+                      <option value="step">阶跃</option>{configured?.curve && <option value="custom">自定曲线</option>}
+                    </select></label>}
+                  </div>;
+                })}
+              </details>
+              <label>身体区域 <select aria-label="动作身体区域" value=""
+                onChange={event => {
+                  const preset = event.currentTarget.value as BodyMaskPreset;
+                  if (preset === 'full') { patchBlend({ mask: null }); return; }
+                  const slots = BODY_MASK_PRESETS[preset];
+                  if (!slots) return;
+                  patchBlend({ mask: {
+                    boneIds: [...resolveCharacterSemanticBoneSlots(character).values()].filter(row => slots.has(row.slot)).map(row => row.boneId),
+                    partIds: [...resolveCharacterSemanticPartSlots(character).values()].filter(row => slots.has(row.slot)).map(row => row.partId),
+                    includeBoneDescendants: false,
+                    ...(authoredMask?.properties ? { properties: authoredMask.properties } : {}),
+                  } });
+                }}>
+                <option value="" disabled>选择后可细调</option><option value="full">全身</option>
+                <option value="leftArm">左臂</option><option value="rightArm">右臂</option>
+                <option value="upperBody">上身</option><option value="lowerBody">下身</option><option value="headOnly">头部</option>
+              </select></label>
+              <details><summary>骨骼、部件和属性</summary>
+                {(() => {
+                  const bones = character.bones ?? [];
+                  const boneIds = [...(characterActionMaskBoneIds(authoredMask ?? undefined, character) ?? bones.map(bone => bone.id))];
+                  const partIds = [...(characterActionMaskPartIds(authoredMask ?? undefined, character) ?? character.parts.map(part => part.partId))];
+                  const properties = authoredMask?.properties ?? [...AnimationPropertySchema.options];
+                  const toggle = <T extends string,>(ids: readonly T[], id: T, checked: boolean) =>
+                    checked ? [...ids, id] : ids.filter(item => item !== id);
+                  const setTargets = (nextBones: string[], nextParts: string[]) => patchBlend({ mask: {
+                    ...authoredMask, boneIds: nextBones, partIds: nextParts, includeBoneDescendants: false,
+                  } });
+                  const labels = ['横移', '纵移', '旋转', '横向缩放', '纵向缩放', '不透明度', '可见性'];
+                  return <>
+                    {bones.map(bone => <label key={bone.id}><input type="checkbox" checked={boneIds.includes(bone.id)}
+                      onChange={event => setTargets(toggle(boneIds, bone.id, event.currentTarget.checked), partIds)} />{bone.name}</label>)}
+                    {character.parts.map(part => <label key={part.partId}><input type="checkbox" checked={partIds.includes(part.partId)}
+                      onChange={event => setTargets(boneIds, toggle(partIds, part.partId, event.currentTarget.checked))} />{part.displayName}</label>)}
+                    {AnimationPropertySchema.options.map((property, index) => <label key={property}>
+                      <input type="checkbox" checked={properties.includes(property)} onChange={event => patchBlend({
+                        mask: { ...authoredMask, properties: toggle(properties, property, event.currentTarget.checked) },
+                      })} />{labels[index]}</label>)}
+                  </>;
+                })()}
+              </details>
+            </fieldset>
+          </details>}
           {enableStageAudition && <Button type="button" variant="secondary" aria-pressed={auditioning}
             disabled={suspended || layer.locked || !validRange || !filteredActions.length}
             data-testid="character-stage-action-preview" onClick={auditioning ? stopAudition : startAudition}>
@@ -403,6 +519,8 @@ export function CharacterActionAtTimeControl({
                       return;
                     }
                     focusStartInput.current = true;
+                    setWeightDraft(undefined);
+                    setBlendDraft(undefined);
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
                   }}>{docked ? <DecorativeIcon icon={Pencil} size={14} /> : '编辑'}</button>
@@ -508,6 +626,15 @@ export function CharacterActionAtTimeControl({
                       onChange={(change) => setSourceDraft((current) => current
                         ? { ...current, loop: change.target.checked }
                         : current)} />循环</label>
+                    <label><input type="checkbox" aria-label="倒放动作" disabled={layer.locked} checked={sourceDraft.reverse}
+                      onChange={change => setSourceDraft({ ...sourceDraft, reverse: change.target.checked })} />倒放</label>
+                    {sourceDraft.loop && <label>循环次数 <input type="number" aria-label="循环次数（留空不限）" min={1} max={1000} step={1}
+                      disabled={layer.locked} placeholder="不限" value={sourceDraft.loopCount ?? ''}
+                      onChange={change => setSourceDraft({ ...sourceDraft, loopCount: change.target.valueAsNumber || null })} /></label>}
+                    <label>播放结束 <select aria-label="动作播放结束行为" disabled={layer.locked} value={sourceDraft.sourceEndBehavior}
+                      onChange={change => setSourceDraft({ ...sourceDraft, sourceEndBehavior: change.target.value === 'release' ? 'release' : 'hold' })}>
+                      <option value="hold">保持末姿</option><option value="release">恢复底层动作</option>
+                    </select></label>
                     <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
                     <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
                     <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>

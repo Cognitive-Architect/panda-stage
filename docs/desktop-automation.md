@@ -324,20 +324,90 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
 - `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
 - 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice，嘴型集合图片按 mouth-pose 的 characterId 和 poseId 单独替换。
-- 查 part-motion、face-motion、bone-motion 后写相应角色键。motion.template.plan/apply 处理表情与动作模板，motion.mapping.plan/apply 要核对缺件和映射。action.edit 管理捕获与放置，action.save/remove 管理定义。先查 action-source 再用 action.source.edit 按源时间改实例副本。
+- 查 part-motion、face-motion、bone-motion 后写相应角色键。motion.template.plan/apply 处理表情与动作模板，motion.mapping.plan/apply 要核对缺件和映射。action.edit 管理捕获与放置，action.save/remove 管理定义。分件动作的 place 可提供 0–1 的 weight 和 blend（priority、blendMode、referenceTimeMs、mask）；同级先覆盖后附加。mask 可按骨骼、部件及属性限制，includeBoneDescendants: false 时按列出的骨骼精确选择。mask 或 referenceTimeMs 传 null 恢复默认。整图动作仍不能重叠。用 query layer-visual 指定镜头时刻，通过 actionChannels 查看每个通道的实际贡献。先查 action-source 再用 action.source.edit 按源时间改实例副本。 mapping.set 可设倒放（reverse）、有限循环次数（loopCount，null 恢复不限）及结束后保持末姿或交回底层（sourceEndBehavior）。倒放不改变方向镜像参数。
 - `fla.batch` 每次至多四项，先检查、选目标、预览再导入。按标准错误中的任务 ID 取消或查状态，结果未知先核实。图片批量用 library.preview 和 asset.import。
 - 跨工程 character-action 用 actionTarget 指定 characterId 和 partMap，逐一匹配独立身体部件，烘焙动画用空映射。核对 resource.preview 的 actionPlans 和问题，再读 resource.apply 的 importedActions 与 continuation。私有副本留在原图层。
 - 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
-- 复制私有动作的分件姿态用 `action.source.edit` 的 key.copy。fromSourceTimeMs 和目标 sourceTimeMs 均按动作源时间填写，已有键默认保留。
+- 私有动作源键可指定一个 partId 或 boneId，按需带 loopIndex（从 0 起算）；key.copy 的 fromSourceTimeMs 和目标 sourceTimeMs 都是动作源时间，已有键默认保留。action.edit 的 blend 可独立设置 fadeInMs / fadeOutMs 及对应 fadeInCurve / fadeOutCurve（interpolation，可选 curve）。淡入淡出共同限制设定的 weight；移动动作段保留这些设置。
+- 整镜换演员先用 `query character-swap` 读取已匹配、缺失及歧义的骨骼和部件；`c02.skin` 的 replace-character 可带 `targetOverrides.partMap` 和 `targetOverrides.boneMap`（源 ID → 目标 ID，null 先保留不迁移）。两类手工配对独立保存。可安全重定位的通用动作保持可编辑；未能原样迁移的内容留在该图层的待恢复记录中。
+- 身体姿势先用 `character.body-pose.plan` 预览目标，再 apply。可限制源 partIds / boneIds，指定对应目标、左右镜像，或用 private-source 和当前 eventId / expectedActionId 写入私有动作。desktop 的 `character.body-pose.action` 可把已保存姿势或原生选区另存为动作；只有显式 bake 才逐帧采样混合结果，原镜头不改。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
 
-### C02 创作批次与局部作者数据
+### 本地角色资源库
+
+`resource.library` 使用当前会话及修订、明确的绝对本地 `libraryDirectory` 和 `operation`。 `browse` 可按搜索词、分类、标签及收藏筛选；`publish` 指定已保存工程中的 `characterId`、分类及标签，返回稳定条目和新版本；`edit` 可改名称、类别、标签和收藏。 `select` 用条目 ID 和可选的版本 ID 返回普通导入来源令牌，继续使用 `resource.preview` 和 `resource.apply`。导入保留来源版本并复制本地依赖，不依赖库目录持续存在。桌面从素材库导入菜单选择目录、发布和预览；改名或移动后重新选择目录即可访问相同版本。
+
+## C02 创作批次与局部作者数据
 
 - `c02.shared-scene` 的 `link` 可传 `memberMapping`（共享成员 ID → 当前镜头图层 ID）。已匹配层保留现有身份及与共享定义不同的属性组，不重复创建图层；相机精修不自动变成继承。
 - `c02.batch` 的 `group-transform` 传明确的镜头和变换选区，`key-values` 区分 SHOT 与 SOURCE 键地址。成功的整体变换、适用属性和预设可用 `repeat.last` 在新选区重复，净零不记录。
 - `c02.timeline` 的 `stretch`、`fill-pattern`、`create-loop`、`expand-loop` 分别处理指定范围、可编辑副本、规则循环和显式展开；使用当前会话和修订。缩短镜头只输出当前范围，保留区仍可恢复，主动删掉的可见段不复活。
 - `c02.controller` 的 `upsert-definition` 和 `c02.skin` 的 `upsert` 使用正式定义与 ID；实例参数、换肤和局部 Bake 继续沿用已有操作。仅由 Bake 写入的轨记录驱动来源，原全域手工轨优先权不变。
 - 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。
+
+### Editable native SVG exchange
+
+`graphic.native.svg.inspect` previews an SVG string and reports the editable count, viewport, and unsupported elements without changing the Project. `graphic.native.svg.import` commits the compatible objects as one new native Graphic. `graphic.native.draw` with `geometryOnly: true` moves their path points without replacing the existing fill or stroke. `graphic.native.svg.export` returns the supported editable paths from the selected author frame as an SVG string plus warnings. These commands use the current Project/session/revision, and never need a source path.
+
+The native drawing panel supports the same operations. The editable subset includes common basic shapes, Bézier paths (elliptical arcs become cubic curves), groups with affine transforms, and solid fills and simple solid strokes. Scripts, external references, CSS classes/stylesheets, gradients, images, masks, filters, and dashed strokes are not loaded as editable geometry. Unsupported objects are listed separately; flatten them to a separate image if the original appearance must be retained. Never replace the original file with a partial export without reviewing those warnings.
+
+`graphic.native.trace.plan` compares an existing Project bitmap by `assetId`, returning the estimated outline count, output colors, and skipped regions. Tune `settings` with `colors` (1–12), `precision` (0–1), and `smoothing` (0–1). `graphic.native.trace.apply` with the same settings and current revision confirms an editable vector Graphic without modifying or deleting the bitmap. Use `graphic.native.attach` to assemble the resulting Graphic into an adaptive-parts character. The GUI's 位图描摹 panel can compare two previews before confirming.
+
+For Shape Tween work, query `graphic-shape-state` with an optional `tweenId` and `sampleTimeMs` (Graphic-local). This reports endpoint anchors, invalidated hint IDs, the trajectory, and bounded samples of the actual interpolated contours. `graphic.shape.edit` supports `tween.hint.move` by stable hint ID and `tween.update` with a `trajectory` of two offsets from the straight Bézier controls (or `null` to reset). The edit-only guides and neighboring authored-frame ghosts are not output artwork.
+
+Pin Warp queries expose stable `handles` and a `topologyVersion`. Use `warp.pin` with `pinId` at the target pose time, or the current `pinIndex` with its matching topology version. `warp.pin.add` takes a source-local `rest` position. `warp.pin.remove` retires the visible point, retaining any existing influence as a background support so earlier poses do not drift. Density changes resample the same deformation field. A native Graphic remains editable; its layer canvas is textured into the warp only while painting.
+
+Use `character.vector-skin.create` to bind an editable vector Part to two to eight Bones. Read `vector-skin-anchors` for source-space anchor positions and effective weights. `character.vector-skin.paint` applies one bounded stroke of sampled points with `radius`, `strength` and a mode (`add`, `subtract`, `unbound`, or `local-rebind`). Add/subtract take a bound `boneId`. A local rebind leaves manual weights outside that stroke untouched; new bindings retain at most four normalized influences per point and old two-Bone bindings retain their existing evaluation.
+
+Set `layer.visual.edit` with `edit.kind: "motion.controllers"` for non-destructive shot-local path, contact, squash and spring controllers on one Layer. Each has its own ID, start/end time, strength and enabled state. Path points are relative local offsets; the contact anchor is an absolute point in the Layer's current parent space. Contact wins over other root offsets while active. The finite rebound is sampled by absolute time, and squash/stretch changes the painted surface around its pivot after the existing IK/end-effector pass. Query `layer-visual` at the target time to compare the active IDs and contact owner. Disabling them leaves the original animation and constraint records untouched.
+
+`layer.visual.edit` with `motion.bake` samples only selected `proceduralIds` and optional `characterControllerIds` inside the requested range. The baked keys take over their own signals inside that range; original controllers are retained. Use `motion.bake.key` to modify an exact baked sample or `motion.bake.restore` to let the source drive that region again. Use `composition.performance.copy` to create a portable editable composition from selected layers and audio in a chosen time window. It preserves the underlying author clock and does not replace the original shot. Publish its returned composition ID through the existing local-library composition workflow.
+
+Use `recipe.ensemble.save` for a reusable role-slot recipe and `recipe.ensemble.preview` / `recipe.ensemble.apply` for a run with `slotBindings`, `startMs`, tempo, strength and spacing. The preview reports which slot and step could not bind and leaves the current shot unchanged. The apply writes ordinary editable events, dialogue, props, effects and camera keys in one operation. Shared markers own the generated timing links, and swapping one actor does not rewrite another actor's existing timeline.
+
+`recipe.ensemble.extract.plan` previews a selected cast and time window without mutating the source. `recipe.ensemble.extract.apply` saves the resulting named-role recipe and lists audio/visual assets it needs. Publish the returned `recipeId` through `library.publish` as `action-recipe`. Reuse the same publication request ID for retries. The imported recipe retains its material dependencies and sync beats but no source actor placement or actor identity, so the next production can bind a different cast and edit the generated tracks independently.
+
+`script.style.list` lists the built-in and locally saved directing profiles; `script.style.save` stores a custom profile. Pass `direction: { styleId, beats }` to `script.plan` for a voiced rehearsal of the same script under a different style. Beat entries refer to a 1-based line ordinal and can set emotion, conflict, turn, pause or punchline. Set `previewCandidate: true` to open the actual candidate on the desktop stage without committing. Compare camera timings and continuity warnings in the receipt, then confirm the chosen plan with `script.apply`. Saved shots and the script source retain the selected directing profile; ordinary scripts remain unchanged when no direction is specified.
+
+### 局部导演排练与交接
+
+- `script.plan` 的 `direction.intent` 接收叙事重点 `focus`、`mood`、`rhythm`、可选镜头块和对白序号、角色规则 `roles` 以及 `preserve` / `simplify`。角色规则按正式名称或 ID 绑定；`accent` 加强反应，`lean` 限制探身幅度，`retain` 不改该演员。它是本地规则，不调用生成模型。
+- 同时指定两种 `styleId` / `alternateStyleId` 并设 `keepTake: true`。`directorPreview: {variant:"alternate", sampleTimesMs:[300,1100]}` 在桌面的正式试播界面播放候选画面与绑定的录音，且返回求值姿态、关键帧、声音时间和缺项。只看备选不会改变确认指向；确定要用备选时再用 `choose:true` 取得明确指向它的新 token，然后用 `script.apply` 确认同一 token 和 revision。未保存候选不会交给正式出片。
+- 已生成的作品用 `update.scope` 圈定 `shotIds`、`layerIds`、`dialogueIds`、`properties` 和 `window:{startMs,endMs}`。重复请求使用同一 `operationId`，丢失回执可用 `script.rework.list` 核对。先用 `script.rework.withdraw.preview` 查可撤回项，再以当前 revision 确认 `script.rework.withdraw`。定稿、锁定及更新后的手工冲突保留。
+
+### 动态分镜
+
+`storyboard` 接受 `action.kind` 为 `inspect`、`edit`、`play`、`duration`。分镜文字、意图、草图、参考和角色／动作计划保存在原镜头；对白与声音继续用正式轨道。草稿的草图只替换连续试播里的背景，不覆盖正式画面。选为 `formal` 保留笔记和镜头（包括有效对白锚点）。排序、复制沿用 `shot.edit`。批量时长先传 `commit:false` 观察越界事件与受保护的对白，再以同一 revision 传 `commit:true`；缩短后延长可恢复移出范围的事件。
+
+### 作品剪辑引用
+
+`editorial.sequence` 可保存和选择多条作品序列，一个源镜头可以出现多次。每次引用都有独立 ID、源入点、出点和可选演法。用 `action.kind:"occurrences"` 替换有序引用时，标记按各自的引用和源时刻重新定位。用 `locate` 返回作品时间对应的引用 ID、源镜头及局部时间，`jump:true` 可定位原镜头。删除源镜头前用 `references` 查引用并使用 `rebind` 改绑。选择原镜头顺序时不改变素材或序列。正式交付范围可用 `{kind:"sequence",sequenceId,selectedRange:true}`，其中 `selectedRange` 省略时输出全序列。
+
+`shot.structure` 用 `split` 和 `merge` 先预览再确认。同一拆分的预览与确认传相同的 `operationId` 与 `expectedRevision`，只有 `commit:true` 写入并产生一笔撤销记录。回执列出每一版受影响的源范围；切点时刻只属于右段。两段未被重新编辑且仍相邻时可按记录合并；有手工改动、定稿、复杂跨点动作或无法无损重定位的轨道时，返回原因和处理建议，不覆盖原作。
+
+单次引用还可以设 `rate`、`reverse:true`、`transitionIn:{kind,durationMs,direction?}`。相邻引用按作品钟重叠，输入 4 秒加 4 秒、叠化 1 秒只输出 7 秒。过渡观察返回前一镜的源时刻；实际能重叠的长度取两边可用素材，当前过渡单独缩短。视频层参与重叠时正式输出会指出限制，改该处硬切或先渲染组合；普通视频引用无需改动。
+
+`editorial.mix` 的 `inspect` 会返回作品时钟上的真实音频出现和可选时点响度，`save` 保存混音总线、跨镜头片段、关键帧、淡入淡出及自动压低配乐设置。给引用设负的 `dialogueOffsetMs` 可前置下一镜对白，正值可让前镜尾音后移；画面位置不变。同一文件的明确重复引用仍各有声音身份。只改配乐的版本可复用画面签名仍相同的已验证帧或画轨，当前未保存稿不能借用该身份。
+
+`editorial.presentation` 支持 `srt.inspect`、`subtitle.save`、`srt.export`、包装 `save`／`list` 和 `play`。SRT 交换保留文字、顺序和合法的时点，不交换样式与屏幕位置；每个问题明确到条目。包装使用独立宽高、横竖裁切、字幕锚点、片头尾、水印和统一调色。正式导出把包装 ID 放进 `{kind:"sequence",sequenceId,profileId}`。片头加长会向后移字幕、标记和跨镜音轨；源镜头、原序列和已冻结候选不改。
+
+### 系列模板
+
+`series.template` 用 `preview` 核对保留内容、依赖和待绑定槽位，用 `save` 写入新的带版本模板文件夹；不会写回试播集。同一系列各版本沿用 `seriesId` / `templateId`，每次新版本使用新的 `versionId`。`inspect` 列出模板来源、版本和该版本的槽位选项。先用 `episode.preview` 检查绑定，再用 `episode.create` 创建独立工程。制作顺序独立于剧情起止；分集保存剧情依据、上集身份及跟随／冻结／独立使用策略。旧项目和无版本旧模板沿用原流程。
+
+### 批量分集生产
+
+`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 只重查没有结算的分集。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
+
+`series.delivery` 的 `list-source` 读取已保存工程的精确修订、序列和包装规格；`preview` 展开目录、文件名、先后顺序、画幅、帧率、编码、时长和同名风险；`submit` 把多个工程各自冻结并提交同一个队列。不覆写既有文件，准备时工程变化则停下这一项。规则支持 `{order}`、`{episode}`、`{sequence}`、`{preset}`，同 UUID 和同输入不会重复入队。状态保留原工程版本、序列、资源版本、目标位置和已冻结媒体指纹；调序、暂停、恢复和取消沿用已有出片队列。
+
+`series.delivery.retarget` 只处理单个暂停、失败或需处理的任务。新目标必须安全且不存在。 `mode:"frozen"` 保留原修订、素材和规格，即使源项目已有新编辑；若原来未冻结成功或冻结数据不可用，需以 `mode:"reprepare"` 和明确的 `expectedSavedAt` 选择保存版本。用同一 `operationId` 查询或重放不会再次投递，回执区别原冻结稿与重新准备，并保留原输出文件。取消的任务不得复活。
+
+### OpenTimelineIO 交换
+
+`editorial.otio` 可 `export`、`inspect` 和 `import`。导入创建一条新的可编辑作品序列，不写回当前剪法；不会读取或下载外部媒体路径。按返回的出现 ID 精确重连到已导入的素材。报告单列原生骨骼、粒子、合成、特殊过渡、变速倒放及自动混音中未直接交换的内容。普通溶解使用 [OpenTimelineIO 官方时间范围](https://opentimelineio.readthedocs.io/en/latest/tutorials/time-ranges.html)：片段显式给出源范围与可用范围，叠化取把手但不再加一次时长。
+
+要带走不能直接交换的原生画面，先选该次引用，通过 `series.delivery` 的 `otio.bake` 将已保存版的单段画面明确交给正式编码队列，不含相邻转场和混音。导入实际生成的 MP4 后，将它的 asset ID 与源范围传入 `export` 的 `bakes`，这才记录为“已烘焙”。原工程及原始表演不变。额外的视频轨道、未知效果和缺少把手的外部媒体会列明，不会默认压平。

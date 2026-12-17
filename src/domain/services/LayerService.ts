@@ -1,3 +1,4 @@
+import { LayerProceduralControllersSchema, type LayerProceduralController } from '../models/layerProceduralMotion';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
 import { resolveLayerAnimationTimeLink } from '../animation-time-link';
 import { layerAttachmentTargetKey, resolveLayerAttachmentLocalMatrix } from '../layer-attachment';
@@ -61,6 +62,10 @@ import { LayerCoverageMaskTargetsSchema } from '../models/layerCoverageMask';
 import {
   PIN_WARP_DEFAULT_MESH,
   addPinWarpPoseAtTime,
+  addPinWarpHandle,
+  retirePinWarpHandle,
+  pinWarpRectForGraphic,
+  requirePinWarpHandleIndex,
   createPinWarp,
   pinWarpRectForImage,
   removePinWarpPoseAtTime,
@@ -134,6 +139,9 @@ import {
   flaShapeTweenTargetKey,
   prepareFlaShapeTweenTrack,
   resolveFlaShapeTweenPoseEdit,
+  retainValidFlaShapeTweenHints,
+  FlaShapeTweenTrajectorySchema,
+  type FlaShapeTweenTrajectory,
   stableFlaShapeTweenHintId,
   toFlaShapeTweenHintLocation,
   withFlaShapeTweenHintLocations,
@@ -1997,7 +2005,7 @@ export class LayerService {
       const from = input.mutator(track.from);
       const to = input.mutator(track.to);
       if (!from || !to) return noChange();
-      return { ...track, from, to };
+      return retainValidFlaShapeTweenHints({ ...track, from, to });
     }
     const internalTimeMs =
       input.internalTimeMs ??
@@ -2014,7 +2022,7 @@ export class LayerService {
     }
     const updatedPose = input.mutator(track[pose]);
     if (!updatedPose) return noChange();
-    return { ...track, [pose]: updatedPose };
+    return retainValidFlaShapeTweenHints({ ...track, [pose]: updatedPose });
   }
 
   private resolveShapeTweenForShapeNode(
@@ -2312,6 +2320,7 @@ export class LayerService {
       readonly startTimeMs?: number;
       readonly endTimeMs?: number;
       readonly easing?: FlaShapeTweenEasing;
+      readonly trajectory?: FlaShapeTweenTrajectory | null;
     },
   ): Project {
     const context = this.resolveEditableFlaGraphicContext(
@@ -2337,7 +2346,7 @@ export class LayerService {
       );
     }
     if (!input.pose && !input.region && input.startTimeMs === undefined &&
-        input.endTimeMs === undefined && input.easing === undefined) {
+        input.endTimeMs === undefined && input.easing === undefined && input.trajectory === undefined) {
       return project;
     }
     let nextTrack: FlaShapeTweenTrack = { ...track };
@@ -2353,9 +2362,8 @@ export class LayerService {
       this.assertFlaShapeTweenGeometrySupported(
         nextRegion,
         input.pose === 'from' ? track.to : track.from,
-        track.hints,
       );
-      nextTrack = { ...nextTrack, [input.pose]: nextRegion };
+      nextTrack = retainValidFlaShapeTweenHints({ ...nextTrack, [input.pose]: nextRegion });
     }
     const startTimeMs =
       input.startTimeMs !== undefined
@@ -2377,6 +2385,8 @@ export class LayerService {
       endTimeMs,
       ...(input.easing !== undefined ? { easing: input.easing } : {}),
     };
+    if (input.trajectory === null) delete nextTrack.trajectory;
+    else if (input.trajectory !== undefined) nextTrack.trajectory = FlaShapeTweenTrajectorySchema.parse(input.trajectory);
     const next = this.commitFlaGraphicShapeTweenTrack(
       project,
       context.animationIndex,
@@ -3163,6 +3173,22 @@ export class LayerService {
     });
   }
 
+  setProceduralMotion(project: Project, shotId: string, layerId: string, controllers: readonly LayerProceduralController[]) {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    if (layer.source.kind === 'control') throw new Error('请为实际绘制图层添加动作控制器。');
+    const parsed = LayerProceduralControllersSchema.parse(controllers);
+    if (parsed.some(row => row.endMs > shot.durationMs || row.bakedRanges?.some(range => range.endMs > shot.durationMs)))
+      throw new Error('控制器或烘焙片段区间超出镜头。');
+    if (JSON.stringify(layer.proceduralMotion ?? []) === JSON.stringify(parsed)) return project;
+    const { proceduralMotion: _old, ...base } = layer;
+    void _old;
+    return this.replaceShot(project, { ...shot, layers: shot.layers.map(row =>
+      row.id === layerId ? { ...base, ...(parsed.length ? { proceduralMotion: parsed } : {}) } : row) });
+  }
+
   /**
    * Resolves a Layer that may author a bitmap pin-warp (#1460): an unlocked,
    * non-background ordinary image Layer. The prototype deliberately supports
@@ -3182,10 +3208,16 @@ export class LayerService {
         '背景图层不支持控制点变形。',
       );
     }
+    if (layer.source.kind === 'animation') {
+      const animationId = layer.source.animationId;
+      const rect = pinWarpRectForGraphic(project.animations.find(entry => entry.id === animationId));
+      if (!rect) throw new LayerServiceError('PIN_WARP_LAYER_INVALID', '矢量变形仅支持可编辑的原生 Graphic。');
+      return { shot, layer, rect };
+    }
     if (layer.source.kind !== 'asset') {
       throw new LayerServiceError(
         'PIN_WARP_LAYER_INVALID',
-        '只有普通位图图层支持控制点变形。',
+        '仅普通位图和原生 Graphic 图层支持控制点变形。',
       );
     }
     const source = layer.source;
@@ -3284,7 +3316,7 @@ export class LayerService {
     pinIndex: number,
     point: PinWarpPoint,
   ): Project {
-    const { shot, layer } = this.pinWarpTarget(project, shotId, layerId);
+    const { shot, layer, rect } = this.pinWarpTarget(project, shotId, layerId);
     if (!layer.pinWarp) {
       throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
     }
@@ -3292,9 +3324,29 @@ export class LayerService {
       pinWarp: layer.pinWarp,
       timeMs: this.pinWarpAuthoringTimeMs(shot, requestedTimeMs),
       pinIndex,
-      point,
+      point, rect,
     });
     return this.commitPinWarp(project, shot, layer, next);
+  }
+
+  addPinWarpControl(project: Project, shotId: string, layerId: string, rest: PinWarpPoint): Project {
+    const { shot, layer, rect } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    if (rest.x < rect.x || rest.y < rect.y || rest.x > rect.x + rect.width || rest.y > rect.y + rect.height)
+      throw new LayerServiceError('PIN_WARP_INVALID', '请在原始画幅内添加控制点。');
+    return this.commitPinWarp(project, shot, layer, addPinWarpHandle(layer.pinWarp, rest, crypto.randomUUID()));
+  }
+
+  removePinWarpControl(project: Project, shotId: string, layerId: string, pinId: string): Project {
+    const { shot, layer } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    return this.commitPinWarp(project, shot, layer, retirePinWarpHandle(layer.pinWarp, pinId));
+  }
+
+  setPinWarpControl(project: Project, shotId: string, layerId: string, timeMs: number, pinId: string, point: PinWarpPoint): Project {
+    const { layer } = this.pinWarpTarget(project, shotId, layerId);
+    if (!layer.pinWarp) throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
+    return this.setPinWarpPin(project, shotId, layerId, timeMs, requirePinWarpHandleIndex(layer.pinWarp, pinId), point);
   }
 
   /** Explicitly records the currently evaluated pins as a pose key. */
@@ -3304,7 +3356,7 @@ export class LayerService {
     layerId: string,
     requestedTimeMs: number,
   ): Project {
-    const { shot, layer } = this.pinWarpTarget(project, shotId, layerId);
+    const { shot, layer, rect } = this.pinWarpTarget(project, shotId, layerId);
     if (!layer.pinWarp) {
       throw new LayerServiceError('PIN_WARP_INVALID', '图层尚未启用控制点变形。');
     }
@@ -3315,6 +3367,7 @@ export class LayerService {
       addPinWarpPoseAtTime(
         layer.pinWarp,
         this.pinWarpAuthoringTimeMs(shot, requestedTimeMs),
+        rect,
       ),
     );
   }

@@ -1,3 +1,5 @@
+import { ScriptReworkReceiptSchema } from './scriptRework';
+import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
 import { IdSchema } from './common';
 
@@ -40,6 +42,8 @@ const ScriptShotBaselineSchema = z.object({
   layerIds: z.array(IdSchema),
   dialogues: z.array(ScriptDialogueBaselineSchema),
   performances: z.array(ScriptPerformanceBaselineSchema),
+  // Read-only provenance for multi-object groups, not ownership of individual timeline events.
+  ensembleGroups: z.array(z.string()).optional(),
   /** Equality guard for an explicitly requested whole-Shot removal. */
   snapshot: z.string().optional(),
   creationReceipt: z.string().optional(),
@@ -50,6 +54,9 @@ export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
   lastOperationId: IdSchema.optional(),
+  direction: ScriptDirectionSchema.optional(),
+  directionBaseline: z.literal(true).optional(),
+  reworkReceipts: z.array(ScriptReworkReceiptSchema).max(24).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
 }).strict();
@@ -58,3 +65,5 @@ export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
 export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;
 export type GenesisScriptDialogueBaseline = z.infer<typeof ScriptDialogueBaselineSchema>;
 export type GenesisScriptPerformanceBaseline = z.infer<typeof ScriptPerformanceBaselineSchema>;
+
+export { ScriptDialogueBaselineSchema, ScriptPerformanceBaselineSchema };

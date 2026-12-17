@@ -1,5 +1,7 @@
 import { activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import { ProjectSchema, type Project, type Shot } from '../models';
+import { CharacterActionBlendEditSchema, type CharacterActionBlendEdit } from '../models/character-performance-event';
+import { characterActionSourceExtentMs } from '../character-action-source-time';
 import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeline-event';
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -68,7 +70,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit; amplitudeScale?: number; playbackRate?: number },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -99,15 +101,48 @@ export function upsertCharacterActionEvent(
   if (values.eventId && !existing) throw new Error('该角色动作段已不存在。');
   const conflict = shot.timelineEvents.find((event) =>
     event.type === 'character-action' && event.layerId === layerId && event.id !== existing?.id &&
-    event.startMs < values.endMs && values.startMs < event.endMs,
+    event.startMs < values.endMs && values.startMs < event.endMs &&
+    (!('kind' in action) || !character?.actions?.some(candidate => candidate.id === event.actionId && 'kind' in candidate)),
   );
-  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠。');
+  if (conflict?.type === 'character-action') {
+    const name = character?.actions?.find(candidate => candidate.id === conflict.actionId)?.name ?? '动作段';
+    throw new Error(`整图动作不能重叠：与“${name}”（${conflict.startMs}–${conflict.endMs}ms）冲突。`);
+  }
+  if ((values.weight !== undefined || values.blend || values.amplitudeScale !== undefined || values.playbackRate !== undefined) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
+  const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
+  const sameAction = existing?.actionId === action.id;
+  const fadeInMs = blend?.fadeInMs ?? existing?.fadeInMs;
+  const fadeOutMs = blend?.fadeOutMs ?? existing?.fadeOutMs;
+  const fadeInCurve = blend?.fadeInCurve === null ? undefined : blend?.fadeInCurve ?? existing?.fadeInCurve;
+  const fadeOutCurve = blend?.fadeOutCurve === null ? undefined : blend?.fadeOutCurve ?? existing?.fadeOutCurve;
+  const priority = blend?.priority ?? existing?.priority;
+  const blendMode = blend?.blendMode ?? existing?.blendMode;
+  const mask = blend?.mask === null ? undefined : blend?.mask ?? (sameAction ? existing?.mask : undefined);
+  const referenceTimeMs = blend?.referenceTimeMs === null ? undefined :
+    blend?.referenceTimeMs ?? (sameAction ? existing?.referenceTimeMs : undefined);
+  if (blend?.mask && character?.mode === 'adaptive-parts' &&
+      (blend.mask.partIds?.some(id => !character.parts.some(part => part.partId === id)) ||
+       blend.mask.boneIds?.some(id => !character.bones?.some(bone => bone.id === id)))) {
+    throw new Error('动作遮罩包含不属于当前角色的骨骼或部件。');
+  }
+  if ('kind' in action && referenceTimeMs !== undefined && referenceTimeMs > characterActionSourceExtentMs(action)) {
+    throw new Error('参考姿态必须位于动作的源时间范围内。');
+  }
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs &&
-      (values.name === undefined || values.name === existing.name)) return project;
+      (values.name === undefined || values.name === existing.name) &&
+      (values.weight === undefined || values.weight === (existing.weight ?? 1)) &&
+      (values.amplitudeScale === undefined || values.amplitudeScale === (existing.amplitudeScale ?? 1)) &&
+      (values.playbackRate === undefined || values.playbackRate === (existing.playbackRate ?? 1)) &&
+      priority === existing.priority && blendMode === existing.blendMode &&
+      referenceTimeMs === existing.referenceTimeMs && fadeInMs === existing.fadeInMs && fadeOutMs === existing.fadeOutMs &&
+      JSON.stringify(fadeInCurve) === JSON.stringify(existing.fadeInCurve) &&
+      JSON.stringify(fadeOutCurve) === JSON.stringify(existing.fadeOutCurve) &&
+      JSON.stringify(mask) === JSON.stringify(existing.mask)) return project;
 
   const name = values.name ?? existing?.name;
   const event = TimelineEventSchema.parse({
+    ...existing,
     id: existing?.id ?? createId(),
     type: 'character-action',
     layerId,
@@ -115,12 +150,23 @@ export function upsertCharacterActionEvent(
     endMs: values.endMs,
     actionId: values.actionId,
     ...(name !== undefined ? { name } : {}),
-    // Whole-segment moves must not silently drop the optional #1492 source
-    // window / rate / loop fields.
-    ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),
-    ...(existing?.sourceEndMs !== undefined ? { sourceEndMs: existing.sourceEndMs } : {}),
-    ...(existing?.playbackRate !== undefined ? { playbackRate: existing.playbackRate } : {}),
-    ...(existing?.loop !== undefined ? { loop: existing.loop } : {}),
+    // Segment edits preserve unmodified playback parameters.
+    fadeInMs: undefined, fadeOutMs: undefined, fadeInCurve: undefined, fadeOutCurve: undefined,
+    weight: undefined, priority: undefined, blendMode: undefined, mask: undefined, referenceTimeMs: undefined,
+    ...('kind' in action ? {
+      ...(values.amplitudeScale !== undefined ? { amplitudeScale: values.amplitudeScale } : {}),
+      ...(values.playbackRate !== undefined ? { playbackRate: values.playbackRate } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(fadeInMs !== undefined ? { fadeInMs } : {}),
+      ...(fadeOutMs !== undefined ? { fadeOutMs } : {}),
+      ...(fadeInCurve ? { fadeInCurve } : {}),
+      ...(fadeOutCurve ? { fadeOutCurve } : {}),
+      ...(blendMode !== undefined ? { blendMode } : {}),
+      ...(mask ? { mask } : {}),
+      ...(referenceTimeMs !== undefined ? { referenceTimeMs } : {}),
+    } : {}),
+    ...('kind' in action && (values.weight ?? existing?.weight) !== undefined
+      ? { weight: values.weight ?? existing?.weight } : {}),
   });
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)

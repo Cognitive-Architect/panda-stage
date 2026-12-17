@@ -1,3 +1,4 @@
+import { listPinWarpHandles, pinWarpRestPointForPaintedPoint, readPinWarpTopology } from '../../../domain/pin-warp';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type Konva from 'konva';
 import { Group, Rect } from 'react-konva';
@@ -23,7 +24,7 @@ import type {
 } from './SelectableLayer';
 
 export interface PinWarpEditorLayerProps {
-  image: HTMLImageElement;
+  image: CanvasImageSource;
   /** The Layer this editor child paints; a session is bound to it. */
   layerId: string;
   pinWarp: SelectableLayerPinWarp;
@@ -80,12 +81,13 @@ export function PinWarpEditorLayer({
   const editingProjectInstanceId = editing?.projectInstanceId;
   const editingTimeMs = editing?.timeMs ?? null;
   const editingEnabled = editing?.enabled ?? false;
+  const topologyVersion = pinWarp.authoredWarp ? readPinWarpTopology(pinWarp.authoredWarp).version : undefined;
   const ownership = useMemo<PinWarpEditOwnership | null>(
     () =>
       editingShotId !== null && editingTimeMs !== null
-        ? { projectInstanceId: editingProjectInstanceId, shotId: editingShotId, layerId, timeMs: editingTimeMs, eligible: editingEnabled }
+        ? { projectInstanceId: editingProjectInstanceId, topologyVersion, shotId: editingShotId, layerId, timeMs: editingTimeMs, eligible: editingEnabled }
         : null,
-    [editingEnabled, editingProjectInstanceId, editingShotId, editingTimeMs, layerId],
+    [editingEnabled, editingProjectInstanceId, editingShotId, editingTimeMs, layerId, topologyVersion],
   );
   const sessionCurrent = isPinWarpEditSessionCurrent(session, ownership);
   // Sync these refs with the latest committed render *before* React can remove
@@ -192,7 +194,7 @@ export function PinWarpEditorLayer({
   // unchanged (a replaced asset version must still repaint the cached bitmap).
   const effectGroupRef = useRef<Konva.Group | null>(null);
   const appliedEffectKeyRef = useRef<string | null>(null);
-  const appliedImageRef = useRef<HTMLImageElement | null>(null);
+  const appliedImageRef = useRef<CanvasImageSource | null>(null);
   const effectCacheKey = effects
     ? `${createPinWarpMeshCacheFingerprint(frame.mesh)}|${JSON.stringify(effects)}`
     : null;
@@ -254,6 +256,12 @@ export function PinWarpEditorLayer({
     endSession();
     editing?.onCommitPin(pinIndex, point, active);
   };
+  const addPinAtPointer = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
+    if (!editing?.enabled || !editing.onAddPin || sessionRef.current) return;
+    const point = event.target.getParent()?.getRelativePointerPosition();
+    const rest = point && pinWarpRestPointForPaintedPoint(frame.mesh, point);
+    if (rest) { event.cancelBubble = true; editing.onAddPin(rest); }
+  };
   return (
     <Group listening={canSelect} onClick={onSelect} onTap={onSelect}>
       {effects ? (
@@ -267,6 +275,8 @@ export function PinWarpEditorLayer({
         fill="transparent"
         height={frame.bounds.height}
         listening={canSelect}
+        onDblClick={addPinAtPointer}
+        onDblTap={addPinAtPointer}
         width={frame.bounds.width}
         x={frame.bounds.x}
         y={frame.bounds.y}
@@ -279,6 +289,7 @@ export function PinWarpEditorLayer({
             onCommit={commitPin}
             onPreview={previewPin}
             pins={frame.pins}
+            handles={pinWarp.authoredWarp ? listPinWarpHandles(pinWarp.authoredWarp) : undefined}
             radius={editing.pinRadius}
           />
         </Group>

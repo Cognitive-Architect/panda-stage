@@ -7,7 +7,7 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveProjectAssetPath } from './project-asset-path';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
-import { captureGenesisScriptSource, planGenesisScriptUpdate, settleGenesisScriptMaterialization,
+import { captureGenesisScriptSource, genesisUsesDirectorBaseline, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
   type GenesisScriptUpdatePlan } from '../../domain/scene/genesisScriptUpdate';
 import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../../domain/services/SharedSceneService';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
@@ -90,11 +90,17 @@ export class GenesisScriptService {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
     }
     try {
+      if (request.directorBaseline && (request.update || !request.direction?.keepTake ||
+        request.direction.alternateStyleId && request.direction.alternateStyleId !== request.direction.styleId)) {
+        throw new Error('无风格基准只适用于保留备选且未指定其他导演规则的新建镜头。');
+      }
       const arts = new Map<string, Art>();
       const sharedActorArt = new Map<string, ImageAsset>();
       // Updating matches authoritative formal IDs later; the creation planner must
       // not mistake a matching Shot name for a duplicate new Shot.
-      let candidateBase = request.update ? { ...request.project, shots: [] } : request.project;
+      let candidateBase: Project = request.update ? { ...request.project, shots: [],
+        editorialSequences: undefined, activeEditorialSequenceId: undefined, shotFinals: undefined, shotTakes: undefined,
+        shotSplitReceipts: undefined, genesisScriptSources: undefined } : request.project;
       const addImage = (name: string, bytes: Uint8Array, usage: ImageAsset['usage']): ImageAsset => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
         const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -136,7 +142,7 @@ export class GenesisScriptService {
           addImage(need.name, art, need.kind);
         }
       }
-      const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
+      const scriptSource = request.update ? request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId) : undefined;
       // CLI update callers can select preview row keys when asking for a
       // second, narrower token. When no UI draft identities were supplied,
       // keep those keys stable for this exact script/provenance/Project.
@@ -150,6 +156,8 @@ export class GenesisScriptService {
         previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
+        direction: request.direction ?? (genesisUsesDirectorBaseline(request.project, scriptSource) ? undefined : scriptSource?.direction),
+        directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: updateDraftPrefix
@@ -157,6 +165,7 @@ export class GenesisScriptService {
           : randomUUID,
         overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced,
           retainInvalidHeaderDrafts: request.retainInvalidHeaderDrafts, audioByDraftRowId: request.audioByDraftRowId,
+          recipeByName: request.recipeByName,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
       };
       // Both CLI ordinal options and UI stable row options feed the same planning seam.
@@ -192,7 +201,9 @@ export class GenesisScriptService {
       }
       const token = randomUUID();
       const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
-        ...request.update, revisionKey: createHash('sha256').update(request.script).digest('hex'),
+        ...request.update, revisionKey: createHash('sha256').update(request.recipeByName
+          ? JSON.stringify([request.script, request.direction, request.recipeByName])
+          : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
       }) : undefined;
       this.plans.set(token, { request, plan, arts, update, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
@@ -203,9 +214,9 @@ export class GenesisScriptService {
       }
       if (!update) return { ok: true, token, plan, ...(sharedBackgroundShotIds && request.sharedBackground
         ? { sharedBackground: { name: request.sharedBackground.name, shotIds: sharedBackgroundShotIds } } : {}) };
-      const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } = update;
+      const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues, receiptId, replayed } = update;
       return { ok: true, token, plan: { ...plan, candidateProject: update.project },
-        update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } };
+        update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues, receiptId, replayed } };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '无法解析剧本。' };
     }
@@ -251,7 +262,8 @@ export class GenesisScriptService {
         !snapshotsEqual(active.project, request.project)) return { ok: false, message: '工程已变化，请重新预览。' };
       if (update.hasIssues && !request.allowPartialConfirm) return { ok: false, message: '没有可确认的差异，请先选择要更新或保留的内容。' };
       return { ok: true, operationId: request.token, updateSourceId: update.sourceId, changed: false,
-        firstShotId, createdShotIds, changedShotIds: [], savedRevision: request.baseRevision, project: request.project, performanceLinks: [] };
+        firstShotId, createdShotIds, changedShotIds: [], ...(update.receiptId ? { receiptId: update.receiptId } : {}),
+        ...(update.replayed ? { replayed: true as const } : {}), savedRevision: request.baseRevision, project: request.project, performanceLinks: [] };
     }
     if (!request.checkOnly && (update?.hasIssues ?? prepared.plan.hasIssues) && !request.allowPartialConfirm) {
       return { ok: false, message: '请修正行级问题，或明确确认仅生成合法内容。' };
@@ -268,7 +280,8 @@ export class GenesisScriptService {
           ? project.genesisScriptSources?.some(item => item.id === update.sourceId && item.lastOperationId === request.token) === true
           : createdShotIds.every(id => project.shots.some(shot => shot.id === id)),
         success: project => ({ ok: true as const, operationId: request.token, firstShotId, createdShotIds,
-          ...(update ? { updateSourceId: update.sourceId, changedShotIds: [...update.changedShotIds] } : {}),
+          ...(update ? { updateSourceId: update.sourceId, changedShotIds: [...update.changedShotIds],
+            ...(update.receiptId ? { receiptId: update.receiptId } : {}) } : {}),
           savedRevision: request.baseRevision + 1, project,
           performanceLinks: (update ? [] : prepared.plan.performances).flatMap(row =>
             row.status === 'ready' && row.shotId && row.dialogueId ? [{
@@ -330,9 +343,16 @@ export class GenesisScriptService {
           const materialized = new Map(createdShots.map(shot => [shot.id, remapStagedImageReferences(shot, assetIds)]));
           const savedShots = update ? authored.shots.map(shot => materialized.get(shot.id) ?? shot)
             : [...project.shots, ...materialized.values()];
+          const savedShotIds = new Set((update ? authored.shots : [...project.shots, ...createdShots]).map(shot => shot.id));
+          const candidateTakes = (authored.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && shotIds.has(set.shotId));
+          const stagedTakeIds = new Set(candidateTakes.map(set => set.shotId));
+          const shotTakes = [...(project.shotTakes ?? []).filter(set => savedShotIds.has(set.shotId) && !stagedTakeIds.has(set.shotId)),
+            ...candidateTakes.map(set => remapStagedImageReferences(set, assetIds))];
           let next = ProjectSchema.parse({ ...project,
+            ...(shotTakes.length || project.shotTakes ? { shotTakes } : {}),
             assets: project.assets.map(asset => newAssets.get(asset.id) ?? asset),
-            characters: [...project.characters, ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
+            characters: [...retainGenesisActionDependencies(project, authored, createdShots),
+              ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
             shots: savedShots,
             voiceProfiles: [...project.voiceProfiles, ...additions.voiceProfiles],
             ...(update ? { genesisScriptSources: authored.genesisScriptSources?.map(item =>

@@ -1,3 +1,13 @@
+import { SeriesBatchPanel } from './SeriesBatchPanel';
+import { SeriesTemplateSlots } from './SeriesTemplateSlots';
+import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
+import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
+import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
+import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
+import { AdjustmentLayerControls } from './AdjustmentLayerControls';
+import { ParticleEmitterControls } from './ParticleEmitterControls';
+import type { CompositionExportSelection } from '../../shared/composition-export';
+import { CompositionWorkspaceControls } from './CompositionWorkspaceControls';
 import { exportFormatPreference } from './exportWorkbenchPreferences';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import { CreativeToolsWorkspace, type CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
@@ -111,7 +121,7 @@ import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDi
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
 import type { EditorDelivery } from '../../shared/export-delivery';
-import { ExportQueueDialog, queueProblem } from './ExportQueueDialog';
+import { ExportQueueDialog } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
   ExportTaskSurface,
@@ -119,6 +129,7 @@ import {
 } from './ExportTaskSurface';
 import {
   applyExportJobUpdate,
+  queueProblem,
   safeExportFailureMessage,
   shouldRestoreExportTask,
 } from './exportTaskState';
@@ -403,6 +414,7 @@ export class EditorShellSession {
   async syncAutosave(
     snapshot: EditorProjectSnapshot | null,
   ): Promise<RecoveryAcknowledgeResponse | null> {
+    if (snapshot && snapshot === this.store.getEditingSnapshot()) snapshot = this.store.getSnapshot();
     if (
       !snapshot ||
       this.controllerTransitionDepth > 0 ||
@@ -890,7 +902,7 @@ export function EditorShell(): React.JSX.Element {
   }, [clearCreativeStagePick]);
   const projectSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();
   const { dialogueSilence, captureForExport: captureDialogueSilence } =
@@ -1060,6 +1072,11 @@ export function EditorShell(): React.JSX.Element {
     | { kind: 'save-copy' }
     | null
   >(null);
+  const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
+  const [episodeInput, setEpisodeInput] = useState<Pick<SeriesEpisodeOptions, 'productionOrder' | 'storyStart' | 'storyEnd' | 'resourceMode' | 'storyNote' | 'bindings'>>({
+    productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen',
+  });
+  const [seriesPlanMessage, setSeriesPlanMessage] = useState('');
   const [newProjectParentDirectory, setNewProjectParentDirectory] =
     useState('');
   const [newProjectParentDirectoryTouched, setNewProjectParentDirectoryTouched] =
@@ -1071,6 +1088,8 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
+  const draftPreviewRange = useRef<'project' | 'shot'>('shot');
+  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover' } | undefined>(undefined);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
@@ -1979,6 +1998,32 @@ export function EditorShell(): React.JSX.Element {
   }, [projectSnapshot, session]);
 
   useEffect(() => {
+    if (openInstanceId === null || !projectSnapshot?.projectRoot || recoveryCandidate) return;
+    const api = window.pandaStage.projectResourceImport;
+    if (!api?.library) return;
+    const library = api.library;
+    const root = projectSnapshot.projectRoot;
+    let active = true;
+    const stillOpen = () => active && editorProjectStore.getProjectInstanceId() === openInstanceId &&
+      editorProjectStore.getSnapshot()?.projectRoot === root;
+    const unsubscribe = watchAutoFollowLibrary({
+      canFollow: () => stillOpen() && editorProjectStore.getSnapshot()?.dirty === false,
+      onProjectChange: editorProjectStore.subscribe,
+      onPublication: api.onLibraryPublished,
+      follow: async () => {
+        const result = await autoFollowLibrary({ store: editorProjectStore, library, api, stillOpen, synchronize: async snapshot => {
+          const synced = await session.syncAutosave(snapshot);
+          return !synced || synced.ok;
+        } });
+        if (!stillOpen()) return;
+        if (result.uncertain) setStatus('资源自动同步结果待核对，请先重开项目，不要重试。');
+        else if (result.updated) setStatus(`已自动跟随 ${result.updated} 项兼容资源；有覆盖或差异的内容保持本地版本。`);
+      },
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [openInstanceId, projectSnapshot?.projectRoot, recoveryCandidate, session]);
+
+  useEffect(() => {
     return window.pandaStage.nativeClose.onSyncRequest(({ requestId }) => {
       const pendingRecord = flaCharacterRecoveryRecordRef.current;
       const persistedRecord = readPendingFlaCharacterCreateRecord();
@@ -2414,6 +2459,7 @@ export function EditorShell(): React.JSX.Element {
           revision: snapshot.revision,
           parentDirectory,
           templateName: projectName,
+          ...(seriesTemplateInput ? { series: seriesTemplateInput } : {}),
         });
         if (!response.ok) {
           const message = response.error.code === 'PROJECT_ALREADY_EXISTS'
@@ -2480,10 +2526,14 @@ export function EditorShell(): React.JSX.Element {
         return;
       }
       if (projectTemplateMode?.kind === 'from-template') setNewProjectStatus('正在从模板创建工程…');
+      const seriesBase = projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary.series : undefined;
+      const episode = seriesBase?.kind === 'template' ? { ...episodeInput, episodeId: crypto.randomUUID(),
+        operationId: crypto.randomUUID(), templateVersionId: seriesBase.spec.versionId } : undefined;
       const response = await window.pandaStage.project.createAt({
         parentDirectory,
         projectName,
         metadata: { name: projectName },
+        ...(episode ? { seriesEpisode: episode } : {}),
         ...(projectTemplateMode?.kind === 'from-template' ? { templateRoot: projectTemplateMode.templateRoot } : {}),
       });
       if (!response.ok) {
@@ -2556,14 +2606,24 @@ export function EditorShell(): React.JSX.Element {
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;
     draftPreviewTime.current = startMs;
+    draftPreviewRange.current = 'shot';
+    draftPreviewGeometry.current = undefined;
     setProductPreviewDraft({ ...draft, shots: [activeShot] });
     openProductPreview();
   };
 
   const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
-  openGenesisPreview.current = (draft, shotId) => {
-    if (productPreviewOpenRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+  openGenesisPreview.current = (draft, shotId, range = 'shot', geometry) => {
+    const switching = productPreviewOpenRef.current;
+    if (switching && !genesisPreviewShotRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+    if (switching) {
+      const sessionId = ++productPreviewSessionRef.current;
+      if (productPreviewOpenerRef.current) productPreviewOpenerRef.current.sessionId = sessionId;
+      setProductPreviewSurfaceActive(false);
+    }
     draftPreviewTime.current = 0;
+    draftPreviewRange.current = range;
+    draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;
     setProductPreviewDraft(draft);
     openProductPreview();
@@ -2623,7 +2683,7 @@ export function EditorShell(): React.JSX.Element {
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
       },
-      preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
+      preview: (draft, shotId, range, geometry) => openGenesisPreview.current(draft, shotId, range, geometry),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
@@ -2852,7 +2912,7 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): Promise<void> => {
+  const beginFormalExportFlow = async (pngSequence?: PngSequenceOptions, configured?: ExportPreferences, scope?: ExportScope, output?: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false, composition?: CompositionExportSelection): Promise<void> => {
     if (exportTaskIsActive(exportTaskRef.current)) {
       setExportSurfaceOpen(true);
       return;
@@ -3072,6 +3132,7 @@ export function EditorShell(): React.JSX.Element {
         ...(scope ? { scope } : {}),
         ...(output ? { output } : {}),
         ...(checkProduction && { checkProduction: true }),
+        ...(composition ? { composition } : {}),
         ...(Object.keys(silenceAtCapture).length > 0 ? { dialogueSilence: silenceAtCapture } : {}),
         project: structuredClone(captured.project),
       });
@@ -3177,13 +3238,13 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false): void => {
+  const confirmExportOptions = (preferences: ExportPreferences, pngSequence: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction = false, composition?: CompositionExportSelection): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     setRecentExportPreferences(preferences);
     exportFormatPreference.write(preferences);
     setExportOptionsOpen(false);
-    void beginFormalExportFlow(pngSequence, preferences, scope, output, enqueue, checkProduction);
+    void beginFormalExportFlow(pngSequence, preferences, scope, output, enqueue, checkProduction, composition);
   };
 
   const onExportVideo = (): void => {
@@ -3848,7 +3909,8 @@ export function EditorShell(): React.JSX.Element {
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
       },
     },
-    previewDraft: (project, shotId) => {
+    previewDraft: (project, shotId, range, geometry) => {
+      if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       openDraftPreview(project);
       return true;
@@ -4089,6 +4151,10 @@ export function EditorShell(): React.JSX.Element {
                         aria-hidden={Boolean(characterFloatMode) || assemblyActive}
                         data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
                         inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
+                        <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <ParticleEmitterControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}
@@ -4155,14 +4221,17 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
+              key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null}
               autoCameraEnabled={autoCameraEnabled}
-              initialRange="shot"
+              initialRange={productPreviewDraft ? draftPreviewRange.current : "shot"}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
+              previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
+                fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
-              onExport={range => {
+              onExport={productPreviewDraft ? undefined : range => {
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
                 setExportFromPreview(range);
@@ -4185,6 +4254,7 @@ export function EditorShell(): React.JSX.Element {
             project={projectSnapshot.project}
             shot={projectSnapshot.project.shots.find(({ id }) => id === currentShotId)}
             selectedLayerId={selectionStore.getSelectedLayerId()}
+            editingCompositionId={editorProjectStore.getCompositionDefinition()?.id}
             initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             projectRoot={projectSnapshot.projectRoot}
             dialogueSilence={dialogueSilence}
@@ -4240,6 +4310,75 @@ export function EditorShell(): React.JSX.Element {
           templateSummary={projectTemplateMode?.kind === 'from-template' ? projectTemplateMode.summary : null}
           projectNameTouched={newProjectNameTouched}
           status={newProjectStatus}
+          seriesFields={projectTemplateMode?.kind === 'save-template' ? <fieldset disabled={busy}>
+            <legend>可复用系列模板</legend>
+            <label><input type="checkbox" checked={!!seriesTemplateInput} onChange={event => {
+              setSeriesPlanMessage('');
+              setSeriesTemplateInput(event.target.checked ? {
+                seriesId: crypto.randomUUID(), templateId: crypto.randomUUID(), versionId: crypto.randomUUID(), version: 1,
+                retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+              } : undefined);
+            }} />建立带版本与可替换槽位的系列模板</label>
+            {seriesTemplateInput && <>
+              <label>系列 ID<input value={seriesTemplateInput.seriesId} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, seriesId: event.target.value })} /></label>
+              <label>模板 ID<input value={seriesTemplateInput.templateId} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, templateId: event.target.value })} /></label>
+              <label>版本号<input type="number" min={1} value={seriesTemplateInput.version} onChange={event =>
+                setSeriesTemplateInput({ ...seriesTemplateInput, version: Number(event.target.value) })} /></label>
+              {Object.entries({ actors: '演员和变体', sets: '可复用布景', recipes: '多人配方', director: '导演规则',
+                subtitles: '字幕样式', delivery: '交付包装及片头尾' }).map(([key, label]) => {
+                const policy = key as keyof SeriesTemplateOptions['retain'];
+                return <label key={key}><input type="checkbox" checked={seriesTemplateInput.retain[policy]} onChange={event =>
+                  setSeriesTemplateInput({ ...seriesTemplateInput, retain: { ...seriesTemplateInput.retain, [policy]: event.target.checked } })} />{label}</label>;
+              })}
+              <button type="button" onClick={() => {
+                const project = editorProjectStore.getSnapshot()?.project;
+                if (!project) return;
+                const newSlots = project.characters.slice(0, 16).map(actor => ({ id: crypto.randomUUID(), label: actor.name,
+                  kind: 'actor' as const, defaultId: actor.id, required: true }));
+                setSeriesTemplateInput({ ...seriesTemplateInput, slots: [...newSlots, ...seriesTemplateInput.slots.filter(slot => slot.kind !== 'actor')] });
+              }}>把现有演员设为本集可替换槽位</button>
+              {editorProjectStore.getSnapshot()?.project && <SeriesTemplateSlots project={editorProjectStore.getSnapshot()!.project}
+                slots={seriesTemplateInput.slots} onChange={slots => {
+                  setSeriesPlanMessage('');
+                  setSeriesTemplateInput({ ...seriesTemplateInput, slots });
+                }} />}
+              <button type="button" onClick={() => {
+                const project = editorProjectStore.getSnapshot()?.project;
+                if (!project) return;
+                try {
+                  const plan = planSeriesTemplate(project, seriesTemplateInput);
+                  const d = plan.dependencies;
+                  setSeriesPlanMessage(plan.issues.join('；') || `将带走 ${d.actors.length} 个演员、${d.sets.length} 套布景、${d.recipes.length} 个配方、${d.deliveries.length} 个包装；${plan.missing.length} 个槽位需在分集指定。`);
+                } catch (error) { setSeriesPlanMessage(error instanceof Error ? error.message : String(error)); }
+              }}>预览依赖与槽位</button>
+              {seriesPlanMessage && <p role="status">{seriesPlanMessage}</p>}
+            </>}
+          </fieldset> : projectTemplateMode?.kind === 'from-template' && projectTemplateMode.summary.series?.kind === 'template'
+          ? <><fieldset disabled={busy}>
+            <legend>从系列模板 v{projectTemplateMode.summary.series.spec.version} 创建新集</legend>
+            {([['productionOrder', '制作顺序'], ['storyStart', '剧情起点'], ['storyEnd', '剧情终点']] as const).map(([key, label]) =>
+              <label key={key}>{label}<input type="number" min={0} value={episodeInput[key]} onChange={event =>
+                setEpisodeInput({ ...episodeInput, [key]: Number(event.target.value) })} /></label>)}
+            <label>资源方式<select value={episodeInput.resourceMode} onChange={event =>
+              setEpisodeInput({ ...episodeInput, resourceMode: event.target.value as SeriesEpisodeOptions['resourceMode'] })}>
+              <option value="frozen">冻结当前版本</option><option value="follow">跟随资源库</option><option value="independent">独立使用</option></select></label>
+            <label>剧情依据<textarea value={episodeInput.storyNote ?? ''} maxLength={4000} onChange={event =>
+              setEpisodeInput({ ...episodeInput, storyNote: event.target.value })} /></label>
+            {projectTemplateMode.summary.series.spec.slots.map(slot => <label key={slot.id}>{slot.label}
+              <select value={episodeInput.bindings?.[slot.id] ?? slot.defaultId ?? ''} onChange={event => {
+                const bindings = { ...episodeInput.bindings };
+                if (event.target.value) bindings[slot.id] = event.target.value; else delete bindings[slot.id];
+                setEpisodeInput({ ...episodeInput, bindings });
+              }}>
+                <option value="">使用模板默认或留空</option>
+                {projectTemplateMode.summary.seriesChoices?.find(row => row.slotId === slot.id)?.values.map(row =>
+                  <option key={row.id} value={row.id}>{row.name}</option>)}
+              </select></label>)}
+          </fieldset>
+          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+            onOpen={root => { cancelNewProject(); void switchToProject(root); }} /></> : undefined}
         />
       ) : null}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}

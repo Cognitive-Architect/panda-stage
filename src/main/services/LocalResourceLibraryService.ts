@@ -1,0 +1,296 @@
+import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
+import type { Project } from '../../domain/models/project';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
+import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
+import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
+import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
+import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import type { ProjectService } from './ProjectService';
+
+const CatalogSchema = z.strictObject({ format: z.literal('panda-resource-library-v1'), entries: z.array(EntrySchema) })
+  .refine(catalog => new Set(catalog.entries.map(entry => entry.id)).size === catalog.entries.length &&
+    new Set(catalog.entries.flatMap(entry => entry.versions.map(version => version.id))).size ===
+    catalog.entries.reduce((sum, entry) => sum + entry.versions.length, 0));
+type Entry = z.infer<typeof EntrySchema>;
+type PurgePlan = z.infer<typeof ResourceLibraryPurgePlanSchema>;
+const KnownProjectsSchema = z.array(z.string().refine(value => path.isAbsolute(value)));
+
+const LOCK_DIRECTORY = '.panda-resources';
+const PACKAGES_DIRECTORY = 'versions';
+
+function isWithin(root: string, child: string) {
+  const relative = path.relative(root, child);
+  return relative === '' || !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+async function assertRealDirectory(directory: string, parent: string, create: boolean) {
+  if (create) {
+    try { await mkdir(directory); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink() || !isWithin(parent, await realpath(directory))) {
+    throw new Error('资源库目录已移动或不是可信的本地目录。');
+  }
+}
+
+/** Owns explicit publication and portable catalog metadata; projects never depend on this location. */
+export class LocalResourceLibraryService {
+  private readonly operations = new ProjectOperationCoordinator();
+
+  constructor(private readonly projectService: ProjectService,
+    private readonly fileSystem: ProjectFileSystemService = new ProjectFileSystemService(),
+    private readonly createId: () => string = randomUUID,
+    private readonly now: () => Date = () => new Date(),
+    private readonly preferencesRoot?: string) {}
+
+  private async preferencesDirectory(name: 'resource-library-location-v1' | 'resource-library-projects-v1', create: boolean) {
+    if (!this.preferencesRoot) return null;
+    // User data may be reached through a Windows short path or a relocated parent.
+    // Check children against the canonical parent, still rejecting redirected children.
+    const parent = await realpath(this.preferencesRoot);
+    const directory = path.join(parent, name);
+    await assertRealDirectory(directory, parent, create);
+    return directory;
+  }
+
+  async rememberDirectory(directory: string) {
+    const root = await this.preferencesDirectory('resource-library-location-v1', true);
+    if (!root) return;
+    await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify({ directory: await realpath(directory) }));
+  }
+
+  async knownDirectory(): Promise<string | null> {
+    try {
+      const root = await this.preferencesDirectory('resource-library-location-v1', false);
+      if (!root) return null;
+      const info = await lstat(this.fileSystem.projectFilePath(root));
+      if (!info.isFile() || info.isSymbolicLink()) return null;
+      const parsed = z.strictObject({ directory: z.string().min(1) }).parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
+      return parsed.directory === path.resolve(parsed.directory) ? parsed.directory : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async projectRegistry(entryId: string, create: boolean) {
+    const registry = await this.preferencesDirectory('resource-library-projects-v1', create);
+    if (!registry) return null;
+    const root = path.join(registry, z.uuid().parse(entryId));
+    await assertRealDirectory(root, registry, create);
+    return root;
+  }
+
+  private async registryRead(root: string) {
+    const info = await lstat(this.fileSystem.projectFilePath(root));
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error('无法读取已登记的工程。');
+    return KnownProjectsSchema.parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
+  }
+
+  async rememberProject(entryId: string, projectRoot: string) {
+    const root = await this.projectRegistry(entryId, true);
+    if (!root) return;
+    const project = await realpath(projectRoot);
+    await this.operations.runExclusive(root, async () => {
+      const previous = await this.registryRead(root).catch((error): string[] => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      });
+      if (!previous.includes(project)) await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify([...previous, project]));
+    });
+  }
+
+  private async root(parent: string, create = false) {
+    const canonical = await realpath(parent);
+    const root = path.join(canonical, LOCK_DIRECTORY);
+    await assertRealDirectory(root, canonical, create);
+    return root;
+  }
+
+  private async read(root: string): Promise<z.infer<typeof CatalogSchema>> {
+    try {
+      const info = await lstat(this.fileSystem.projectFilePath(root));
+      if (!info.isFile() || info.isSymbolicLink()) throw new Error('不能打开被重定向的资源库索引。');
+      return CatalogSchema.parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
+    } catch (error) {
+      if (error instanceof ProjectFileNotFoundError || (error as NodeJS.ErrnoException).code === 'ENOENT')
+        return { format: 'panda-resource-library-v1', entries: [] };
+      throw error;
+    }
+  }
+
+  private async write(root: string, entries: Entry[]) {
+    await this.fileSystem.writeProjectFileAtomically(root, JSON.stringify(CatalogSchema.parse({
+      format: 'panda-resource-library-v1', entries,
+    })));
+  }
+
+  async publishCharacter(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string;
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
+    return this.publishResource({ ...input, resource: { kind: 'character', id: input.characterId } });
+  }
+
+  async publishResource(input: { libraryDirectory: string; sourceProjectRoot: string; resource: { kind: ResourceLibraryResourceKind; id: string };
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
+    const sourceRoot = await realpath(input.sourceProjectRoot);
+    const parent = await realpath(input.libraryDirectory);
+    if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
+    const root = await this.root(parent, true);
+    return this.operations.runExclusive(root, () => this.projectService.withSavedSnapshot(sourceRoot, async document => {
+      const project = document.project;
+      const catalog = await this.read(root);
+      const requested = input.entryId ? catalog.entries.find(entry => entry.id === input.entryId) :
+        catalog.entries.find(entry => entry.sourceProjectId === project.id && entry.definitionId === input.resource.id && entry.kind === input.resource.kind);
+      if ((input.entryId && !requested) || (requested &&
+        (requested.sourceProjectId !== project.id || requested.definitionId !== input.resource.id || requested.kind !== input.resource.kind))) {
+        throw new Error('所选版本条目不属于当前项目中的资源。');
+      }
+      if (input.requestId) {
+        const issued = catalog.entries.find(entry => entry.versions.some(version => version.requestId === input.requestId));
+        if (issued) {
+          if (issued.id !== requested?.id) throw new Error('发布请求编号已被其他资源使用。');
+          return { entry: issued, version: issued.versions.find(version => version.requestId === input.requestId)! };
+        }
+      }
+      if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
+        throw new Error('请先保存当前工程，再发布资源。');
+      }
+      if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
+      const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(), ...(input.requestId ? { requestId: input.requestId } : {}) });
+      const snapshot = packLibraryResource(project, input.resource, version.id, version.publishedAt);
+      const entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,
+        name: requested?.name ?? snapshot.name, category: input.category ?? requested?.category ?? (input.resource.kind === 'character' ? '角色' : ''),
+        tags: input.tags ?? requested?.tags ?? [], favorite: requested?.favorite ?? false,
+        sourceProjectId: project.id, definitionId: input.resource.id, versions: [...requested?.versions ?? [], version],
+      });
+      await this.rememberProject(entry.id, sourceRoot);
+      const packages = path.join(root, PACKAGES_DIRECTORY);
+      await assertRealDirectory(packages, root, true);
+      const versionRoot = path.join(packages, `${version.id}.pandastage`);
+      await this.fileSystem.createProjectTree(versionRoot);
+      try {
+        await this.fileSystem.copyProjectAssets(sourceRoot, versionRoot, snapshot.assets.map(asset => asset.relativePath), true);
+        await this.fileSystem.writeProjectFileAtomically(versionRoot, JSON.stringify(snapshot));
+        await this.write(root, [...catalog.entries.filter(row => row.id !== entry.id), entry]);
+      } catch (error) {
+        await this.fileSystem.removeNewProjectRoot(versionRoot).catch(() => undefined);
+        throw error;
+      }
+      return { entry, version };
+    }));
+  }
+
+  async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean; includeRetired?: boolean } = {}) {
+    const canonical = await realpath(directory);
+    const root = await this.root(canonical).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!root) return [];
+    const query = filters.search?.normalize('NFKC').trim().toLowerCase();
+    return (await this.read(root)).entries.filter(entry =>
+      (filters.includeRetired || !entry.retired) &&
+      (!query || [entry.name, entry.category, ...entry.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
+      (!filters.category || entry.category === filters.category) &&
+      (!filters.tag || entry.tags.includes(filters.tag)) && (!filters.favoriteOnly || entry.favorite));
+  }
+
+  async editEntry(directory: string, entryId: string,
+    patch: Partial<Pick<Entry, 'name' | 'category' | 'tags' | 'favorite' | 'retired'>>) {
+    const root = await this.root(directory);
+    return this.operations.runExclusive(root, async () => {
+      const catalog = await this.read(root);
+      const previous = catalog.entries.find(entry => entry.id === entryId);
+      if (!previous) throw new Error('资源库条目已不存在。');
+      const updated = EntrySchema.parse({ ...previous, ...patch });
+      await this.write(root, catalog.entries.map(entry => entry === previous ? updated : entry));
+      return updated;
+    });
+  }
+
+  private async inspectPurge(entry: Entry, versionId: string, isInUse = () => false): Promise<PurgePlan> {
+    if (!entry.versions.some(version => version.id === versionId)) throw new Error('找不到指定的资源版本。');
+    const projects = await this.projectRegistry(entry.id, false).then(root => root ? this.registryRead(root) : null).catch(() => null);
+    const references: PurgePlan['references'] = [];
+    let unavailableProjectCount = 0;
+    for (const root of projects ?? []) {
+      try {
+        if (await realpath(root) !== root) throw new Error('工程位置已变更。');
+        const info = await lstat(this.fileSystem.projectFilePath(root));
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error('工程文件不可用。');
+        const { project } = await this.projectService.openReadOnly(root);
+        for (const link of project.libraryInstallations ?? []) if (link.entryId === entry.id && link.versionId === versionId && link.mode !== 'independent') {
+          const definition = nativeLibraryDefinitions(project, link.kind, link.actorId).find(item => item.id === link.targetId);
+          if (definition) references.push({ projectName: project.name, characterName: definition.name, mode: link.mode });
+        }
+        for (const character of project.characters) {
+          const link = character.importProvenance?.library;
+          if (link && link.entryId === entry.id && link.mode !== 'independent' &&
+            (link.versionId === versionId || Object.values(link.pendingSlots ?? {}).includes(versionId))) {
+            references.push({ projectName: project.name, characterName: character.name, mode: link.mode });
+          }
+        }
+      } catch { unavailableProjectCount++; }
+    }
+    const activeSelection = isInUse();
+    return { entryId: entry.id, versionId, retired: !!entry.retired, activeSelection,
+      knownProjectCount: projects?.length ?? 0, registryAvailable: projects !== null,
+      unavailableProjectCount, references,
+      canPurge: !!entry.retired && projects !== null && !references.length && !unavailableProjectCount && !activeSelection };
+  }
+
+  async planPurge(directory: string, entryId: string, versionId: string, isInUse?: () => boolean) {
+    const root = await this.root(directory);
+    const entry = (await this.read(root)).entries.find(candidate => candidate.id === entryId);
+    if (!entry) throw new Error('资源库条目已不存在。');
+    return this.inspectPurge(entry, versionId, isInUse);
+  }
+
+  async purgeVersion(directory: string, entryId: string, versionId: string, isInUse?: () => boolean) {
+    const root = await this.root(directory);
+    return this.operations.runExclusive(root, async () => {
+      const catalog = await this.read(root);
+      const { projectRoot, entry } = await this.resolveVersion(directory, entryId, versionId);
+      const plan = await this.inspectPurge(entry, versionId, isInUse);
+      if (!plan.canPurge) throw new Error('条目仍在使用、工程无法核对或尚未退役，未永久清理。');
+      const versions = entry.versions.filter(version => version.id !== versionId);
+      const updated = versions.length ? { ...entry, versions } : null;
+      const staging = path.join(path.dirname(projectRoot), `.purging-${randomUUID()}`);
+      await rename(projectRoot, staging);
+      try {
+        await this.write(root, catalog.entries.flatMap(item => item.id === entry.id ? updated ? [updated] : [] : [item]));
+      } catch (error) {
+        await rename(staging, projectRoot);
+        throw error;
+      }
+      let residual = false;
+      try { await this.fileSystem.removeNewProjectRoot(staging); } catch { residual = true; }
+      return { entryId, entry: updated, residual };
+    });
+  }
+
+  /** The existing import service accepts this validated package as a source Project. */
+  async resolveVersion(directory: string, entryId: string, versionId?: string) {
+    const root = await this.root(directory);
+    const entry = (await this.read(root)).entries.find(candidate => candidate.id === entryId);
+    const version = versionId ? entry?.versions.find(item => item.id === versionId) : entry?.versions.at(-1);
+    if (!version || !entry) throw new Error('找不到指定的资源版本。');
+    const packages = path.join(root, PACKAGES_DIRECTORY);
+    await assertRealDirectory(packages, root, false);
+    const projectRoot = path.join(packages, `${version.id}.pandastage`);
+    await assertRealDirectory(projectRoot, packages, false);
+    const projectFile = await lstat(this.fileSystem.projectFilePath(projectRoot));
+    if (!projectFile.isFile() || projectFile.isSymbolicLink()) throw new Error('不能打开被重定向的资源版本。');
+    const snapshot = (await this.projectService.openReadOnly(projectRoot)).project;
+    if (snapshot.id !== version.id ||
+      !buildProjectResourceImportCatalog(snapshot, snapshot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot')
+        .some(row => row.kind === entry.kind && row.id === entry.definitionId && row.supported))
+      throw new Error('资源版本内容与目录不匹配。');
+    return { projectRoot, characterId: entry.definitionId, entry, version };
+  }
+}

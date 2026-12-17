@@ -1,3 +1,6 @@
+import { ShotStoryboardSchema } from './shotStoryboard';
+import { ShotDirectionSchema } from './directorStyle';
+import { EffectCueSchema, TimelineMarkerSchema, normalizeEffectCues } from './effectCue';
 import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
 import { z } from 'zod';
 import { DialogueAnchorSchema, normalizeDialogueAnchors } from './dialogueAnchor';
@@ -107,13 +110,19 @@ const ShotDataSchema = z
   .strictObject({
     id: IdSchema,
     name: NameSchema,
-    durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
+    durationMs: z.number().int().min(1),
+    /** Transient ordinary-render/editor adapter, never a saved project Shot. */
+    projectedCompositionId: IdSchema.optional(),
+    direction: ShotDirectionSchema.optional(),
+    storyboard: ShotStoryboardSchema.optional(),
     defaultSubtitleStyleId: IdSchema,
     dialogues: z.array(DialogueSchema),
     dialogueAnchors: z.array(DialogueAnchorSchema).optional(),
     audioClips: z.array(AudioClipSchema),
     creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema).default([]),
+    timelineMarkers: z.array(TimelineMarkerSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
+    effectCues: z.array(EffectCueSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     layers: z.array(LayerSchema),
     /** The only layer rendered with the background cover contract. */
     backgroundLayerId: IdSchema.nullable(),
@@ -130,4 +139,12 @@ const ShotDataSchema = z
   .superRefine(validateCreativeIntents);
 
 export type Shot = z.infer<typeof ShotDataSchema>;
-export const ShotSchema = ShotDataSchema.transform(normalizeDialogueAnchors);
+const normalizeShot = (shot: Shot) => normalizeEffectCues(normalizeDialogueAnchors(shot));
+export const ShotSchema = ShotDataSchema.refine(shot => shot.durationMs >= SHOT_MIN_DURATION_MS || shot.projectedCompositionId !== undefined,
+  { path: ['durationMs'], message: `Ordinary Shots must be at least ${SHOT_MIN_DURATION_MS} ms.` }).transform(normalizeShot);
+export const CompositionContentSchema = ShotDataSchema.refine(shot => shot.projectedCompositionId === undefined,
+  { path: ['projectedCompositionId'], message: 'Composition content cannot be a projection.' }).transform(normalizeShot);
+
+export function projectCompositionShot(content: Shot, id: string, compositionId: string): Shot {
+  return { ...content, id, ...(content.durationMs < SHOT_MIN_DURATION_MS ? { projectedCompositionId: compositionId } : {}) };
+}

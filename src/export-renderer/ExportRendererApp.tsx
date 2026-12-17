@@ -1,3 +1,6 @@
+import { sequenceSubtitleCaptions } from '../domain/services/EditorialPresentationService';
+import { compositeEditorialCanvases } from './editorial-transition-canvas';
+import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Konva from 'konva';
 import {
@@ -155,6 +158,20 @@ export function ExportRendererApp(): React.JSX.Element {
   const formalPosition = formalRequest
     ? mapProjectTime(project, requestedTimeMs)
     : null;
+  const transition = formalRequest?.outputLayerId ? undefined : formalPosition?.transition;
+  const outgoingShot = transition?.outgoingShot;
+  const outgoingTimeMs = transition?.outgoingTimeMs ?? 0;
+  const outgoing = useMemo(() => {
+    if (!formalRequest || !outgoingShot) return null;
+    const captionShot = { ...outgoingShot, dialogues: resolveCompositionDialogues(project, outgoingShot) };
+    const cues = buildDialogueSubtitleCues(captionShot.dialogues);
+    const visual = evaluateFormalExportFrame(project, outgoingShot, outgoingTimeMs, cues, formalRequest.dialogueSilence);
+    const timeMs = outgoingShot.camera?.mode === 'manual' || outgoingShot.camera?.mode === 'hybrid'
+      ? resolveExportFrameAuthoringTime(visual.evaluatedShot.timeMs, outgoingShot.durationMs) : visual.evaluatedShot.timeMs;
+    return { ...visual, camera: prepareShotCamera(project, outgoingShot, formalRequest.cameraMode)(timeMs),
+      captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, visual.evaluatedShot.timeMs, captionShot, project.characters) };
+  }, [formalRequest, outgoingShot, outgoingTimeMs, project]);
+  const primaryStage = useRef<Konva.Stage | null>(null), outgoingStage = useRef<Konva.Stage | null>(null);
   const projectShot = formalPosition?.shot ?? project.shots[0];
   if (!projectShot) {
     throw new Error('Export renderer Project must contain a Shot.');
@@ -202,9 +219,10 @@ export function ExportRendererApp(): React.JSX.Element {
       [PROBE_CHARACTER_ASSET_ID]: `${characterUrl}?issue573-frame=${frame}`,
     };
   }, [formalLoad, issue573ExactFrameProbe, requestedTimeMs, videoFrameUrls]);
+  const captionShot = useMemo(() => ({ ...shot, dialogues: resolveCompositionDialogues(project, shot) }), [project, shot]);
   const subtitleCues = useMemo(
-    () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
-    [formalRequest, shot.dialogues],
+    () => formalRequest ? buildDialogueSubtitleCues(captionShot.dialogues) : PROBE_SUBTITLE_CUES,
+    [formalRequest, captionShot.dialogues],
   );
   const { subtitle, evaluatedShot, evaluateMs } = useMemo(() => {
     const startedAt = exportFrameTimingEnabled ? performance.now() : null;
@@ -216,6 +234,7 @@ export function ExportRendererApp(): React.JSX.Element {
         subtitleCues,
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
+        frameRequest?.compositionSampleTimeMs,
       );
       return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
@@ -227,6 +246,7 @@ export function ExportRendererApp(): React.JSX.Element {
     };
   }, [
     formalRequest,
+    frameRequest?.compositionSampleTimeMs,
     project,
     shot,
     shotLocalTimeMs,
@@ -245,9 +265,11 @@ export function ExportRendererApp(): React.JSX.Element {
   const captionStyle = formalRequest
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
+  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
+    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
-    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, shot, project.characters),
-  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, shot]);
+    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
+  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
 
   const acknowledgeLoad = useCallback((request: ExportLoadProbeRequest) => {
     window.pandaStageHidden.probeLoaded({
@@ -482,6 +504,7 @@ export function ExportRendererApp(): React.JSX.Element {
   );
 
   const handleStageReady = useCallback((stageInstance: Konva.Stage) => {
+    primaryStage.current = stageInstance;
     stageReadyRef.current = true;
 
     if (!readyAnnouncedRef.current) {
@@ -506,11 +529,14 @@ export function ExportRendererApp(): React.JSX.Element {
       acknowledgeLoad(pendingLoad);
     }
     const pendingFormalLoad = pendingFormalLoadRef.current;
-    const stage = document.querySelector<HTMLElement>('[data-testid="stage-renderer"]');
+    const stage = document.querySelector<HTMLElement>('[data-editorial-primary] [data-testid="stage-renderer"]');
+    const outgoingElement = transition ? document.querySelector<HTMLElement>('[data-editorial-outgoing] [data-testid="stage-renderer"]') : null;
     if (pendingFormalLoad) {
       const token = `${pendingFormalLoad.jobId}:initial`;
       if (!stage || stage.dataset.stageRenderToken !== token ||
-        (exportStageDrawMode === 'explicit-sync' && stage.dataset.stageDrawnRenderToken !== token)) return;
+        (exportStageDrawMode === 'explicit-sync' && stage.dataset.stageDrawnRenderToken !== token) ||
+        transition && (!outgoingStage.current || outgoingElement?.dataset.stageRenderToken !== token ||
+          exportStageDrawMode === 'explicit-sync' && outgoingElement.dataset.stageDrawnRenderToken !== token)) return;
       pendingFormalLoadRef.current = null;
       acknowledgeFormalLoad(pendingFormalLoad);
     }
@@ -532,7 +558,10 @@ export function ExportRendererApp(): React.JSX.Element {
       exportStageDrawMode !== 'explicit-sync' ||
       (isExactExportFrameDrawn(readiness, activeFrame) &&
         Number(stage.dataset.stageDrawnLayerCount) === layerCount);
-    if (!exactFrameReady || !exactFrameDrawn) {
+    const outgoingReady = !transition || !!outgoingStage.current && !!outgoingElement &&
+      isExactExportFrameReady(readExportStageReadiness(outgoingElement), activeFrame) &&
+      (exportStageDrawMode !== 'explicit-sync' || isExactExportFrameDrawn(readExportStageReadiness(outgoingElement), activeFrame));
+    if (!exactFrameReady || !exactFrameDrawn || !outgoingReady) {
       captureInFlightRef.current = false;
       return;
     }
@@ -553,12 +582,15 @@ export function ExportRendererApp(): React.JSX.Element {
     const outputCompositionStartedAt = performance.now();
     try {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
-      outputCanvas = composeCapturedExportOutput(canvas, surfaces, {
-        authorWidth: project.width,
-        authorHeight: project.height,
+      const priorCanvas = transition && outgoingStage.current ? captureExportStageCanvas(outgoingStage.current).canvas : null;
+      if (transition && !priorCanvas) throw new Error('缺少过渡前镜头画面。');
+      const visible = transition && priorCanvas ? compositeEditorialCanvases(priorCanvas, canvas, transition) : canvas;
+      outputCanvas = composeCapturedExportOutput(visible, surfaces, {
+        authorWidth: formalRequest?.stageSize?.width ?? project.width,
+        authorHeight: formalRequest?.stageSize?.height ?? project.height,
         settings: formalRequest?.renderSettings,
         observationRegion: formalRequest?.observationRegion,
-        localizedObservationComposite: exportDirtyRects,
+        localizedObservationComposite: exportDirtyRects && !transition,
         directOutput,
       });
     } catch (error) {
@@ -675,19 +707,21 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, failFrame, formalRequest, project.height, project.width]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, failFrame, formalRequest, project.height, project.width, transition]);
 
   return (
     <main className="hidden-stage-shell">
+      <div data-editorial-primary style={{ display: 'contents' }}>
       <CanvasStage
         assetUrls={exportAssetUrls}
-        caption={formalRequest?.outputLayerId ? null : subtitle?.text ?? null}
+        caption={formalRequest?.outputLayerId || editorialCaptions !== undefined ? null : subtitle?.text ?? null}
         evaluatedShot={evaluatedShot}
         camera={camera}
         captionStyle={captionStyle}
-        captions={captions}
+        captions={editorialCaptions ?? captions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
+        stageSize={formalRequest?.stageSize}
         drawMode={exportStageDrawMode}
         directOutput={directOutput}
         dirtyRectScope={exportDirtyRects && exportStageDrawMode === 'explicit-sync' ? formalRequest?.jobId : undefined}
@@ -700,6 +734,16 @@ export function ExportRendererApp(): React.JSX.Element {
             : formalRequest ? `${formalRequest.jobId}:initial` : 'initial'
         }
       />
+      </div>
+      {transition && outgoing && <div data-editorial-outgoing style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none' }}>
+        <CanvasStage assetUrls={exportAssetUrls} caption={editorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
+          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={editorialCaptions !== undefined ? [] : outgoing.captions}
+          showStageLabel={false} solidClear={formalRequest?.solidClear} stageSize={formalRequest?.stageSize}
+          drawMode={exportStageDrawMode} directOutput={directOutput} onError={handleStageError}
+          onReady={stage => { outgoingStage.current = stage; if (primaryStage.current) handleStageReady(primaryStage.current); }}
+          project={project} renderToken={frameRequest ? `${frameRequest.jobId}:${frameRequest.frameIndex}`
+            : formalRequest ? `${formalRequest.jobId}:initial` : 'initial'} />
+      </div>}
     </main>
   );
 }

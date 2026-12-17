@@ -12,7 +12,7 @@ import type { ExportReuseEstimate, ExportService, FullProbeExportResult } from '
 
 type PrepareCommand = Extract<DesktopExportCommand, { name: 'export.prepare' | 'observe.clip' }>;
 type Receipt = Extract<DesktopAutomationResult, { ok: true }>['data'];
-type FrozenReceipt = Pick<ExportPreparationCandidate, 'snapshotId' | 'scope' | 'renderSettings' | 'pngSequence'> & { plannedDurationMs?: number };
+type FrozenReceipt = Pick<ExportPreparationCandidate, 'snapshotId' | 'scope' | 'renderSettings' | 'pngSequence' | 'composition'> & { plannedDurationMs?: number };
 type Job = {
   id: string;
   projectId: string;
@@ -65,7 +65,12 @@ export function createDesktopExportJobs(
       ...(job.preflight && { preflight: job.preflight }),
       ...(candidate && { snapshotId: candidate.snapshotId, scope: candidate.scope ?? { kind: 'project' },
         renderSettings: candidate.renderSettings, plannedDurationMs: candidate.plannedDurationMs,
-        ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }) }),
+        ...(candidate.pngSequence && { pngSequence: candidate.pngSequence }),
+        ...(candidate.composition && { composition: candidate.composition, formatCapabilities: {
+          audio: !candidate.pngSequence && 'audioCodec' in candidate.renderSettings && candidate.renderSettings.audioCodec !== null
+            && (!('audio' in candidate.renderSettings) || candidate.renderSettings.audio),
+          transparency: Boolean(candidate.pngSequence?.transparent) || ('transparent' in candidate.renderSettings && candidate.renderSettings.transparent),
+        } }) }),
       ...(job.nativeCopy && { copy: job.nativeCopy }),
       ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
       ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
@@ -120,6 +125,7 @@ export function createDesktopExportJobs(
       output: cmd.output ?? { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 640, height: 360, quality: 'compact' as const },
     };
     const images = 'options' in target;
+    const composition = 'composition' in target ? target.composition : undefined;
     const pngSequence = images ? { ...target.options,
       ...(target.format === 'sprite-sheet' ? { spriteSheet: true as const } : {}) } : undefined;
     let selectionId: string | undefined;
@@ -143,7 +149,8 @@ export function createDesktopExportJobs(
         selectionId, attemptId: job.id, projectRoot: root, projectId, openInstanceId,
         project, dirty, revision, cameraMode: cmd.cameraMode ?? 'static',
         ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
-        output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        output: target.output ?? (composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
+        ...(composition ? { composition } : {}),
         ...(cmd.name === 'export.prepare' && cmd.checkProduction && { checkProduction: true }),
       });
       if (prepared.status !== 'CANCELLED' && prepared.preflight) {
@@ -170,9 +177,9 @@ export function createDesktopExportJobs(
         job.phase = 'cancelled';
         return;
       }
-      const { snapshotId, scope, renderSettings, pngSequence: sequence } = prepared.candidate;
-      job.candidate = { snapshotId, scope, renderSettings, pngSequence: sequence,
-        ...(!sequence && { plannedDurationMs: resolveExportScope(project, scope ?? { kind: 'project' }).durationMs }) };
+      const { snapshotId, scope, renderSettings, pngSequence: sequence, project: frozenProject } = prepared.candidate;
+      job.candidate = { snapshotId, scope, renderSettings, pngSequence: sequence, composition: prepared.candidate.composition,
+        ...(!sequence && { plannedDurationMs: resolveExportScope(frozenProject, scope ?? { kind: 'project' }).durationMs }) };
       job.phase = 'prepared';
       if (cmd.name === 'observe.clip') launch(job);
     } catch (error) {

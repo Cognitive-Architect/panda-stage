@@ -71,7 +71,8 @@ describe('EditorShell state boundary', () => {
     // The Renderer submits parts only and never assembles the project root.
     expect(source).not.toMatch(/\+\s*['"`]\.pandastage/u);
     expect(source).not.toMatch(/\$\{[^}]*\}\.pandastage/u);
-    expect(source).not.toMatch(/\bjoin\s*\(/u);
+    // A joined list of validation messages is not a filesystem path.
+    expect(source.replace("plan.issues.join('；')", '')).not.toMatch(/\bjoin\s*\(/u);
     // Presentational surfaces stay free of session, store, and IPC ownership.
     expect(startScreenSource).not.toContain('recoveryCandidate');
     expect(startScreenSource).not.toContain('editorProjectStore');

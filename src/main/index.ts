@@ -1,3 +1,5 @@
+import { SeriesDeliveryService } from './services/SeriesDeliveryService';
+import { SeriesProductionService } from './services/SeriesProductionService';
 import {
   app,
   dialog,
@@ -49,6 +51,8 @@ import {
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
+import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
+import { runLibraryOperation, type ResourceLibraryAccess } from './ipc/resource-library-access';
 import { createDesktopAutomationResourceSource } from './ipc/desktop-automation-resource-source';
 import { createDesktopAutomationAssetImporter } from './ipc/desktop-automation-asset-import';
 import { GenesisCompletionService } from './services/GenesisCompletionService';
@@ -547,7 +551,10 @@ async function initialize(): Promise<void> {
       console.error('Post-save recovery coordination failed.', error);
     },
   });
+  const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
   removeProjectIpcHandlers = registerProjectIpcHandlers({
+    seriesProduction,
     getMainWindow: () => mainWindow,
     projectService,
     selectProjectDirectory: (window) =>
@@ -617,6 +624,7 @@ async function initialize(): Promise<void> {
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
+      getSeriesDelivery: () => projectService && productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
@@ -742,10 +750,26 @@ async function initialize(): Promise<void> {
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     pathService,
   });
+  const resourceLibrary: ResourceLibraryAccess = {
+    library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
+    resources: projectResourceImportService,
+    readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
+    onPublished: () => {
+      const target = mainWindow?.webContents;
+      try { if (target && !target.isDestroyed()) target.send(IPC_CHANNELS.RESOURCE_LIBRARY_PUBLISHED, null); }
+      catch { /* The publication is durable even if the window just closed. */ }
+    },
+    readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+  };
   removeProjectResourceImportIpcHandlers =
     registerProjectResourceImportIpcHandlers({
       getMainWindow: () => mainWindow,
       projectResourceImportService,
+      resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
+        const picked = await dialog.showOpenDialog(window, { title: '选择本地资源库目录',
+          buttonLabel: '使用此目录', properties: ['openDirectory', 'createDirectory'] });
+        return picked.canceled ? null : picked.filePaths[0] ?? null;
+      } },
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
@@ -1150,6 +1174,9 @@ async function initialize(): Promise<void> {
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
+      seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
+      seriesProduction,
+      seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
@@ -1161,6 +1188,18 @@ async function initialize(): Promise<void> {
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
+      resourceLibrary: async (root, command) => {
+        const target = resourceLibrary.readSnapshot(root);
+        if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
+            target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
+        try {
+          return { ok: true, data: await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
+            projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
+          }) };
+        } catch (error) {
+          return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
+        }
+      },
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')

@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -127,7 +130,13 @@ export class ExportQueueStore {
     // The live instance has been authorized before submission. Subsequent
     // edits may proceed against the editor without changing this snapshot.
     const service = new ExportPreparationService({ ...this.preparation, mediaReader, fileStore: files,
-      getCurrentProjectSnapshot: () => snapshot });
+      getCurrentProjectSnapshot: () => {
+        if (!request.series) return snapshot;
+        try {
+          const live = createHash('sha256').update(readFileSync(path.join(root, PROJECT_FILE_NAME))).digest('hex');
+          return live === request.series.sourceSignature ? snapshot : null;
+        } catch { return null; }
+      } });
     const cancel = () => service.cancel(request.jobId);
     signal.addEventListener('abort', cancel, { once: true });
     try {
@@ -145,7 +154,7 @@ export class ExportQueueStore {
       }
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
-        project, revision, dirty, dialogueSilence, cameraMode: request.cameraMode ?? 'static', output: target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
         ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
@@ -191,6 +200,18 @@ export class ExportQueueStore {
     const project = ProjectSchema.parse(saved.project);
     if (project.id !== saved.projectId) throw new Error('QUEUE_PROJECT_MISMATCH');
     return { ...saved, project };
+  }
+
+  async retarget(id: string, jobId: string, outputPath: string) {
+    const candidate = await this.candidate(id, jobId);
+    const service = new ExportPreparationService({ ...this.preparation, getCurrentProjectSnapshot: root =>
+      path.resolve(root) === path.resolve(candidate.projectRoot) ? { project: candidate.project, revision: candidate.revision,
+        dirty: candidate.dirtyAtCapture, openInstanceId: candidate.openInstanceId } : null });
+    try {
+      const updated = await service.retargetFrozen(candidate, outputPath);
+      await this.write(path.join(this.snapshot(id), 'selection.json'), updated, manifestLimit);
+      return updated;
+    } finally { await service.dispose(); }
   }
 
   async acquire(id: string, jobId: string): Promise<FrozenExportInput> {

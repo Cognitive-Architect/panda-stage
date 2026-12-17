@@ -159,6 +159,7 @@ export function ResourceActivityDock({
   const [assetImportRequest, setAssetImportRequest] = useState(0);
   const [assetFlaReviewRequest, setAssetFlaReviewRequest] = useState(0);
   const [assetBrowserRequest, setAssetBrowserRequest] = useState(0);
+  const [localResourceLibraryRequest, setLocalResourceLibraryRequest] = useState(0);
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
   const [shotInlineCreateRequest, setShotInlineCreateRequest] = useState(0);
@@ -415,6 +416,8 @@ export function ResourceActivityDock({
                 <Menu.Content className="workbench-menu" align="end" sideOffset={4}>
                   <Menu.Item data-testid="resource-asset-import-fla" onSelect={() => startImport('fla')}>导入 FLA / XFL</Menu.Item>
                   <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
+                  {snapshot && globalThis.window?.pandaStage?.projectResourceImport?.library &&
+                    <Menu.Item onSelect={() => setLocalResourceLibraryRequest(value => value + 1)}>本地资源库…</Menu.Item>}
                 </Menu.Content>
               </Menu.Portal>
             </Menu.Root></>}
@@ -460,6 +463,7 @@ export function ResourceActivityDock({
                 mediaPreviewAvailable={activeActivity === 'assets' && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
+                localResourceLibraryRequestToken={localResourceLibraryRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}
                 importRequestToken={assetImportRequest}
                 onImportGraphicInstance={onImportGraphicInstance}

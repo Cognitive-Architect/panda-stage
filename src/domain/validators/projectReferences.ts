@@ -1,3 +1,5 @@
+import { placeEditorialOccurrences } from '../selectors/editorialTiming';
+import { compositionParameterKind, compositionTargetExists } from '../models/compositionParameters';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
@@ -92,6 +94,15 @@ export function validateProjectReferences(
     validateUniqueIds(project.shots, ['shots'], context);
   }
 
+  const compositions = new Map((project.compositions ?? []).map(item => [item.id, item]));
+  const projected = new Set<string>();
+  project.shots.forEach((shot, index) => {
+    const id = shot.projectedCompositionId;
+    if (!id) return;
+    if (!compositions.has(id) || projected.has(id))
+      addIssue(context, ['shots', index, 'projectedCompositionId'], 'Each transient Shot must project one existing composition.');
+    projected.add(id);
+  });
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   const animations = new Map(
     project.animations.map((animation) => [animation.id, animation]),
@@ -512,6 +523,57 @@ export function validateProjectReferences(
     }
   });
 
+  const sequences = project.editorialSequences ?? [];
+  if (project.activeEditorialSequenceId && !sequences.some(row => row.id === project.activeEditorialSequenceId))
+    addIssue(context, ['activeEditorialSequenceId'], 'Unknown active Editorial Sequence.');
+  if (sequences.length) {
+    validateUniqueIds(sequences, ['editorialSequences'], context);
+    validateUniqueNames(sequences, ['editorialSequences'], context);
+    const sourceShots = new Map(project.shots.map(shot => [shot.id, shot]));
+    sequences.forEach((sequence, index) => {
+      const path = ['editorialSequences', index] as const;
+      validateUniqueIds(sequence.occurrences, [...path, 'occurrences'], context);
+      validateUniqueIds(sequence.markers ?? [], [...path, 'markers'], context);
+      const placements = placeEditorialOccurrences(sequence.occurrences);
+      const spanByOccurrence = new Map(placements.map(row => [row.occurrence.id, { start: row.startMs, end: row.endMs }]));
+      const length = placements.at(-1)?.endMs ?? 0;
+      sequence.occurrences.forEach((row, occurrence) => {
+        const shot = sourceShots.get(row.shotId);
+        if (shot && (row.sourceOutMs > shot.durationMs ||
+          row.takeId && !project.shotTakes?.some(set => set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))))
+          addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
+        if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
+      });
+      validateUniqueIds(sequence.subtitleCues ?? [], [...path, 'subtitleCues'], context);
+      sequence.subtitleCues?.forEach((cue, i) => {
+        if (cue.endMs > length || cue.styleId && !subtitleStyles.has(cue.styleId))
+          addIssue(context, [...path, 'subtitleCues', i], '字幕超出序列范围或引用的样式不存在。');
+      });
+      validateUniqueIds(sequence.presentations ?? [], [...path, 'presentations'], context);
+      validateUniqueNames(sequence.presentations ?? [], [...path, 'presentations'], context);
+      sequence.presentations?.forEach((profile, i) => {
+        if (validateCatalogs && (profile.introShotId && !sourceShots.has(profile.introShotId) ||
+          profile.outroShotId && !sourceShots.has(profile.outroShotId)))
+          addIssue(context, [...path, 'presentations', i], '包装引用的片头或片尾镜头不存在。');
+        if (profile.watermark && assets.get(profile.watermark.assetId)?.kind !== 'image')
+          addIssue(context, [...path, 'presentations', i, 'watermark'], '水印必须引用一份有效的图片。');
+      });
+      validateUniqueIds(sequence.audioMix?.clips ?? [], [...path, 'audioMix', 'clips'], context);
+      sequence.audioMix?.clips?.forEach((clip, i) => {
+        const asset = assets.get(clip.assetId);
+        if (asset?.kind !== 'audio' || asset.durationMs !== undefined && clip.offsetMs + clip.endMs - clip.startMs > asset.durationMs)
+          addIssue(context, [...path, 'audioMix', 'clips', i], '跨镜头音轨的素材不存在或没有足够声音。');
+        if (clip.endMs > length) addIssue(context, [...path, 'audioMix', 'clips', i, 'endMs'], '跨镜头音轨超出作品时钟。');
+      });
+      if (sequence.range && sequence.range.endMs > length) addIssue(context, [...path, 'range'], '作品选区超出序列。');
+      sequence.markers?.forEach((marker, i) => {
+        const span = marker.occurrenceId ? spanByOccurrence.get(marker.occurrenceId) : undefined;
+        if (marker.timeMs > length || marker.occurrenceId && (!span || marker.timeMs < span.start || marker.timeMs >= span.end))
+          addIssue(context, [...path, 'markers', i], '作品标记不在指定出现范围。');
+      });
+    });
+  }
+
   if (validateCatalogs && project.shotTemplates) {
     validateUniqueIds(project.shotTemplates, ['shotTemplates'], context);
     validateUniqueNames(project.shotTemplates, ['shotTemplates'], context);
@@ -582,6 +644,13 @@ export function validateProjectReferences(
       shot.audioClips.map((clip) => [clip.id, clip]),
     );
     shot.layers.forEach((layer, layerIndex) => {
+      const appearance = layer.particleEmitter?.appearance;
+      const emitterPath = [...pathPrefix, 'layers', layerIndex, 'particleEmitter', 'appearance'];
+      if (appearance?.kind === 'sequence' && appearance.assetIds.some(id => assets.get(id)?.kind !== 'image'))
+        addIssue(context, emitterPath, 'Particle sequence references an unknown or non-image asset.');
+      if (appearance?.kind === 'graphic' && !(project.animations ?? []).some(row => row.id === appearance.animationId))
+        addIssue(context, emitterPath, 'Particle Graphic source does not exist.');
+
       if (layer.source.kind === 'asset') {
         const asset = assets.get(layer.source.assetId);
         if (!asset || asset.kind !== 'image') {
@@ -644,7 +713,27 @@ export function validateProjectReferences(
         }
         return;
       }
-      if (layer.source.kind === 'control') return;
+      if (layer.source.kind === 'control' || layer.source.kind === 'particle') return;
+      if (layer.source.kind === 'composition') {
+        const definition = compositions.get(layer.source.compositionId);
+        if (!definition) addIssue(context,
+          [...pathPrefix, 'layers', layerIndex, 'source', 'compositionId'], 'Unknown composition definition.');
+        if (definition && layer.compositionTiming && (layer.compositionTiming.endFrameExclusive >
+          Math.ceil(definition.content.durationMs * project.fps / 1000) || layer.compositionTiming.startMs >= shot.durationMs)) {
+          addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionTiming'], 'The composition source range or placement is outside its stage duration.');
+        }
+        const crop = layer.compositionCrop;
+        if (definition && crop && (crop.x + crop.width > definition.width || crop.y + crop.height > definition.height)) {
+          addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionCrop'], 'The instance crop must stay within its composition canvas.');
+        }
+        for (const [id, value] of Object.entries(layer.compositionOverrides ?? {})) {
+          const parameter = definition?.parameters?.find(item => item.id === id);
+          if (!parameter || compositionParameterKind(parameter.target) !== value.kind || (value.kind === 'actor' && !characters.has(value.characterId))) {
+            addIssue(context, [...pathPrefix, 'layers', layerIndex, 'compositionOverrides', id], 'Unknown or incompatible composition parameter.');
+          }
+        }
+        return;
+      }
       const characterSource = layer.source;
       const character = characters.get(characterSource.characterId);
       if (!character) {
@@ -1084,7 +1173,7 @@ export function validateProjectReferences(
             event.sourceStartMs !== undefined ||
             event.sourceEndMs !== undefined ||
             event.playbackRate !== undefined ||
-            event.loop !== undefined
+            event.loop !== undefined || event.reverse !== undefined || event.sourceEndBehavior !== undefined
           ) {
             addIssue(
               context,
@@ -1163,8 +1252,51 @@ export function validateProjectReferences(
   };
 
   project.shots.forEach((shot, shotIndex) => {
+    if (shot.storyboard) {
+      for (const [index, id] of (shot.storyboard.referenceAssetIds ?? []).entries()) {
+        if (assets.get(id)?.kind !== 'image') addIssue(context, ['shots', shotIndex, 'storyboard', 'referenceAssetIds', index],
+          'Storyboard reference must use an existing image.');
+      }
+      const sketch = shot.storyboard.sketchAssetId;
+      if (sketch && assets.get(sketch)?.kind !== 'image')
+        addIssue(context, ['shots', shotIndex, 'storyboard', 'sketchAssetId'], 'Storyboard sketch must use an existing image.');
+    }
     validateShotContent(shot, ['shots', shotIndex]);
   });
+
+  if (validateCatalogs && compositions.size) {
+    const contentIds = new Set(project.shots.map(shot => shot.id));
+    const definitions = project.compositions ?? [];
+    const dependencies = new Map<string, Set<string>>();
+    const reverse = new Map<string, Set<string>>();
+    for (const [index, definition] of definitions.entries()) {
+      const prefix = ['compositions', index, 'content'];
+      if (contentIds.has(definition.content.id)) addIssue(context, [...prefix, 'id'], 'Composition content identity must be unique.');
+      contentIds.add(definition.content.id);
+      if (definition.content.sharedSceneLink) addIssue(context, [...prefix, 'sharedSceneLink'], 'A composition does not directly link a Shot shared scene.');
+      validateShotContent(definition.content, prefix);
+      for (const [parameterIndex, { target }] of (definition.parameters ?? []).entries()) {
+        const valid = compositionTargetExists(definition.content, target, project);
+        if (!valid) addIssue(context, ['compositions', index, 'parameters', parameterIndex, 'target'], 'Unknown composition parameter target.');
+      }
+      const edges = new Set(definition.content.layers.flatMap(layer => layer.source.kind === 'composition' && compositions.has(layer.source.compositionId)
+        ? [layer.source.compositionId] : []));
+      dependencies.set(definition.id, edges);
+      for (const child of edges) {
+        const parents = reverse.get(child) ?? new Set<string>();
+        parents.add(definition.id);
+        reverse.set(child, parents);
+      }
+    }
+    const ready = [...dependencies.entries()].filter(([, edges]) => !edges.size).map(([id]) => id);
+    for (let i = 0; i < ready.length; i++) for (const parent of reverse.get(ready[i]!) ?? []) {
+      const edges = dependencies.get(parent)!;
+      edges.delete(ready[i]!);
+      if (!edges.size) ready.push(parent);
+    }
+    if (ready.length !== definitions.length) addIssue(context, ['compositions'], 'Composition references must be acyclic.');
+
+  }
 
   if (validateCatalogs) project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;

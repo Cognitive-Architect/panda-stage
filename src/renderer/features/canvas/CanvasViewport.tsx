@@ -33,6 +33,7 @@ import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTar
 export interface CanvasViewportProps {
   mode: CanvasViewportMode;
   navigation: ViewportNavigation;
+  stageSize?: { width: number; height: number };
   children: (transform: ViewportTransform) => ReactNode;
   viewportOverlay?: ReactNode;
   viewportChrome?: ReactNode;
@@ -66,6 +67,7 @@ export function isViewportChromePointerTarget<T>(
 export function CanvasViewport({
   mode,
   navigation,
+  stageSize,
   children,
   viewportOverlay = null,
   viewportChrome = null,
@@ -92,8 +94,8 @@ export function CanvasViewport({
   const spaceHeldRef = useRef(false);
   const panRef = useRef<ViewportPanStart | null>(null);
   const transform = useMemo(
-    () => calculateViewportTransform(container, mode, undefined, navigation),
-    [container, mode, navigation],
+    () => calculateViewportTransform(container, mode, stageSize, navigation),
+    [container, mode, navigation, stageSize],
   );
   const dropHandlers = useCanvasDrop({
     viewportRef,

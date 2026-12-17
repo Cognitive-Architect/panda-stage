@@ -52,7 +52,7 @@ export class ShotStore {
     private readonly service: ShotService,
   ) {
     this.unsubscribeEditor = editorStore.subscribeChanges(change => {
-      if (change.instanceChanged || change.shotListChanged ||
+      if (change.instanceChanged || change.shotListChanged || change.changedFields.includes('compositions') ||
           (this.currentShotId !== null && change.changedShotIds.includes(this.currentShotId))) {
         this.reconcileSelection();
       }
@@ -231,19 +231,19 @@ export class ShotStore {
   }
 
   private project(): Project {
-    const snapshot = this.editorStore.getSnapshot();
+    const snapshot = this.editorStore.getEditingSnapshot();
     if (!snapshot) throw new Error('请先打开项目。');
     return snapshot.project;
   }
 
   private currentShot(): Shot | undefined {
-    const project = this.editorStore.getSnapshot()?.project;
+    const project = this.editorStore.getEditingSnapshot()?.project;
     if (!project || !this.currentShotId) return undefined;
     return project.shots.find((shot) => shot.id === this.currentShotId);
   }
 
   private reconcileSelection(): void {
-    const editorSnapshot = this.editorStore.getSnapshot();
+    const editorSnapshot = this.editorStore.getEditingSnapshot();
     const project = editorSnapshot?.project;
     const projectRoot = editorSnapshot?.projectRoot ?? null;
     const instance = this.editorStore.getProjectInstanceId();

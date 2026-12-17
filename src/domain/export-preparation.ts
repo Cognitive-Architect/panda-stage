@@ -1,3 +1,5 @@
+import type { ExportAudioGroup } from './selectors/editorialMix';
+import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import type { Project } from './models/project';
 import type { Asset } from './models/asset';
@@ -561,10 +563,16 @@ function addShotAnimationMedia(
   }
 }
 
+function shotAudioGroups(project: Project): ExportAudioGroup[] {
+  return project.shots.map(shot => ({ label: '镜头“' + shot.name + '”', startMs: 0, endMs: shot.durationMs,
+    clips: resolveCompositionAudioClips(project, shot) }));
+}
+
 export function collectExportPreparationMedia(
   project: Project,
   outputLayerId?: string,
   onAdvisory?: (issue: ExportMediaAdvisory) => void,
+  audioGroups?: readonly ExportAudioGroup[],
 ): ExportPreparationMediaSource[] {
   const entries = new Map<string, ExportPreparationMediaSource>();
   // Usage labels are needed only for actual Character/FLA dependencies.
@@ -579,14 +587,16 @@ export function collectExportPreparationMedia(
     return references;
   };
 
-  project.shots.forEach((shot, shotIndex) => {
+  const descendants = reachableCompositionShots(project, project.shots, outputLayerId, true);
+  [...project.shots, ...descendants].forEach((shot, shotIndex) => {
+    const isolatedLayer = shotIndex < project.shots.length ? outputLayerId : undefined;
     addShotVisualAssets(
       entries,
       project,
       shot,
       shotIndex,
       getAssetReferences,
-      outputLayerId,
+      isolatedLayer,
     );
     addShotAnimationMedia(
       entries,
@@ -594,12 +604,12 @@ export function collectExportPreparationMedia(
       shot,
       shotIndex,
       getAssetReferences,
-      outputLayerId,
+      isolatedLayer,
       onAdvisory,
     );
 
     shot.layers.forEach((layer) => {
-      if (outputLayerId && layer.id !== outputLayerId) return;
+      if (isolatedLayer && layer.id !== isolatedLayer) return;
       if (layer.source.kind !== 'video') return;
       const videoAssetId = layer.source.assetId;
       const asset = project.assets.find(
@@ -609,16 +619,15 @@ export function collectExportPreparationMedia(
       addUsage(entries, asset, ['镜头“' + shot.name + '”的视频图层“' + layer.name + '”']);
     });
 
-    shot.audioClips.forEach((clip) => {
-      const asset = project.assets.find(
-        (candidate) => candidate.id === clip.assetId,
-      );
-      if (!asset) return;
-      addUsage(entries, asset, [
-        '镜头“' + shot.name + '”的音频片段“' + clip.name + '”',
-      ]);
-    });
   });
+
+  for (const group of audioGroups ?? shotAudioGroups(project)) {
+    for (const clip of group.clips) {
+      if (outputLayerId && clip.instancePath && clip.instancePath[0]?.layerId !== outputLayerId) continue;
+      const asset = project.assets.find(candidate => candidate.id === clip.assetId);
+      if (asset) addUsage(entries, asset, [group.label + '的音频片段“' + clip.name + '”']);
+    }
+  }
 
   return [...entries.values()];
 }
@@ -644,7 +653,7 @@ function issue(
 export function evaluateExportPreparationSupport(
   project: Project,
   cameraMode: ExportPreparationCameraMode,
-  options?: { imagesOnly: boolean; workbench?: boolean },
+  options?: { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[] },
 ): ExportPreparationIssue[] {
   const issues: ExportPreparationIssue[] = [];
   if (project.shots.length === 0) {
@@ -728,10 +737,12 @@ export function evaluateExportPreparationSupport(
         );
       }
     }
-    if (options?.imagesOnly) return;
-    shot.audioClips.forEach((clip) => {
-      const clipLocation =
-        '镜头“' + shot.name + '”的音频片段“' + clip.name + '”';
+  });
+
+  if (options?.imagesOnly) return issues;
+  for (const group of options?.audioGroups ?? shotAudioGroups(project)) {
+    group.clips.forEach((clip) => {
+      const clipLocation = group.label + '的音频片段“' + clip.name + '”';
       const asset = project.assets.find(
         (candidate) => candidate.id === clip.assetId,
       );
@@ -744,7 +755,7 @@ export function evaluateExportPreparationSupport(
         });
         return;
       }
-      if (clip.startMs >= clip.endMs || clip.endMs > shot.durationMs) {
+      if (clip.startMs >= clip.endMs || clip.endMs > group.endMs - group.startMs) {
         issues.push({
           code: 'INVALID_PROJECT',
           location: clipLocation,
@@ -753,7 +764,7 @@ export function evaluateExportPreparationSupport(
         });
       }
       const requestedSourceEndMs =
-        clip.offsetMs + (clip.endMs - clip.startMs);
+        clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs);
       if (
         !Number.isSafeInteger(clip.offsetMs) ||
         !Number.isSafeInteger(clip.startMs) ||
@@ -788,7 +799,7 @@ export function evaluateExportPreparationSupport(
         });
       }
     });
-  });
+  }
 
   return issues;
 }

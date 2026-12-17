@@ -1,3 +1,5 @@
+import { ScriptReworkScopeSchema } from '../domain/models/scriptRework';
+import { ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { z } from 'zod';
 import { ProjectSchema } from '../domain/models/project';
 import type { GenesisScriptUpdatePlan } from '../domain/scene/genesisScriptUpdate';
@@ -15,6 +17,7 @@ export const GenesisScriptUpdateRequestSchema = z.strictObject({
   removals: z.array(Id).max(1024).optional(),
   selected: z.array(RowId).max(4000).optional(),
   reestimateDialogueTiming: z.boolean().optional(),
+  scope: ScriptReworkScopeSchema.optional(),
 });
 export type GenesisScriptUpdateSelection = z.infer<typeof GenesisScriptUpdateRequestSchema>;
 const Name = z.string().max(160);
@@ -52,6 +55,9 @@ const AudioOverride = z.object({
   sourceEndMs: Ms.optional(),
   speakerKey: z.string().max(300).optional(),
 }).strict();
+export const AudioOverrideForSeriesSchema = z.record(RowIndex, AudioOverride);
+export const GenesisRecipeSelectionsSchema = z.record(z.string().trim().min(1).max(200), Id)
+  .refine(rows => Object.keys(rows).length <= 128, '操作配方绑定最多 128 项。');
 const DraftRow = z.object({
   sourceLineNumber: z.number().int().positive(),
   logicalOrdinal: z.number().int().positive().optional(),
@@ -73,6 +79,8 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   openInstanceId: z.number().int().positive(),
   script: z.string().max(32000).refine(script => Boolean(script.trim()), '剧本不能为空。'),
   defaultDurationMs: Ms.optional(),
+  direction: ScriptDirectionSchema.optional(),
+  directorBaseline: z.boolean().optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   extendShotForPerformance: z.boolean().optional(),
   pendingUnvoiced: z.boolean().optional(),
@@ -81,6 +89,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   audioByDraftRowId: z.record(RowId, AudioOverride).optional(),
   dialogueDurationByDraftRowId: z.record(RowId, Ms.min(1)).optional(),
   audioByOrdinal: z.record(RowIndex, AudioOverride).optional(),
+  recipeByName: GenesisRecipeSelectionsSchema.optional(),
   dialogueDurationByOrdinal: z.record(RowIndex, Ms.min(1)).optional(),
   excludedDirectiveIds: z.array(RowId).max(1024).optional(),
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
@@ -108,7 +117,7 @@ const ReadonlyScriptPlan = z.custom<ScriptPerformancePlan>(value =>
   value !== null && typeof value === 'object' && 'candidateProject' in value &&
   'parsed' in value && 'blocks' in value && Array.isArray(value.blocks));
 export type GenesisScriptUpdatePreview = Pick<GenesisScriptUpdatePlan,
-  'rows' | 'createdShotIds' | 'changedShotIds' | 'sourceId' | 'changed' | 'hasIssues'>;
+  'rows' | 'createdShotIds' | 'changedShotIds' | 'sourceId' | 'changed' | 'hasIssues' | 'receiptId' | 'replayed'>;
 const ReadonlyUpdate = z.custom<GenesisScriptUpdatePreview>(value =>
   value !== null && typeof value === 'object' && 'rows' in value && Array.isArray(value.rows));
 export const GenesisScriptPlanResponseSchema = z.discriminatedUnion('ok', [
@@ -132,6 +141,7 @@ const PerformanceLink = z.object({
 export const GenesisScriptCommitResponseSchema = z.discriminatedUnion('ok', [
   Failure, z.object({ ok: z.literal(true), operationId: Id, firstShotId: Id, createdShotIds: z.array(Id),
     updateSourceId: Id.optional(), changed: z.literal(false).optional(), changedShotIds: z.array(Id).optional(),
+    receiptId: Id.optional(), replayed: z.literal(true).optional(),
     savedRevision: z.number().int().nonnegative(), project: ProjectSchema, performanceLinks: z.array(PerformanceLink) }).strict(),
 ]);
 

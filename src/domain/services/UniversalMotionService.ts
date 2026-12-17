@@ -7,6 +7,7 @@ import {
   characterBoneParentRestFrame,
   characterBoneRestLocalMatrix,
   characterBoneTargetRef,
+  characterBoneTrackParentFrame,
   characterBoneWorldRestTransforms,
   evaluateCharacterBonePose,
   resolveCharacterBoneTree,
@@ -31,6 +32,7 @@ import {
   AdaptivePartsCharacterSchema,
   LayeredCharacterActionSchema,
   type AdaptivePartsCharacter,
+  type CharacterBone,
   type CharacterBoneActionTrack,
   type LayeredCharacterAction,
 } from '../models/character';
@@ -49,7 +51,7 @@ import {
   type UniversalMotionReferenceBone,
   type UniversalMotionRetargetRule,
 } from '../models/universalMotion';
-import { listAllUniversalMotions } from '../universal-motion-library';
+import { findUniversalMotion } from '../universal-motion-library';
 import { frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 
@@ -94,16 +96,21 @@ export interface UniversalMotionRetargetPlan {
   readonly universalMotionName: string;
   readonly targetCharacterId: string;
   readonly durationMs: number;
+  readonly rootMotionMode: 'preserve' | 'in-place';
   readonly rules: readonly UniversalMotionRetargetRule[];
   readonly matchedSlots: readonly CharacterSemanticSlot[];
   readonly skippedSlots: readonly CharacterSemanticSlot[];
   readonly ambiguousSlots: readonly CharacterSemanticSlot[];
   readonly maskedBoneIds: readonly string[];
   readonly boneTracks: readonly CharacterBoneActionTrack[];
+  readonly translationBakeSlots: readonly CharacterSemanticSlot[];
+  readonly translationBakeChannels: readonly { boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }[];
   readonly warnings: readonly string[];
 }
 
 export interface UniversalMotionApplyOptions extends UniversalMotionRetargetOptions {
+  /** A placement multiplier, never written into the reusable Bone tracks. */
+  readonly eventAmplitudeScale?: number;
   readonly shotId: string;
   readonly layerId: string;
   readonly startMs: number;
@@ -228,7 +235,21 @@ export function captureUniversalMotion(
       throw new Error('源动作不存在或不包含骨骼轨道。');
     }
     const seenAddr = new Set<string>();
-    for (const track of action.boneTracks) {
+    const offsets = new Set(['transform.offsetX', 'transform.offsetY']);
+    const projectedBones = new Set(action.boneTracks.filter(track => track.offsetBasis).map(track => track.boneId));
+    const captureTracks = action.boneTracks.filter(track => !projectedBones.has(track.boneId) || !offsets.has(track.property));
+    for (const boneId of projectedBones) {
+      const targetBone = boneById.get(boneId);
+      if (!targetBone) continue;
+      const tracks = action.boneTracks.filter(track => track.boneId === boneId && offsets.has(track.property));
+      const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+      const mapped = retargetCharacterBoneChannels({ targetBone, mirror: false, proportion: 1, preserveNeutralOffsets: true,
+        refParentWorld: characterBoneTrackParentFrame(identity, tracks.find(track => track.offsetBasis)?.offsetBasis),
+        targetParentRest: identity, channels: new Map(tracks.map(track => [track.property, track])) });
+      if (mapped.mixedTranslationProperties.length) throw new Error('此动作的位移轴使用不同缓动，请先在镜头中烘焙再捕获通用动作。');
+      captureTracks.push(...mapped.boneTracks);
+    }
+    for (const track of captureTracks) {
       const slot = slotMap.get(track.boneId)?.slot;
       if (!slot) continue;
       const addr = `${slot}:${track.property}`;
@@ -314,6 +335,126 @@ export function captureUniversalMotion(
   return { project: nextProject, motion };
 }
 
+export function universalMotionTranslationScale(
+  rule: Pick<UniversalMotionRetargetRule, 'translationScale' | 'translationScaleMode'>,
+  referenceLength: number | undefined,
+  targetLength: number | undefined,
+): number {
+  return rule.translationScaleMode === 'auto-proportion' && referenceLength && targetLength
+    ? targetLength / referenceLength : rule.translationScale;
+}
+
+/** Shared parent-rest-space remapping, used for both reusable motions and native character actions. */
+export function retargetCharacterBoneChannels(input: {
+  channels: ReadonlyMap<TransformAnimationProperty, Pick<UniversalMotionChannel, 'keys'>>;
+  targetBone: CharacterBone;
+  refParentWorld: AffineMatrix2D;
+  targetParentRest: AffineMatrix2D;
+  mirror: boolean;
+  proportion: number;
+  amp?: number;
+  stripTranslation?: boolean;
+  preserveNeutralOffsets?: boolean;
+  allowExaggeration?: boolean;
+  translationSamples?: readonly number[];
+}) {
+  const { channels, targetBone, refParentWorld, targetParentRest, mirror, proportion,
+    amp = 1, stripTranslation, preserveNeutralOffsets, allowExaggeration, translationSamples = [] } = input;
+  const boneTracks: CharacterBoneActionTrack[] = [];
+  const mixedTranslationProperties: Array<'transform.offsetX' | 'transform.offsetY'> = [];
+  const warnings: string[] = [];
+  const offsetXTrack = channels.get('transform.offsetX');
+  const offsetYTrack = channels.get('transform.offsetY');
+
+  // 1. Translation channels converted via `inv(R_targetParentRest) * R_sourceParentRest`
+  if ((offsetXTrack || offsetYTrack) && !stripTranslation) {
+    const basis = characterBoneOffsetBasis(refParentWorld, targetParentRest, mirror);
+    let requiresMixedAxisBake = false;
+    for (const [property, x, y] of [
+      ['transform.offsetX', basis.x.x, basis.y.x],
+      ['transform.offsetY', basis.x.y, basis.y.y],
+    ] as const) {
+      const terms = [
+        { channel: offsetXTrack, factor: x * amp * proportion },
+        { channel: offsetYTrack, factor: y * amp * proportion },
+      ].filter((term): term is { channel: Pick<UniversalMotionChannel, 'keys'>; factor: number } =>
+        term.channel !== undefined && Math.abs(term.factor) > 1e-9);
+      const direct = terms[0];
+      if (!direct) continue;
+      const other = terms[1];
+      const shareEase = !other || (direct.channel.keys.length === other.channel.keys.length &&
+        direct.channel.keys.every((key, i) => {
+          const next = other.channel.keys[i]!;
+          return key.timeMs === next.timeMs &&
+            key.interpolationToNext === next.interpolationToNext &&
+            JSON.stringify(key.curveToNext) === JSON.stringify(next.curveToNext);
+        }));
+      let keys: AnimationKey[];
+      if (shareEase) {
+        keys = direct.channel.keys.map((key, i) => ({
+          ...key, value: key.value * direct.factor + (other ? other.channel.keys[i]!.value * other.factor : 0),
+        }));
+      } else {
+        requiresMixedAxisBake = true;
+        mixedTranslationProperties.push(property);
+        const authoredTimes = terms.flatMap(({ channel }) => channel.keys.map(key => key.timeMs));
+        const sourceEnd = Math.max(...authoredTimes);
+        // On explicit bake, include the mapped source samples for the chosen Shot interval.
+        const times = [...new Set([...authoredTimes, ...translationSamples.filter(time => time <= sourceEnd)])]
+          .sort((a, b) => a - b);
+        keys = times.map(timeMs => ({
+          timeMs, value: terms.reduce((sum, { channel, factor }) =>
+            sum + evaluateAnimationTrackAtTime(channel, timeMs) * factor, 0),
+          interpolationToNext: translationSamples.length ? 'linear' :
+            direct.channel.keys.find(key => key.timeMs === timeMs)?.interpolationToNext ?? 'linear',
+        }));
+      }
+      if (keys.length >= 2 && (preserveNeutralOffsets || keys.some(key => Math.abs(key.value) > 1e-6))) {
+        boneTracks.push({ boneId: targetBone.id, property, keys });
+      }
+    }
+    if (requiresMixedAxisBake) {
+      warnings.push(translationSamples.length
+        ? `「${targetBone.name ?? targetBone.id}」的混合位移轴已逐帧采样。`
+        : `「${targetBone.name ?? targetBone.id}」的位移轴换算后混合了不同缓动；可将所选区间逐帧烘焙。`);
+    }
+  }
+
+  // 2. Rotation channel (mirrored -> negated, clamped to target minDeg/maxDeg unless allowExaggeration)
+  const rotTrack = channels.get('transform.rotationDeg');
+  if (rotTrack) {
+    const limited = !allowExaggeration && targetBone.minDeg !== undefined && targetBone.maxDeg !== undefined;
+    const minDeg = targetBone.minDeg ?? -Infinity;
+    const maxDeg = targetBone.maxDeg ?? Infinity;
+    let clamped = false;
+    const keys = rotTrack.keys.map((k) => {
+      const raw = (mirror ? -k.value : k.value) * amp;
+      const val = limited ? Math.min(maxDeg, Math.max(minDeg, raw)) : raw;
+      if (val !== raw) clamped = true;
+      return { ...k, value: val };
+    });
+    if (clamped) {
+      warnings.push(`骨骼「${targetBone.name ?? targetBone.id}」的旋转已按角色关节限制裁剪（可启用夸张模式解除）。`);
+    }
+    boneTracks.push({ boneId: targetBone.id, property: 'transform.rotationDeg', keys });
+  }
+
+  // 3. Scale channels (unitless)
+  for (const prop of ['transform.scaleX', 'transform.scaleY'] as const) {
+    const scaleTrack = channels.get(prop);
+    if (!scaleTrack) continue;
+    const keys = scaleTrack.keys.map((k) => {
+      const scaled = 1 + (k.value - 1) * amp;
+      return {
+        ...k,
+        value: Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, scaled)),
+      };
+    });
+    boneTracks.push({ boneId: targetBone.id, property: prop, keys });
+  }
+  return { boneTracks, mixedTranslationProperties, warnings };
+}
+
 /**
  * Pure read-only retargeting planner (V5.01–V5.03): previews how a universal
  * motion maps onto a target character without mutating Project!
@@ -323,9 +464,9 @@ export function planUniversalMotionRetarget(
   universalMotionId: string,
   targetCharacterId: string,
   options: UniversalMotionRetargetOptions = {},
+  translationSamples: readonly number[] = [],
 ): UniversalMotionRetargetPlan {
-  const allMotions = listAllUniversalMotions(project.universalMotions);
-  const motion = allMotions.find((m) => m.id === universalMotionId || m.builtInKey === universalMotionId);
+  const motion = findUniversalMotion(project.universalMotions, universalMotionId);
   if (!motion) throw new Error(`找不到通用动作：${universalMotionId}`);
 
   const target = project.characters.find((c) => c.id === targetCharacterId);
@@ -436,7 +577,14 @@ export function planUniversalMotionRetarget(
   // Convert semantic channels into target Bone tracks in parent-local rest space!
   const boneTracks: CharacterBoneActionTrack[] = [];
   const maskedBoneIds: string[] = [];
-  const channelByAddr = new Map(motion.channels.map((c) => [`${c.slot}:${c.property}`, c] as const));
+  const translationBakeSlots: CharacterSemanticSlot[] = [];
+  const translationBakeChannels: Array<{ boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }> = [];
+  const channelsBySlot = new Map<CharacterSemanticSlot, Map<TransformAnimationProperty, UniversalMotionChannel>>();
+  for (const channel of motion.channels) {
+    const bucket = channelsBySlot.get(channel.slot) ?? new Map();
+    bucket.set(channel.property, channel);
+    channelsBySlot.set(channel.slot, bucket);
+  }
 
   for (const rule of rules) {
     if (!rule.targetBoneId) continue;
@@ -448,75 +596,21 @@ export function planUniversalMotionRetarget(
       : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const targetParentRest = characterBoneParentRestFrame(targetWorlds, targetBone);
 
-    const proportion = rule.translationScaleMode === 'auto-proportion' && refBone?.length && targetBone.length
-      ? targetBone.length / refBone.length
-      : rule.translationScale;
-    const amp = rule.amplitudeScale;
+    const proportion = universalMotionTranslationScale(rule, refBone?.length, targetBone.length);
     const isRootSlot = rule.sourceSlot === 'root' || rule.sourceSlot === 'hips';
-
-    const offsetXTrack = channelByAddr.get(`${rule.sourceSlot}:transform.offsetX`);
-    const offsetYTrack = channelByAddr.get(`${rule.sourceSlot}:transform.offsetY`);
-
-    // 1. Translation channels converted via `inv(R_targetParentRest) * R_sourceParentRest`
-    if ((offsetXTrack || offsetYTrack) && !(isRootSlot && rootMotionMode === 'in-place')) {
-      const basis = characterBoneOffsetBasis(refParentWorld, targetParentRest, rule.mirror);
-      const times = [...new Set([
-        ...(offsetXTrack?.keys ?? []).map((k) => k.timeMs),
-        ...(offsetYTrack?.keys ?? []).map((k) => k.timeMs),
-      ])].sort((a, b) => a - b);
-
-      const xKeys: AnimationKey[] = [];
-      const yKeys: AnimationKey[] = [];
-      for (const t of times) {
-        const sx = offsetXTrack ? evaluateAnimationTrackAtTime(offsetXTrack, t) * amp : 0;
-        const sy = offsetYTrack ? evaluateAnimationTrackAtTime(offsetYTrack, t) * amp : 0;
-        const tx = (basis.x.x * sx + basis.y.x * sy) * proportion;
-        const ty = (basis.x.y * sx + basis.y.y * sy) * proportion;
-        const ease = offsetXTrack?.keys.find((k) => k.timeMs === t)?.interpolationToNext
-          ?? offsetYTrack?.keys.find((k) => k.timeMs === t)?.interpolationToNext
-          ?? 'ease-in-out';
-        xKeys.push({ timeMs: t, value: tx, interpolationToNext: ease });
-        yKeys.push({ timeMs: t, value: ty, interpolationToNext: ease });
+    const mapped = retargetCharacterBoneChannels({
+      channels: channelsBySlot.get(rule.sourceSlot) ?? new Map(),
+      targetBone, refParentWorld, targetParentRest, mirror: rule.mirror, proportion,
+      amp: rule.amplitudeScale, stripTranslation: isRootSlot && rootMotionMode === 'in-place',
+      allowExaggeration, translationSamples,
+    });
+    boneTracks.push(...mapped.boneTracks);
+    warnings.push(...mapped.warnings);
+    if (mapped.mixedTranslationProperties.length) {
+      translationBakeSlots.push(rule.sourceSlot);
+      for (const property of mapped.mixedTranslationProperties) {
+        translationBakeChannels.push({ boneId: targetBone.id, property });
       }
-      if (xKeys.length >= 2 && xKeys.some((k) => Math.abs(k.value) > 1e-6)) {
-        boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.offsetX', keys: xKeys });
-      }
-      if (yKeys.length >= 2 && yKeys.some((k) => Math.abs(k.value) > 1e-6)) {
-        boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.offsetY', keys: yKeys });
-      }
-    }
-
-    // 2. Rotation channel (mirrored -> negated, clamped to target minDeg/maxDeg unless allowExaggeration)
-    const rotTrack = channelByAddr.get(`${rule.sourceSlot}:transform.rotationDeg`);
-    if (rotTrack) {
-      const limited = !allowExaggeration && targetBone.minDeg !== undefined && targetBone.maxDeg !== undefined;
-      const minDeg = targetBone.minDeg ?? -Infinity;
-      const maxDeg = targetBone.maxDeg ?? Infinity;
-      let clamped = false;
-      const keys = rotTrack.keys.map((k) => {
-        const raw = (rule.mirror ? -k.value : k.value) * amp;
-        const val = limited ? Math.min(maxDeg, Math.max(minDeg, raw)) : raw;
-        if (val !== raw) clamped = true;
-        return { ...k, value: val };
-      });
-      if (clamped) {
-        warnings.push(`骨骼「${targetBone.name ?? targetBone.id}」的旋转已按角色关节限制裁剪（可启用夸张模式解除）。`);
-      }
-      boneTracks.push({ boneId: rule.targetBoneId, property: 'transform.rotationDeg', keys });
-    }
-
-    // 3. Scale channels (unitless)
-    for (const prop of ['transform.scaleX', 'transform.scaleY'] as const) {
-      const scaleTrack = channelByAddr.get(`${rule.sourceSlot}:${prop}`);
-      if (!scaleTrack) continue;
-      const keys = scaleTrack.keys.map((k) => {
-        const scaled = 1 + (k.value - 1) * amp;
-        return {
-          ...k,
-          value: Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, scaled)),
-        };
-      });
-      boneTracks.push({ boneId: rule.targetBoneId, property: prop, keys });
     }
   }
 
@@ -525,12 +619,15 @@ export function planUniversalMotionRetarget(
     universalMotionName: motion.name,
     targetCharacterId: target.id,
     durationMs: motion.durationMs,
+    rootMotionMode,
     rules,
     matchedSlots,
     skippedSlots,
     ambiguousSlots,
     maskedBoneIds,
     boneTracks,
+    translationBakeSlots,
+    translationBakeChannels,
     warnings,
   };
 }
@@ -586,7 +683,7 @@ export function applyUniversalMotionRetarget(
     const nextTracks = [...clip.tracks];
     let bakedCount = 0;
 
-    const tempAction: LayeredCharacterAction = {
+    let tempAction: LayeredCharacterAction = {
       id: createId(),
       name: plan.universalMotionName,
       kind: 'layered',
@@ -622,10 +719,16 @@ export function applyUniversalMotionRetarget(
       }
     }
     if (sampleTimes.length === 0) sampleTimes.push(options.startMs);
+    if (plan.translationBakeSlots.length) {
+      const translationSamples = [...new Set(sampleTimes.map(t =>
+        resolveCharacterActionSourceSample(tempEvent, tempAction, t)?.continuousSourceTimeMs ?? Math.max(0, t - options.startMs)))];
+      const sampledPlan = planUniversalMotionRetarget(project, universalMotionId, targetCharacterId, options, translationSamples);
+      tempAction = { ...tempAction, boneTracks: [...sampledPlan.boneTracks] };
+    }
 
     // Sample mixed bone values across the exact bounded range
     const sampledByTrack = new Map<string, { boneId: string; property: TransformAnimationProperty; keys: AnimationKey[] }>();
-    for (const bTrack of plan.boneTracks) {
+    for (const bTrack of tempAction.boneTracks ?? []) {
       sampledByTrack.set(`${bTrack.boneId}:${bTrack.property}`, {
         boneId: bTrack.boneId,
         property: bTrack.property,
@@ -884,25 +987,26 @@ export function applyUniversalMotionRetarget(
     boneTracks: plan.boneTracks,
   });
 
-  // R007: Do NOT overwrite the character's canonical non-mirrored saved mapping when applying a mirrored pass!
+  // Keep the provenance of each generated action. The canonical mapping is
+  // still a single non-mirrored preference per universal motion.
   const existingMappings = target.universalMotionMappings ?? [];
-  let nextMappings = existingMappings;
-  if (!options.mirror) {
-    const savedMapping = CharacterUniversalMotionMappingSchema.parse({
-      universalMotionId: plan.universalMotionId,
-      generatedActionId: actionId,
-      rules: plan.rules,
-      rootMotionMode: options.rootMotionMode ?? 'preserve',
-      allowExaggeration: options.allowExaggeration === true,
-    });
-    nextMappings = existingMappings.some((m) => m.universalMotionId === plan.universalMotionId)
-      ? existingMappings.map((m) => (m.universalMotionId === plan.universalMotionId ? savedMapping : m))
-      : [...existingMappings, savedMapping];
-  }
-
+  const savedMapping = CharacterUniversalMotionMappingSchema.parse({
+    universalMotionId: plan.universalMotionId,
+    generatedActionId: actionId,
+    rules: plan.rules,
+    rootMotionMode: plan.rootMotionMode,
+    allowExaggeration: options.allowExaggeration === true,
+  });
+  const nextMappings = options.mirror ? existingMappings :
+    [...existingMappings.filter(row => row.universalMotionId !== plan.universalMotionId), savedMapping];
+  const livingActions = new Set(actions.map(row => row.id));
+  const actionSources = new Map([...existingMappings, ...target.universalMotionActionSources ?? []]
+    .filter(row => livingActions.has(row.generatedActionId)).map(row => [row.generatedActionId, row]));
+  actionSources.set(actionId, savedMapping);
   const nextTarget = AdaptivePartsCharacterSchema.parse({
     ...target,
     actions: [...actions, action],
+    universalMotionActionSources: [...actionSources.values()],
     ...(nextMappings.length > 0 ? { universalMotionMappings: nextMappings } : {}),
   });
 
@@ -922,6 +1026,7 @@ export function applyUniversalMotionRetarget(
     ...(options.loop !== undefined ? { loop: options.loop } : {}),
     ...(options.priority !== undefined ? { priority: options.priority } : {}),
     ...(options.weight !== undefined ? { weight: options.weight } : {}),
+    ...(options.eventAmplitudeScale !== undefined ? { amplitudeScale: options.eventAmplitudeScale } : {}),
     ...(options.blendMode !== undefined ? { blendMode: options.blendMode } : {}),
     ...(options.fadeInMs !== undefined ? { fadeInMs: options.fadeInMs } : {}),
     ...(options.fadeOutMs !== undefined ? { fadeOutMs: options.fadeOutMs } : {}),

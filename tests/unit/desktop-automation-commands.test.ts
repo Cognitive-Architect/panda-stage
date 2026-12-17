@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { Window } from 'happy-dom';
 import { DialogueService, saveActionRecipe, type Project } from '../../src/domain';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -317,4 +318,161 @@ it('guards v1 editing envelopes against a GUI revision change and preserves ungu
   } });
   expect(command({ ...edit, session })).toMatchObject({ ok: true, data: { changed: true, dirty: true } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('CLI edit');
+});
+
+it('generates an editable linked flash through Animator and follows its marker in the same revision', () => {
+  editorProjectStore.open('C:/tmp/cli-effect.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const mark = command({ ...context, name: 'effects.marker.set', title: 'Beat', timeMs: 500,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  expect(mark.ok).toBe(true);
+  const beat = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineMarkers![0]!;
+  const generated = command({ ...context, name: 'effects.burst.generate', sourceLayerId: IDS.layerAsset, anchorLayerId: IDS.layerChar,
+    style: 'flash', driver: { kind: 'marker', id: beat.id }, durationFrames: 4, radius: 80, seed: 1,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  expect(generated).toMatchObject({ ok: true, data: { cue: { name: '冲击闪光', lastDriverMs: 500 } } });
+  const before = editorProjectStore.getSnapshot()!;
+  const moved = command({ ...context, name: 'effects.marker.set', markerId: beat.id, title: 'Beat', timeMs: 625,
+    expectedRevision: before.revision });
+  expect(moved).toMatchObject({ ok: true, data: { revision: before.revision + 1 } });
+  expect(command({ ...context, name: 'effects.inspect' })).toMatchObject({ ok: true,
+    data: { cues: [{ lastDriverMs: 625 }], markers: [{ timeMs: 625 }] } });
+});
+
+it('places and seeks a single native emitter through Animator', async () => {
+  const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
+  editorProjectStore.open('C:/tmp/cli-particles.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const placed = command({ ...context, name: 'effects.emitter.set', assetId: IDS.assetBg, title: 'Smoke',
+    emitter: { ...DEFAULT_PARTICLE_EMITTER, mode: 'continuous', durationMs: 2800 },
+    expectedRevision: editorProjectStore.getSnapshot()!.revision });
+  if (!placed.ok) throw new Error(placed.message);
+  const layerId = placed.data.layerId;
+  const a = command({ ...context, name: 'effects.emitter.sample', layerId, timeMs: 2500 });
+  const b = command({ ...context, name: 'effects.emitter.sample', layerId, timeMs: 2500 });
+  expect(a).toEqual(b);
+  expect(a).toMatchObject({ ok: true, data: { particles: expect.arrayContaining([expect.objectContaining({ ageMs: expect.any(Number) })]) } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers.filter(layer => layer.particleEmitter)).toHaveLength(1);
+  const emitter = { ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' } };
+  const edit = { ...context, name: 'effects.emitter.set', layerId, emitter };
+  const owner = () => editorProjectStore.getSnapshot()!.project.shots[0]?.layers.find(layer => layer.id === layerId);
+  expect(command({ ...edit, expectedRevision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true });
+  expect(owner()?.source).toMatchObject({ kind: 'asset', assetId: IDS.assetBg });
+  expect(command({ ...edit, assetId: null, expectedRevision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true });
+  expect(owner()?.source).toEqual({ kind: 'particle' });
+});
+
+it('does not silently move attached dialogue audio during an Animator seal', async () => {
+  const { ProjectSchema } = await import('../../src/domain/models/project');
+  const raw = buildProject(), audio = crypto.randomUUID();
+  const base = ProjectSchema.parse({ ...raw, assets: [...raw.assets, { id: audio, kind: 'audio', name: '测试音',
+    mimeType: 'audio/wav', relativePath: 'line.wav', durationMs: 1000 }] });
+  const authored = new DialogueService().createManyTimed(base, { shotId: IDS.shot, lines: [{
+    text: '带声音。', speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar,
+    audioAssetId: audio, startMs: 1000, endMs: 2000, audioEndMs: 2000,
+  }] }).project;
+  const clip = authored.shots[0]!.dialogues[0]!.audioClipId;
+  editorProjectStore.open('C:/tmp/seal-voice.pandastage', authored);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const before = editorProjectStore.getSnapshot()!;
+  const input = { name: 'composition.seal', title: '选定演员', session: state.data.session, shotId: IDS.shot,
+    expectedRevision: before.revision, layerIds: [IDS.layerChar] };
+  expect(command(input)).toMatchObject({ ok: false, message: expect.stringContaining('composition.plan-seal') });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ ...input, audioClipIds: [clip] })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.getSnapshot()!.project.compositions?.[0]?.content.audioClips.map(row => row.id)).toEqual([clip]);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.audioClips.some(row => row.id === clip)).toBe(false);
+});
+
+it('creates duplicate ordered glows atomically on two layers and queries a keyed effect identity', () => {
+  editorProjectStore.open('C:/tmp/cli-effect-stack.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const context = { session: state.data.session, shotId: IDS.shot };
+  const sendEdit = (edit: unknown, layerIds: string[]) => command({ ...context, name: 'effects.stack.edit',
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit, layerIds });
+  for (const radius of [5, 10]) expect(sendEdit({ kind: 'add', settings: { kind: 'glow', radius, color: '#ffffee' } },
+    [IDS.layerAsset, IDS.layerChar])).toMatchObject({ ok: true });
+  const stack = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack!;
+  expect(stack).toHaveLength(2);
+  expect(sendEdit({ kind: 'key.set', effectId: stack[1]!.id, key: { property: 'enabled', timeMs: 600, value: false } }, [IDS.layerAsset]))
+    .toMatchObject({ ok: true });
+  expect(command({ ...context, name: 'effects.stack.inspect', layerId: IDS.layerAsset, timeMs: 600 })).toMatchObject({
+    ok: true, data: { evaluated: [{ id: stack[0]!.id }] },
+  });
+});
+
+it('refuses a stale instance-only landing correction after the editor changes the public parameter', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { ProjectSchema } = await import('../../src/domain/models/project');
+  const { sealComposition } = await import('../../src/domain/services/CompositionService');
+  const { exposeCompositionParameter, setCompositionParameterOverride } = await import('../../src/domain/services/CompositionParameterService');
+  const raw = buildProject(), audio = randomUUID(), clip = randomUUID();
+  const scented = ProjectSchema.parse({ ...raw, assets: [...raw.assets, { id: audio, kind: 'audio', name: 'Hit',
+    relativePath: 'hit.wav', mimeType: 'audio/wav', sha256: 'c'.repeat(64), durationMs: 400 }],
+    shots: raw.shots.map(shot => ({ ...shot, audioClips: [{ id: clip, assetId: audio, name: 'Hit', role: 'sfx',
+      startMs: 700, endMs: 1000, offsetMs: 0, volume: 1 }] })),
+  });
+  const sealed = sealComposition(scented, IDS.shot, { name: 'Hit', layerIds: [IDS.layerAsset], audioClipIds: [clip] });
+  const exposed = exposeCompositionParameter(sealed.project, sealed.definition.id, 'Local timing', { kind: 'audio-delay', clipId: clip });
+  editorProjectStore.open('C:/tmp/landing.pandastage', exposed.project);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  editorProjectStore.editProject(project => setCompositionParameterOverride(project, IDS.shot, sealed.instance.id, exposed.parameter.id,
+    { kind: 'audio-delay', milliseconds: 25 }), 'Human edit');
+  const request = { name: 'composition.audio.nudge', session: state.data.session, shotId: IDS.shot, layerId: sealed.instance.id,
+    parameterId: exposed.parameter.id, parentFrames: 2 };
+  expect(command({ ...request, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(command({ ...request, expectedRevision: editorProjectStore.getSnapshot()!.revision }))
+    .toMatchObject({ ok: true, data: { milliseconds: 108, deltaMs: 83 } });
+});
+
+it('creates a blank native graphic and commits the first editable vector contour through Animator', () => {
+  editorProjectStore.open('C:/tmp/graphic-native.pandastage', buildProject());
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const made = command({ name: 'graphic.native.create', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    title: 'An eye', width: 160, height: 120 });
+  if (!made.ok) throw new Error(made.message);
+  expect(made.data.animationId).toBeTruthy();
+  const draw = command({ name: 'graphic.native.draw', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    animationId: made.data.animationId, frameOrdinal: 0, drawing: { geometry: { kind: 'ellipse', x: 10, y: 10, width: 80, height: 40 },
+      fill: '#2255ff', stroke: { color: '#000000', width: 3 } } });
+  expect(draw).toMatchObject({ ok: true, data: { frameOrdinal: 0, nodePath: [expect.stringMatching(/^native-/)] } });
+  expect(editorProjectStore.getSnapshot()!.project.assets).toEqual(buildProject().assets);
+});
+
+it('inspects, imports once and exports editable SVG through Animator with live revision checks', () => {
+  vi.stubGlobal('DOMParser', new Window().DOMParser);
+  try {
+    editorProjectStore.open('C:/tmp/graphic-svg.pandastage', buildProject());
+    const state = command({ name: 'state' });
+    if (!state.ok) throw new Error(state.message);
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="30" height="20" fill="#2288ee"/><image/></svg>';
+    const args = { session: state.data.session, expectedRevision: revision, svg };
+    expect(command({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
+      ok: true, data: { width: 80, height: 40, elements: 1, warnings: [expect.objectContaining({ reason: expect.any(String) })] },
+    });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revision);
+    const imported = command({ name: 'graphic.native.svg.import', ...args });
+    if (!imported.ok) throw new Error(imported.message);
+    expect(command({ name: 'graphic.native.svg.import', ...args })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(command({ name: 'graphic.native.svg.export', session: args.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      animationId: imported.data.animationId, frameOrdinal: 0 })).toMatchObject({
+      ok: true, data: { elements: 1, svg: expect.stringContaining('fill="#2288ee"'), warnings: [] },
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

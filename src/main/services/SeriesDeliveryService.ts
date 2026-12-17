@@ -1,0 +1,255 @@
+import type { Project } from '../../domain/models/project';
+import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { occurrenceId } from '../../domain/composition-audio-occurrences';
+import { resolveExportScope } from '../../shared/export-types';
+import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
+import { SeriesDeliveryBatchSchema, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
+import type { ExportQueue } from './ExportQueue';
+import type { ProjectService } from './ProjectService';
+
+const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).digest('hex');
+const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
+const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+function deliveryDiagnosticCode(error: unknown) {
+  const cause = error instanceof Error ? error.cause as NodeJS.ErrnoException | undefined : undefined;
+  return typeof cause?.code === 'string' && /^[A-Z][A-Z0-9_]{1,39}$/u.test(cause.code) ? cause.code : undefined;
+}
+
+// Translate failures at the I/O boundary. Keep the original error available to
+// diagnostics without putting its syscall, internal code or file path in a delivery row.
+async function deliveryFile<T>(read: () => Promise<T>, recovery: string): Promise<T> {
+  try { return await read(); }
+  catch (cause) { throw new Error(recovery, { cause }); }
+}
+const readSourceRoot = (root: string) => deliveryFile(() => realpath(root),
+  '无法访问工程目录，请重新选择工程，或接回存放工程的磁盘后再试。');
+const readSourceSignature = (file: string) => deliveryFile(async () => digest(await readFile(file)),
+  '无法读取已保存的工程文件，请检查读取权限；如果文件缺失，请从备份恢复后重新预览。');
+const outputDirectoryRecovery = '无法使用输出目录，请重新选择可写文件夹后再试。';
+
+function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceIdToBake: string, jobId: string) {
+  const original = editorialSequence(project, sequenceId);
+  const occurrence = original?.occurrences.find(row => row.id === occurrenceIdToBake);
+  if (!original || !occurrence || occurrence.exchange?.gap) throw new Error('找不到要烘焙的可见引用，请重新选择这一段。');
+  const id = occurrenceId(jobId, [], 'otio-isolated-bake');
+  const view = editorialView({ ...project, editorialSequences: [
+    ...(project.editorialSequences ?? []).filter(row => row.id !== id),
+    { id, name: 'OTIO 单段烘焙 ' + id.slice(0, 8),
+      occurrences: [{ ...occurrence, transitionIn: undefined, dialogueOffsetMs: undefined }], subtitleCues: [] },
+  ] }, id);
+  return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
+}
+
+export class SeriesDeliveryService {
+  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
+
+  private openDeliveryProject(root: string) {
+    return deliveryFile(() => this.projects.openReadOnly(root),
+      '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
+  }
+
+  async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'otio.bake') {
+      if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
+          path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
+      const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = await readSourceSignature(file);
+      const { project } = await this.openDeliveryProject(root);
+      if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== await readSourceSignature(file))
+        throw new Error('请先保存该剪辑并重新读取版本，再请求烘焙。');
+      const baked = isolateOtioOccurrence(project, action.sequenceId, action.occurrenceId, action.jobId);
+      const output = { ...action.output, audio: false, transparent: false };
+      const request = QueueSubmissionSchema.parse({ jobId: action.jobId, outputPath: action.outputPath,
+        target: { format: 'mp4', output, scope: baked.scope },
+        series: { batchId: action.jobId, requestFingerprint: digest(JSON.stringify(action)), projectRoot: root,
+          sourceUpdatedAt: project.updatedAt, sourceSignature, sequenceId: action.sequenceId, sequenceName: baked.sequenceName,
+          bake: { kind: 'otio-occurrence', occurrenceId: action.occurrenceId },
+          presetName: 'OTIO 烘焙', presetId: action.jobId, output, libraryVersions: [], productionOrder: 0, priority: 0 } });
+      const submitted = await this.queue.submitMany(root, { project: baked.project, dirty: false, openInstanceId: 1,
+        revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, [request]);
+      const row = submitted.deliveries.find(item => item.jobId === action.jobId);
+      if (!row?.ok) throw new Error(`单段烘焙未入队：${row?.reason ?? '没有收到队列回执。'}`);
+      return { jobId: action.jobId, results: [row], originalOccurrenceId: action.occurrenceId };
+    }
+    if (action.kind === 'retarget') {
+      const request = action.request;
+      const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
+      const original = row.series;
+      if (!original) throw new Error('该任务不是系列交付。');
+      if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
+        return this.queue.retarget(request);
+      if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
+      const root = await readSourceRoot(original.projectRoot);
+      const file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = await readSourceSignature(file);
+      const { project } = await this.openDeliveryProject(root);
+      if (sourceSignature !== await readSourceSignature(file) || project.id !== row.projectId || project.updatedAt !== request.expectedSavedAt)
+        throw new Error('所指定的保存版本已变化。');
+      if (row.format !== 'mp4' && row.format !== 'webm' && row.format !== 'gif') throw new Error('重新准备需要正式视频交付规格。');
+      if (!path.isAbsolute(request.outputPath) || path.extname(request.outputPath).toLowerCase() !== '.' + row.format)
+        throw new Error('新目标须使用同一种视频扩展名。');
+      if (!original.bake && original.batchId === row.jobId && original.presetId === row.jobId && original.presetName === 'OTIO 烘焙')
+        throw new Error('旧的单段烘焙记录没有原引用；请沿用冻结稿或重新选择一段烘焙。');
+      if (original.bake && !original.sequenceId) throw new Error('单段烘焙缺少原序列，请重新选择这一段。');
+      const isolated = original.bake && original.sequenceId
+        ? isolateOtioOccurrence(project, original.sequenceId, original.bake.occurrenceId, row.jobId) : undefined;
+      const sequence = original.sequenceId ? project.editorialSequences?.find(item => item.id === original.sequenceId) : undefined;
+      if (original.sequenceId && !sequence) throw new Error('新的已保存工程没有原序列。');
+      const profile = original.profileId ? sequence?.presentations?.find(item => item.id === original.profileId) : undefined;
+      if (original.profileId && !profile) throw new Error('新的已保存工程没有原交付包装规格。');
+      const output = profile ? { ...original.output, width: profile.width, height: profile.height,
+        fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : original.output;
+      const snapshot = { project: isolated?.project ?? (sequence ? project : { ...project, activeEditorialSequenceId: undefined }),
+        dirty: false, openInstanceId: 1, revision: Number.parseInt(sourceSignature.slice(0, 12), 16) };
+      const series = { ...original, sourceUpdatedAt: project.updatedAt, sourceSignature, output,
+        libraryVersions: [...new Set((project.libraryInstallations ?? []).map(item => item.versionId))].slice(0, 256) };
+      const scope = isolated?.scope ?? (sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
+        selectedRange: original.selectedRange } : { kind: 'project' as const });
+      resolveExportScope(snapshot.project, scope);
+      const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath, series,
+        target: { format: row.format, output, scope } });
+      return this.queue.retarget(request, { root, snapshot, submission });
+    }
+    if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
+    if (action.kind === 'list-source') {
+      if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
+      const document = await this.openDeliveryProject(await readSourceRoot(action.root));
+      const project = document.project;
+      return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt,
+        productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
+          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations,
+        })) ?? [] };
+    }
+    const batch = SeriesDeliveryBatchSchema.parse(action.batch);
+    const fingerprint = digest(JSON.stringify(batch));
+    if (!path.isAbsolute(batch.directory)) throw new Error('请选择输出目录的绝对路径。');
+    const directory = await deliveryFile(() => realpath(batch.directory), outputDirectoryRecovery);
+    if (!(await deliveryFile(() => stat(directory), outputDirectoryRecovery)).isDirectory())
+      throw new Error('交付目标不是文件夹，请重新选择可写文件夹。');
+    if (/[<>:"/\\|?*]/u.test(batch.pattern) || /\{(?!episode\}|sequence\}|preset\}|order\})/u.test(batch.pattern))
+      throw new Error('文件名规则只能使用 {episode}、{sequence}、{preset}、{order}；不能包含路径符号。');
+    const existing = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: batch.batchId, limit: 100 })).items;
+    if (existing.some(item => item.series?.requestFingerprint !== fingerprint)) throw new Error('该批次 ID 已绑定另一份交付规则。');
+    const existingById = new Map(existing.map(row => [row.jobId, row]));
+    const destinations = new Set<string>();
+    const sources = new Map<string, number>();
+    const identity = (source: (typeof batch.sources)[number]) => JSON.stringify([source.projectId, source.sequenceId]);
+    const identities = new Map<string, number>();
+    for (const source of batch.sources) {
+      const key = identity(source);
+      identities.set(key, (identities.get(key) ?? 0) + 1);
+    }
+    const scopeKey = (root: string, sequenceId: string | undefined) =>
+      JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, sequenceId]);
+    const rows = batch.sources.map(source => {
+      const sameIds = (identities.get(identity(source)) ?? 0) > 1;
+      const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], sameIds
+        ? JSON.stringify([source.projectRoot, source.projectId, source.sequenceId, preset.id])
+        : [source.projectId, source.sequenceId, preset.id].join('/')));
+      return { source, expectedJobs, receipts: expectedJobs.map(job => existingById.get(job)) };
+    });
+    // Frozen work owns its canonical cut before any newly online alias can
+    // claim it. Partial rows also own the cut so they can add missing presets.
+    for (const [sourceIndex, { receipts }] of rows.entries()) {
+      for (const receipt of receipts) {
+        if (!receipt?.series) continue;
+        const key = scopeKey(receipt.series.projectRoot, receipt.series.sequenceId);
+        if (!sources.has(key)) sources.set(key, sourceIndex);
+      }
+    }
+    const ready = [];
+    const result: Record<string, unknown>[] = [];
+    for (const [sourceIndex, { source, expectedJobs, receipts }] of rows.entries()) {
+      let projectName = path.basename(source.projectRoot), sequenceName = source.sequenceId ? undefined : '源镜头';
+      const failure = (presetIndex: number, projectRoot: string, error: unknown) => {
+        const preset = source.presets[presetIndex]!;
+        return { jobId: expectedJobs[presetIndex], projectRoot, projectName, sequenceName, sequenceId: source.sequenceId,
+          presetName: preset.label, format: preset.format, error: errorText(error), diagnosticCode: deliveryDiagnosticCode(error) };
+      };
+      const claimRoot = (root: string, sequenceId: string | undefined) => {
+        const key = scopeKey(root, sequenceId);
+        const owner = sources.get(key);
+        if (owner !== undefined && owner !== sourceIndex) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
+        sources.set(key, sourceIndex);
+      };
+      try {
+        const saved = receipts[0]?.series;
+        if (action.kind === 'submit' && saved && receipts.every(row => !!row)) {
+          // Retrying a frozen job doesn't need the live project, but its
+          // canonical root still claims the same cut within this batch.
+          claimRoot(saved.projectRoot, saved.sequenceId);
+          result.push(...receipts.map(row => ({ existing: true, ...row! })));
+          continue;
+        }
+        if (!path.isAbsolute(source.projectRoot)) throw new Error('工程目录必须是绝对路径。');
+        const root = await readSourceRoot(source.projectRoot);
+        claimRoot(root, source.sequenceId);
+        const file = path.join(root, PROJECT_FILE_NAME);
+        const sourceSignature = await readSourceSignature(file);
+        const document = await this.openDeliveryProject(root);
+        const project = document.project;
+        projectName = project.name;
+        const episode = project.seriesTemplate?.episode;
+        const sequence = project.editorialSequences?.find(row => row.id === source.sequenceId);
+        sequenceName = sequence?.name ?? sequenceName;
+        if (sourceSignature !== await readSourceSignature(file) || project.id !== source.projectId ||
+          project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
+        if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列，请重新读取工程并选择剪法。');
+        const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
+        const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
+        const assignments: QueueSubmission[] = [];
+        for (const [presetIndex, preset] of source.presets.entries()) {
+          try {
+            const jobId = expectedJobs[presetIndex]!;
+            const previous = existingById.get(jobId);
+            if (previous) { result.push({ existing: true, ...previous }); continue; }
+            const profile = preset.profileId ? sequence?.presentations?.find(row => row.id === preset.profileId) : undefined;
+            if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装，请重选规格后再预览。');
+            const output = profile ? { ...preset.output, width: profile.width, height: profile.height,
+              fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
+            const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
+              selectedRange: source.selectedRange, profileId: profile?.id } : { kind: 'project' as const };
+            const durationMs = resolveExportScope(sourceView, scope).durationMs;
+            const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
+              preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
+            const filename = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
+            const outputPath = path.join(directory, `${filename}.${preset.format}`);
+            const key = outputPath.normalize('NFKC').toLocaleLowerCase();
+            const exists = await deliveryFile(() => lstat(outputPath).then(() => true, (error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return false;
+              throw error;
+            }), '无法检查输出文件，请关闭占用它的程序，或选择另一处可写位置后再预览。');
+            if (destinations.has(key) || existing.some(item => item.outputPath.toLocaleLowerCase() === key))
+              throw new Error('同一批次有重复目标，请让文件名规则包含分集与规格。');
+            destinations.add(key);
+            const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
+              sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
+              profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
+              productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
+            const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
+              startPaused: batch.startPaused });
+            result.push({ jobId, projectId: project.id, projectName: project.name, durationMs, outputPath,
+              conflict: exists, series });
+            assignments.push(request);
+          } catch (error) { result.push(failure(presetIndex, source.projectRoot, error)); }
+        }
+        if (assignments.length) ready.push({ root, snapshot: { project: sourceView, dirty: false, openInstanceId: 1,
+          revision: Number.parseInt(sourceSignature.slice(0, 12), 16) }, assignments });
+      } catch (error) { result.push(...source.presets.map((_, index) => failure(index, source.projectRoot, error))); }
+    }
+    if (action.kind === 'preview') return { batchId: batch.batchId, results: result };
+    const submitted = new Map<string, { queue: unknown; error?: string }>();
+    for (const { root, snapshot, assignments } of ready) {
+      const rows = await this.queue.submitMany(root, snapshot, assignments);
+      for (const row of rows.deliveries) submitted.set(row.jobId, row.ok ? { queue: QueueReceiptSchema.parse(row.data) } : { queue: row, error: row.reason });
+    }
+    return { batchId: batch.batchId, results: result.map(row => submitted.has(String(row.jobId))
+      ? { ...row, ...submitted.get(String(row.jobId)) } : row) };
+  }
+}

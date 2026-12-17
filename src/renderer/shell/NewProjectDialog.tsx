@@ -14,6 +14,7 @@ export interface NewProjectDialogProps {
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
   templateSummary?: ProjectTemplateSummary | null;
+  seriesFields?: React.ReactNode;
   onParentDirectoryChange(value: string): void;
   onParentDirectoryBlur?(): void;
   onProjectNameChange(value: string): void;
@@ -40,6 +41,7 @@ export function NewProjectDialog({
   parentDirectoryTouched = false,
   projectNameTouched = false,
   templateSummary = null,
+  seriesFields,
   onParentDirectoryChange,
   onParentDirectoryBlur,
   onProjectNameChange,
@@ -192,6 +194,7 @@ export function NewProjectDialog({
             </small>
           ) : null}
         </label>
+        {seriesFields}
         <output aria-live="polite" className="new-project-status">
           {status}
         </output>

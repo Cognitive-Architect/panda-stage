@@ -13,6 +13,7 @@ import {
   upsertCharacterActionEvent,
   type Project,
 } from '../../src/domain';
+import { CharacterMotionGesture } from '../../src/renderer/features/canvas/characterMotionGesture';
 import { CharacterMotionLane } from '../../src/renderer/features/timeline/CharacterMotionLane';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -602,4 +603,217 @@ it('resolves an explicit selection identity through its own event, never a share
   expect(own?.event.id).toBe(EVENT_A);
   expect(own?.actionId).toBe(COPY_A);
   expect(own?.sourceFrameTimeMs).toBe(42);
+});
+
+it('does not let a stale toolbar delete a selected source key after the explicitly chosen segment releases', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(rig.project, { shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_B },
+    { sourceEndBehavior: 'release' });
+  openRig({ ...rig, project }, 'D:/g1-release-toolbar');
+  selectionStore.selectCharacterAction(EVENT_B);
+  timelineUiStore.seek(1600, 3000);
+  const lane = await renderLane({ ...rig, project });
+  try {
+    await act(async () => lane.marker(1521)!.click());
+    const remove = lane.button('[data-testid="character-motion-delete-key"]');
+    expect(remove.disabled).toBe(false);
+    await act(async () => {
+      timelineUiStore.seek(2125, 3000);
+      // Exercise an old toolbar event before the parent can render the newly released segment.
+      remove.click();
+    });
+    expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_B)).toEqual([0, 42, 250, 1000]);
+    await lane.seek(2125);
+    expect(lane.button('[data-testid="character-motion-delete-key"]').disabled).toBe(true);
+    expect(lane.selectedMarkers()).toEqual([]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it('does not paste through a stale toolbar after the playhead leaves the private source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(rig.project, { shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_B },
+    { sourceEndBehavior: 'release' });
+  openRig({ ...rig, project }, 'D:/g1-release-paste');
+  selectionStore.selectCharacterAction(EVENT_B);
+  timelineUiStore.seek(1600, 3000);
+  const lane = await renderLane({ ...rig, project });
+  try {
+    await act(async () => lane.marker(1521)!.click());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    await lane.seek(1625);
+    const paste = lane.button('[data-testid="character-motion-paste-pose"]');
+    expect(paste.disabled).toBe(false);
+    const before = editorProjectStore.getSnapshot()!.project;
+    await act(async () => {
+      timelineUiStore.seek(2125, 3000);
+      paste.click();
+    });
+    expect(editorProjectStore.getSnapshot()!.project).toBe(before);
+    await lane.seek(1625);
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(editorProjectStore.getSnapshot()!.project).not.toBe(before);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+
+it.each([false, true])('pastes on the formal half-speed source frame (trimmed loop: %s)', async loop => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const r = twoCopyRig();
+    const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+      { sourceStartMs: 0, sourceEndMs: loop ? 167 : 1000, playbackRate: 0.5, loop });
+    const project = ProjectSchema.parse({ ...mapped, characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+      ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks: [{
+        partId: r.armId, property: 'transform.rotationDeg', keys: [0, 83, 125, 1000].map((timeMs, index) =>
+          ({ timeMs, value: [90, 2, 3, 20][index], interpolationToNext: 'linear' })),
+      }] }),
+    }) });
+    openRig({ ...r, project }, 'D:/g1-half-paste');
+    selectionStore.selectCharacterAction(EVENT_A);
+    const lane = await renderLane({ ...r, project });
+    try {
+      await act(async () => lane.marker(0)!.click());
+      await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+      await lane.seek(loop ? 292 : 208);
+      await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+      const keys = actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys;
+      expect(keys.filter(key => key.timeMs <= 167).map(key => [key.timeMs, key.value])).toEqual([[0, 90], [83, 2], [125, 90]]);
+    } finally {
+      await lane.cleanup();
+    }
+});
+
+it('keeps a selected source marker when nearest snapping would leave the final loop', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const r = twoCopyRig();
+  const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: 333, playbackRate: 2, loop: true, loopCount: 5, sourceEndBehavior: 'release' });
+  const project = ProjectSchema.parse({ ...mapped, characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+    ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks:
+      action.tracks.map(track => ({ ...track, keys: [...track.keys.slice(0, -1),
+        { timeMs: 292, value: 42, interpolationToNext: 'linear' }, track.keys.at(-1)!] })),
+    }),
+  }) });
+  openRig({ ...r, project }, 'D:/g1-last-loop-marker');
+  selectionStore.selectCharacterAction(EVENT_A);
+  timelineUiStore.seek(750, 3000);
+  const lane = await renderLane({ ...r, project });
+  try {
+    const marker = lane.markers().find(row => row.dataset.sourceFrameTimeMs === '292')!;
+    expect(marker.dataset.loopIndex).toBe('4');
+    await act(async () => marker.click());
+    await act(async () => lane.draw());
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(792);
+    expect(lane.selectedMarkers()[0]?.dataset.sourceFrameTimeMs).toBe('292');
+    expect(lane.button('[data-testid="character-motion-copy-pose"]').disabled).toBe(false);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it.each([false, true].flatMap(explicit => [1, 2.3].map(rate => ({ explicit, rate }))))(
+  'pastes into the terminal hold key (explicit: $explicit, rate: $rate)', async ({ explicit, rate }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const r = twoCopyRig();
+  const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: rate, sourceEndBehavior: 'hold' });
+  const project = ProjectSchema.parse({ ...mapped, shots: mapped.shots.map(shot => ({ ...shot,
+    timelineEvents: shot.timelineEvents.map(event => event.id === EVENT_A ? { ...event, endMs: 3000 } : event),
+  })), characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+    ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks: [{
+      partId: r.armId, property: 'transform.rotationDeg', keys: [0, 958, 1000].map((timeMs, index) =>
+        ({ timeMs, value: [90, 6, 10][index], interpolationToNext: 'linear' })),
+    }] }),
+  }) });
+  openRig({ ...r, project }, 'D:/g1-hold-paste');
+  if (explicit) selectionStore.selectCharacterAction(EVENT_A);
+  const lane = await renderLane({ ...r, project });
+  try {
+    await act(async () => lane.marker(0)!.click());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    await act(async () => lane.markers().find(marker => marker.dataset.sourceFrameTimeMs === '1000')!.click());
+    await act(async () => lane.draw());
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(rate === 1 ? 1000 : 458);
+    const paste = lane.button('[data-testid="character-motion-paste-pose"]');
+    expect(paste.disabled).toBe(false);
+    await act(async () => paste.click());
+    expect(actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys.map(key => key.value))
+      .toEqual([90, 6, 90]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it.each([false, true])('drags the named half-speed source without overwriting the preceding key (loop: %s)', loop => {
+  const r = twoCopyRig();
+  const mapped = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: loop ? 167 : 1000, playbackRate: 0.5, loop });
+  const project = ProjectSchema.parse({ ...mapped, characters: mapped.characters.map(row => row.id !== r.characterId ? row : {
+    ...row, actions: row.actions?.map(action => action.id !== COPY_A || !('kind' in action) ? action : { ...action, tracks: [{
+      partId: r.armId, property: 'transform.offsetX', keys: [0, 83, 125, 1000].map((timeMs, index) =>
+        ({ timeMs, value: [0, 2, 3, 20][index], interpolationToNext: 'linear' })),
+    }] }),
+  }) });
+  openRig({ ...r, project }, 'D:/g1-named-drag');
+  selectionStore.selectCharacterAction(EVENT_A);
+  const gesture = new CharacterMotionGesture(editorProjectStore, {
+    shotId: IDS.shot, layerId: r.layerId, partId: r.armId, timeMs: loop ? 292 : 208, autoKey: true,
+  }, () => true);
+  gesture.commit({ 'transform.offsetX': gesture.values['transform.offsetX'] + 1 });
+  expect(actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys.map(key => key.value))
+    .toEqual([0, 2, 4, 20]);
+});
+
+it.each(['click', 'shift', 'toggle'])('keeps a skipped source key as the paste target until the user moves the playhead (%s)', async mode => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const r = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
+    { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 3 });
+  openRig({ ...r, project }, 'D:/g1-off-grid-paste');
+  selectionStore.selectCharacterAction(EVENT_A);
+  const lane = await renderLane({ ...r, project });
+  try {
+    await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '1000')!.click());
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    if (mode !== 'click') {
+      const toggle = async (time: string) => {
+        await act(async () => {
+          lane.markers().find(row => row.dataset.sourceFrameTimeMs === time)!.dispatchEvent(
+            new MouseEvent('click', { bubbles: true, shiftKey: true }));
+        });
+        await act(async () => lane.draw());
+      };
+      if (mode === 'shift') {
+        await toggle('1000');
+        expect(lane.selectedMarkers()).toHaveLength(0);
+        await toggle('42');
+      } else {
+        await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+        await toggle('0');
+        await toggle('0');
+        expect(lane.selectedMarkers().map(row => row.dataset.sourceFrameTimeMs)).toEqual(['42']);
+      }
+    } else {
+      await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+    }
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    const keys = () => actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys;
+    expect(keys().map(key => key.value)).toEqual([0, 20, 18, 20]);
+    const afterFirstPaste = keys();
+    await act(async () => lane.draw());
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(keys()).toEqual(afterFirstPaste);
+    await lane.seek(42);
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(keys().find(key => key.timeMs === 125)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);
+  } finally {
+    await lane.cleanup();
+  }
 });

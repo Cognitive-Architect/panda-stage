@@ -5,11 +5,17 @@ import {
   evaluateTargetMotionValues,
   hasTargetOutgoingInterval,
   planTargetKeysRetime,
+  readTargetAuthoredKeyValues,
   setTargetKeyEasing,
   targetCompositeKeyEasing,
   type TargetRetimePolicy,
   type AnimationMotionValues,
 } from '../animation-track-ops';
+import { characterBoneTargetRef } from '../character-bone-pose';
+import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { TransformAnimationPropertySchema } from '../models/animationKeys';
+import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
@@ -26,6 +32,7 @@ import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceKeyIdentity,
   type CharacterActionSourceMapping,
+  type CharacterActionSourceTarget,
 } from '../character-action-source-time';
 import {
   type AnimationKey,
@@ -74,6 +81,8 @@ export interface CharacterActionInstanceEdit {
    * alone cannot distinguish them.
    */
   eventId?: string;
+  /** Explicit repetition captured by a source-key selection. */
+  loopIndex?: number;
   /**
    * Historically `shotTimeMs - event.startMs`, matching the evaluated
    * layered-action time. Since #1492 this is the action SOURCE clock; the
@@ -345,6 +354,9 @@ export function resolveCharacterActionInstanceEditForInput(
     shotId: string;
     layerId: string;
     timeMs: number;
+    eventId?: string;
+    partId?: string;
+    property?: AnimationProperty;
     actionEdit?: CharacterActionInstanceEdit;
   },
 ): ResolvedCharacterActionInstanceEdit | undefined {
@@ -356,13 +368,39 @@ export function resolveCharacterActionInstanceEditForInput(
     (candidate) => candidate.id === characterId,
   );
   if (character?.mode !== 'adaptive-parts') return undefined;
-  const event = shot.timelineEvents.find(
-    (candidate): candidate is CharacterActionEvent =>
-      candidate.type === 'character-action' &&
-      candidate.layerId === layer.id &&
-      candidate.startMs <= input.timeMs &&
-      input.timeMs < candidate.endMs,
-  );
+  const wantedEventId = input.actionEdit?.eventId ?? input.eventId;
+  const candidates = shot.timelineEvents.filter((candidate): candidate is CharacterActionEvent => {
+    if (candidate.type !== 'character-action' || candidate.layerId !== layer.id ||
+      (wantedEventId !== undefined && candidate.id !== wantedEventId) ||
+      (wantedEventId === undefined && input.actionEdit?.actionId !== undefined && candidate.actionId !== input.actionEdit.actionId) ||
+      input.timeMs < candidate.startMs || input.timeMs >= candidate.endMs) return false;
+    const candidateAction = character.actions?.find(action => action.id === candidate.actionId);
+    if (wantedEventId === undefined && input.actionEdit === undefined) {
+      if (resolveActionEventEffectiveWeight(candidate, input.timeMs) <= 0) return false;
+      if (input.partId && characterActionMaskPartIds(candidate.mask, character)?.has(input.partId) === false) return false;
+      if (input.property && candidate.mask?.properties?.includes(input.property) === false) return false;
+    }
+    // A released source no longer owns this Shot time. An automatic edit can
+    // use another live segment or the ordinary clip, but an explicit stale
+    // source edit must fail instead of falling through to a different target.
+    return isCharacterActionInstanceCopyForLayer(candidateAction, layer.id) &&
+      !resolveCharacterActionSourceSample(candidate, candidateAction, input.timeMs)?.released;
+  });
+  let event = candidates[0];
+  if (input.partId && wantedEventId === undefined && input.actionEdit === undefined && candidates.length) {
+    const observation = evaluateShotAtTime(shot, input.timeMs, project, { observeActionMix: true })
+      .layers.find(row => row.id === layer.id)?.layeredCharacterAction;
+    const channels = observation?.channelMix?.filter(channel => channel.target.kind === 'character-part' &&
+      channel.target.partId === input.partId && (input.property === undefined || channel.property === input.property)) ?? [];
+    const owners = new Set(channels.flatMap(channel => channel.contributors.map(contributor => contributor.eventId)));
+    if (owners.size) {
+      // Only an unambiguous visible owner can receive an implicit source write.
+      event = owners.size === 1 ? candidates.find(candidate => owners.has(candidate.id)) : undefined;
+    } else if (candidates.length !== 1 || (observation?.mix?.length ?? 0) > 1) {
+      // A lone private copy may still acquire an as-yet unauthored channel.
+      event = undefined;
+    }
+  }
   if (!event) return undefined;
   const action = character.actions?.find((candidate) => candidate.id === event.actionId);
   if (!isCharacterActionInstanceCopyForLayer(action, layer.id)) return undefined;
@@ -374,6 +412,8 @@ export function resolveCharacterActionInstanceEditForInput(
     const requestedSourceTimeMs = input.actionEdit.sourceTimeMs ?? input.actionEdit.localTimeMs;
     if (!Number.isFinite(requestedSourceTimeMs) || requestedSourceTimeMs < 0) return undefined;
     const mappingResult = resolveCharacterActionSourceMapping(event, action);
+    const sample = resolveCharacterActionSourceSample(event, action, input.timeMs);
+    if (input.actionEdit.loopIndex !== undefined && sample?.loopIndex !== input.actionEdit.loopIndex) return undefined;
     const sourceFrameIndex = Math.max(0, Math.round((requestedSourceTimeMs * TIMELINE_FPS) / 1_000));
     return {
       actionId: action.id,
@@ -381,8 +421,8 @@ export function resolveCharacterActionInstanceEditForInput(
       sourceTimeMs: requestedSourceTimeMs,
       sourceFrameIndex,
       sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
-      loopIndex: 0,
-      holding: false,
+      loopIndex: sample?.loopIndex ?? 0,
+      holding: sample?.holding ?? false,
       ...(mappingResult.supported
         ? { mapping: mappingResult.mapping }
         : { sourceMappingError: mappingResult.reason }),
@@ -423,6 +463,17 @@ export function resolveCharacterActionInstanceEditForInput(
   };
 }
 
+/** Refresh a playhead edit, not an explicitly selected source key. Keeping
+ * the authored event/cycle identity avoids re-rounding its continuous sample. */
+export function refreshCharacterActionPlayheadEdit(
+  project: Project,
+  address: { shotId: string; layerId: string; timeMs: number },
+  identity: Pick<CharacterActionSourceKeyIdentity, 'eventId' | 'actionId' | 'loopIndex'>,
+): ResolvedCharacterActionInstanceEdit | undefined {
+  const current = resolveCharacterActionInstanceEditForInput(project, { ...address, eventId: identity.eventId });
+  return current?.actionId === identity.actionId && current.loopIndex === identity.loopIndex ? current : undefined;
+}
+
 /** Persisted 24 fps source frame index for a source time. */
 function actionSourceFrameIndex(sourceTimeMs: number): number {
   return Math.round((sourceTimeMs * TIMELINE_FPS) / 1_000);
@@ -450,7 +501,7 @@ function upsertInstanceActionTrack(
     const track = tracks[index]!;
     const existing = track.keys.find((key) => key.timeMs === sourceTimeMs);
     const nextKey: AnimationKey = {
-      timeMs: sourceTimeMs,
+      ...existing, timeMs: sourceTimeMs,
       value,
       interpolationToNext: existing?.interpolationToNext ?? interpolation,
     };
@@ -489,7 +540,7 @@ function upsertInstanceActionTrack(
 export function writeCharacterActionInstanceValues(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   changes: Partial<Record<AnimationProperty, number>>,
 ): Project {
   if (edit.sourceMappingError) {
@@ -503,6 +554,29 @@ export function writeCharacterActionInstanceValues(
     action: currentAction,
     mapping,
   } = currentInstanceEditContext(project, edit);
+  if (typeof partId !== 'string') {
+    const target = characterBoneTargetRef(layer.id, partId.boneId);
+    const bone = resolveEffectiveRig(character, layer).bones?.find(item => item.id === partId.boneId);
+    if (!bone) throw new Error('当前角色中没有此骨骼。');
+    const sourceIndex = actionSourceFrameIndex(edit.sourceFrameTimeMs);
+    if (!isCharacterActionSourceFrameEditable(mapping, sourceIndex)) throw new Error('源关键帧不在可编辑的源时间范围内。');
+    const seedTime = Math.max(0, Math.min(shot.durationMs,
+      Math.round(event.startMs - mapping.sourceStartMs / mapping.playbackRate)));
+    const seeds = evaluateTargetMotionValues(layer.shotMotion?.tracks ?? [], target, seedTime);
+    if (!Object.values(changes).some(value => value !== undefined)) return project;
+    const before = (currentAction.boneTracks ?? []).filter(track => track.boneId === partId.boneId);
+    let tracks: LayeredCharacterAction['tracks'] = before.map(({ boneId, ...track }) => ({ ...track, partId: boneId }));
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) continue;
+      const property = TransformAnimationPropertySchema.parse(key);
+      const bounded = property === 'transform.rotationDeg'
+        ? Math.max(bone.minDeg ?? -Infinity, Math.min(bone.maxDeg ?? Infinity, value)) : value;
+      const neutral = property === 'transform.scaleX' || property === 'transform.scaleY' ? 1 : 0;
+      tracks = upsertInstanceActionTrack(tracks, partId.boneId, property, frameTimeMs(sourceIndex),
+        bounded, seeds[property] ?? neutral, characterActionSourceExtentMs(currentAction));
+    }
+    return storeActionPartTracks(project, edit, partId, tracks.map(({ property, keys }) => ({ target, property, keys })));
+  }
   const protectedPartIds = characterFaceAndMouthPartIds(character);
   if (protectedPartIds.has(partId)) {
     throw new Error('脸部和嘴型部件由表情系统控制，不能写入动作副本。');
@@ -625,7 +699,8 @@ function currentInstanceEditContext(
   if (!action || !('kind' in action) || !isCharacterActionInstanceCopyForLayer(action, layer.id)) {
     throw new Error('当前动作段已不是独立副本，请重新选择。');
   }
-  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks)) {
+  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks) ||
+      JSON.stringify(action.boneTracks) !== JSON.stringify(edit.action.boneTracks)) {
     throw new Error('动作关键帧已变化，请重新选择后再操作。');
   }
   const mappingResult = resolveCharacterActionSourceMapping(event, action);
@@ -681,7 +756,7 @@ function sourceEditContext(
 function replaceCharacterActionEvent(
   project: Project,
   context: CharacterActionSourceEditContext,
-  patch: Partial<Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'>>,
+  patch: Partial<Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse' | 'loopCount' | 'sourceEndBehavior'>>,
 ): Project {
   const nextEvent: Record<string, unknown> = { ...context.event };
   for (const [key, value] of Object.entries(patch)) {
@@ -787,14 +862,15 @@ export function resetCharacterActionEventSourceMapping(
   if (context.event.sourceStartMs === undefined &&
       context.event.sourceEndMs === undefined &&
       context.event.playbackRate === undefined &&
-      context.event.loop === undefined) {
+      context.event.loop === undefined && context.event.reverse === undefined &&
+      context.event.loopCount === undefined && context.event.sourceEndBehavior === undefined) {
     return project;
   }
   return replaceCharacterActionEvent(project, context, {
     sourceStartMs: undefined,
     sourceEndMs: undefined,
     playbackRate: undefined,
-    loop: undefined,
+    loop: undefined, reverse: undefined, loopCount: undefined, sourceEndBehavior: undefined,
   });
 }
 
@@ -916,23 +992,39 @@ const SOURCE_RETIME_POLICY: TargetRetimePolicy = {
   },
 };
 
-function actionPartTargetRef(layerId: string, partId: string) {
-  return { kind: 'character-part' as const, layerId, partId };
+function actionPartTargetRef(layerId: string, partId: CharacterActionSourceTarget) {
+  return typeof partId === 'string' ? { kind: 'character-part' as const, layerId, partId } : characterBoneTargetRef(layerId, partId.boneId);
 }
 
 /** Thin adapter: action source tracks -> the shared AnimationCore track shape. */
 function actionPartTracksAsAnimationTracks(
   action: LayeredCharacterAction,
   layerId: string,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): AnimationTrack[] {
-  return action.tracks
-    .filter((track) => track.partId === partId)
+  return (typeof partId === 'string' ? action.tracks.filter(track => track.partId === partId)
+    : (action.boneTracks ?? []).filter(track => track.boneId === partId.boneId))
     .map((track) => ({
       target: actionPartTargetRef(layerId, partId),
       property: track.property,
       keys: track.keys,
     }));
+}
+
+export function characterActionInstanceTargetValues(
+  edit: ResolvedCharacterActionInstanceEdit,
+  target: CharacterActionSourceTarget,
+  timeMs = edit.sourceFrameTimeMs,
+): AnimationMotionValues {
+  return evaluateTargetMotionValues(actionPartTracksAsAnimationTracks(edit.action, edit.layerId, target),
+    actionPartTargetRef(edit.layerId, target), timeMs);
+}
+
+export function characterActionInstanceTargetKeyValues(
+  edit: ResolvedCharacterActionInstanceEdit, target: CharacterActionSourceTarget, timeMs: number,
+): Partial<AnimationMotionValues> {
+  return readTargetAuthoredKeyValues(actionPartTracksAsAnimationTracks(edit.action, edit.layerId, target),
+    actionPartTargetRef(edit.layerId, target), timeMs) ?? {};
 }
 
 /** Thin adapter back to the layered-action source tracks, preserving order. */
@@ -985,7 +1077,7 @@ function sourceFrameAtShotTimeMs(
   return { sourceFrameIndex: sample.sourceFrameIndex, sourceFrameTimeMs: sample.sourceFrameTimeMs };
 }
 
-function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, partId: string): number[] {
+function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, partId: CharacterActionSourceTarget): number[] {
   return compositeKeyTimesForTarget(
     actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId),
     actionPartTargetRef(edit.layerId, partId),
@@ -994,7 +1086,7 @@ function actionSourceCompositeTimes(edit: ResolvedCharacterActionInstanceEdit, p
 
 export function characterActionInstanceHasOutgoingInterval(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ): boolean {
   return hasTargetOutgoingInterval(
@@ -1006,7 +1098,7 @@ export function characterActionInstanceHasOutgoingInterval(
 
 export function characterActionInstanceCompositeKeyEasing(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ) {
   return targetCompositeKeyEasing(
@@ -1019,7 +1111,7 @@ export function characterActionInstanceCompositeKeyEasing(
 function storeActionPartTracks(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   nextTracks: readonly AnimationTrack[],
 ): Project {
   // Re-validate the event/action reference and the source snapshot before the
@@ -1027,7 +1119,17 @@ function storeActionPartTracks(
   const { character, action: current } = currentInstanceEditContext(project, edit);
   const nextAction = LayeredCharacterActionSchema.parse({
     ...current,
-    tracks: replaceActionPartTracks(current, partId, nextTracks),
+    ...(typeof partId === 'string' ? { tracks: replaceActionPartTracks(current, partId, nextTracks) } : {
+      boneTracks: [
+        ...(current.boneTracks ?? []).filter(track => track.boneId !== partId.boneId),
+        ...nextTracks.map(track => {
+          const property = TransformAnimationPropertySchema.parse(track.property);
+          const offsetBasis = (property === 'transform.offsetX' || property === 'transform.offsetY')
+            ? current.boneTracks?.find(row => row.boneId === partId.boneId && row.offsetBasis)?.offsetBasis : undefined;
+          return { boneId: partId.boneId, property, keys: track.keys, ...(offsetBasis ? { offsetBasis } : {}) };
+        }),
+      ],
+    }),
   });
   return replaceCharacterActions(
     project,
@@ -1052,7 +1154,7 @@ export interface CharacterActionInstanceKeyRef extends CharacterActionSourceKeyI
  */
 export function characterActionInstanceKeyRefs(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): CharacterActionInstanceKeyRef[] {
   const mapping = requireSupportedMapping(edit);
   const refs: CharacterActionInstanceKeyRef[] = [];
@@ -1074,7 +1176,7 @@ export function characterActionInstanceKeyRefs(
     refs.push({
       eventId: edit.event.id,
       actionId: edit.action.id,
-      partId,
+      partId: typeof partId === 'string' ? partId : partId.boneId,
       layerId: edit.layerId,
       sourceFrameIndex,
       sourceFrameTimeMs,
@@ -1095,7 +1197,7 @@ export function characterActionInstanceKeyRefs(
 export function deleteCharacterActionInstanceKeyAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
 ): Project {
   const context = currentInstanceEditContext(project, edit);
@@ -1139,7 +1241,7 @@ export function deleteCharacterActionInstanceKeyAtSourceFrame(
 export function deleteCharacterActionInstanceKey(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
 ): Project {
   return deleteCharacterActionInstanceKeyAtSourceFrame(
     project,
@@ -1178,7 +1280,7 @@ function editableSourceFrameTimes(
 export function retimeCharacterActionInstanceSourceKeys(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromSourceFrameTimesMs: readonly number[],
   sourceDeltaFrames: number,
 ): Project {
@@ -1209,7 +1311,7 @@ export function retimeCharacterActionInstanceSourceKeys(
 /** Plan the source-frame batch without mutating the project. */
 export function planCharacterActionInstanceSourceKeysRetime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromSourceFrameTimesMs: readonly number[],
   sourceDeltaFrames: number,
 ): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
@@ -1241,14 +1343,14 @@ export function planCharacterActionInstanceSourceKeysRetime(
 export function retimeCharacterActionInstanceKeys(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
   sourceDeltaFrames?: number,
 ): Project {
   const mapping = requireSupportedMapping(edit);
   const fromTimesMs = fromShotTimesMs.map((timeMs) => sourceFrameAtShotTimeMs(edit, timeMs).sourceFrameTimeMs);
-  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate);
+  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate * (mapping.reverse ? -1 : 1));
   return retimeCharacterActionInstanceSourceKeys(
     project,
     edit,
@@ -1261,7 +1363,7 @@ export function retimeCharacterActionInstanceKeys(
 /** Plan an atomic source-key shift for the lane without mutating the project. */
 export function planCharacterActionInstanceKeysRetime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
   sourceDeltaFrames?: number,
@@ -1272,7 +1374,7 @@ export function planCharacterActionInstanceKeysRetime(
     edit,
     partId,
     fromTimesMs,
-    sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate),
+    sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate * (mapping.reverse ? -1 : 1)),
   );
 }
 
@@ -1280,7 +1382,7 @@ export function planCharacterActionInstanceKeysRetime(
 export function pasteCharacterActionInstancePose(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   pose: AnimationMotionValues,
 ): Project {
   return writeCharacterActionInstanceValues(project, edit, partId, pose);
@@ -1290,7 +1392,7 @@ export function pasteCharacterActionInstancePose(
 export function setCharacterActionInstanceKeyEasingAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   sourceFrameTimeMs: number,
   interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
 ): Project {
@@ -1316,7 +1418,7 @@ export function setCharacterActionInstanceKeyEasingAtSourceFrame(
 export function setCharacterActionInstanceKeyEasing(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
 ): Project {
   return setCharacterActionInstanceKeyEasingAtSourceFrame(
@@ -1331,7 +1433,7 @@ export function setCharacterActionInstanceKeyEasing(
 /** Lane outgoing-interval probe for a marker displayed at `shotTimeMs`. */
 export function characterActionInstanceHasOutgoingIntervalAtShotTime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   shotTimeMs: number,
 ): boolean {
   const ref = characterActionInstanceKeyRefs(edit, partId)
@@ -1345,7 +1447,7 @@ export function characterActionInstanceHasOutgoingIntervalAtShotTime(
 /** Lane easing probe for a marker displayed at `shotTimeMs`. */
 export function characterActionInstanceCompositeKeyEasingAtShotTime(
   edit: ResolvedCharacterActionInstanceEdit,
-  partId: string,
+  partId: CharacterActionSourceTarget,
   shotTimeMs: number,
 ) {
   const ref = characterActionInstanceKeyRefs(edit, partId)
@@ -1362,6 +1464,9 @@ export interface CharacterActionEventSourceMappingInput {
   sourceEndMs?: number;
   playbackRate?: number;
   loop?: boolean;
+  reverse?: boolean;
+  loopCount?: number | null;
+  sourceEndBehavior?: 'hold' | 'release';
 }
 
 /**
@@ -1385,6 +1490,17 @@ export function applyCharacterActionEventSourceMapping(
   }
   if (input.loop !== undefined) {
     next = setCharacterActionEventLoop(next, address, input.loop);
+  }
+  if (input.reverse !== undefined || input.loopCount !== undefined || input.sourceEndBehavior !== undefined) {
+    const context = sourceEditContext(next, address);
+    const reverse = input.reverse === undefined ? context.event.reverse : input.reverse || undefined;
+    const loopCount = input.loopCount === undefined ? context.event.loopCount : input.loopCount ?? undefined;
+    const sourceEndBehavior = input.sourceEndBehavior === undefined ? context.event.sourceEndBehavior
+      : input.sourceEndBehavior === 'release' ? 'release' : undefined;
+    if (reverse !== context.event.reverse || loopCount !== context.event.loopCount ||
+        sourceEndBehavior !== context.event.sourceEndBehavior) {
+      next = replaceCharacterActionEvent(next, context, { reverse, loopCount, sourceEndBehavior });
+    }
   }
   return next;
 }

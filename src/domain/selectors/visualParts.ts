@@ -1,7 +1,24 @@
+import { isTemporalLayerEffect } from '../layer-effect-stack';
+import { sampleTemporalLayerEffects } from '../temporal-layer-effects';
+import { layerPoseMatrix } from '../layer-parent-space';
+import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import type { EvaluatedLayerEffect } from '../models/layerEffectStack';
+import type { LayerVisualEffects } from '../models/layerVisualEffects';
+import { applyParticleTextures, particleTextures, sampleAttachedParticles } from '../particle-attachment';
+import type { Shot } from '../models/shot';
+import { sampleParticleBlend, sampleParticleEmitter, type ParticleBatch } from '../particle-emitter';
+import { effectDriverTime } from '../models/effectCue';
+import { GEOMETRIC_PARTICLE_SIZE } from '../models/particleEmitter';
+import { buildStageLayerRenderInstruction } from '../../shared/stage/layer-render-contract';
+import { buildCoverageMaskClips, resolveCoverageMaskGeometry, type CoverageMaskClip, type CoverageMaskGeometryIssue } from './coverageMaskGeometry';
+import { sampleCompositionSource } from '../composition-source-time';
+import { effectiveCompositionContent } from '../services/CompositionParameterService';
+import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
+  evaluateShotAtTime,
   resolveAnimationPlaybackFrameState,
   type EvaluatedHeadGroupTransform,
   type EvaluatedLayer,
@@ -58,9 +75,9 @@ import {
   vectorSkinClipDeltas,
   type CharacterVectorSkinFallbackCode,
 } from '../character-vector-skin';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
-  characterPartInstanceBase, resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
+  characterPartInstanceAlignment, characterPartInstanceBase, characterPartInstanceSourceBounds,
+  resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
   withCharacterPartInstanceBasisAdjustments,
 } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
@@ -111,6 +128,8 @@ export type LayerVisualKind =
   | 'composite-character'
   | 'adaptive-parts-character'
   | 'fla-graphic'
+  | 'particle-emitter'
+  | 'composition'
   | 'unsupported-character';
 
 export type VisualPartSlot =
@@ -180,6 +199,7 @@ export interface VisualPartRenderTransform {
 }
 
 export type VisualPartSource =
+  | { kind: 'particle' }
   | { kind: 'character-face-fla-graphic'; animationId: string; firstFrame: number }
   | { kind: 'asset'; assetId: string }
   | { kind: 'animation-frame'; animationId: string; assetId?: string }
@@ -197,7 +217,7 @@ export type VisualPartSource =
 /** Runtime status of one evaluated two-Bone vector skin (#1459); never persisted. */
 export interface LayerVisualPartVectorSkinStatus {
   readonly skinId: string;
-  readonly boneIds: readonly [string, string];
+  readonly boneIds: readonly string[];
   /** Anchors that received a non-empty binding. */
   readonly anchorCount: number;
   /** Every path point (anchors plus curve controls) inspected by the skin. */
@@ -217,7 +237,15 @@ export interface LayerVisualPartBitmapSkinStatus {
   readonly fallback?: string;
 }
 
+export interface VisualCompositionClip {
+  clip: CoverageMaskClip;
+  matrix: CharacterPartTransform;
+}
+
 export interface LayerVisualPart {
+  nestedGroup?: LayerHistoryVisual;
+  particleBatch?: ParticleBatch;
+  compositionClips?: readonly VisualCompositionClip[];
   /** Stable runtime identity; never persisted as a Project Layer. */
   partId: string;
   ownerLayerId: string;
@@ -290,7 +318,21 @@ export interface LayerVisualResources {
   fallback: VisualResourceReference[];
 }
 
+export interface LayerHistoryVisual {
+  id: string;
+  /** The owner's evaluated stack entry at which these samples become visible. */
+  effectId?: string;
+  sourceMs: number;
+  matrix: AffineMatrix2D;
+  opacity: number;
+  visual: LayerVisualParts;
+  prefix: readonly EvaluatedLayerEffect[];
+  legacy?: LayerVisualEffects;
+}
 export interface LayerVisualParts {
+  history?: readonly LayerHistoryVisual[];
+  adjustedEffects?: readonly EvaluatedLayerEffect[];
+  explicitCompositionCrop?: boolean;
   ownerLayerId: string;
   kind: LayerVisualKind;
   ownerTransform: VisualOwnerTransform;
@@ -303,6 +345,9 @@ export interface LayerVisualParts {
   combinedLocalBounds: VisualLocalRect;
   activeFace: ActiveCharacterFace | null;
   resources: LayerVisualResources;
+  compositionSize?: { width: number; height: number };
+  compositionCrop?: VisualLocalRect;
+  compositionMaskIssues?: readonly CoverageMaskGeometryIssue[];
   /** Exact per-frame Definition/Instance result for structured FLA Graphics. */
   flaGraphic?: EvaluatedFlaGraphicVisual;
 }
@@ -1620,13 +1665,188 @@ function heldCharacterVisual(visual: LayerVisualParts, evaluated: EvaluatedLayer
   return updated;
 }
 
+function groupAffine(x: number, y: number, scaleX: number, scaleY: number, rotation: number,
+  offsetX = 0, offsetY = 0): CharacterPartTransform {
+  const radians = rotation * Math.PI / 180;
+  const cos = Math.cos(radians), sin = Math.sin(radians);
+  const a = cos * scaleX, b = sin * scaleX, c = -sin * scaleY, d = cos * scaleY;
+  return { a, b, c, d, tx: x - a * offsetX - c * offsetY, ty: y - b * offsetX - d * offsetY };
+}
+
+function compositionPartSourceMatrix(part: LayerVisualPart) {
+  if (part.imageTransform) return part.imageTransform;
+  const t = visualPartRenderTransform(part);
+  return groupAffine(t.x, t.y, t.scaleX, t.scaleY, t.rotation, t.offsetX, t.offsetY);
+}
+
+function resolveCompositionLayer(project: Project, layer: Layer, evaluated: EvaluatedLayer, compositionId: string, timeMs: number,
+  unavailable: ((id: string) => boolean) | undefined, options?: LayerVisualOptions): LayerVisualParts {
+  const definition = project.compositions?.find(item => item.id === compositionId);
+  if (!definition) throw new Error('找不到合成定义。');
+  const { content } = effectiveCompositionContent(project, definition, layer);
+  const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
+  const continuous = !!options?.nestedCompositionClock || !!evaluated.continuousCompositionClock;
+  const parentTime = continuous ? evaluated.animationTimeMs ?? timeMs : timeMs;
+  const sample = sampleCompositionSource(content.durationMs, project.fps, parentTime, layer.compositionTiming,
+    continuous || !quantize ? 'continuous' : 'frame-sample', evaluated.compositionClockDirection);
+  // An untimed wrapper forwards the parent sample unchanged. Only a timing
+  // transform (or an already continuous clock) consumes the outer frame grid.
+  const childContinuity = continuous || !!layer.compositionTiming;
+  const childOptions = { ...options, nestedCompositionClock: childContinuity, ...(quantize ? { quantizeComposition: true } : {}) };
+  const localTime = sample?.clockTimeMs ?? 0;
+  const frameTime = quantize ? sample?.frameStartMs ?? 0 : sample?.sourceTimeMs ?? 0;
+  const at = (time: number) => {
+    const frame = evaluateShotAtTime(content, time, project, childContinuity ? { continuousCompositionClock: true, compositionClockDirection: sample?.direction } : undefined);
+    return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
+  };
+  const frame = sample ? at(frameTime) : undefined;
+  const nestedTime = frameTime !== localTime && content.layers.some(layer => layer.source.kind === 'composition') ? at(localTime) : frame;
+  const clocked = new Map(nestedTime?.layers.map(item => [item.id, item]));
+  const nestedIds = new Set(content.layers.flatMap(item => item.source.kind === 'composition' ? [item.id] : []));
+  const parts: LayerVisualPart[] = [];
+  const resources: LayerVisualResources = { required: [], candidates: [], fallback: [] };
+  const origin = groupAffine(-definition.width / 2, -definition.height / 2, 1, 1, 0);
+  const evaluatedChildren = frame?.layers.map(child => nestedIds.has(child.id) ? clocked.get(child.id) ?? child : child) ?? [];
+  const masks = evaluatedChildren.filter(item => item.coverageMask?.role === 'mask-layer');
+  const maskIssues: CoverageMaskGeometryIssue[] = [];
+  const stage = { width: definition.width, height: definition.height };
+  const maskResult = masks.length ? buildCoverageMaskClips({ ...stage, layers: masks.map(mask => {
+    const visual = resolveLayerVisualParts(project, content, mask, frameTime, unavailable, childOptions);
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...visual.resources[key]);
+    return { evaluated: mask, visual, render: buildStageLayerRenderInstruction({ ...visual.ownerTransform, id: mask.id,
+      assetId: visual.parts[0]?.assetId ?? mask.id, assetWidth: Math.max(1, visual.combinedLocalBounds.width),
+      assetHeight: Math.max(1, visual.combinedLocalBounds.height),
+    }, stage, false) };
+  }) }, undefined, new Map(project.assets.flatMap(asset => asset.kind === 'image' ? [[asset.id, asset] as const] : []))) : null;
+  maskIssues.push(...(maskResult?.issues ?? []));
+  for (const child of evaluatedChildren.sort((a, b) => a.zIndex - b.zIndex)) {
+    if (child.control || !child.visible || child.opacity === 0 || child.coverageMask?.role === 'mask-layer') continue;
+    const mask = maskResult?.clips.get(child.id);
+    if (mask?.empty) continue;
+    const inner = resolveLayerVisualParts(project, content, child, nestedIds.has(child.id) ? localTime : frameTime, unavailable, childOptions);
+    const { x, y, scaleX, scaleY, flipX, rotationDeg } = inner.ownerTransform;
+    maskIssues.push(...(inner.compositionMaskIssues ?? []));
+    const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
+    const position = composeAffine(origin, child.parentSpace ? composeAffine(child.parentSpace, direct) : direct);
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...inner.resources[key]);
+    const ordered = inner.adjustedEffects ?? child.effectStack ?? [];
+    const primary = inner.parts[0];
+    if (primary && (ordered.some(entry => !isTemporalLayerEffect(entry.settings)) || inner.history?.length || child.visualEffects ||
+        inner.compositionCrop && (inner.explicitCompositionCrop || child.opacity !== 1))) {
+      const clips: VisualCompositionClip[] = mask ? [{ clip: mask, matrix: origin }] : [];
+      parts.push({ ...primary, partId: `${evaluated.id}:${child.id}:scoped-effects`, ownerLayerId: evaluated.id,
+        ownerZIndex: evaluated.zIndex, drawOrder: parts.length, compositionClips: clips, visible: true, opacity: 1,
+        nestedGroup: { id: child.id, matrix: position, sourceMs: frameTime, opacity: child.opacity,
+          visual: inner, prefix: ordered, legacy: child.visualEffects },
+      });
+      continue;
+    }
+    for (const part of inner.parts) {
+      if (part.visible === false || part.opacity === 0) continue;
+      if (part.bitmapSkin) throw new Error('此合成含暂不支持嵌套的网格蒙皮。');
+      let transform = position;
+      if (inner.headGroup?.partIds.includes(part.partId)) {
+        const group = visualHeadGroupRenderTransform(inner.headGroup);
+        transform = composeAffine(transform, groupAffine(group.x, group.y, group.scaleX, group.scaleY,
+          group.rotation, group.offsetX, group.offsetY));
+      }
+      transform = composeAffine(transform, compositionPartSourceMatrix(part));
+      const graphic = part.flaGraphic ?? inner.flaGraphic;
+      const compositionClips: VisualCompositionClip[] = [
+        ...(mask ? [{ clip: mask, matrix: origin }] : []),
+        ...(part.compositionClips ?? []).map(nested => ({ clip: nested.clip, matrix: composeAffine(position, nested.matrix) })),
+      ];
+      parts.push({ ...part, partId: `${evaluated.id}:${part.partId}`, ownerLayerId: evaluated.id, ownerZIndex: evaluated.zIndex,
+        drawOrder: parts.length, rotationDeg: 0, flipX: false, imageTransform: transform, opacity: (part.opacity ?? 1) * child.opacity,
+        ...(graphic ? { flaGraphic: graphic, assetId: undefined } : {}),
+        localRect: { ...part.localRect, x: 0, y: 0 },
+        ...(compositionClips.length ? { compositionClips } : {}),
+        ...(part.nestedGroup ? { nestedGroup: { ...part.nestedGroup,
+          matrix: multiplyAffineMatrices(position, part.nestedGroup.matrix), opacity: child.opacity * part.nestedGroup.opacity,
+        } } : {}),
+      });
+    }
+  }
+  const authoredCrop = layer.compositionCrop ?? definition.crop;
+  const crop = authoredCrop ?? { x: 0, y: 0, width: definition.width, height: definition.height };
+  const bounds = { ...crop, x: crop.x - definition.width / 2, y: crop.y - definition.height / 2 };
+  return { ...baseResult(evaluated, 'composition', null, parts, null, resources),
+    combinedLocalBounds: bounds, compositionCrop: bounds, explicitCompositionCrop: Boolean(authoredCrop), ...(maskIssues.length ? { compositionMaskIssues: maskIssues } : {}), compositionSize: { width: definition.width, height: definition.height },
+  };
+}
+
+type LayerVisualOptions = { collectCandidates?: boolean; quantizeComposition?: boolean; nestedCompositionClock?: boolean; omitTemporalEffects?: boolean };
+
+function withLayerAdjustmentVisuals(project: Project, shot: Shot, evaluated: EvaluatedLayer, timeMs: number,
+  visual: LayerVisualParts, options: LayerVisualOptions | undefined): LayerVisualParts {
+  if (!evaluated.adjustments?.length) return visual;
+  const own = layerPoseMatrix({ ...evaluated, ...visual.ownerTransform });
+  const inverse = invertAffineMatrix(evaluated.parentSpace ? multiplyAffineMatrices(evaluated.parentSpace, own) : own);
+  const needsMask = evaluated.adjustments.some(pass => pass.maskLayerId);
+  const poses = needsMask ? evaluateShotAtTime(shot, timeMs, project).layers : [];
+  const images = needsMask ? new Map(project.assets.flatMap(asset => asset.kind === 'image' ? [[asset.id, asset] as const] : [])) : undefined;
+  const byMask = new Map<string, CoverageMaskClip | undefined>();
+  const adjust = evaluated.adjustments.flatMap(pass => {
+    const bare = pass.effects.map(entry => ({ ...entry, id: pass.id + ':' + entry.id }));
+    if (!pass.maskLayerId) return bare;
+    if (!inverse) return [];
+    if (!byMask.has(pass.maskLayerId)) {
+      const mate = poses.find(row => row.id === pass.maskLayerId);
+      if (mate) {
+        const maskVisual = resolveLayerVisualPartsBase(project, shot, mate, timeMs, undefined, { ...options, omitTemporalEffects: true });
+        const geometry = resolveCoverageMaskGeometry({ layer: { evaluated: mate, visual: maskVisual,
+          render: buildStageLayerRenderInstruction({ ...maskVisual.ownerTransform, id: mate.id, assetId: mate.assetId,
+            assetWidth: Math.max(1, maskVisual.combinedLocalBounds.width), assetHeight: Math.max(1, maskVisual.combinedLocalBounds.height) },
+          { width: project.width, height: project.height }, false) },
+          width: project.width, height: project.height, imageSizes: images });
+        byMask.set(pass.maskLayerId, geometry.status === 'unsupported' ? undefined : { maskLayerId: pass.maskLayerId,
+          paths: geometry.paths, empty: geometry.status === 'empty', issues: geometry.issues, fillRule: geometry.fillRule });
+      } else byMask.set(pass.maskLayerId, undefined);
+    }
+    const clip = byMask.get(pass.maskLayerId);
+    return clip && !clip.empty ? bare.map(entry => ({ ...entry, coverage: { clip, local: inverse } })) : [];
+  });
+  return adjust.length ? { ...visual, adjustedEffects: [...evaluated.effectStack ?? [], ...adjust] } : visual;
+}
+
 export function resolveLayerVisualParts(
+  project: Project, shot: { layers: readonly Layer[] }, evaluated: EvaluatedLayer, timeMs = 0,
+  unavailable?: (assetId: string) => boolean, options?: LayerVisualOptions,
+): LayerVisualParts {
+  const base = resolveLayerVisualPartsBase(project, shot, evaluated, timeMs, unavailable, options);
+  const visual = 'durationMs' in shot && 'timelineEvents' in shot
+    ? withLayerAdjustmentVisuals(project, shot as Shot, evaluated, timeMs, base, options) : base;
+  if (options?.omitTemporalEffects || !evaluated.effectStack?.some(effect => isTemporalLayerEffect(effect.settings)) ||
+      !('durationMs' in shot) || !('timelineEvents' in shot)) return visual;
+  const layer = shot.layers.find(row => row.id === evaluated.id);
+  if (!layer) return visual;
+  const world = (pose: EvaluatedLayer, rendered: LayerVisualParts) => {
+    const local = layerPoseMatrix({ ...pose, ...rendered.ownerTransform });
+    return pose.parentSpace ? multiplyAffineMatrices(pose.parentSpace, local) : local;
+  };
+  const inverse = invertAffineMatrix(world(evaluated, visual));
+  if (!inverse) return visual;
+  const resources: LayerVisualResources = { required: [...visual.resources.required],
+    candidates: [...visual.resources.candidates], fallback: [...visual.resources.fallback] };
+  const history = sampleTemporalLayerEffects(project, shot as Shot, layer, evaluated, timeMs).flatMap(sample => {
+    const historic = resolveLayerVisualPartsBase(project, shot, sample.layer, sample.sourceMs, unavailable,
+      { ...options, omitTemporalEffects: true });
+    if (!historic.parts.length) return [];
+    for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...historic.resources[key]);
+    return [{ id: sample.id, effectId: sample.effectId, matrix: multiplyAffineMatrices(inverse, world(sample.layer, historic)),
+      sourceMs: sample.sourceMs, opacity: Math.min(1, sample.opacity / Math.max(1e-6, evaluated.opacity)), visual: historic,
+      prefix: sample.prefix, legacy: sample.layer.visualEffects }];
+  });
+  return history.length ? { ...visual, history: [...history, ...(visual.history ?? [])], resources } : visual;
+}
+
+function resolveLayerVisualPartsBase(
   project: Project,
   shot: { layers: readonly Layer[] },
   evaluated: EvaluatedLayer,
   timeMs = 0,
   isImageUnavailable?: (assetId: string) => boolean,
-  options?: { collectCandidates?: boolean },
+  options?: LayerVisualOptions,
 ): LayerVisualParts {
   const layer = shot.layers.find((candidate) => candidate.id === evaluated.id);
   if (!layer) {
@@ -1643,7 +1863,7 @@ export function resolveLayerVisualParts(
       ...resolveCharacterActionRenderTransform(evaluated),
       characterAction: undefined,
     };
-    return resolveLayerVisualParts(
+    return resolveLayerVisualPartsBase(
       project,
       { layers: shot.layers.map((candidate) => candidate.id === layer.id ? actionLayer : candidate) },
       actionEvaluated,
@@ -1653,12 +1873,50 @@ export function resolveLayerVisualParts(
   }
 
   const source = layer.source;
+  if (source.kind === 'composition') return resolveCompositionLayer(project, layer, evaluated, source.compositionId, timeMs, isImageUnavailable, options);
   if (source.kind === 'control') {
     return {
       ...baseResult(evaluated, 'ordinary-image', null, [], null, { required: [], candidates: [], fallback: [] }),
       combinedLocalBounds: { x: -36, y: -36, width: 72, height: 72 },
     };
   }
+  if (layer.particleEmitter && (source.kind === 'asset' || source.kind === 'particle')) {
+    const asset = source.kind === 'asset' ? imageAsset(project, evaluated.assetId || source.assetId, layer.id) : undefined;
+    const localTime = timeMs;
+    const fullShot = 'durationMs' in shot && 'timelineEvents' in shot ? shot as Shot : undefined;
+    const driver = layer.particleEmitter.driver;
+    const sampled = fullShot
+      ? sampleAttachedParticles(project, fullShot, layer, evaluated, localTime)
+      : sampleParticleEmitter(layer.particleEmitter, localTime);
+    const appearance = layer.particleEmitter.appearance;
+    const textures = particleTextures(project, layer.particleEmitter);
+    const textureIds = [...new Set(textures.map(row => row.assetId))];
+    const sprites = applyParticleTextures(sampled, textures, Boolean(appearance && 'playback' in appearance && appearance.playback === 'loop'));
+    const width = asset?.width ?? GEOMETRIC_PARTICLE_SIZE, height = asset?.height ?? GEOMETRIC_PARTICLE_SIZE;
+    let left = -width / 2, right = width / 2, top = -height / 2, bottom = height / 2;
+    for (const sprite of sprites) {
+      const scale = sprite.affine ? Math.max(Math.hypot(sprite.affine.a, sprite.affine.b), Math.hypot(sprite.affine.c, sprite.affine.d)) : 1;
+      const radius = Math.hypot(width, height) * sprite.scale * scale / 2;
+      left = Math.min(left, sprite.x - radius);
+      right = Math.max(right, sprite.x + radius);
+      top = Math.min(top, sprite.y - radius);
+      bottom = Math.max(bottom, sprite.y + radius);
+    }
+    const part: LayerVisualPart = { partId: `${layer.id}:particle-batch`, ownerLayerId: layer.id, slot: 'single',
+      source: asset ? { kind: 'asset', assetId: asset.id } : { kind: 'particle' },
+      ...(asset ? { assetId: asset.id } : {}), localRect: centeredRect({ width, height }),
+      rotationDeg: 0, flipX: false, drawOrder: 0, ownerZIndex: evaluated.zIndex,
+      particleBatch: { frameKey: `${localTime}:${JSON.stringify(layer.particleEmitter)}${JSON.stringify(textures)}${layer.particleEmitter.anchor || layer.particleEmitter.driver ||
+        layer.particleEmitter.space === 'world' ? ':' + JSON.stringify(sprites) : ''}`, sprites,
+        appearance, blend: sampleParticleBlend(layer.particleEmitter, localTime,
+          driver && fullShot ? effectDriverTime(fullShot, driver) : undefined), textureIds },
+    };
+    return { ...baseResult(evaluated, 'particle-emitter', null, [part], null, {
+      required: [...new Set([...(asset ? [asset.id] : []), ...textureIds])].map(assetId => ({ assetId, reason: 'current-layer' })),
+      candidates: [], fallback: [],
+    }), combinedLocalBounds: { x: left, y: top, width: right - left, height: bottom - top } };
+  }
+  if (source.kind === 'particle') throw new Error('几何发射器缺少外观设置。');
   if (source.kind === 'asset') {
     const asset = imageAsset(project, evaluated.assetId || source.assetId, layer.id);
     const previous = ordinaryBitmapLocal.get(layer);
@@ -1945,6 +2203,28 @@ export function resolveLayerVisualParts(
         if (original?.kind === 'image') originalBitmapFallbackIds.add(original.assetId);
       }
     }
+    // A clip freezes geometry, not the actor's explicitly selected wardrobe.
+    // Keep the original pose/registration while allowing named and instance
+    // skins to present the current bitmap. Explicit visual attachments win.
+    if (authoredClip) {
+      const skin = character.skins?.find(item => item.id === evaluated.activeSkinId);
+      const resolvedParts = new Map(character.parts.map(part => [part.partId, part]));
+      for (const basis of authoredClip.adaptiveBasis.parts) {
+        const partId = basis.target.partId;
+        if ((!character.importProvenance?.library && !skin?.partImages?.[partId] && !layer.characterAppearance?.partImages?.[partId]) ||
+            replacements.has(partId) || basis.visualSource.kind !== 'image') continue;
+        const part = resolvedParts.get(partId);
+        const source = part && resolveCharacterPartVisualSource(part);
+        if (source?.kind !== 'image' || isImageUnavailable?.(source.assetId) ||
+            JSON.stringify(source) === JSON.stringify(basis.visualSource)) continue;
+        const originalBounds = characterPartInstanceSourceBounds(project, partId, basis.visualSource);
+        const replacementBounds = characterPartInstanceSourceBounds(project, partId, source);
+        if (!originalBounds || !replacementBounds) continue;
+        replacements.set(partId, { source, alignment: characterPartInstanceAlignment({
+          originalBounds, replacementBounds, sizeMode: 'original',
+        }) });
+      }
+    }
     let parts: LayerVisualPart[];
     let visualDefinition: AdaptivePartVisualDefinition = character;
     if (clip) {
@@ -2158,7 +2438,7 @@ export function resolveLayerVisualParts(
       if (target.kind === 'character-part' && target.layerId === layer.id) setEvaluatedAppearance(target.partId, property, value);
     }
     if (layeredAction) {
-      if (layeredAction.mixedPartValues && layeredAction.mixedPartValues.length > 0) {
+      if (layeredAction.mixedPartValues) {
         for (const evaluatedValue of layeredAction.mixedPartValues) {
           if (evaluatedValue.target.kind === 'character-part' && evaluatedValue.target.layerId === layer.id) {
             setEvaluatedAppearance(evaluatedValue.target.partId, evaluatedValue.property, evaluatedValue.value);

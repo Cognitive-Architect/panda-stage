@@ -502,6 +502,69 @@ export interface BakeControllerRangeResult {
   readonly rangeEndMs: number;
 }
 
+/** Older bakes recorded no expression ownership. Never infer which candidates to delete. */
+export function legacyCharacterBakeExpressions(project: Project, shot: Shot, layer: Layer,
+  controllerId: string, startMs: number) {
+  const ranges = layer.controllerUnboundRanges ?? [];
+  const target = ranges.find(row => row.controllerId === controllerId && row.startMs === startMs);
+  const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
+  const character = project.characters.find(row => row.id === characterId);
+  const controllers = character?.mode === 'adaptive-parts' ? character.controllers ?? [] : [];
+  const controller = controllers.find(row => row.id === controllerId);
+  if (!target || !controller) return [];
+  const expressions = shot.timelineEvents.filter(event => event.type === 'expression').filter(event => event.layerId === layer.id);
+  const inside = (event: typeof expressions[number], range: typeof target) =>
+    range.startMs <= event.startMs && event.startMs <= range.endMs &&
+    event.endMs <= Math.max(range.endMs, event.startMs + 1);
+  const hasOwnedFace = (range: typeof target) =>
+    expressions.some(event => event.localControllerBakeId === range.controllerId && inside(event, range));
+  if (hasOwnedFace(target)) return [];
+  const canStillAuthorExpression = controller.samples.some(sample => sample.expressionId);
+  const faceOwners = new Set(controllers.filter(row => row.id !== controllerId &&
+    row.samples.some(sample => sample.expressionId)).map(row => row.id));
+  // A range with explicit expression ownership cannot claim unmarked legacy
+  // expressions. Only competing unmarked ranges affect manual candidates.
+  const competing = canStillAuthorExpression ? [] : ranges.filter(row => faceOwners.has(row.controllerId) && !hasOwnedFace(row));
+  return expressions.filter(event => !event.localControllerBakeId && inside(event, target) &&
+    !competing.some(range => inside(event, range)));
+}
+
+export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,
+  now: () => Date = () => new Date(), legacyExpressionIds?: readonly string[]): Project {
+  const shot = project.shots.find(row => row.id === shotId);
+  const layer = shot?.layers.find(row => row.id === layerId);
+  const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+  const character = project.characters.find(row => row.id === characterId);
+  if (!shot || !layer || layer.locked || character?.mode !== 'adaptive-parts' || !character.controllers?.some(row => row.id === controllerId))
+    throw new Error('找不到可编辑的原角色控制器。');
+  const ranges = layer.controllerUnboundRanges ?? [];
+  const targets = ranges.filter(row => row.controllerId === controllerId && row.startMs === startMs);
+  if (targets.length !== 1) throw new Error('找不到唯一的角色控制器烘焙片段。');
+  const target = targets[0]!;
+  const candidates = legacyCharacterBakeExpressions(project, shot, layer, controllerId, startMs);
+  if (candidates.length && legacyExpressionIds === undefined)
+    throw new Error('旧版区间的表情没有归属，请明确选择要移除的表情（不移除可提交空列表）。');
+  const selected = new Set(legacyExpressionIds);
+  if ([...selected].some(id => !candidates.some(event => event.id === id)))
+    throw new Error('所选表情已变化或不属于这段旧版区间，请重新检查。');
+  const remaining = ranges.filter(row => row !== target);
+  const others = remaining.filter(row => row.controllerId === controllerId);
+  const belongsToOther = (time: number) => others.some(row => time >= row.startMs && time <= row.endMs);
+  const dropped = (time: number) => time >= target.startMs && time <= target.endMs && !belongsToOther(time);
+  const motion = layer.shotMotion;
+  const tracks = motion?.tracks.flatMap(track => {
+    if (track.localControllerBakeId !== controllerId) return [track];
+    if (!others.length) return [];
+    return [{ ...track, keys: track.keys.filter(key => key.timeMs === 0 || !dropped(key.timeMs)) }];
+  });
+  const restored = { ...layer, controllerUnboundRanges: remaining.length ? remaining : undefined,
+    shotMotion: motion && tracks ? { ...motion, tracks } : motion };
+  const nextShot = { ...shot, layers: shot.layers.map(row => row === layer ? restored : row),
+    timelineEvents: shot.timelineEvents.filter(event => !selected.has(event.id) && (event.type !== 'expression' ||
+      event.layerId !== layer.id || event.localControllerBakeId !== controllerId || !dropped(event.startMs))) };
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row === shot ? nextShot : row), updatedAt: now().toISOString() });
+}
+
 /**
  * Q65/U15: Bakes a Controller's evaluated output over `[rangeStartMs, rangeEndMs]`
  * into ordinary editable `shotMotion` tracks (merging redundant collinear keys cleanly)
@@ -535,6 +598,13 @@ export function bakeControllerRangeToKeyframes(
   const startMs = Math.max(0, Math.min(shot.durationMs, quantizeFrame(rawStartMs)));
   const endMs = Math.max(startMs, Math.min(shot.durationMs, quantizeFrame(rawEndMs)));
   if (endMs <= startMs) throw new Error('展开区间必须具有正时长。');
+  const sameController = (layer.controllerUnboundRanges ?? []).filter(row => row.controllerId === controllerId);
+  if (sameController.some(row => row.startMs === startMs && row.endMs === endMs)) {
+    const live = restoreCharacterControllerRange(project, shotId, layerId, controllerId, startMs, now);
+    return bakeControllerRangeToKeyframes(live, shotId, layerId, controllerId, rawStartMs, rawEndMs, now);
+  }
+  if (sameController.some(row => row.startMs <= endMs && startMs <= row.endMs))
+    throw new Error('与已有烘焙片段部分重叠，请先还原那段。');
 
   // Sample every Project FPS frame across [startMs, endMs]
   const startFrame = frameIndexForTimeMs(startMs);
@@ -653,7 +723,8 @@ export function bakeControllerRangeToKeyframes(
   const baseMotion = createCharacterPartAnimationClip(project, shot.id, layer.id);
 
   const nextUnboundRanges = [
-    ...(layer.controllerUnboundRanges ?? []),
+    ...(layer.controllerUnboundRanges ?? []).filter(range =>
+      range.controllerId !== controllerId || range.startMs !== startMs || range.endMs !== endMs),
     { controllerId, startMs, endMs },
   ];
 
@@ -683,6 +754,7 @@ export function bakeControllerRangeToKeyframes(
             startMs: runStart,
             endMs: runEnd,
             expressionId: runExpr,
+            localControllerBakeId: controllerId,
           });
         }
         if (curr) {
@@ -693,21 +765,7 @@ export function bakeControllerRangeToKeyframes(
     }
   }
 
-  const nextTimelineEvents =
-    bakedExpressionEvents.length === 0
-      ? shot.timelineEvents
-      : [
-          ...shot.timelineEvents.filter(
-            (ev) =>
-              !(
-                ev.type === 'expression' &&
-                ev.layerId === layer.id &&
-                ev.startMs >= startMs &&
-                ev.endMs <= endMs
-              ),
-          ),
-          ...bakedExpressionEvents,
-        ];
+  const nextTimelineEvents = bakedExpressionEvents.length ? [...shot.timelineEvents, ...bakedExpressionEvents] : shot.timelineEvents;
 
   const nextShot: Shot = {
     ...shot,

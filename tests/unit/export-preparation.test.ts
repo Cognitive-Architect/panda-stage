@@ -1,5 +1,7 @@
+import * as compositionPlayback from '../../src/domain/composition-playback';
+import { addCompositionInstance, createBlankComposition, saveCompositionContent } from '../../src/domain/services/CompositionService';
 import { inspectProduction } from '../../src/main/services/export-production-check';
-import { configureFormalOutput } from '../../src/shared/export-output-profile';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { deliveryProject } from '../../src/shared/export-delivery';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -54,7 +56,7 @@ import {
 } from '../../src/shared/export-preparation-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { planPngSequenceFrames } from '../../src/shared/export-types';
+import { formalFrameCount, planPngSequenceFrames, resolveExportScope } from '../../src/shared/export-types';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import * as assetReferences from '../../src/domain/validators/referenceScanner';
 import {
@@ -1970,6 +1972,59 @@ describe('DL-01 export preparation domain rules', () => {
 });
 
 describe('ExportPreparationService', () => {
+  it('freezes reopened one-, two-, and four-frame editable compositions without padding the formal output', async () => {
+    const { copyCompositionPerformanceRange } = await import('../../src/domain/services/CompositionService');
+    const media = new Map<string, Uint8Array>();
+    let project = projectWithMedia(media);
+    const definitions = ([60, 83, 167] as const).map((endMs, index) => {
+      const edited = copyCompositionPerformanceRange(project, IDS.shot, {
+        name: `Delivery ${index + 1}`, layerIds: [IDS.layerAsset], startMs: 42, endMs,
+      });
+      project = edited.project;
+      return edited.compositionId;
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
+    const fixture = await harness({ project: reopened, media });
+    for (const [index, compositionId] of definitions.entries()) {
+      const selection = await selectOutput(fixture, `short-${index}.mp4`);
+      const prepared = await fixture.service.prepare({ ...requestFor(fixture, selection.selectionId),
+        composition: { kind: 'definition', compositionId } });
+      expect(prepared.status === 'BLOCK' ? prepared.issues : prepared.status).toEqual('PREPARATION_READY');
+      if (prepared.status !== 'PREPARATION_READY') throw new Error('Short definition could not be frozen');
+      const frozen = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);
+      expect(frozen.candidate.project.shots[0]?.projectedCompositionId).toBe(compositionId);
+      if (!frozen.candidate.scope) throw new Error('Short definition was frozen without an export scope');
+      const scope = resolveExportScope(frozen.candidate.project, frozen.candidate.scope);
+      expect(formalFrameCount(scope.durationMs, 24)).toBe([1, 2, 4][index]);
+      fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
+    }
+    expect(fixture.getCurrent().project.shots[0]?.id).toBe(IDS.shot);
+    expect(fixture.getCurrent().project.shots[0]?.projectedCompositionId).toBeUndefined();
+  });
+
+  it('freezes the original dirty snapshot but gives the formal export an isolated native stage and media', async () => {
+    const { sealComposition, setCompositionCrop } = await import('../../src/domain/services/CompositionService');
+    const media = new Map<string, Uint8Array>();
+    const base = projectWithMedia(media);
+    const sealed = sealComposition(base, IDS.shot, { name: 'Reusable performance', layerIds: [IDS.layerAsset] });
+    const project = setCompositionCrop(sealed.project, sealed.definition.id, { x: 60, y: 40, width: 640, height: 480 });
+    const fixture = await harness({ project, media });
+    const selection = await selectOutput(fixture);
+    const request = requestFor(fixture, selection.selectionId);
+    const result = await fixture.service.prepare({ ...request, composition: { kind: 'definition', compositionId: sealed.definition.id } });
+    expect(result.status === 'BLOCK' ? result.issues : result.status).toBe('PREPARATION_READY');
+    if (result.status !== 'PREPARATION_READY') return;
+    const { snapshotId } = result.candidate;
+    const acquired = await fixture.service.acquireCandidateForExport(snapshotId);
+    expect(acquired.candidate.stageSize).toEqual({ width: 640, height: 480 });
+    expect(acquired.candidate.project.shots.map(shot => shot.id)).toEqual([sealed.definition.id]);
+    expect(acquired.candidate.mediaManifest).toHaveLength(1);
+    expect(fixture.getCurrent().project.shots[0]?.id).toBe(IDS.shot);
+    fixture.service.releaseCandidateExport(snapshotId);
+    fixture.setCurrent({ ...fixture.getCurrent(), project: { ...project, name: 'Changed source' } });
+    await expect(fixture.service.acquireCandidateForExport(snapshotId)).rejects.toThrow('PROJECT_SNAPSHOT_CHANGED');
+  });
+
   it('freezes the actual dirty Project revision and copies verified source content', async () => {
     const fixture = await harness();
     const selection = await selectOutput(fixture);
@@ -3255,4 +3310,79 @@ describe('ExportPreparationService', () => {
       code: 'ENOENT',
     });
   });
+});
+
+it('freezes a chosen repeated sequence on its own clock without replacing the saved source selection', async () => {
+  const media = new Map<string, Uint8Array>();
+  const original = projectWithMedia(media);
+  const sequenceId = randomUUID();
+  const project = ProjectSchema.parse({ ...original, editorialSequences: [{ id: sequenceId, name: '预告',
+    occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 100, sourceOutMs: 900 },
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 1200, sourceOutMs: 2200 }],
+    range: { startMs: 800, endMs: 1600 },
+  }] });
+  const f = await harness({ media, project });
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId),
+    scope: { kind: 'sequence', sequenceId, selectedRange: true } });
+  if (result.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(result));
+  expect(result.candidate.project.activeEditorialSequenceId).toBe(sequenceId);
+  expect(result.candidate.project.shots).toEqual(project.shots);
+  expect(f.getCurrent().project.activeEditorialSequenceId).toBeUndefined();
+  expect(result.candidate.scope).toEqual({ kind: 'sequence', sequenceId, selectedRange: true });
+});
+
+it('requires nested recordings only in the chosen editorial audio window, and never walks audio for silent output', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const assetId = randomUUID(), sequenceId = randomUUID(), clipId = randomUUID();
+  const source = createBlankComposition(ProjectSchema.parse({ ...base, assets: [...base.assets,
+    { id: assetId, kind: 'audio', name: '后半段录音', relativePath: 'assets/later.wav', durationMs: 250,
+      mimeType: 'audio/wav', sha256: 'a'.repeat(64) }] }), { name: '录音合成', durationMs: 1000 });
+  const recorded = saveCompositionContent(source.project, source.definition.id, { ...source.definition.content,
+    audioClips: [{ id: clipId, assetId, name: '后半段对白', role: 'dialogue', startMs: 500, endMs: 750, offsetMs: 0, volume: 1 }] });
+  const placed = addCompositionInstance(recorded, IDS.shot, source.definition.id);
+  const project = ProjectSchema.parse({ ...placed.project, editorialSequences: [{ id: sequenceId, name: '剪辑',
+    occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }],
+    range: { startMs: 0, endMs: 250 },
+  }] });
+  const f = await harness({ media, project });
+  const short = await selectOutput(f, 'short.mp4');
+  const scope = { kind: 'sequence' as const, sequenceId };
+  const trimmed = await f.service.prepare({ ...requestFor(f, short.selectionId), scope: { ...scope, selectedRange: true } });
+  expect(trimmed).toMatchObject({ status: 'PREPARATION_READY' });
+  const full = await selectOutput(f, 'full.mp4');
+  expect(await f.service.prepare({ ...requestFor(f, full.selectionId), scope })).toMatchObject({
+    status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
+  });
+  const silent = await selectOutput(f, 'silent.mp4');
+  const walk = vi.spyOn(compositionPlayback, 'resolveCompositionAudioClips');
+  expect(await f.service.prepare({ ...requestFor(f, silent.selectionId), scope,
+    output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } })).toMatchObject({ status: 'PREPARATION_READY' });
+  expect(walk).not.toHaveBeenCalled();
+});
+
+it('freezes portrait packaging and shifted captions without writing into the original cut', async () => {
+  const media = new Map<string, Uint8Array>();
+  const original = projectWithMedia(media);
+  const sequenceId = randomUUID(), profileId = randomUUID(), headId = randomUUID();
+  const project = ProjectSchema.parse({ ...original,
+    shots: [...original.shots, { ...original.shots[0], id: headId, name: '片头', durationMs: 500, dialogues: [] }],
+    editorialSequences: [{ id: sequenceId, name: '正片',
+      occurrences: [{ id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2400 }],
+      subtitleCues: [{ id: randomUUID(), startMs: 200, endMs: 900, text: '旧交付字幕。' }],
+      presentations: [{ id: profileId, name: '竖版', width: 360, height: 640, fit: 'cover', introShotId: headId,
+        watermark: { assetId: IDS.assetBg, opacity: 0.5, scale: 0.12 } }],
+    }] });
+  const f = await harness({ media, project });
+  const chosen = await selectOutput(f);
+  const result = await f.service.prepare({ ...requestFor(f, chosen.selectionId), scope: { kind: 'sequence', sequenceId, profileId } });
+  if (result.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(result));
+  expect(result.candidate.renderSettings).toMatchObject({ width: 360, height: 640, fit: 'crop' });
+  expect(result.candidate.project.editorialSequences?.[0]?.subtitleCues?.[0]).toMatchObject({
+    startMs: 700, endMs: 1400, text: '旧交付字幕。',
+  });
+  expect(result.candidate.project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(true);
+  expect(f.getCurrent().project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(false);
+  expect(f.getCurrent().project.editorialSequences?.[0]?.subtitleCues?.[0]?.startMs).toBe(200);
 });

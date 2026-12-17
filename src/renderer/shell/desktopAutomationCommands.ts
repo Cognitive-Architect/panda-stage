@@ -1,3 +1,37 @@
+import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
+import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
+  saveSequenceSubtitles, writeSrt } from '../../domain/services/EditorialPresentationService';
+import { editorialMixClips, gainEnvelopeAt } from '../../domain/selectors/editorialMix';
+import { planShotMerge, planShotSplit } from '../../domain/services/ShotStructureService';
+import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
+  sequencesReferencingShot, switchEditorialSequence } from '../../domain/services/EditorialSequenceService';
+import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
+import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
+import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
+import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
+import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
+import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
+import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
+import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
+import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
+import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
+import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
+import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
+import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { sampleAttachedParticles } from '../../domain/particle-attachment';
+import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
+import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
+import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
+import { addCompositionInstance, createBlankComposition, forkCompositionInstance, planCompositionSeal, planCompositionUnwrap, sealComposition, setCompositionCrop, setCompositionInstanceCrop, setCompositionTiming, setCompositionVolume, unwrapCompositionInstance } from '../../domain/services/CompositionService';
+import { enterCompositionEditor, exitCompositionEditor } from './compositionEditorContext';
+import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
+import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
@@ -34,7 +68,7 @@ import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { queryDesktopProject } from './desktopAutomationQuery';
 import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
-  ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe,
+  ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe, saveActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
@@ -215,6 +249,7 @@ function buildScriptPlanFromCommand(
   command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.plan' | 'script.apply' }>,
 ): ScriptPerformancePlan {
   const baseOptions = {
+    direction: command.direction,
     ...(command.defaultDurationMs !== undefined ? { defaultDurationMs: command.defaultDurationMs } : {}),
     ...(command.speechPace !== undefined ? { speechPace: command.speechPace } : {}),
     ...(command.extendShotForPerformance !== undefined ? { extendShotForPerformance: command.extendShotForPerformance } : {}),
@@ -278,6 +313,11 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
   });
 
   return {
+    ...(plan.direction ? { direction: plan.direction, directedShots: plan.candidateProject?.shots.filter(shot => plan.createdShotIds.includes(shot.id))
+      .map(shot => ({ shotId: shot.id, style: shot.direction?.style.name, continuityWarnings: shot.direction?.continuityWarnings ?? [],
+        cameraKeyCount: shot.camera?.keys.length ?? 0,
+        framing: shot.camera?.keys.map(({ timeMs, zoom, centerX, centerY }) => ({ timeMs, zoom, centerX, centerY })),
+      })) } : {}),
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,
     unreadyDialogueCount: plan.unreadyDialogueCount,
@@ -347,17 +387,19 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
   if (command.name === 'production.reconcile') {
     return fail('UNAVAILABLE', 'Production reconciliation requires the formal desktop Genesis transaction.');
   }
-  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
+  if (command.name === 'asset.import' || command.name === 'resource.source' || command.name === 'resource.library' || command.name === 'resource.preview' || command.name === 'resource.apply' ||
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
+    return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
   if (command.name === 'asset.image.read' || command.name === 'animation.frame.read' || command.name === 'character.appearance.read') return fail('UNAVAILABLE', 'Image observation requires the official desktop dispatch.');
   if (command.name === 'asset.delete') return fail('UNAVAILABLE', 'Asset deletion requires the guarded desktop dispatch.');
   if (command.name === 'query') return queryDesktopProject(request.sessionId, command.target, command.snapshot);
@@ -373,7 +415,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
     return fail('UNAVAILABLE', 'Character appearance commands require the guarded desktop dispatch.');
   }
-  const current = editorProjectStore.getSnapshot();
+  const canonical = editorProjectStore.getSnapshot();
+  const view = editorProjectStore.getEditingSnapshot();
+  const current = 'shotId' in command && view?.project.shots.some(shot => shot.id === command.shotId)
+    ? view : canonical;
   if (!current || command.session.sessionId !== request.sessionId || command.session.projectId !== current.project.id ||
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
     return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
@@ -478,7 +523,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
       const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
       if (command.name === 'motion.mapping.plan') return { ok: true, data: { revision: current.revision, ...receipt } };
-      if (receipt.missingSourcePartIds.length && !command.allowPartial) return fail('COMMAND_FAILED', 'Review unmapped parts before applying.');
+      if (!command.allowPartial && (receipt.missingSourcePartIds.length ||
+        (command.boneRules?.length && receipt.missingSourceBoneIds.length))) {
+        return fail('COMMAND_FAILED', 'Review unmapped parts and bones before applying.');
+      }
       editorProjectStore.editProject(() => project, '映射角色动作');
       return outcome(current.revision, { command: command.name, ...receipt, actionId, eventId });
     }
@@ -557,6 +605,201 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicNodeAuthoring(project, command), '编辑元件内部节点');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
+    if (command.name === 'graphic.native.create') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = createBlankNativeGraphicDefinition(project, { name: command.title, width: command.width, height: command.height });
+        return { project: result.project, value: { animationId: result.animationId, name: result.name } };
+      }, '创建空白原生图形');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.draw') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = setNativeGraphicDrawing(project, command);
+        return { project: result.project, value: { animationId: result.animationId, frameOrdinal: result.authoredFrameOrdinal, nodePath: result.nodePath } };
+      }, '绘制原生轮廓');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'shot.structure') {
+      const { action } = command;
+      if (action.kind === 'list') return outcome(current.revision, { cuts: (current.project.shotSplitReceipts ?? [])
+        .map(({ id, leftId, rightId, cutMs }) => ({ operationId: id, leftId, rightId, cutMs })) });
+      if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { project, ...result } = action.kind === 'split'
+        ? planShotSplit(current.project, action.shotId, action.cutMs, action.operationId)
+        : planShotMerge(current.project, action.operationId);
+      const committed = action.commit && project !== current.project;
+      if (committed) editorProjectStore.editProject(() => project, action.kind === 'split' ? '拆分镜头与剪辑引用' : '合并镜头与剪辑引用');
+      return outcome(current.revision, { ...result, committed });
+    }
+    if (command.name === 'editorial.otio') {
+      const { action } = command;
+      if (action.kind === 'export') return outcome(current.revision, exportEditorialOtio(current.project, action.sequenceId, action.options));
+      if (action.kind === 'import' && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      const { project, ...report } = importEditorialOtio(current.project, action.text, action.options);
+      if (action.kind === 'import') editorProjectStore.editProject(() => project, '导入可编辑 OTIO 剪辑');
+      return outcome(current.revision, report);
+    }
+    if (command.name === 'editorial.presentation') {
+      const { action } = command, project = current.project;
+      const sequence = editorialSequence(project, action.sequenceId);
+      if (!sequence) return fail('INVALID_REQUEST', '找不到要包装的作品序列。');
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'list') return outcome(current.revision, { presentations: sequence.presentations ?? [],
+        subtitles: sequence.subtitleCues ?? [], isImported: sequence.subtitleCues !== undefined });
+      if (action.kind === 'srt.inspect') return outcome(current.revision, inspectSrt(action.text,
+        editorialClock(editorialView(project, sequence.id)).durationMs, action.styleId));
+      if (action.kind === 'srt.export') {
+        const view = action.profileId ? projectEditorialPresentation(project, sequence.id, action.profileId).project : project;
+        return outcome(current.revision, writeSrt(editorialSubtitles(view, sequence.id)));
+      }
+      if (action.kind === 'play') {
+        const presentation = projectEditorialPresentation(project, sequence.id, action.profileId);
+        const sample = editorialClock(presentation.project);
+        return outcome(current.revision, { profile: presentation.profile, prependedMs: presentation.prependedMs, durationMs: sample.durationMs,
+          previewed: !!sample.spans[0] && previewDraft(presentation.project, sample.spans[0].shot.id, 'project',
+            { width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit }) });
+      }
+      if (action.kind === 'subtitle.save') editorProjectStore.editProject(() => saveSequenceSubtitles(project, sequence.id, action.cues), '保存作品字幕');
+      else editorProjectStore.editProject(() => saveSequencePresentation(project, sequence.id, action.profile), '保存交付包装');
+      return outcome(current.revision, { sequenceId: sequence.id });
+    }
+    if (command.name === 'editorial.mix') {
+      const { action } = command, project = current.project;
+      const sequence = editorialSequence(project, action.sequenceId);
+      if (!sequence) return fail('INVALID_REQUEST', '找不到要混音的作品序列。');
+      if (action.kind === 'inspect') {
+        const view = editorialView(project, sequence.id), at = action.atMs;
+        return outcome(current.revision, { mix: sequence.audioMix, clips: editorialMixClips(view)?.slice(0, 128).map(clip => ({
+          id: clip.id, assetId: clip.assetId, role: clip.role, startMs: clip.startMs, endMs: clip.endMs,
+          ...(at === undefined ? {} : { playing: clip.startMs <= at && at < clip.endMs, gain: clip.volume * gainEnvelopeAt(clip.gainEnvelope, at) }),
+        })) });
+      }
+      if (action.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      editorProjectStore.editProject(() => saveEditorialSequence(project, { ...sequence, audioMix: action.mix }), '编辑作品混音');
+      return outcome(current.revision, { sequenceId: sequence.id });
+    }
+    if (command.name === 'editorial.sequence') {
+      const { action } = command, project = current.project;
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'inspect') return outcome(current.revision, {
+        activeId: project.activeEditorialSequenceId, sequences: action.sequenceId
+          ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
+      });
+      if (action.kind === 'references') return outcome(current.revision, { references: sequencesReferencingShot(project, action.shotId) });
+      if (action.kind === 'play' || action.kind === 'locate') {
+        const view = editorialView(project, action.sequenceId);
+        if (action.kind === 'locate') {
+          const { shot, transition, ...position } = mapProjectTime(view, action.timeMs);
+          if (action.jump && shot) { shotStore.select(shot.id); timelineUiStore.seek(position.shotLocalTimeMs, shot.durationMs); }
+          return outcome(current.revision, { ...position, shotId: shot?.id, ...(transition ? { transition: {
+            kind: transition.kind, progress: transition.progress, outgoingShotId: transition.outgoingShot.id,
+            outgoingTimeMs: transition.outgoingTimeMs, outgoingOccurrenceId: transition.outgoingOccurrenceId } } : {}) });
+        }
+        const first = editorialClock(view).spans[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(view, first.shot.id, 'project') });
+      }
+      const next = action.kind === 'save' ? saveEditorialSequence(project, action.sequence)
+        : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
+        : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
+        : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
+      editorProjectStore.editProject(() => next, '编辑作品序列');
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId });
+    }
+    if (command.name === 'storyboard') {
+      const { action } = command;
+      if ('expectedRevision' in action && action.expectedRevision !== current.revision)
+        return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'inspect') return outcome(current.revision, { shots: current.project.shots
+        .filter(shot => !action.shotId || shot.id === action.shotId).slice(0, 128).map(shot => ({
+          shotId: shot.id, title: shot.name, notes: shot.storyboard, durationMs: shot.durationMs,
+          dialogue: shot.dialogues.map(line => ({ id: line.id, text: line.text, startMs: line.startMs, endMs: line.endMs, voiced: !!line.audioClipId })),
+        })) });
+      if (action.kind === 'play') {
+        const first = current.project.shots[0];
+        return outcome(current.revision, { previewed: !!first && previewDraft(storyboardPlayback(current.project), first.id, 'project') });
+      }
+      if (action.kind === 'edit') {
+        editorProjectStore.editProject(project => editStoryboard(project, action.shotId, action.notes), '编辑分镜');
+        return outcome(current.revision, { shotId: action.shotId });
+      }
+      const batch = planStoryboardDurations(current.project, action.updates);
+      if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
+      return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
+    }
+    if (command.name === 'script.rework.list') {
+      const source = current.project.genesisScriptSources?.find(row => row.id === command.sourceId);
+      if (!source) throw new Error('没有找到此剧本。');
+      return outcome(current.revision, { receipts: source.reworkReceipts?.map(row => ({
+        id: row.id, scope: row.scope, shotIds: row.changedShotIds,
+        remainingChanges: row.changes.length - (row.reverted?.length ?? 0),
+      })) ?? [] });
+    }
+    if (command.name === 'script.rework.withdraw.preview' || command.name === 'script.rework.withdraw') {
+      const { project, applied, conflicts } = withdrawScriptRework(current.project, command.sourceId, command.receiptId);
+      if (command.name === 'script.rework.withdraw' && applied > 0)
+        editorProjectStore.editProject(() => project, '撤回局部剧本返工');
+      return outcome(current.revision, { receiptId: command.receiptId, reversibleChanges: applied, conflicts });
+    }
+    if (command.name === 'script.style.list')
+      return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])] });
+    if (command.name === 'script.style.save') {
+      editorProjectStore.editProject(project => saveDirectorStyle(project, command.style), '保存导演规则');
+      return outcome(current.revision, { styleId: command.style.id });
+    }
+    if (command.name === 'character.vector-skin.create' || command.name === 'character.vector-skin.paint' || command.name === 'character.vector-skin.weight') {
+      const service = new CharacterVectorSkinService();
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        if (command.name === 'character.vector-skin.create') {
+          const next = service.create(project, command.characterId, command);
+          const skin = service.list(next, command.characterId).find(row => row.partId === command.partId);
+          return { project: next, value: { skinId: skin?.id, changedAnchors: 0 } };
+        }
+        const result = command.name === 'character.vector-skin.weight'
+          ? service.setAnchorWeight(project, command.characterId, command.skinId, command.edit)
+          : service.paint(project, command.characterId, command.skinId, command.stroke);
+        return { project: result.project, value: { skinId: command.skinId, changedAnchors: result.changedAnchors } };
+      }, '修改矢量蒙皮权重');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
+      const plan = planEditableSvg(command.svg);
+      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, warnings: plan.warnings };
+      if (command.name === 'graphic.native.svg.inspect') return outcome(current.revision, { command: command.name, ...report });
+      const imported = editorProjectStore.editProjectWithResult(project => {
+        const result = createNativeGraphicFromSvgPlan(project, plan, { name: command.title });
+        return { project: result.project, value: result.animationId };
+      }, '导入可编辑 SVG');
+      return outcome(current.revision, { command: command.name, animationId: imported.value, ...report });
+    }
+    if (command.name === 'graphic.native.svg.export') {
+      const definition = current.project.animations.find(row => row.id === command.animationId);
+      if (!definition || !isNativeFlaGraphicDefinition(definition)) throw new Error('请选择原生图形定义。');
+      const report = exportNativeGraphicSvg(definition, command.frameOrdinal);
+      return outcome(current.revision, { command: command.name, ...report });
+    }
+    if (command.name === 'graphic.native.boolean') {
+      if (!command.apply) {
+        const report = nativeGraphicBoolean(current.project, command);
+        return outcome(current.revision, { command: command.name, empty: report.empty, authoredFrameOrdinal: report.authoredFrameOrdinal,
+          regions: report.regions, invalidatedTweenIds: report.invalidatedTweenIds, leftPath: report.leftPath, rightPath: report.rightPath });
+      }
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = nativeGraphicBoolean(project, command);
+        return { project: edited.project, value: { authoredFrameOrdinal: edited.authoredFrameOrdinal, regions: edited.regions,
+          invalidatedTweenIds: edited.invalidatedTweenIds, empty: edited.empty } };
+      }, '提交矢量布尔结果');
+      return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'graphic.native.attach') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = attachNativeGraphicPart(project, { ...command, partName: command.title });
+        return { project: result.project, value: { partId: result.partId, animationId: command.animationId, characterId: command.characterId } };
+      }, '装配原生矢量部件');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
     if (command.name === 'graphic.create' || command.name === 'graphic.edit' || command.name === 'graphic.instance.detach') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopGraphicEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
@@ -605,9 +848,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         shotId: command.shotId, layerId: command.layerId, poseId: command.poseId, timeMs: command.timeMs, editMode: command.editMode, ...details } };
     }
     if (command.name === 'character.body-pose.save' || command.name === 'character.body-pose.apply' ||
-        command.name === 'character.body-pose.delete') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopBodyPose(project, command),
-        command.name === 'character.body-pose.save' ? '保存身体姿势' : command.name === 'character.body-pose.delete' ? '删除身体姿势' : '应用身体姿势');
+        command.name === 'character.body-pose.delete' || command.name === 'character.body-pose.action') {
+      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopBodyPose>["value"]>(project => applyDesktopBodyPose(project, command),
+        command.name === 'character.body-pose.save' ? '保存身体姿势' : command.name === 'character.body-pose.delete' ? '删除身体姿势' : command.name === 'character.body-pose.action' ? '另存姿势动作' : '应用身体姿势');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'character.bone.keyframe') {
@@ -792,7 +1035,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
-      return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
+      const first = plan.createdShotIds[0];
+      const previewed = !!(command.previewCandidate && plan.candidateProject && first && previewDraft(plan.candidateProject, first));
+      return outcome(current.revision, { command: command.name, previewed, ...summarizeScriptPlan(plan, command.includeBindings ? current.project : undefined) });
     }
     if (command.name === 'script.apply') {
       type ScriptApplyOutcome =
@@ -887,6 +1132,246 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps,
         ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+    }
+    if (command.name === 'effects.adjustment.set') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const adjusted = setAdjustmentLayer(project, command.shotId, command);
+        return { project: adjusted.project, value: adjusted.layer };
+      }, '保存调整层与作用域');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId,
+        layerId: result.value.id, adjustment: result.value.adjustment, zIndex: result.value.zIndex });
+    }
+    if (command.name === 'effects.adjustment.inspect') {
+      const shot = current.project.shots.find(row => row.id === command.shotId) ??
+        current.project.compositions?.find(row => row.content.id === command.shotId)?.content;
+      if (!shot) return fail('NOT_FOUND', '找不到该调整层作用域。');
+      return outcome(current.revision, { command: command.name, shotId: shot.id,
+        adjustments: shot.layers.filter(row => row.adjustment).map(row =>
+          ({ layerId: row.id, name: row.name, adjustment: row.adjustment, zIndex: row.zIndex, effects: row.effectStack })) });
+    }
+    if (command.name === 'effects.stack.edit') {
+      const edited = editorProjectStore.editProject(project =>
+        editLayerEffectStack(project, command.shotId, command.layerIds, command.edit), '编辑有序图层效果');
+      const shot = edited.shots.find(shot => shot.id === command.shotId) ?? edited.compositions?.find(row => row.content.id === command.shotId)?.content;
+      const layers = shot?.layers.filter(layer => command.layerIds.includes(layer.id));
+      return outcome(current.revision, { command: command.name,
+        layers: layers?.map(layer => ({ layerId: layer.id, effectStack: layer.effectStack ?? [] })) ?? [] });
+    }
+    if (command.name === 'effects.stack.inspect') {
+      const shot = current.project.shots.find(shot => shot.id === command.shotId) ??
+        current.project.compositions?.find(row => row.content.id === command.shotId)?.content;
+      const layer = shot?.layers.find(row => row.id === command.layerId);
+      if (!layer) return fail('NOT_FOUND', '找不到该效果图层。');
+      return outcome(current.revision, { command: command.name, layerId: layer.id, legacy: layer.visualEffects,
+        effects: layer.effectStack ?? [], evaluated: evaluateLayerEffectStack(layer.effectStack, command.timeMs ?? 0) ?? [] });
+    }
+    if (command.name === 'effects.emitter.set') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = setParticleEmitter(project, command.shotId, { layerId: command.layerId, assetId: command.assetId,
+          name: command.title, position: command.position, emitter: command.emitter });
+        return { project: edited.project, value: edited.layer };
+      }, '设置粒子发射器');
+      return outcome(current.revision, { command: command.name, layerId: result.value.id, emitter: result.value.particleEmitter });
+    }
+    if (command.name === 'effects.emitter.sample') {
+      const shot = current.project.shots.find(row => row.id === command.shotId);
+      const layer = shot?.layers.find(row => row.id === command.layerId);
+      if (!shot || !layer?.particleEmitter) return fail('NOT_FOUND', '找不到粒子发射器。');
+      const time = Math.min(command.timeMs, shot.durationMs);
+      const evaluated = evaluateShotAtTime(shot, time, current.project).layers.find(row => row.id === layer.id);
+      const particles = evaluated ? sampleAttachedParticles(current.project, shot, layer, evaluated, time) : [];
+      return outcome(current.revision, { command: command.name, layerId: layer.id, timeMs: command.timeMs, particles });
+    }
+    if (command.name === 'effects.inspect') {
+      const shot = current.project.shots.find(row => row.id === command.shotId);
+      if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
+      return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
+        markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [] });
+    }
+    if (command.name === 'effects.marker.set') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const edited = setEffectMarker(project, command.shotId, { id: command.markerId, name: command.title, timeMs: command.timeMs });
+        return { project: edited.project, value: edited.marker };
+      }, '设置特效时间标记');
+      return outcome(current.revision, { command: command.name, marker: result.value });
+    }
+    if (command.name === 'effects.bind' || command.name === 'effects.burst.generate') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const changed = command.name === 'effects.burst.generate'
+          ? generateLinkedBurst(project, command)
+          : bindEffectCue(project, command.shotId, { driver: command.driver, name: command.title, sourceLayerId: command.sourceLayerId,
+            layerIds: command.layerIds, eventIds: command.eventIds, audioClipIds: command.audioClipIds });
+        return { project: changed.project, value: changed.cue };
+      }, '生成并关联特效');
+      return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'effects.unbind') {
+      editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
+      return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'composition.list') return outcome(current.revision, {
+      command: command.name, compositions: (current.project.compositions ?? []).map(item =>
+        ({ id: item.id, name: item.name, contentId: item.content.id, width: item.width, height: item.height, durationMs: item.content.durationMs })),
+    });
+    if (command.name === 'composition.plan-unwrap') {
+      const { blockers, notices } = planCompositionUnwrap(editorProjectStore.getEditingSnapshot()!.project, command.shotId, command.layerId);
+      return outcome(current.revision, { command: command.name, blockers, notices });
+    }
+    if (command.name === 'composition.independent') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = forkCompositionInstance(project, command.shotId, command.layerId, command.title);
+        return { project: result.project, value: { definitionId: result.definition.id, layerId: result.instance.id } };
+      }, '独立化合成实例');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'composition.unwrap') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = unwrapCompositionInstance(project, command.shotId, command.layerId);
+        return { project: result.project, value: { layerIds: result.layerIds, notices: result.notices } };
+      }, '展开合成实例');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'composition.parameter.expose') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const exposed = exposeCompositionParameter(project, command.compositionId, command.title, command.target);
+        return { project: exposed.project, value: exposed.parameter };
+      }, '公开合成参数');
+      return outcome(current.revision, { command: command.name, parameter: result.value });
+    }
+    if (command.name === 'composition.parameter.set') {
+      editorProjectStore.editProject(project =>
+        setCompositionParameterOverride(project, command.shotId, command.layerId, command.parameterId, command.value), '覆盖合成实例');
+      return outcome(current.revision, { command: command.name, parameterId: command.parameterId, layerId: command.layerId });
+    }
+    if (command.name === 'composition.crop') {
+      editorProjectStore.editProject(project => setCompositionCrop(project, command.compositionId, command.crop), '设置合成裁剪');
+      return outcome(current.revision, { command: command.name, definitionId: command.compositionId, crop: command.crop });
+    }
+    if (command.name === 'composition.crop.instance') {
+      editorProjectStore.editProject(project => setCompositionInstanceCrop(project, command.shotId, command.layerId, command.crop), '裁剪这个合成实例');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, crop: command.crop });
+    }
+    if (command.name === 'composition.timing') {
+      editorProjectStore.editProject(project => setCompositionTiming(project, command.shotId, command.layerId, command.timing), '设置合成实例播放');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId });
+    }
+    if (command.name === 'composition.audio.volume') {
+      editorProjectStore.editProject(project => setCompositionVolume(project, command.shotId, command.layerId, command.volume), '设置合成实例音量');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, volume: command.volume });
+    }
+    if (command.name === 'composition.audio.nudge') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const result = nudgeCompositionAudio(project, command);
+        return { project: result.project, value: { deltaMs: result.deltaMs, milliseconds: result.milliseconds, signedRate: result.signedRate } };
+      }, '校正此合成实例声音');
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, parameterId: command.parameterId, ...changed.value });
+    }
+    if (command.name === 'composition.audio.inspect') {
+      const shot = current.project.shots.find(shot => shot.id === command.shotId);
+      if (!shot) return fail('COMMAND_FAILED', '找不到目标镜头，未更改工程。');
+      const time = command.timeMs;
+      const clips = collectCompositionAudioOccurrences(current.project, shot).filter(clip => clip.instancePath?.length &&
+        (!command.layerId || clip.instancePath[0]?.layerId === command.layerId) &&
+        (time === undefined || clip.startMs <= time && time < clip.endMs));
+      return outcome(current.revision, { command: command.name, shotId: shot.id, clips });
+    }
+    if (command.name === 'composition.path.trace') return outcome(current.revision, { command: command.name,
+      ...observeCompositionPath(current.project, command.shotId, command.timeMs, command.path),
+    });
+    if (command.name === 'composition.path.locate') {
+      const result = locateCompositionSourceFrame(current.project, command.shotId, command.path, command.frameIndex, command.passes);
+      if (command.movePlayhead) {
+        const shot = current.project.shots.find(item => item.id === command.shotId);
+        const time = result.samples[0]?.parentTimeMs;
+        if (!shot || time == null) return fail('COMMAND_FAILED', '合成路径已变化；未移动播放头。');
+        shotStore.select(shot.id);
+        timelineUiStore.seek(time, shot.durationMs);
+      }
+      return outcome(current.revision, { command: command.name, ...result });
+    }
+    if (command.name === 'composition.enter') return outcome(current.revision, {
+      command: command.name, ...enterCompositionEditor(command.compositionId, command.layerId),
+    });
+    if (command.name === 'composition.exit') return outcome(current.revision, { command: command.name, ...exitCompositionEditor() });
+    if (command.name === 'composition.plan-seal') {
+      const view = editorProjectStore.getEditingSnapshot()!.project;
+      const planned = planCompositionSeal(view, command.shotId, command);
+      return outcome(current.revision, { command: command.name, blockers: planned.blockers, media: planned.media });
+    }
+    if (command.name === 'composition.performance.copy') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...value } = copyCompositionPerformanceRange(project, command.shotId, { ...command, name: command.title });
+        return { project: next, value };
+      }, '复制可再编辑的表演片段');
+      return outcome(current.revision, { command: command.name, ...changed.value });
+    }
+    if (command.name === 'composition.create' || command.name === 'composition.place' || command.name === 'composition.seal') {
+      if (command.name === 'composition.place') {
+        const placed = editorProjectStore.editProjectWithResult(project => {
+          const change = addCompositionInstance(project, command.shotId, command.compositionId, command);
+          return { project: change.project, value: { layerId: change.layer.id, compositionId: command.compositionId } };
+        }, '放置合成实例');
+        return outcome(current.revision, { command: command.name, ...placed.value });
+      }
+      if (command.name === 'composition.seal') {
+        const view = editorProjectStore.getEditingSnapshot()!.project;
+        const linked = planCompositionSeal(view, command.shotId, command).media.audio.filter(item => item.linkedOnly);
+        if (linked.length) {
+          const names = linked.slice(0, 5).map(item => `${item.name} (${item.id})`).join('、');
+          return fail('COMMAND_FAILED', `未移动任何内容。另有 ${linked.length} 段关联录音：${names}。用 composition.plan-seal 查看完整清单，并通过 audioClipIds 明确选择后再封装。`);
+        }
+      }
+      const authored = editorProjectStore.editProjectWithResult(project => {
+        if (command.name === 'composition.create') {
+          const change = createBlankComposition(project, { ...command, name: command.title });
+          return { project: change.project, value: { definitionId: change.definition.id, contentId: change.definition.content.id, layerId: null as string | null } };
+        }
+        const sealed = sealComposition(project, command.shotId, { ...command, name: command.title });
+        return { project: sealed.project, value: { definitionId: sealed.definition.id, contentId: sealed.definition.content.id, layerId: sealed.instance.id } };
+      }, command.name === 'composition.create' ? '新建合成' : '封装选区为合成');
+      return outcome(current.revision, { command: command.name, ...authored.value });
+    }
+    if (command.name === 'resource.library.installation.mode') {
+      const change = editorProjectStore.editProjectWithResult(project => ({
+        project: editNativeLibraryMode(project, command.installationId, command.expectedVersionId, command.mode),
+        value: { installationId: command.installationId, mode: command.mode },
+      }), '设置资源库版本关系');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'character.library.mode') {
+      const change = editorProjectStore.editProjectWithResult(project => ({
+        project: setResourceLibraryCharacterMode(project, command.characterId, command.entryId, command.expectedVersionId, command.mode),
+        value: { characterId: command.characterId, mode: command.mode },
+      }), '设置角色与资源库的关联');
+      return outcome(current.revision, { command: command.name, ...change.value });
+    }
+    if (command.name === 'recipe.ensemble.extract.plan' || command.name === 'recipe.ensemble.extract.apply') {
+      const input = { ...command, name: command.title };
+      if (command.name === 'recipe.ensemble.extract.plan') {
+        return outcome(current.revision, { command: command.name, ...planEnsembleExtraction(current.project, input) });
+      }
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...report } = extractEnsembleRecipe(project, input);
+        return { project: next, value: report };
+      }, '提取可复用多人表演');
+      return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'recipe.ensemble.save') {
+      const changed = editorProjectStore.editProjectWithResult(project => {
+        const next = saveActionRecipe(project, { name: command.title, steps: [], ensemble: command.ensemble }, command.recipeId);
+        return { project: next, value: command.recipeId ?? next.actionRecipes?.at(-1)?.id };
+      }, '保存多人表演配方');
+      return outcome(current.revision, { command: command.name, recipeId: changed.value });
+    }
+    if (command.name === 'recipe.ensemble.preview' || command.name === 'recipe.ensemble.apply') {
+      const draft = applyEnsembleRecipe(current.project, command.run);
+      const { project: next, ...report } = draft;
+      if (command.name === 'recipe.ensemble.preview') {
+        const previewed = report.applied > 0 && previewDraft(next, command.run.shotId);
+        return outcome(current.revision, { command: command.name, ...report, previewed });
+      }
+      if (report.applied > 0) editorProjectStore.editProject(() => next, '应用多人表演配方');
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'recipe.preview') {
       const change = editProject(current.project, { ...command, name: 'recipe.apply' });

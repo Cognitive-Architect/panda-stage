@@ -47,6 +47,22 @@ it('finds held and recurring character drawings without publishing job-local ras
   expect(job.keyFor(IDS.shot, 1000)).toBeUndefined();
 });
 
+it('does not reuse the first bitmap of an enabled image spring', () => {
+  const p = buildProject();
+  const shot = p.shots[0]!;
+  const prop = shot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const make = (enabled: boolean) => ProjectSchema.parse({ ...p, shots: [{ ...shot, backgroundLayerId: null, layers: [{
+    ...prop, proceduralMotion: [{ id: randomUUID(), kind: 'spring', enabled, strength: 1,
+      startMs: 0, endMs: 1000, displacement: { x: 0, y: -80 }, cycles: 1.5, decay: 2 }],
+  }] }] });
+  const moving = reuse(frozen(make(true)));
+  expect(moving.keyFor(IDS.shot, 0)).toBeUndefined();
+  expect(moving.keyFor(IDS.shot, 500)).toBeUndefined();
+  const still = reuse(frozen(make(false)));
+  expect(still.keyFor(IDS.shot, 0)).toBeDefined();
+  expect(still.keyFor(IDS.shot, 500)).toBe(still.keyFor(IDS.shot, 0));
+});
+
 it('observes subtitle-only changes and manual mouth cues even when the body holds', () => {
   const base = buildProject();
   base.characters[0]!.mouthOpenAssetId = IDS.assetChar2;

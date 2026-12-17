@@ -16,6 +16,7 @@ import {
   listAllUniversalMotions,
   planUniversalMotionRetarget,
   resolveTimelineFrameTime,
+  semanticSlotLabel,
   type BodyMaskPreset,
   type CharacterSemanticSlot,
   type Layer,
@@ -68,7 +69,7 @@ export function UniversalMotionControl({
   const [fadeInMs, setFadeInMs] = useState<number>(80);
   const [customDurationMs, setCustomDurationMs] = useState<string>('');
   const [showMappingEditor, setShowMappingEditor] = useState(false);
-  // Keyed by `${motionId}:${sourceSlot}` -> '' (auto) | '__skip__' | boneId
+  // Keyed by Character, Motion and source slot -> '' (auto) | '__skip__' | boneId
   const [mappingOverrides, setMappingOverrides] = useState<Record<string, string>>({});
   const [captureName, setCaptureName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -92,7 +93,7 @@ export function UniversalMotionControl({
 
   const customMappingRules = useMemo((): UniversalMotionRetargetRule[] | undefined => {
     if (!activeMotion) return undefined;
-    const prefix = `${activeMotion.id}:`;
+    const prefix = `${characterId}:${activeMotion.id}:`;
     const entries = Object.entries(mappingOverrides).filter(([k, v]) => k.startsWith(prefix) && v !== '');
     if (entries.length === 0) return undefined;
     return entries.map(([key, value]) => {
@@ -100,7 +101,7 @@ export function UniversalMotionControl({
       if (value === '__skip__') {
         return {
           sourceSlot,
-          mirror: false,
+          mirror,
           translationScale: 1,
           translationScaleMode: 'auto-proportion' as const,
           amplitudeScale: 1,
@@ -109,13 +110,13 @@ export function UniversalMotionControl({
       return {
         sourceSlot,
         targetBoneId: value,
-        mirror: false,
+        mirror,
         translationScale: 1,
         translationScaleMode: 'auto-proportion' as const,
         amplitudeScale: 1,
       };
     });
-  }, [activeMotion, mappingOverrides]);
+  }, [activeMotion, characterId, mappingOverrides, mirror]);
 
   const previewPlan = useMemo(() => {
     if (!character || character.mode !== 'adaptive-parts' || !character.bones?.length || !activeMotionId) return null;
@@ -438,6 +439,7 @@ export function UniversalMotionControl({
           <span>
             匹配 {previewPlan.matchedSlots.length} 部位
             {previewPlan.skippedSlots.length > 0 ? ` · 跳过 ${previewPlan.skippedSlots.length}` : ''}
+            {previewPlan.ambiguousSlots.length > 0 ? ` · 待选择 ${previewPlan.ambiguousSlots.length}` : ''}
           </span>
           <Button
             variant="secondary"
@@ -449,6 +451,10 @@ export function UniversalMotionControl({
           </Button>
         </div>
       ) : null}
+
+      {!!previewPlan?.translationBakeSlots.length && <p role="status">
+        {previewPlan.translationBakeSlots.map(semanticSlotLabel).join('、')}的位移混合了不同缓动。展开所选区间为关键帧可保留逐帧结果。
+      </p>}
 
       {showMappingEditor && activeMotion && previewPlan ? (
         <div
@@ -464,12 +470,12 @@ export function UniversalMotionControl({
           }}
         >
           {uniqueSourceSlots.map((slot) => {
-            const key = `${activeMotion.id}:${slot}`;
+            const key = `${characterId}:${activeMotion.id}:${slot}`;
             const plannedRule = previewPlan.rules.find((r) => r.sourceSlot === slot);
             const currentVal = mappingOverrides[key] ?? '';
             return (
               <div key={slot} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
-                <span style={{ minWidth: 84, color: 'var(--ui-color-text-secondary)' }}>{slot}</span>
+                <span style={{ minWidth: 84, color: 'var(--ui-color-text-secondary)' }}>{semanticSlotLabel(slot)}</span>
                 <select
                   aria-label={`映射 ${slot}`}
                   className="ui-select"
@@ -478,7 +484,7 @@ export function UniversalMotionControl({
                   style={{ flex: 1, minWidth: 0, fontSize: 11 }}
                 >
                   <option value="">
-                    自动 ({!plannedRule?.targetBoneId ? '跳过' : (bones.find((b) => b.id === plannedRule.targetBoneId)?.name ?? '未匹配')})
+                    自动 ({!plannedRule?.targetBoneId ? (previewPlan.ambiguousSlots.includes(slot) ? '待选择' : '未匹配') : (bones.find((b) => b.id === plannedRule.targetBoneId)?.name ?? '未匹配')})
                   </option>
                   {bones.map((bone) => (
                     <option key={bone.id} value={bone.id}>

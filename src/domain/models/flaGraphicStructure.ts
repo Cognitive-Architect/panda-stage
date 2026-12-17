@@ -556,6 +556,15 @@ export function resolveFlaGraphicStructureFrame(
  * Read a persisted structure back as a flat, ordered (pre-order, back-to-front)
  * list with world matrices recomposed from the stored parent-local matrices.
  */
+/** One ghost per neighboring author frame, never one per exposure cell. */
+export function resolveFlaGraphicOnionFrames(structure: Pick<FlaGraphicStructure, 'frames'>, frameOrdinal: number) {
+  const current = resolveFlaGraphicStructureFrame(structure, frameOrdinal)?.authoredOrdinal ?? frameOrdinal;
+  const authored = structure.frames.filter(row => row.holdFromOrdinal === undefined).sort((a, b) => a.ordinal - b.ordinal);
+  const previous = authored.filter(row => row.ordinal < current).at(-1)?.ordinal;
+  const next = authored.find(row => row.ordinal > current)?.ordinal;
+  return { previous, next };
+}
+
 export function reconstructFlaGraphicStructure(
   structure: FlaGraphicStructure,
   frameOrdinal = 0,

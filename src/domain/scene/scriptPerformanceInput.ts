@@ -18,6 +18,16 @@ import {
   type SceneParseIssue,
 } from './sceneInput';
 
+export function isScriptPerformanceEnsembleSlotOption(input: string) {
+  const key = input.trim().toLowerCase();
+  return key === '槽' || key === 'slot';
+}
+
+export function scriptPerformanceObjectOption(input: string): 'target' | 'reference' | undefined {
+  const key = input.trim();
+  return key === '目标' ? 'target' : key === '参考' ? 'reference' : undefined;
+}
+
 export const SCRIPT_DIALOGUE_SECTION = '对白';
 export const SCRIPT_PERFORMANCE_SECTION = '表演';
 export const SCRIPT_NARRATOR_KEYWORD = '旁白';
@@ -167,6 +177,7 @@ export interface ParsedPerformanceDirective {
   readonly shotTimeMs?: number;
   readonly targetSlot?: PerformanceTargetSlot;
   readonly positionReference?: PerformanceTargetSlot;
+  readonly ensembleSlots?: Readonly<Record<string, PerformanceTargetSlot>>;
   readonly recipeBindings?: Readonly<Record<string, string | null>>;
   readonly recipePresetOverrides?: Readonly<Record<string, ActionRecipePresetParameters>>;
   readonly actionLabel: string;
@@ -482,6 +493,7 @@ function parsePerformanceDirectiveLine(
   let targetSlot: PerformanceTargetSlot | undefined;
   let positionReference: PerformanceTargetSlot | undefined;
   const recipeBindings: Record<string, string | null> = {};
+  const ensembleSlots: Record<string, PerformanceTargetSlot> = Object.create(null);
   const recipePresetOverrides: Record<string, ActionRecipePresetParameters> = {};
 
   for (const token of parts.slice(2)) {
@@ -490,19 +502,30 @@ function parsePerformanceDirectiveLine(
     if (eqIndex > 0) {
       const key = token.slice(0, eqIndex).trim().toLowerCase();
       const val = token.slice(eqIndex + 1).trim();
-      if (key === '目标') {
+      const objectOption = scriptPerformanceObjectOption(key);
+      if (objectOption === 'target') {
         targetSlot = parsePerformanceTarget(val);
         if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
         continue;
       }
-      if (key === '参考') {
+      if (objectOption === 'reference') {
         const reference = parsePerformanceTarget(val);
         if (action !== 'move' || !reference || positionReference) {
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的移动参考对象无效或重复。`);
         }
         positionReference = reference;
+        continue;
+      }
+      if (isScriptPerformanceEnsembleSlotOption(key)) {
+        const [role, rawTarget, extra] = val.split(':');
+        const target = rawTarget && parsePerformanceTarget(rawTarget.trim());
+        if (action !== 'action-recipe' || !role || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role) ||
+          !target || extra !== undefined || Object.hasOwn(ensembleSlots, role)) {
+          return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行多人配方槽位无效或重复；例如「槽=receiver:角色2」。`);
+        }
+        ensembleSlots[role] = target;
         continue;
       }
       if (key === '绑定') {
@@ -596,6 +619,7 @@ function parsePerformanceDirectiveLine(
     ...(shotTimeMs !== null ? { shotTimeMs } : {}),
     ...(targetSlot ? { targetSlot } : {}),
     ...(positionReference ? { positionReference } : {}),
+    ...(Object.keys(ensembleSlots).length ? { ensembleSlots } : {}),
     ...(Object.keys(recipeBindings).length ? { recipeBindings } : {}),
     ...(Object.keys(recipePresetOverrides).length ? { recipePresetOverrides } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),

@@ -1,3 +1,4 @@
+import { reachableCompositionShots } from '../composition-playback';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Project } from '../models/project';
@@ -16,12 +17,25 @@ function sign(project: Project, shot: Shot) {
   const assets: Project['assets'] = [];
   const dependencies = collectProjectResourceClosure(project, [{ kind: 'whole-shot', id: shot.id }],
     asset => assets.push(asset));
+  const nested = reachableCompositionShots(project, [shot]);
+  const nestedInputs = nested.map(content => {
+    const inner = collectProjectResourceClosure({ ...project, shots: [...project.shots, content] },
+      [{ kind: 'whole-shot', id: content.id }], asset => assets.push(asset));
+    const definition = project.compositions?.find(item => item.content.id === content.id);
+    return [content, definition?.width, definition?.height, definition?.crop,
+      inner.characters, inner.animations, inner.voiceProfiles, inner.subtitleStyles];
+  });
   const scene = shot.sharedSceneLink?.sharedSceneId;
   return {
     shotId: shot.id,
-    shot: digest(shot),
+    shot: digest(nested.length ? [shot, nestedInputs] : shot),
     assets: digest(assets),
-    cast: digest([dependencies.characters, dependencies.animations]),
+    cast: digest([dependencies.characters.map(character => {
+      if (!character.importProvenance?.library) return character;
+      const { library, ...provenance } = character.importProvenance;
+      void library;
+      return { ...character, importProvenance: provenance };
+    }), dependencies.animations]),
     dialogue: digest([dependencies.voiceProfiles, dependencies.subtitleStyles]),
     scene: digest(scene ? project.sharedScenes?.find(s => s.id === scene)?.members ?? null : null),
   };

@@ -1,8 +1,6 @@
-import type { Project } from '../models';
+import type { Project } from '../models/project';
+import { editorialClock } from './editorialClock';
 
 export function projectDurationMs(project: Project): number {
-  return project.shots.reduce(
-    (total, shot) => total + shot.durationMs,
-    0,
-  );
+  return editorialClock(project).durationMs;
 }

@@ -1,6 +1,9 @@
+import { projectEditorialPresentation } from '../domain/services/EditorialPresentationService';
+import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
+import { mapProjectTime } from '../domain/selectors/projectTime';
+import { CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Layer, Project, Shot } from '../domain';
-import { mapProjectTime } from '../domain/selectors/projectTime';
 import { projectDurationMs } from '../domain/selectors/projectDuration';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { ExportPreparationCameraModeSchema, type ExportScope, type PngSequenceOptions } from './export-preparation-types';
@@ -77,6 +80,7 @@ export const ExportLoadFormalRequestSchema = z
     initialSourceTimeMs: FrameTimeSchema.optional(),
     cameraMode: ExportPreparationCameraModeSchema,
     renderSettings: ExportRenderSettingsSchema.optional(),
+    stageSize: CompositionExportStageSizeSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     rgbaAttemptId: JobIdSchema.optional(),
@@ -154,6 +158,7 @@ export const ExportRenderFrameRequestSchema = z
     timeMs: FrameTimeSchema,
     shotId: z.uuid().optional(),
     shotLocalTimeMs: FrameTimeSchema.optional(),
+    compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
     rgbaAttemptId: JobIdSchema.optional(),
     rgbaBaseFrameIndex: FrameIndexSchema.optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
@@ -161,6 +166,10 @@ export const ExportRenderFrameRequestSchema = z
   })
   .strict()
   .superRefine((frame, context) => {
+    if (frame.compositionSampleTimeMs !== undefined && (frame.shotLocalTimeMs === undefined ||
+        Math.abs(frame.compositionSampleTimeMs - frame.shotLocalTimeMs) > 1)) {
+      context.addIssue({ code: 'custom', message: 'Composition sampling must refine the same Shot-local millisecond.' });
+    }
     if ((frame.shotId === undefined) !== (frame.shotLocalTimeMs === undefined)) {
       context.addIssue({
         code: 'custom',
@@ -397,6 +406,8 @@ export interface ProjectFrameScheduleEntry extends FrameScheduleEntry {
   shotIndex: number;
   shotStartMs: number;
   shotLocalTimeMs: number;
+  /** Optional exact Shot-local timestamp for an isolated composition. */
+  compositionSampleTimeMs?: number;
 }
 
 export function frameTimeMs(frameIndex: number, fps: number = EXPORT_FPS): number {
@@ -423,10 +434,13 @@ export function createFrameSchedule(
   }));
 }
 
-export function formalFrameCount(durationMs: number, fps: number = EXPORT_FPS): number {
+export function formalFrameCount(durationMs: number, fps: number = EXPORT_FPS, sampleDurationMs?: number): number {
   const parsedDuration = FormalDurationSchema.parse(durationMs);
   const parsedFps = ExportOutputFpsSchema.parse(fps);
-  const count = exportFrameIndexAtOrAfter(parsedDuration, parsedFps);
+  if (sampleDurationMs !== undefined && (!Number.isFinite(sampleDurationMs) || sampleDurationMs <= 0 ||
+      Math.ceil(sampleDurationMs) !== parsedDuration)) throw new Error('Composition sample duration must match its millisecond envelope.');
+  const count = sampleDurationMs === undefined ? exportFrameIndexAtOrAfter(parsedDuration, parsedFps)
+    : Math.max(1, Math.ceil(sampleDurationMs * parsedFps / 1000 - 1e-10));
   if (!Number.isSafeInteger(count) || count > MAX_FORMAL_EXPORT_FRAMES) {
     throw new Error('Formal export duration exceeds the frame budget.');
   }
@@ -476,46 +490,50 @@ export function* iterateFormalProjectFrameSchedule(
   }
 }
 
-/** Resolve a requested export range on the original, unmodified Project clock. */
+/** Resolve a requested export range on the same clock used by Preview. */
 export function resolveExportScope(project: Project, scope: ExportScope) {
-  const projectEnd = projectDurationMs(project);
+  const view = scope.kind === 'sequence' ? scope.profileId ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project : editorialView(project, scope.sequenceId)
+    : scope.kind === 'shot' ? editorialView(project) : project;
+  const clock = editorialClock(view), projectEnd = clock.durationMs;
   let startMs = 0;
   let endMs = projectEnd;
   if (scope.kind === 'shot') {
-    const index = project.shots.findIndex(shot => shot.id === scope.shotId);
-    if (index < 0) throw new Error('要导出的镜头已不存在。');
-    startMs = project.shots.slice(0, index).reduce((time, shot) => time + shot.durationMs, 0);
-    endMs = startMs + project.shots[index]!.durationMs;
+    const span = clock.spans.find(row => row.shot.id === scope.shotId);
+    if (!span) throw new Error('要导出的镜头已不存在。');
+    startMs = span.startMs;
+    endMs = span.endMs;
   } else if (scope.kind === 'range') {
     ({ startMs, endMs } = scope);
+  } else if (scope.kind === 'sequence' && scope.selectedRange) {
+    const range = editorialSequence(view)?.range;
+    if (!range) throw new Error('所选序列没有保存的导出区间。');
+    ({ startMs, endMs } = range);
   }
-  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs > projectEnd || endMs <= startMs) {
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 || endMs > projectEnd || endMs <= startMs)
     throw new Error('请选择作品范围内有效的连续导出区间。');
-  }
-  let cursor = 0;
-  const shots = project.shots.filter(shot => {
-    const shotStart = cursor;
-    cursor += shot.durationMs;
-    return shotStart < endMs && cursor > startMs;
-  });
-  return { startMs, endMs, durationMs: endMs - startMs, shots };
+  const spans = clock.spans.filter(span => span.startMs < endMs && span.endMs > startMs);
+  const sampleDurationMs = scope.kind === 'range' ? scope.sampleDurationMs : undefined;
+  if (sampleDurationMs !== undefined && (spans.length !== 1 || spans[0]?.occurrence ||
+      !Number.isFinite(sampleDurationMs) || sampleDurationMs <= 0 || Math.ceil(sampleDurationMs) !== endMs - startMs))
+    throw new Error('合成精确取样仅适用于同一镜头内的连续范围。');
+  return { startMs, endMs, durationMs: endMs - startMs, sampleDurationMs, shots: spans.map(span => span.shot), spans };
 }
 
 export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number): Generator<ProjectFrameScheduleEntry> {
-  const { startMs, durationMs } = resolveExportScope(project, scope);
-  const count = formalFrameCount(durationMs, fps);
-  let shotIndex = 0;
-  let shotStartMs = 0;
+  const { startMs, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
+  const clock = scope.kind === 'sequence' ? scope.profileId ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project : editorialView(project, scope.sequenceId)
+    : scope.kind === 'shot' ? editorialView(project) : project;
+  const count = formalFrameCount(durationMs, fps, sampleDurationMs);
   for (let frameIndex = 0; frameIndex < count; frameIndex += 1) {
     const timeMs = exportFrameTimeMs(frameIndex, fps);
     const sourceTime = startMs + timeMs;
-    while (shotIndex < project.shots.length && sourceTime >= shotStartMs + project.shots[shotIndex]!.durationMs) {
-      shotStartMs += project.shots[shotIndex++]!.durationMs;
-    }
-    const shot = project.shots[shotIndex];
-    if (!shot) throw new Error('导出帧没有对应镜头。');
-    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex,
-      shotId: shot.id, shotStartMs, shotLocalTimeMs: sourceTime - shotStartMs };
+    const position = mapProjectTime(clock, sourceTime);
+    if (!position.shot || position.shotIndex === null) throw new Error('导出帧没有对应镜头。');
+    yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex: position.shotIndex,
+      shotId: position.shot.id, shotStartMs: position.shotStartMs, shotLocalTimeMs: position.shotLocalTimeMs,
+      ...(sampleDurationMs !== undefined ? {
+        compositionSampleTimeMs: startMs - position.shotStartMs + frameIndex * 1000 / fps,
+      } : {}) };
   }
 }
 
@@ -715,7 +733,7 @@ export function planPngSequenceFrames(project: Project, settings: PngSequenceOpt
       throw new Error('对象级导出只能使用所属镜头内的范围。');
     }
     return {
-      totalFrames: formalFrameCount(range.durationMs, fps),
+      totalFrames: formalFrameCount(range.durationMs, fps, range.sampleDurationMs),
       firstFrameIndex: 0,
       durationMs: range.durationMs,
       shots: range.shots,

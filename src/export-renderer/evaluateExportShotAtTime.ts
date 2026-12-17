@@ -25,12 +25,14 @@ export function evaluateExportShotAtTime(
   activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
+  compositionSampleTimeMs?: number,
 ): EvaluatedShot {
   const visual = projectShotDialogueVisual(
     project,
     shot,
     evaluatePreparedShotAtTime(prepareShotCached(project, shot), requestedTimeMs, {
       graphicFrameTimeMs: resolveExportFrameAuthoringTime(requestedTimeMs, shot.durationMs),
+      compositionSampleTimeMs,
     }),
     activeDialogueId,
     dialogueSilence,
@@ -54,6 +56,7 @@ export function evaluateFormalExportFrame(
   subtitleCues: readonly SubtitleCue[],
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
+  compositionSampleTimeMs?: number,
 ): ExportFrameEvaluation {
   const subtitle = evaluateSubtitleAtTime(
     subtitleCues,
@@ -67,6 +70,7 @@ export function evaluateFormalExportFrame(
       undefined,
       dialogueSilence,
       outputLayerId,
+      compositionSampleTimeMs,
     ),
   );
   return { subtitle, evaluatedShot };

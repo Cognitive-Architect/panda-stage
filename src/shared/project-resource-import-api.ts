@@ -18,12 +18,17 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'character',
   'animation',
   'image',
+  'audio',
   'shot-template',
   'whole-shot',
+  'composition',
+  'shared-scene',
   'animation-segment',
   'motion-preset',
   'action-recipe',
   'character-action',
+  'character-pose',
+  'character-skin',
   'universal-motion',
 ]);
 
@@ -39,7 +44,8 @@ export const ProjectResourceImportSelectionSchema = z
     actorOverrides: z.array(z.strictObject({
       layerId: IdSchema, characterId: IdSchema, voice: z.enum(['keep', 'clear']),
     })).min(1).max(8).refine(rows => new Set(rows.map(row => row.layerId)).size === rows.length).optional(),
-    actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema) }).optional(),
+    actionTarget: z.strictObject({ characterId: IdSchema, partMap: z.record(IdSchema, IdSchema),
+      boneMap: z.record(IdSchema, IdSchema).optional() }).optional(),
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
@@ -47,7 +53,7 @@ export const ProjectResourceImportSelectionSchema = z
     'dialogueOverrides applies only to complete Shots.')
   .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',
     'actorOverrides applies only to complete Shots.')
-  .refine(item => (item.kind === 'character-action') === Boolean(item.actionTarget), 'Specify a target only for Character actions.');
+  .refine(item => (['character-action', 'character-pose', 'character-skin'].includes(item.kind)) === Boolean(item.actionTarget), 'Specify a Character target for an action, pose or skin.');
 export type ProjectResourceImportSelection = z.infer<
   typeof ProjectResourceImportSelectionSchema
 >;
@@ -65,6 +71,9 @@ export const ProjectResourceImportOptionSchema = z
     dependencyMotionPresetCount: NonNegativeIntSchema.optional(),
     sourceCharacterId: IdSchema.optional(),
     requiredPartIds: z.array(IdSchema).optional(),
+    requiredBoneIds: z.array(IdSchema).optional(),
+    sourcePartNames: z.record(IdSchema, z.string()).optional(),
+    sourceBoneNames: z.record(IdSchema, z.string()).optional(),
     requiredTargetBindingCount: NonNegativeIntSchema.optional(),
     hasNameConflict: z.boolean(),
     supported: z.boolean(),
@@ -190,6 +199,8 @@ export const ProjectResourceImportChooseResponseSchema = z.union([
       sourceToken: IdSchema,
       sourceProjectName: z.string().trim().min(1).max(300),
       items: z.array(ProjectResourceImportOptionSchema).max(2_000),
+      recommendedResource: ProjectResourceImportSelectionSchema.optional(),
+      preferVerifiedAssetReuse: z.literal(true).optional(),
       appearanceImages: z.array(ImageAssetSchema).optional(),
       appearanceRoles: z.array(z.strictObject({
         id: IdSchema, name: z.string(), whole: IdSchema.optional(), rig: BorrowedRigSchema.optional(),
@@ -240,7 +251,7 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       motionPresetCount: NonNegativeIntSchema.optional(),
       actionRecipeCount: NonNegativeIntSchema.optional(),
       actionPlans: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema,
-        name: z.string(), partMap: z.record(IdSchema, IdSchema) })).optional(),
+        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional() })).optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
@@ -348,6 +359,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
         sourceId: IdSchema, targetId: IdSchema, mode: z.enum(['instantiate', 'retain']),
       })).max(100).optional(),
       importedShotTemplateIds: z.array(IdSchema).optional(),
+      compositionResults: z.array(z.strictObject({ sourceId: IdSchema, targetId: IdSchema })).optional(),
       wholeShotResults: z.array(z.strictObject({ sourceId: IdSchema, targetId: IdSchema })).max(100).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
       importedMotionPresetIds: z.array(IdSchema).optional(),

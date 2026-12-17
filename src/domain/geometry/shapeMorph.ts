@@ -863,20 +863,54 @@ function byDescendingArea(
   );
 }
 
+/** Assign explicit one-to-one requests, then fill remaining slots by the existing area order. */
+function pairAuthoredIndices(
+  from: readonly number[], to: readonly number[], forced: ReadonlyMap<number, number>,
+): [number | undefined, number | undefined][] {
+  const reserved = new Set(forced.values());
+  const rest = to.filter(index => !reserved.has(index));
+  let next = 0;
+  const result: [number | undefined, number | undefined][] = from.map(index =>
+    [index, forced.get(index) ?? rest[next++]]);
+  result.push(...rest.slice(next).map((value): [undefined, number] => [undefined, value]));
+  return result;
+}
+
 /** Builds the outer/hole/leftover pairing plan, preserving authored identities. */
 function planContourPairs(
   fromContours: readonly NormalizedContour[],
   toContours: readonly NormalizedContour[],
+  hints: readonly ShapeMorphHint[],
 ): readonly ContourPairPlan[] | ShapeMorphFailure {
   const fromGroups = groupContours(fromContours);
   if (isShapeMorphFailure(fromGroups)) return fromGroups;
   const toGroups = groupContours(toContours);
   if (isShapeMorphFailure(toGroups)) return toGroups;
+  const fromOwners = new Map(fromGroups.flatMap(group =>
+    [group.outerIndex, ...group.holeIndices].map(index => [index, group.outerIndex] as const)));
+  const toOwners = new Map(toGroups.flatMap(group =>
+    [group.outerIndex, ...group.holeIndices].map(index => [index, group.outerIndex] as const)));
+  const forcedGroups = new Map<number, number>(), forcedHoles = new Map<number, number>();
+  const reserve = (map: Map<number, number>, from: number, to: number) => {
+    if (map.has(from)) return map.get(from) === to;
+    if ([...map.values()].includes(to)) return false;
+    map.set(from, to);
+    return true;
+  };
+  for (const hint of hints) {
+    const a = hint.from.contourIndex, b = hint.to.contourIndex;
+    const left = fromOwners.get(a), right = toOwners.get(b);
+    if (left === undefined || right === undefined) return failure('invalid-hint', 'A hint references a missing contour.');
+    if ((a === left) !== (b === right) || !reserve(forcedGroups, left, right) ||
+      (a !== left && !reserve(forcedHoles, a, b))) return failure('ambiguous-hints',
+      'Shape hints cannot pair a hole with an outer contour or pair one contour with two others.');
+  }
   const plans: ContourPairPlan[] = [];
-  const pairCount = Math.max(fromGroups.length, toGroups.length);
-  for (let index = 0; index < pairCount; index += 1) {
-    const fromGroup = fromGroups[index];
-    const toGroup = toGroups[index];
+  for (const [fromOuterIndex, toOuterIndex] of pairAuthoredIndices(
+    fromGroups.map(group => group.outerIndex), toGroups.map(group => group.outerIndex), forcedGroups,
+  )) {
+    const fromGroup = fromGroups.find(group => group.outerIndex === fromOuterIndex);
+    const toGroup = toGroups.find(group => group.outerIndex === toOuterIndex);
     if (fromGroup && toGroup) {
       const fromOuter = fromContours[fromGroup.outerIndex]!;
       const toOuter = toContours[toGroup.outerIndex]!;
@@ -888,10 +922,8 @@ function planContourPairs(
       });
       const fromHoles = byDescendingArea(fromContours, fromGroup.holeIndices);
       const toHoles = byDescendingArea(toContours, toGroup.holeIndices);
-      const holeCount = Math.max(fromHoles.length, toHoles.length);
-      for (let hole = 0; hole < holeCount; hole += 1) {
-        const fromHoleIndex = fromHoles[hole];
-        const toHoleIndex = toHoles[hole];
+      const scopedHints = new Map([...forcedHoles].filter(([a, b]) => fromHoles.includes(a) && toHoles.includes(b)));
+      for (const [fromHoleIndex, toHoleIndex] of pairAuthoredIndices(fromHoles, toHoles, scopedHints)) {
         if (fromHoleIndex !== undefined && toHoleIndex !== undefined) {
           plans.push({
             from: fromContours[fromHoleIndex]!,
@@ -1173,7 +1205,7 @@ function prepareRegions(
           toAuthoredIndex: 0,
         } satisfies ContourPairPlan,
       ]
-    : planContourPairs(fromContours, toContours);
+    : planContourPairs(fromContours, toContours, options.hints ?? []);
   if (isShapeMorphFailure(plans)) return plans;
   const pairs = plans;
   if (pairs.length === 0) {

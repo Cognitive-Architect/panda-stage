@@ -134,8 +134,16 @@ function context(project: Project, input: CharacterMotionInput) {
 
 export function characterMotionValues(project: Project, input: CharacterMotionInput): CharacterMotionValues {
   const { layer, character } = context(project, input);
-  const actionEdit = input.autoKey ? instanceActionEditFor(project, input, input.timeMs) : undefined;
-  return motionValuesForPart(layer, character, input, actionEdit);
+  if (!input.autoKey || input.actionEdit !== undefined) {
+    const edit = input.autoKey ? instanceActionEditFor(project, input, input.timeMs) : undefined;
+    return motionValuesForPart(layer, character, input, edit);
+  }
+  const values = motionValuesForPart(layer, character, input, undefined);
+  for (const property of CHARACTER_MOTION_PROPERTIES) {
+    const owner = instanceActionEditFor(project, input, input.timeMs, property);
+    values[property] = motionValuesForPart(layer, character, input, owner)[property];
+  }
+  return values;
 }
 
 function motionValuesForPart(
@@ -201,13 +209,10 @@ export function characterPartAppearanceValues(
   const values = evaluateTargetMotionValues(
     layer.shotMotion?.tracks ?? [], partTargetRef(layer.id, input.partId), input.timeMs,
   );
-  const actionEdit = instanceActionEditFor(project, input, input.timeMs);
-  if (actionEdit) {
-    for (const track of actionEdit.action.tracks) {
-      if (track.partId !== input.partId ||
-          (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible')) continue;
-      values[track.property] = evaluateAnimationTrackAtTime(track, actionEdit.sourceFrameTimeMs);
-    }
+  for (const property of ['appearance.opacity', 'appearance.visible'] as const) {
+    const actionEdit = instanceActionEditFor(project, input, input.timeMs, property);
+    const track = actionEdit?.action.tracks.find(candidate => candidate.partId === input.partId && candidate.property === property);
+    if (actionEdit && track) values[property] = evaluateAnimationTrackAtTime(track, actionEdit.sourceFrameTimeMs);
   }
   return {
     opacity: values['appearance.opacity'] ?? appearance.opacity,
@@ -287,12 +292,15 @@ function instanceActionEditFor(
   project: Project,
   input: CharacterMotionKeyTargetInput,
   timeMs: number,
+  property?: AnimationProperty,
 ): ReturnType<typeof resolveCharacterActionInstanceEditForInput> {
   if (input.actionEdit === null) return undefined;
   const resolved = resolveCharacterActionInstanceEditForInput(project, {
     shotId: input.shotId,
     layerId: input.layerId,
     timeMs,
+    partId: input.partId,
+    property,
     actionEdit: input.actionEdit,
   });
   if (input.actionEdit !== undefined && !resolved) throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
@@ -310,7 +318,11 @@ export class CharacterMotionService {
     if (editsInstanceBase && !characterPartInstanceBase(project, layer, character, input.partId)) {
       throw new Error('当前角色实例已没有此部件。');
     }
-    const actionEdit = editsInstanceBase ? undefined : instanceActionEditFor(project, input, input.timeMs);
+    const changedChannels = Object.keys(changes) as (keyof TransformAnimationMotionValues)[];
+    if (input.autoKey && input.actionEdit === undefined && changedChannels.length > 1) {
+      return changedChannels.reduce((next, property) => this.apply(next, input, { [property]: changes[property] }), project);
+    }
+    const actionEdit = editsInstanceBase ? undefined : instanceActionEditFor(project, input, input.timeMs, changedChannels[0]);
     if (!editsInstanceBase && !actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
       throw new Error('请选择镜头内的有效帧。');
     }
@@ -374,6 +386,10 @@ export class CharacterMotionService {
       throw new Error('此部件由角色表情、口型或随头控制。');
     }
     const { appearance } = input;
+    if (input.autoKey && input.actionEdit === undefined && appearance.visible !== undefined && appearance.opacity !== undefined) {
+      const next = this.editPartAppearance(project, { ...input, appearance: { visible: appearance.visible } });
+      return this.editPartAppearance(next, { ...input, appearance: { opacity: appearance.opacity } });
+    }
     if (appearance.visible !== undefined && typeof appearance.visible !== 'boolean') throw new Error('请选择显示或隐藏。');
     if (appearance.opacity !== undefined && (!Number.isFinite(appearance.opacity) || appearance.opacity < 0 || appearance.opacity > 1)) {
       throw new Error('不透明度应在 0%～100% 之间。');
@@ -385,7 +401,8 @@ export class CharacterMotionService {
     if (appearance.opacity !== undefined && appearance.opacity !== current.opacity) changes['appearance.opacity'] = appearance.opacity;
     if (appearance.visible !== undefined && appearance.visible !== current.visible) changes['appearance.visible'] = appearance.visible ? 1 : 0;
     if (Object.keys(changes).length === 0) return project;
-    const actionEdit = instanceActionEditFor(project, input, input.timeMs);
+    const property = appearance.visible === undefined ? 'appearance.opacity' : 'appearance.visible';
+    const actionEdit = instanceActionEditFor(project, input, input.timeMs, property);
     if (actionEdit) return writeCharacterActionInstanceValues(project, actionEdit, input.partId, changes);
     if (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs) throw new Error('请选择镜头内的有效帧。');
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
@@ -445,7 +462,11 @@ export class CharacterMotionService {
         shotId: input.shotId,
         layerId: input.layerId,
         timeMs: input.toTimeMs,
+        eventId: actionEdit.event.id,
       });
+      if (input.actionEdit && (!toEdit || toEdit.holding || !toEdit.mapping)) {
+        throw new Error('目标时间不在当前动作段内，无法按该段源时间改时。');
+      }
       const sourceDeltaFrames = Number.isInteger(input.sourceDeltaFrames)
         ? input.sourceDeltaFrames!
         : (toEdit ? toEdit.sourceFrameIndex - actionEdit.sourceFrameIndex : 0);

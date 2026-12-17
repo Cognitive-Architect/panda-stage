@@ -1,5 +1,10 @@
+import { directorPreviewProject, summarizeDirectorIntent } from '../../src/domain/scene/director-intent-report';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { applyDirectorStylePass, saveDirectorStyle, BUILTIN_DIRECTOR_STYLES } from '../../src/domain/scene/director-style-pass';
+import { prepareShotCamera } from '../../src/domain/shot-camera';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { scriptReworkDialogueOptions } from '../../src/domain/scene/scriptReworkDialogueOptions';
 import { captureGenesisScriptSource, planGenesisScriptUpdate } from '../../src/domain/scene/genesisScriptUpdate';
 import { TimelineEventBatchService } from '../../src/domain/services/TimelineEventBatchService';
 import { describe, expect, it } from 'vitest';
@@ -318,6 +323,13 @@ describe('WF-04 shared script & performance planner and applier', () => {
     const sample = (project: Project) => evaluateExportShotAtTime(project, project.shots[0]!, 417).layers
       .find(item => item.id === before.layers[0]!.id);
     expect(sample(planned.project)).not.toEqual(sample(live));
+    if (!mixed) {
+      const scoped = planGenesisScriptUpdate(live, fresh, { ...request, scope: { window: { startMs: 500, endMs: 2600 } } });
+      expect(scoped.rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'conflict',
+        details: [expect.stringContaining('旧关键帧')] });
+      expect(scoped.project.shots[0]!.layers[0]!.shotMotion).toEqual(before.layers[0]!.shotMotion);
+      expect(sample(scoped.project)).toEqual(sample(live));
+    }
     const layer = before.layers[0]!;
     const manual = ProjectSchema.parse({ ...live, shots: [{ ...before, layers: before.layers.map(item => item.id !== layer.id ? item : {
       ...item, shotMotion: { ...layer.shotMotion!, tracks: [...layer.shotMotion!.tracks, {
@@ -1237,4 +1249,316 @@ describe('WF-04 shared script & performance planner and applier', () => {
       issueCode: 'PARSE_ISSUE',
     });
   });
+});
+
+it('rehearses the same voiced dialogue with contrasting real framing, blocking and timed reactions before applying one style', () => {
+  const project = buildWf04Project();
+  const originalJson = JSON.stringify(project);
+  const script = [
+    '镜头：门口交接', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你怎么把包裹送来了？', '小师妹：你自己刚才签收了。', '表演：', '1｜抖动｜时长=300ms',
+  ].join('\n');
+  const quiet = planScriptPerformance(project, script, { direction: { styleId: 'restrained' }, bindSpeakerInstances: true });
+  const broad = planScriptPerformance(project, script, { direction: { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true, beats: [
+    { ordinal: 1, kind: 'pause', pauseMs: 460 }, { ordinal: 2, kind: 'punchline', importance: 1.5 },
+  ] }, bindSpeakerInstances: true });
+  const quietShot = quiet.candidateProject!.shots.find(row => row.id === quiet.createdShotIds[0])!;
+  const broadShot = broad.candidateProject!.shots.find(row => row.id === broad.createdShotIds[0])!;
+  expect(quietShot.direction?.style.name).toBe('克制');
+  expect(broadShot.direction?.style.name).toBe('夸张');
+  expect(quietShot.audioClips.map(row => row.assetId)).toEqual(broadShot.audioClips.map(row => row.assetId));
+  expect(quietShot.audioClips.length).toBe(2);
+  expect(broadShot.dialogues[1]!.startMs).toBeGreaterThan(quietShot.dialogues[1]!.startMs + 200);
+  const quietZoom = prepareShotCamera(quiet.candidateProject!, quietShot, 'static')(3_000)?.zoom;
+  const broadZoom = prepareShotCamera(broad.candidateProject!, broadShot, 'static')(3_000)?.zoom;
+  expect(broadZoom).toBeGreaterThan(quietZoom ?? 0);
+  const castX = (shot: typeof quietShot) => shot.layers.filter(layer => layer.source.kind === 'character').map(layer => layer.x);
+  expect(castX(quietShot)).not.toEqual(castX(broadShot));
+  expect(quiet.performances.some(row => row.directiveId.startsWith('director:') && row.status === 'ready')).toBe(true);
+  expect(broad.performances.find(row => row.directiveId === 'director:1:reaction')?.startMs).not
+    .toBe(quiet.performances.find(row => row.directiveId === 'director:1:reaction')?.startMs);
+  expect(JSON.stringify(project)).toBe(originalJson);
+  const chosen = applyScriptPerformancePlan(project, broad);
+  if (!chosen.ok) throw new Error(chosen.message);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(chosen.project)));
+  expect(reopened.shots.filter(row => row.direction?.style.id === 'exaggerated')).toHaveLength(1);
+  expect(reopened.shots.some(row => row.direction?.style.id === 'restrained')).toBe(false);
+  const takes = reopened.shotTakes?.find(row => row.shotId === broadShot.id);
+  if (!takes) throw new Error('No saved alternate take.');
+  const quietTake = takes.takes.find(row => row.name === '克制')!;
+  const switched = editShotTake(reopened, broadShot.id, { kind: 'switch', takeId: quietTake.id });
+  expect(switched.shots.find(row => row.id === broadShot.id)?.direction?.style.id).toBe('restrained');
+  expect(reopened.shots.find(row => row.id === broadShot.id)?.direction?.style.id).toBe('exaggerated');
+});
+
+it('saves a reusable directing rule without replacing the built-in profiles or the legacy script path', () => {
+  const project = buildWf04Project();
+  const style = { ...BUILTIN_DIRECTOR_STYLES[0]!, id: 'local-quiet-comedy', name: '慢热喜剧', reactionMs: 310 };
+  const saved = saveDirectorStyle(project, style);
+  const script = '镜头：单人\n出场：师兄\n对白：\n师兄：先等一会。';
+  expect(planScriptPerformance(saved, script).direction).toBeUndefined();
+  expect(planScriptPerformance(saved, script, { direction: { styleId: style.id } }).candidateProject?.shots.at(-1)?.direction?.style)
+    .toEqual(style);
+  expect(project.directorStyles).toBeUndefined();
+});
+
+it('translates structured director intent into bounded, voiced candidates without reauthoring the camera', () => {
+  const project = buildWf04Project();
+  const before = JSON.stringify(project);
+  const input = [
+    '镜头：交接', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你送到哪儿了？', '小师妹：就是这里。', '表演：', '1｜抖动｜时长=300ms',
+  ].join('\n');
+  const direction = { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true,
+    intent: { focus: '师兄抢笑点，小师妹只探身，保留运镜', mood: 'comic' as const, rhythm: 'snappy' as const,
+      preserve: ['camera', 'audio', 'blocking'] as const, roles: [
+        { actor: '师兄', mode: 'accent' as const }, { actor: '小师妹', mode: 'lean' as const, amount: 0.3 },
+      ] } };
+  const plan = planScriptPerformance(project, input, { bindSpeakerInstances: true,
+    direction: { ...direction, intent: { ...direction.intent, preserve: [...direction.intent.preserve] } } });
+  const firstId = plan.createdShotIds[0]!;
+  const report = summarizeDirectorIntent(plan, [firstId], [1500, 2700])!;
+  const [summary] = report.shots;
+  const [primary, alternate] = summary!.candidates;
+  expect(summary!.actors.map(actor => [actor.name, actor.mode])).toEqual([['师兄', 'accent'], ['小师妹', 'lean']]);
+  expect(primary?.cameraKeys).toEqual([]);
+  expect(alternate?.cameraKeys).toEqual([]);
+  expect(primary?.audio).toHaveLength(2);
+  expect(primary?.audio).toEqual(alternate?.audio);
+  expect(primary?.poses).toHaveLength(2);
+  const primaryShot = plan.candidateProject!.shots.find(row => row.id === firstId)!;
+  const alternateShot = directorPreviewProject(plan.candidateProject!, firstId, 'alternate')!.shots.find(row => row.id === firstId)!;
+  const primaryGuard = { id: summary!.actors[0]!.layerId };
+  const partner = { id: summary!.actors[1]!.layerId };
+  const gain = (shot: typeof primaryShot, layerId: string) => Math.max(...shot.timelineEvents.flatMap(row => row.layerId === layerId && row.type === 'scale' ?
+    [row.to.x / row.from.x, row.from.x / row.to.x] : []));
+  expect(gain(primaryShot, primaryGuard.id)).toBeGreaterThan(gain(alternateShot, primaryGuard.id));
+  expect(gain(primaryShot, primaryGuard.id)).toBeGreaterThan(gain(primaryShot, partner.id));
+  expect(gain(primaryShot, partner.id)).toBeLessThan(1.08);
+  expect(JSON.stringify(project)).toBe(before);
+});
+
+it('schedules the compared voiced takes on their own clocks and reopens the chosen timing and reaction keys', () => {
+  const project = buildWf04Project();
+  const script = ['镜头：两人接话', '时长：7000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你先说吧。', '小师妹：那我就不客气了。', '表演：', '2｜抖动｜时长=300ms'].join('\n');
+  const intent = { focus: '第二句接得很快', preserve: ['camera'] as ['camera'] };
+  const base = { bindSpeakerInstances: true };
+  const plan = planScriptPerformance(project, script, { ...base,
+    direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true, intent } });
+  const id = plan.createdShotIds[0]!;
+  const primary = plan.candidateProject!.shots.find(shot => shot.id === id)!;
+  const displayed = directorPreviewProject(plan.candidateProject!, id, 'alternate')!.shots.find(shot => shot.id === id)!;
+  const separate = planScriptPerformance(project, script, { ...base, direction: { styleId: 'exaggerated', intent } });
+  const direct = separate.candidateProject!.shots.find(shot => shot.id === separate.createdShotIds[0])!;
+  const clock = (shot: typeof primary) => ({
+    dialogue: shot.dialogues.map(row => [row.startMs, row.endMs, Boolean(row.audioClipId)]),
+    audio: shot.audioClips.map(row => [row.startMs, row.endMs, row.assetId]),
+    reactions: shot.timelineEvents.filter(row => row.type === 'scale' || row.type === 'shake').map(row => [row.type, row.startMs, row.endMs]),
+  });
+  expect(clock(primary).dialogue).toHaveLength(2);
+  expect(clock(primary).audio).toHaveLength(2);
+  expect(clock(displayed).dialogue[1]![0]).not.toBe(clock(primary).dialogue[1]![0]);
+  expect(clock(displayed)).toEqual(clock(direct));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+  const takes = reopened.shotTakes!.find(row => row.shotId === id)!;
+  const alternate = takes.takes.find(row => row.id !== takes.activeId)!;
+  const switched = editShotTake(reopened, id, { kind: 'switch', takeId: alternate.id });
+  expect(clock(switched.shots.find(shot => shot.id === id)!)).toEqual(clock(displayed));
+  const pair = script + '\n---\n' + script.replace('两人接话', '保留原时间')
+    .replace('师兄：你先说吧。', '小师妹：你先说吧。').replace('小师妹：那我就不客气了。', '师兄：那我就不客气了。');
+  const undirected = planScriptPerformance(project, pair, base);
+  const scoped = planScriptPerformance(project, pair, { ...base,
+    direction: { styleId: 'restrained', intent: { ...intent, blocks: [1] } } });
+  const undirectedShots = undirected.createdShotIds.map(shotId => undirected.candidateProject!.shots.find(shot => shot.id === shotId)!);
+  const scopedShots = scoped.createdShotIds.map(shotId => scoped.candidateProject!.shots.find(shot => shot.id === shotId)!);
+  expect(clock(scopedShots[1]!).audio).toHaveLength(2);
+  expect(clock(scopedShots[1]!)).toEqual(clock(undirectedShots[1]!));
+  expect(clock(scopedShots[0]!).audio).not.toEqual(clock(undirectedShots[0]!).audio);
+});
+
+it('flags a facing discontinuity at a real adjacent cut even when actor positions do not change', () => {
+  const base = buildWf04Project();
+  const script = ['镜头：第一视角', '出场：师兄、小师妹', '站位：双人对话', '对白：', '师兄：前一镜。', '---',
+    '镜头：第二视角', '出场：师兄、小师妹', '站位：双人对话', '对白：', '小师妹：后一镜。'].join('\n');
+  const plan = planScriptPerformance(base, script);
+  const [firstId, secondId] = plan.createdShotIds;
+  const first = plan.candidateProject!.shots.find(row => row.id === firstId)!;
+  const second = plan.candidateProject!.shots.find(row => row.id === secondId)!;
+  const actor = first.layers.find(row => row.source.kind === 'character')!;
+  const character = actor.source.kind === 'character' ? actor.source.characterId : '';
+  const next = second.layers.find(row => row.source.kind === 'character' && row.source.characterId === character)!;
+  expect(next.x).toBe(actor.x);
+  const staged = ProjectSchema.parse({ ...plan.candidateProject, shots: plan.candidateProject!.shots.map(row => row.id !== firstId ? row : {
+    ...row, timelineEvents: [...row.timelineEvents, { id: crypto.randomUUID(), type: 'flip', layerId: actor.id,
+      startMs: 500, endMs: 542, axis: 'horizontal', flipped: !next.flipX }],
+  }) });
+  const directed = applyDirectorStylePass(staged, plan.createdShotIds, script,
+    { styleId: 'restrained', intent: { focus: '检查后一镜', blocks: [2], preserve: ['blocking'] } },
+    BUILTIN_DIRECTOR_STYLES.find(row => row.id === 'restrained')!, plan.dialogues, () => crypto.randomUUID()).project;
+  expect(directed.shots.find(row => row.id === firstId)?.direction).toBeUndefined();
+  expect(directed.shots.find(row => row.id === secondId)?.direction?.continuityWarnings).toEqual([expect.stringContaining('朝向改变')]);
+});
+
+it('reports which actors were actually affected by a whole-shot style', () => {
+  const base = buildWf04Project();
+  const script = '镜头：关系变化\n出场：师兄、小师妹\n站位：双人对话';
+  const plan = planScriptPerformance(base, script, { direction: { styleId: 'exaggerated', intent: { focus: '拉开两人' } } });
+  const [shotId] = plan.createdShotIds;
+  const report = summarizeDirectorIntent(plan, [shotId!])!;
+  expect(report.shots[0]?.actors.map(row => row.mode)).toEqual(['directed', 'directed']);
+  const retained = planScriptPerformance(base, script, { direction: { styleId: 'exaggerated',
+    intent: { focus: '只调师兄', roles: [{ actor: '师兄', mode: 'accent' }, { actor: '小师妹', mode: 'retain' }] } } });
+  expect(summarizeDirectorIntent(retained, retained.createdShotIds)?.shots[0]?.actors.map(row => row.mode))
+    .toEqual(['accent', 'retain']);
+});
+
+it.each(['movement', 'camera'] as const)('limits director blocking and measures %s at a cut', crossing => {
+  const base = buildWf04Project();
+  const script = ['镜头：出画', '出场：师兄、小师妹', '对白：', '师兄：前一镜。', '---',
+    '镜头：入画', '出场：师兄、小师妹', '对白：', '小师妹：后一镜。'].join('\n');
+  const plan = planScriptPerformance(base, script);
+  const [firstId, secondId] = plan.createdShotIds;
+  const staged = ProjectSchema.parse({ ...plan.candidateProject, shots: plan.candidateProject!.shots.map(shot => {
+    if (shot.id !== firstId && shot.id !== secondId) return shot;
+    const cast = shot.layers.filter(layer => layer.source.kind === 'character');
+    const actor = cast[0]!;
+    return { ...shot, layers: shot.layers.map(layer => layer.id === actor.id ? { ...layer, x: 200 }
+      : layer.id === cast[1]?.id ? { ...layer, x: 600 } : layer),
+      ...(shot.id === firstId && crossing === 'camera' ? { camera: { mode: 'manual', keys: [
+        { timeMs: 0, centerX: base.width - 100, centerY: base.height / 2, zoom: 2, rotationDeg: 0, interpolationToNext: 'linear' },
+      ] } } : {}),
+      timelineEvents: shot.id === firstId && crossing === 'movement'
+      ? [...shot.timelineEvents, { id: crypto.randomUUID(), type: 'move', layerId: actor.id, startMs: 100, endMs: 300,
+        easing: 'linear', from: { x: 200, y: actor.y }, to: { x: base.width + 200, y: actor.y } }] : shot.timelineEvents };
+  }) });
+  const actorName = staged.shots.find(row => row.id === secondId)!.layers.find(row => row.source.kind === 'character')!.id;
+  const directed = applyDirectorStylePass(staged, plan.createdShotIds, script,
+    { styleId: 'exaggerated', intent: { focus: '只调整师兄', roles: [{ actor: actorName, mode: 'accent' }] } },
+    BUILTIN_DIRECTOR_STYLES.find(row => row.id === 'exaggerated')!, plan.dialogues, () => crypto.randomUUID()).project;
+  const next = directed.shots.find(row => row.id === secondId)!;
+  const cast = next.layers.filter(layer => layer.source.kind === 'character');
+  expect(cast[0]!.x).not.toBe(200);
+  expect(cast[1]!.x).toBe(600);
+  expect(next.direction?.continuityWarnings).toContainEqual(expect.stringContaining('在画状态改变'));
+});
+
+it('previews a native multi-actor handoff with its prop, sound and effect in both director takes', () => {
+  const base = buildWf04Project();
+  const handoff = crypto.randomUUID(), propId = crypto.randomUUID();
+  const step = () => crypto.randomUUID();
+  const project = saveActionRecipe(ProjectSchema.parse({ ...base, assets: [...base.assets, { id: propId, name: '测试包裹', kind: 'image', width: 160, height: 160,
+      relativePath: 'parcel.png', mimeType: 'image/png', sha256: 'f'.repeat(64), usage: 'uncategorized', keywords: [] }] }), {
+    name: '多人递包裹', steps: [], ensemble: {
+      roles: [{ id: 'giver', label: '交出', kind: 'actor' }, { id: 'receiver', label: '接收', kind: 'actor' },
+        { id: 'parcel', label: '包裹', kind: 'prop' }],
+      markers: [{ id: 'exchange', label: '交接点', offsetMs: 0 }],
+      steps: [
+        { id: handoff, kind: 'action', slot: 'giver', preferredName: '挥手', offsetMs: 0, syncId: 'exchange', durationMs: 250 },
+        { id: step(), kind: 'expression', slot: 'receiver', preferredName: '开心', offsetMs: 0, syncId: 'exchange', durationMs: 250 },
+        { id: step(), kind: 'prop', slot: 'receiver', propSlot: 'parcel', offsetMs: 0, syncId: 'exchange', requires: [handoff] },
+        { id: step(), kind: 'sound', slot: 'receiver', assetId: AUDIO_IDS.a7, offsetMs: 0, syncId: 'exchange', durationMs: 125 },
+        { id: step(), kind: 'effect', slot: 'receiver', style: 'flash', radius: 22, count: 2, offsetMs: 83,
+          templateSlot: 'parcel', syncId: 'exchange', durationMs: 250 },
+      ],
+    },
+  });
+  const script = ['镜头：交接', '时长：7500ms', '背景：背景', '出场：师兄、小师妹', '道具：测试包裹', '站位：双人对话',
+    '对白：', '师兄：接着。', '小师妹：我接到了。', '表演：', '2｜配方｜多人递包裹｜槽=giver:角色1｜槽=receiver:角色2｜槽=parcel:道具1'].join('\n');
+  const options = { bindSpeakerInstances: true, direction: {
+    styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true,
+  } };
+  const original = JSON.stringify(project);
+  const plan = planScriptPerformance(project, script, options);
+  expect(JSON.stringify(project)).toBe(original);
+  const performance = plan.performances.find(row => row.property === 'ensemble-recipe');
+  expect(performance).toMatchObject({ status: 'ready', issueMessage: null, dialogueId: null, layerId: null });
+  expect(performance?.eventIds.length).toBeGreaterThanOrEqual(2);
+  const id = plan.createdShotIds[0]!;
+  const verify = (take: Project) => {
+    const shot = take.shots.find(row => row.id === id)!;
+    const parcel = shot.layers.find(row => row.source.kind === 'asset' && row.source.assetId === propId)!;
+    const mark = shot.timelineMarkers!.find(row => row.name.includes('交接点'))!;
+    const receiver = shot.layers.find(row => row.source.kind === 'character' && row.source.characterId === CHAR2_ID)!;
+    const trigger = shot.effectCues!.find(row => row.anchorLayerId === receiver.id);
+    expect(shot.dialogues).toHaveLength(2);
+    expect(shot.audioClips.find(row => row.assetId === AUDIO_IDS.a7)?.startMs).toBe(mark.timeMs);
+    expect(parcel.parentKeys?.find(row => row.parentLayerId === receiver.id)?.timeMs).toBe(mark.timeMs);
+    expect(trigger?.anchorLayerId).toBe(receiver.id);
+    return mark.timeMs;
+  };
+  const primary = verify(plan.candidateProject!);
+  const alternate = verify(directorPreviewProject(plan.candidateProject!, id, 'alternate')!);
+  expect(alternate).not.toBe(primary);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+  const take = reopened.shotTakes!.find(row => row.shotId === id)!;
+  expect(verify(editShotTake(reopened, id, { kind: 'switch', takeId: take.takes.find(row => row.id !== take.activeId)!.id }))).toBe(alternate);
+  const saved = captureGenesisScriptSource(plan)!;
+  const source = saved.genesisScriptSources!.at(-1)!;
+  expect(source.shots[0]?.performances.some(row => row.events.some(event => performance!.eventIds.includes(event.id)))).toBe(false);
+  const revised = planScriptPerformance({ ...saved, shots: [] }, script, options);
+  const mapping = { sourceId: source.id, blocks: { 1: id },
+    dialogues: Object.fromEntries(source.shots[0]!.dialogues.map((line, index) => [index + 1, line.dialogueId])) };
+  const patch = planGenesisScriptUpdate(saved, revised, { ...mapping,
+    scope: { shotIds: [id] } });
+  const ensemble = (result: typeof patch) => result.rows.find(row => row.kind === 'performance' && row.label.includes('多人递包裹'));
+  expect(ensemble(patch)).toMatchObject({ status: 'noop' });
+  const revisedBindings = planScriptPerformance({ ...saved, shots: [] }, script
+    .replace('giver:角色1', 'giver:角色2').replace('receiver:角色2', 'receiver:角色1'), options);
+  const changedGroup = planGenesisScriptUpdate(saved, revisedBindings, { ...mapping, scope: { shotIds: [id] } });
+  expect(ensemble(changedGroup)).toMatchObject({ status: 'conflict' });
+  const pickupPlan = planScriptPerformance({ ...saved, shots: [] }, script, { ...options,
+    previousDialogueRows: revised.dialogueDraftRows, previousDialogueRowsAreMapped: true,
+    overrides: { audioByDraftRowId: { [revised.dialogueDraftRows[0]!.draftRowId]: { audioAssetId: AUDIO_IDS.a1 } } },
+  });
+  const pickupOnly = planGenesisScriptUpdate(saved, pickupPlan, { ...mapping,
+    scope: { shotIds: [id], properties: ['dialogue'] } });
+  expect(ensemble(pickupOnly)).toMatchObject({ status: 'retained' });
+  expect(pickupOnly.hasIssues).toBe(false);
+  const originalShot = saved.shots.find(row => row.id === id)!;
+  const newShot = pickupOnly.project.shots.find(row => row.id === id)!;
+  expect(newShot.audioClips.find(clip => clip.id === newShot.dialogues[0]!.audioClipId)?.assetId).toBe(AUDIO_IDS.a1);
+  expect(newShot.camera).toEqual(originalShot.camera);
+  expect(newShot.timelineMarkers).toEqual(originalShot.timelineMarkers);
+  expect(newShot.layers.map(layer => layer.parentKeys)).toEqual(originalShot.layers.map(layer => layer.parentKeys));
+  for (const result of [patch, changedGroup, pickupOnly]) {
+    expect(result.project.shots.find(row => row.id === id)?.effectCues).toEqual(saved.shots.find(row => row.id === id)?.effectCues);
+  }
+  const bad = planScriptPerformance(project, script.replace('receiver:角色2', 'receiver:角色1'), options);
+  expect(bad.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'issue', issueCode: 'TARGET_LAYER_UNRESOLVED' });
+  expect(bad.candidateProject?.shots.find(row => row.id === bad.createdShotIds[0])?.timelineMarkers ?? []).toHaveLength(0);
+});
+
+it('offers the speaker’s trigger line when reworking the listener only, preserving the speaker and other cues', () => {
+  const project = buildWf04Project();
+  const original = ['镜头：听者反应', '时长：7200ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：第一句，不触发。', '小师妹：我听着。', '师兄：第三句，请回应。', '表演：',
+    '1｜淡入｜目标=角色1｜时长=250ms', '3｜淡入｜目标=角色2｜时长=250ms'].join('\n');
+  const baseOptions = { bindSpeakerInstances: true };
+  const seed = planScriptPerformance(project, original, baseOptions);
+  const options = { ...baseOptions, previousDialogueRows: seed.dialogueDraftRows, previousDialogueRowsAreMapped: true,
+    overrides: { audioByDraftRowId: Object.fromEntries(seed.dialogueDraftRows.map((row, index) =>
+      [row.draftRowId, { audioAssetId: [AUDIO_IDS.a1, AUDIO_IDS.a2, AUDIO_IDS.a5][index]! }])) } };
+  const plan = planScriptPerformance(project, original, options);
+  const saved = captureGenesisScriptSource(plan)!;
+  const source = saved.genesisScriptSources!.at(-1)!;
+  const shot = saved.shots.find(row => row.id === plan.createdShotIds[0])!;
+  const listener = shot.layers.find(row => row.source.kind === 'character' && row.source.characterId === CHAR2_ID)!;
+  const [first, own, trigger] = shot.dialogues;
+  expect(trigger?.speakerLayerId).not.toBe(listener.id);
+  expect(scriptReworkDialogueOptions(shot, listener.id, source.shots[0]!.performances).map(row => [row.line.id, row.triggerOnly]))
+    .toEqual([[own!.id, false], [trigger!.id, true]]);
+  expect(scriptReworkDialogueOptions(shot, listener.id).map(row => row.line.id)).toContain(trigger!.id);
+  const edited = original.replace('第一句，不触发。', '第一句，尝试误改。')
+    .replace('3｜淡入｜目标=角色2｜时长=250ms', '3｜淡入｜目标=角色2｜时长=500ms');
+  const fresh = planScriptPerformance(project, edited, options);
+  const bindings = Object.fromEntries(fresh.performances.map((row, index) => [row.directiveId, source.shots[0]!.performances[index]!.id]));
+  const patch = planGenesisScriptUpdate(saved, fresh, { sourceId: source.id, blocks: { 1: shot.id },
+    dialogues: { 1: first!.id, 2: own!.id, 3: trigger!.id }, performances: bindings,
+    scope: { shotIds: [shot.id], layerIds: [listener.id], dialogueIds: [trigger!.id], properties: ['opacity'] } });
+  const updated = patch.project.shots.find(row => row.id === shot.id)!;
+  expect(patch.rows.filter(row => row.status === 'update').map(row => row.targetId), JSON.stringify(patch.rows, null, 2)).toEqual([source.shots[0]!.performances[1]!.id]);
+  expect(updated.dialogues).toEqual(shot.dialogues);
+  expect(updated.timelineEvents.filter(event => event.layerId !== listener.id)).toEqual(shot.timelineEvents.filter(event => event.layerId !== listener.id));
+  expect(updated.timelineEvents.filter(event => event.layerId === listener.id)).not.toEqual(shot.timelineEvents.filter(event => event.layerId === listener.id));
 });

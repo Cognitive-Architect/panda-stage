@@ -314,3 +314,18 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   - Packaged model path: `resources/models/pose-lite.onnx` (bundled via `electron-builder.yml` `extraResources` into `models/pose-lite.onnx`)
   - Packaged binary distribution notice: `resources/licenses/MOVENET-APACHE-2.0.txt`
 - Usage note: strictly local CPU inference; zero external model APIs, zero cloud uploads, and zero Python/CUDA requirements. If the model file or native binding is absent, Panda Stage degrades transparently to its built-in deterministic `silhouette-cv` analyzer.
+
+## Paper.js 0.12.18
+
+Panda Stage uses the Paper.js core distribution only for native Bézier path
+union, difference, intersection, and exclusion. The resulting curve commands
+are saved in Panda Stage's existing editable vector model; no Paper project or
+raster output is persisted. [Upstream reference](https://paperjs.org/reference/pathitem/)
+and [packaged MIT notice](../resources/licenses/PAPER-JS-MIT.txt).
+
+## ImageTracerJS 1.2.6
+
+Native bitmap tracing uses [ImageTracerJS](https://github.com/jankovicsandras/imagetracerjs)
+on local RGBA pixels. The fitted contours are mapped into Panda Stage's existing
+native Graphic model; the imported source image is not modified. Pinned
+`imagetracerjs@1.2.6`; [packaged Unlicense notice](../resources/licenses/IMAGETRACERJS-UNLICENSE.txt).

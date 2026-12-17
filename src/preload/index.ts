@@ -101,6 +101,7 @@ const pandaStageApi = {
     confirmSwitch: invokeContract(projectInvoke.confirmSwitch),
     create: invokeContract(projectInvoke.create),
     createAt: invokeContract(projectInvoke.createAt),
+    seriesProduction: invokeContract(projectInvoke.seriesProduction),
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),
     saveTracked: invokeContract(projectInvoke.save),
@@ -164,6 +165,12 @@ const pandaStageApi = {
     getAudioInfo: invokeContract(assetsInvoke.getAudioInfo),
   },
   projectResourceImport: {
+    library: invokeContract(projectResourceImportInvoke.library),
+    onLibraryPublished: (callback: () => void) =>
+      subscribeStrict(IPC_CHANNELS.RESOURCE_LIBRARY_PUBLISHED, raw => {
+        if (raw !== null) throw new Error('Invalid resource library publication event.');
+        return null;
+      }, callback),
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
     readVisual: invokeContract(projectResourceImportInvoke.readVisual),
     preview: invokeContract(projectResourceImportInvoke.preview),
@@ -215,6 +222,7 @@ const pandaStageApi = {
   exportPreparation: {
     resources: invokeContract(exportPreparationInvoke.resources),
     queue: invokeContract(exportPreparationInvoke.queue),
+    seriesDelivery: invokeContract(exportPreparationInvoke.seriesDelivery),
     probe: invokeContract(exportPreparationInvoke.probe),
     selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
     prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {

@@ -1,3 +1,5 @@
+import { projectCompositionShot } from '../../domain/models/shot';
+import { followEffectCues } from '../../domain/services/EffectCueService';
 import { guardFinalShots } from '../../domain/services/ShotFinalService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
@@ -125,8 +127,11 @@ interface ActiveEditorProjectOperation {
 type Listener = () => void;
 type ChangeListener = (change: EditorProjectChangeSet) => void;
 
+interface CompositionEditorScope { definitionId: string; editShotId: string }
 export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
+  private readonly compositionScopes: CompositionEditorScope[] = [];
+  private compositionViewCache: { snapshot: EditorProjectSnapshot; scope: CompositionEditorScope; view: EditorProjectSnapshot } | null = null;
   private savedProjectJson: string | null = null;
   private cachedSavedProjectJson: string | null = null;
   private cachedSavedProject: Project | null = null;
@@ -144,6 +149,62 @@ export class EditorProjectStore {
   constructor(readonly history = new HistoryStore()) {}
 
   readonly getSnapshot = (): EditorProjectSnapshot | null => this.snapshot;
+
+  readonly getCompositionDefinition = () => {
+    const active = this.compositionScopes.at(-1);
+    return active ? this.snapshot?.project.compositions?.find(item => item.id === active.definitionId) : undefined;
+  };
+
+  readonly getEditingSnapshot = (): EditorProjectSnapshot | null => {
+    const snapshot = this.snapshot;
+    const scope = this.compositionScopes.at(-1);
+    const definition = this.getCompositionDefinition();
+    if (!snapshot || !scope || !definition) return snapshot;
+    const cached = this.compositionViewCache;
+    if (cached?.snapshot === snapshot && cached.scope === scope) return cached.view;
+    const view = { ...snapshot, project: { ...snapshot.project,
+      shots: [...snapshot.project.shots, projectCompositionShot(definition.content, scope.editShotId, definition.id)],
+    } };
+    this.compositionViewCache = { snapshot, scope, view };
+    return view;
+  };
+
+  enterComposition(definitionId: string) {
+    this.assertNoProjectOperation();
+    if (!this.requireSnapshot().project.compositions?.some(item => item.id === definitionId)) throw new Error('找不到合成。');
+    const scope = { definitionId, editShotId: crypto.randomUUID() };
+    this.compositionScopes.push(scope);
+    for (const listener of this.listeners) listener();
+    return scope.editShotId;
+  }
+
+  exitComposition() {
+    this.compositionScopes.pop();
+    this.compositionViewCache = null;
+    for (const listener of this.listeners) listener();
+  }
+
+  private unwrapCompositionEdit(current: Project, view: Project): Project {
+    const scope = this.compositionScopes.at(-1);
+    const content = scope && view.shots.find(shot => shot.id === scope.editShotId);
+    const definition = scope && current.compositions?.find(item => item.id === scope.definitionId);
+    if (!content || !definition) return view;
+    const formal = view.compositions?.find(item => item.id === definition.id);
+    const unwrapped = { ...view, shots: view.shots.filter(shot => shot.id !== scope.editShotId) };
+    const edited = { ...content, id: definition.content.id };
+    delete edited.projectedCompositionId;
+    const serialized = JSON.stringify(edited);
+    // A formal command can modify the definition while the temporary editor
+    // shot is still present. An unchanged projection must never replace it.
+    if (serialized === JSON.stringify(definition.content)) return unwrapped;
+    if (!formal) throw new Error('合成已被移除，未保存临时镜头的修改。');
+    if (formal.content !== definition.content && JSON.stringify(formal.content) !== JSON.stringify(definition.content)) {
+      if (JSON.stringify(formal.content) === serialized) return unwrapped;
+      throw new Error('同一操作同时更改了正式合成与临时镜头，未覆盖任何修改。');
+    }
+    return { ...unwrapped, compositions: view.compositions?.map(item => item.id === definition.id
+      ? { ...item, updatedAt: view.updatedAt, content: edited } : item) };
+  }
 
   /** Read the last acknowledged save from this store's existing saved baseline. */
   readonly getSavedProjectSnapshot = (): SavedEditorProjectSnapshot | null => {
@@ -184,6 +245,8 @@ export class EditorProjectStore {
   open(projectRoot: string, rawProject: Project): void {
     this.assertNoProjectOperation();
     this.history.clear();
+    this.compositionScopes.length = 0;
+    this.compositionViewCache = null;
     const project = ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
@@ -242,7 +305,9 @@ export class EditorProjectStore {
     const beforeJson = opts.guard
       ? (opts.guard.projectJson ?? JSON.stringify(current.project))
       : undefined;
-    const result = transform(current.project, current);
+    const editing = opts.guard ? current : this.getEditingSnapshot() ?? current;
+    const result = transform(editing.project, editing);
+    const editedProject = result.project === editing.project ? current.project : this.unwrapCompositionEdit(current.project, result.project);
     if (opts.guard) {
       this.assertSnapshotCurrent({
         ...opts.guard,
@@ -258,7 +323,7 @@ export class EditorProjectStore {
     }
     const committed = this.commitProject(
       current,
-      result.project,
+      editedProject,
       result.label ?? opts.label ?? 'Edit project',
       result.history ?? opts.history,
       result.replayEffects ?? opts.replayEffects,
@@ -279,7 +344,7 @@ export class EditorProjectStore {
   ): void {
     this.assertNoProjectOperation();
     const current = this.requireSnapshot();
-    this.commitProject(current, rawProject, label, options, replayEffects);
+    this.commitProject(current, this.unwrapCompositionEdit(current.project, rawProject), label, options, replayEffects);
   }
 
   private commitProject(
@@ -293,6 +358,7 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
+    rawProject = followEffectCues(current.project, rawProject);
     const parsedProject = tryParseProjectShotEdit(current.project, rawProject) ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     // Validated immutable catalogs that the domain transform did not replace
@@ -716,6 +782,8 @@ export class EditorProjectStore {
     this.savedProjectJson = null;
     this.cachedSavedProjectJson = null;
     this.cachedSavedProject = null;
+    this.compositionScopes.length = 0;
+    this.compositionViewCache = null;
     this.snapshot = null;
     this.assetDeletion = null;
     this.activeProjectInstanceId = null;
@@ -758,6 +826,8 @@ export class EditorProjectStore {
   private applyHistoryProject(project: Project): void {
     const current = this.requireSnapshot();
     this.assertSameProject(current.project, project);
+    while (this.compositionScopes.length && !project.compositions?.some(item => item.id === this.compositionScopes.at(-1)?.definitionId))
+      this.compositionScopes.pop();
     this.assertAssetDeleteCompatible(current.project, project);
     const pending = this.pendingCommitJson;
     this.pendingCommitJson = null;

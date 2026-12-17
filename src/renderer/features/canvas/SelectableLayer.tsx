@@ -1,3 +1,10 @@
+import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
+import { createStructuredWarpTexture } from '../../stage/pinWarpCanvas';
+import { StageHistoryImages, StageTemporalVisual } from '../../stage/StageRenderer';
+import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
+import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
+import { ParticleSprites } from '../../stage/ParticleSprites';
+import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
 import { readCanvasControlColor } from './canvasControlColors';
 import { Fragment, useLayoutEffect, useRef } from 'react';
 import Konva from 'konva';
@@ -64,6 +71,8 @@ export interface AxisTransformInput {
  * source; the drag preview below only recomputes the same pure function.
  */
 export interface SelectableLayerPinWarp {
+  readonly authoredWarp?: NonNullable<Layer['pinWarp']>;
+  readonly sampleTimeMs?: number;
   readonly mesh: PinWarpMeshDensity;
   readonly restPins: readonly PinWarpPoint[];
   readonly pins: readonly PinWarpPoint[];
@@ -84,6 +93,7 @@ export interface SelectableLayerPinWarpEditing {
   readonly shotId: string;
   /** Frame-normalised authoring time the pin drag is bound to (#1479 G2). */
   readonly timeMs: number;
+  readonly onAddPin?: (rest: PinWarpPoint) => void;
   /** The single write of an owned gesture; the session identifies its frame. */
   readonly onCommitPin: (
     pinIndex: number,
@@ -101,6 +111,8 @@ export interface SelectionClickModifiers {
 export interface SelectableLayerProps {
   characterMotion?: CharacterMotionCanvas;
   effects?: LayerVisualEffects;
+  effectStack?: readonly EvaluatedLayerEffect[];
+  historyAssets?: readonly RenderModelAsset[];
   characterView?: CharacterView | null;
   selectedCharacterNodeId?: CharacterNodeId | null;
   /** Compatibility primary image for ordinary/legacy callers. */
@@ -247,6 +259,8 @@ export function InteractiveSelectableLayer(props: SelectableLayerProps): React.J
 export function SelectableLayer({
   characterMotion,
   effects,
+  effectStack,
+  historyAssets,
   characterView,
   selectedCharacterNodeId,
   image,
@@ -357,12 +371,12 @@ export function SelectableLayer({
   });
   const completeVisualReady = resolvedPartImages.every(
     ({ part, image: partImage, flaGraphicCanvas }) =>
-      part.flaGraphic
+      part.nestedGroup ? true : part.flaGraphic
         ? Boolean(flaGraphicCanvas) ||
           part.flaGraphic.resourceAssetIds.every(
             (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || images?.has(assetId),
           )
-        : Boolean(partImage),
+        : Boolean(partImage) || isGeometricParticleAppearance(part.particleBatch?.appearance),
   );
   // The pin-warp editor child renders its own draft-aware effect cache, so the
   // generic effects wrapper below must not cache the live bitmap a second time.
@@ -371,7 +385,8 @@ export function SelectableLayer({
   );
   const compositeVisual =
     visual?.kind === 'composite-character' ||
-    visual?.kind === 'adaptive-parts-character';
+    visual?.kind === 'adaptive-parts-character' ||
+    visual?.kind === 'composition';
   const compositeNodeSelection = visual?.kind === 'composite-character' && Boolean(characterView);
   const animationVisual = visual?.parts.some(
     (part) => part.source.kind === 'animation-frame',
@@ -438,6 +453,8 @@ export function SelectableLayer({
     flaGraphicCanvas,
   }: (typeof resolvedPartImages)[number], listening = canSelect): React.JSX.Element | null => {
     const select = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => selectVisualPart(event, part);
+    if (part.nestedGroup && historyAssets && images) return <StageHistoryImages key={part.partId}
+      groups={[buildStageNestedGroup({ assets: historyAssets }, part.nestedGroup)]} images={images} />;
     if (part.flaGraphic) {
       if (flaGraphicEditProjection && flaGraphicEditPartId &&
           part.source.kind === 'adaptive-part-fla-graphic' &&
@@ -485,10 +502,15 @@ export function SelectableLayer({
           layerId={layer.id}
           onSelect={select}
           pinWarp={pinWarp}
-          plainBounds={plainVisualBounds}
+          plainBounds={visual?.combinedLocalBounds ?? visualBounds}
         />
       );
     }
+    if (part.particleBatch && (partImage || isGeometricParticleAppearance(part.particleBatch.appearance))) return <Group key={part.partId} listening={listening}
+      opacity={part.opacity ?? 1} {...visualPartRenderTransform(part)} onClick={select} onTap={select}>
+      <Rect width={part.localRect.width} height={part.localRect.height} fill="transparent" />
+      <ParticleSprites image={partImage} batch={part.particleBatch} textures={images} width={part.localRect.width} height={part.localRect.height} />
+    </Group>;
     if (part.bitmapSkin && partImage) {
       return (
         <Group
@@ -667,12 +689,26 @@ export function SelectableLayer({
         : visiblePartImages.map(renderHitArea)
       : null;
 
-  const structuredVisual = structuredCanvas && visual?.flaGraphic ? (
+  const structuredTexture = structuredCanvas && pinWarp && createStructuredWarpTexture(structuredCanvas, pinWarp.rect);
+  const structuredVisual = structuredTexture && pinWarp ? <PinWarpEditorLayer image={structuredTexture} layerId={layer.id}
+    pinWarp={pinWarp} editing={pinWarpEditing} canSelect={canSelect} plainBounds={visual?.combinedLocalBounds ?? visualBounds}
+    effects={effects} onSelect={event => stopAndSelect(event, layer.id, onSelect)} />
+    : structuredCanvas && visual?.flaGraphic ? (
     <KonvaImage {...structuredCanvas.rect} image={structuredCanvas.canvas} listening={canSelect}
       onClick={(event) => stopAndSelect(event, layer.id, onSelect)}
       onTap={(event) => stopAndSelect(event, layer.id, onSelect)} />
   ) : null;
-  const effectBounds = structuredCanvas?.rect ?? visualBounds;
+  const effectBounds = pinWarp ? visualBounds : structuredCanvas?.rect ?? visualBounds;
+  const historyGroups = visual?.history?.length && historyAssets && images
+    ? buildStageHistoryGroups({ assets: historyAssets }, visual) : [];
+  const orderedHistory = Boolean(images && historyGroups.some(({ sample }) => sample.effectId &&
+    effectStack?.some(entry => entry.id === sample.effectId)) && (visual?.compositionCrop || structuredVisual || completeVisualReady));
+  const compositionContents = visual?.compositionCrop ? <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}
+    clipWidth={visual.compositionCrop.width} clipHeight={visual.compositionCrop.height}>
+    <Rect {...visual.compositionCrop} fill="transparent" />
+    {!orderedHistory && historyGroups.length > 0 && images ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
+    {visiblePartImages.map(entry => wrapCompositionPartClips(renderMotionPart(entry), entry.part.compositionClips, entry.part.partId))}
+  </Group> : null;
   const clampNode = (node: Konva.Node): void => {
     if (inheritedSpace) return;
     const position = clampLayerPosition({
@@ -838,18 +874,34 @@ export function SelectableLayer({
       x={render.x}
       y={render.y}
       >
+        {!orderedHistory && !visual?.compositionCrop && historyGroups.length > 0 && images
+          ? <StageHistoryImages groups={historyGroups} images={images} /> : null}
         {layer.source.kind === 'control' ? (
           <Group name="canvas-control-marker">
             <Rect x={-36} y={-36} width={72} height={72} fill="transparent" />
             <Line points={[-36, 0, 36, 0]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
+        ) : visual?.compositionCrop ? (
+          <Group {...(visual.explicitCompositionCrop ? { clipX: visual.compositionCrop.x, clipY: visual.compositionCrop.y,
+            clipWidth: visual.compositionCrop.width, clipHeight: visual.compositionCrop.height } : {})}>
+          {orderedHistory && images ? <StageTemporalVisual bounds={visual.compositionCrop} sourceClip={visual.compositionCrop}
+            effects={effects} stack={effectStack!} groups={historyGroups} images={images}>{compositionContents}</StageTemporalVisual> :
+          <Group ref={effects || effectStack?.length ? node => {
+            if (node) cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
+          } : cacheCompositeVisual}>
+            {compositionContents}
+          </Group>}
+          </Group>
         ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
-        ) : effects && !pinWarpOwnsEffects && (structuredVisual || completeVisualReady) ? (
+        ) : orderedHistory && images ? (
+          <StageTemporalVisual bounds={effectBounds} effects={pinWarpOwnsEffects ? undefined : effects}
+            stack={effectStack!} groups={historyGroups} images={images}>{structuredVisual ?? renderedParts}</StageTemporalVisual>
+        ) : (effects && !pinWarpOwnsEffects || effectStack?.length) && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
             if (!node) return;
-            cacheLayerVisualEffects(node, effectBounds, effects);
+            cacheLayerVisualEffects(node, effectBounds, pinWarpOwnsEffects ? undefined : effects, effectStack);
             node.getLayer()?.batchDraw();
           }}>
             {structuredVisual ?? renderedParts}

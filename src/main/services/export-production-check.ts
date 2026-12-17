@@ -1,3 +1,4 @@
+import { resolveCompositionDialogues } from '../../domain/composition-playback';
 import { execFile } from 'node:child_process';
 import { statfs } from 'node:fs/promises';
 import path from 'node:path';
@@ -78,13 +79,14 @@ function inspectCaptions(input: CheckInput, notes: Note[], families: Map<string,
     const prefix = offset;
     offset += shot.durationMs;
     if (!input.shotIds.has(shot.id)) continue;
-    const cues = buildDialogueSubtitleCues(shot.dialogues)
+    const captionShot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
+    const cues = buildDialogueSubtitleCues(captionShot.dialogues)
       .filter(c => prefix + c.startMs < endMs && prefix + c.endMs > startMs);
     count += cues.length;
     const reported = new Set<string>();
     const times = new Set(cues.map(c => Math.max(startMs - prefix, c.startMs)));
     for (const time of times) {
-      const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, time, shot, project.characters);
+      const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, time, captionShot, project.characters);
       const positions = captions.length === 1 && captions[0]?.anchorY === undefined
         ? captions.map(c => ({ ...c, y: subtitleY(subtitleStyleOrDefault(c.style).position), height: safeArea.height, overcrowded: false }))
         : layoutSubtitleStack(captions, PROJECT_HEIGHT);

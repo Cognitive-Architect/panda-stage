@@ -91,6 +91,8 @@ const LAYER_TYPES = {
   asset: { icon: Box, label: '道具' },
   animation: { icon: Layers2, label: '动画' },
   graphic: { icon: Layers2, label: 'Graphic' },
+  composition: { icon: Layers2, label: '合成' },
+  particle: { icon: Crosshair, label: '几何粒子' },
   video: { icon: Film, label: '视频' },
 } as const;
 
@@ -150,7 +152,7 @@ export function ShotLayerListPanel({
 }: ShotLayerListPanelProps = {}): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
+    editorProjectStore.getEditingSnapshot,
   );
   const shotId = useSyncExternalStore(
     shotStore.subscribe,

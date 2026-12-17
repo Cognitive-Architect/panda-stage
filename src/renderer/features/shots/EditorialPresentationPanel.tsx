@@ -1,0 +1,113 @@
+import { useContext, useState } from 'react';
+import type { EditorialSequence } from '../../../domain/models/editorialSequence';
+import type { EditorialPresentation, EditorialSubtitle } from '../../../domain/models/editorialPresentation';
+import type { Project } from '../../../domain/models/project';
+import { editorialSubtitles, inspectSrt, projectEditorialPresentation, writeSrt } from '../../../domain/services/EditorialPresentationService';
+import { editorialClock } from '../../../domain/selectors/editorialClock';
+import { GenesisScriptContext } from './GenesisScriptContext';
+
+const defaultProfile = (): EditorialPresentation => ({ id: crypto.randomUUID(), name: '竖版', width: 1080, height: 1920, fit: 'cover' });
+
+export function EditorialPresentationPanel({ project, sequence, durationMs, saveCaptions, saveProfile }: {
+  project: Project; sequence: EditorialSequence; durationMs: number;
+  saveCaptions: (cues: EditorialSubtitle[]) => void; saveProfile: (profile: EditorialPresentation) => void;
+}) {
+  const [text, setText] = useState('');
+  const [inspection, setInspection] = useState<ReturnType<typeof inspectSrt>>();
+  const [profile, setProfile] = useState(defaultProfile);
+  const [issue, setIssue] = useState('');
+  const [batchOffset, setBatchOffset] = useState(0);
+  const [styleId, setStyleId] = useState('');
+  const [selected, setSelected] = useState<string[]>([]);
+  const actions = useContext(GenesisScriptContext);
+  const captions = editorialSubtitles(project, sequence.id);
+  const options = sequence.presentations ?? [];
+  function guard(step: () => void) {
+    try { setIssue(''); step(); } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+  }
+  function downloadSrt() {
+    const profileIsSaved = options.some(item => item.id === profile.id);
+    const view = profileIsSaved ? projectEditorialPresentation(project, sequence.id, profile.id).project : project;
+    const output = writeSrt(editorialSubtitles(view, sequence.id));
+    const url = URL.createObjectURL(new Blob([output.text], { type: 'application/x-subrip;charset=utf-8' }));
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = `${sequence.name}${profileIsSaved ? '-' + profile.name : ''}.srt`;
+    download.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setIssue(output.omittedStyleCount ? `已生成 SRT，${output.omittedStyleCount} 条字幕的样式或锚点不会写进 SRT。` : '已生成 SRT。');
+  }
+  return <details>
+    <summary>字幕与横竖版包装</summary>
+    <fieldset>
+      <legend>作品字幕（SRT）</legend>
+      <label>读取 SRT 文件<input type="file" accept=".srt,text/plain,application/x-subrip" onChange={event => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        if (file.size > 2_000_000) { setIssue('文件超过 2 MB。'); return; }
+        void file.text().then(value => { setText(value); setInspection(undefined); }, () => setIssue('无法读取字幕。'));
+      }} /></label>
+      <label>SRT 内容<textarea rows={4} value={text} onChange={event => { setText(event.target.value); setInspection(undefined); }} /></label>
+      <button type="button" disabled={!text.trim()} onClick={() => guard(() => setInspection(inspectSrt(text, durationMs, styleId || undefined)))}>检查字幕</button>
+      {inspection && <>
+        <p>可导入 {inspection.cues.length} 条</p>
+        <ul>{inspection.issues.map(row => <li key={row.block}>{row.block}：{row.message}</li>)}</ul>
+        <button type="button" disabled={!inspection.cues.length} onClick={() => saveCaptions(inspection.cues)}>保存可用字幕到此序列</button>
+      </>}
+      <button type="button" onClick={() => guard(downloadSrt)}>导出当前字幕 .srt</button>
+      {captions.length > 0 && <>
+        <label>批量偏移（毫秒）<input type="number" value={batchOffset} onChange={event => setBatchOffset(Number(event.target.value))} /></label>
+        <label>字幕样式<select value={styleId} onChange={event => setStyleId(event.target.value)}>
+          <option value="">保留样式</option>{project.subtitleStyles.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select></label>
+        <button type="button" onClick={() => guard(() => saveCaptions(captions.map(cue => (!selected.length || selected.includes(cue.id))
+          ? { ...cue, startMs: cue.startMs + batchOffset, endMs: cue.endMs + batchOffset, styleId: styleId || cue.styleId } : cue)))}>
+          应用到选中字幕（未选则全部）
+        </button>
+        <ul>{captions.map(cue => <li key={cue.id}>
+          <label><input type="checkbox" checked={selected.includes(cue.id)} onChange={event =>
+            setSelected(event.target.checked ? [...selected, cue.id] : selected.filter(id => id !== cue.id))} />
+            {cue.startMs}–{cue.endMs}ms</label>
+          <input aria-label={`编辑字幕 ${cue.startMs}ms`} defaultValue={cue.text} key={cue.text} onBlur={event => {
+            const value = event.target.value;
+            if (value !== cue.text) guard(() => saveCaptions(captions.map(row => row.id === cue.id ? { ...row, text: value } : row)));
+          }} />
+        </li>)}</ul>
+      </>}
+    </fieldset>
+    <fieldset><legend>包装规格（不改源镜头）</legend>
+      <label>规格<select value={options.some(row => row.id === profile.id) ? profile.id : ''}
+        onChange={event => setProfile(options.find(row => row.id === event.target.value) ?? defaultProfile())}>
+        <option value="">新包装规格</option>{options.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      </select></label>
+      <label>名称<input maxLength={160} value={profile.name} onChange={event => setProfile({ ...profile, name: event.target.value })} /></label>
+      <button type="button" onClick={() => setProfile({ ...profile, width: 1080, height: 1920, fit: 'cover' })}>竖版</button>
+      <button type="button" onClick={() => setProfile({ ...profile, width: 1920, height: 1080, fit: 'contain' })}>横版</button>
+      <label>宽度<input type="number" min={2} step={2} value={profile.width} onChange={event => setProfile({ ...profile, width: Number(event.target.value) })} /></label>
+      <label>高度<input type="number" min={2} step={2} value={profile.height} onChange={event => setProfile({ ...profile, height: Number(event.target.value) })} /></label>
+      <label>裁切中心 X<input type="number" min={0} max={1} step={0.05} value={profile.centerX ?? 0.5}
+        onChange={event => setProfile({ ...profile, centerX: Number(event.target.value) })} /></label>
+      <label>字幕位置 Y<input type="number" min={0} max={1} step={0.05} value={profile.subtitleAnchorY ?? 0.85}
+        onChange={event => setProfile({ ...profile, subtitleAnchorY: Number(event.target.value) })} /></label>
+      {([['introShotId', '片头'], ['outroShotId', '片尾']] as const).map(([key, label]) => <label key={key}>{label}
+        <select value={profile[key] ?? ''} onChange={event => setProfile({ ...profile, [key]: event.target.value || undefined })}>
+          <option value="">不添加</option>{project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
+        </select></label>)}
+      <label>水印<select value={profile.watermark?.assetId ?? ''} onChange={event => setProfile({ ...profile,
+        watermark: event.target.value ? { assetId: event.target.value, scale: 0.12, opacity: 0.75 } : undefined })}>
+        <option value="">无水印</option>
+        {project.assets.filter(asset => asset.kind === 'image').map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+      </select></label>
+      <label>统一饱和度<input type="number" min={0} max={4} step={0.1} value={profile.grade?.saturation ?? 1}
+        onChange={event => setProfile({ ...profile, grade: { saturation: Number(event.target.value), brightness: 1, contrast: 1 } })} /></label>
+      <button type="button" onClick={() => saveProfile(profile)}>保存包装</button>
+      <button type="button" disabled={!actions || !options.some(row => row.id === profile.id)} onClick={() => guard(() => {
+        const selected = projectEditorialPresentation(project, sequence.id, profile.id);
+        const first = editorialClock(selected.project).spans[0];
+        if (first && !actions?.preview(selected.project, first.shot.id, 'project',
+          { width: selected.profile.width, height: selected.profile.height, fit: selected.profile.fit })) setIssue('请先关闭其他预览。');
+      })}>按包装试播</button>
+    </fieldset>
+    {issue && <p role="status">{issue}</p>}
+  </details>;
+}

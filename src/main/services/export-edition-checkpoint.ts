@@ -17,7 +17,7 @@ export function soundtrackKey(plan: ExportAudioMixPlan,
   for (const clip of plan.clips) {
     const source = sources.get(clip.assetId);
     if (!source || !/^[0-9a-f]{64}$/u.test(source)) return;
-    clips.push([source, clip.startMs, clip.endMs, clip.sourceOffsetMs, clip.volume, clip.role]);
+    clips.push([source, clip.startMs, clip.endMs, clip.sourceOffsetMs, clip.volume, clip.role, clip.playbackRate, clip.reverse, clip.sourceEndMs, clip.gainEnvelope]);
   }
   if (!clips.length) return;
   return digest(['mp4-mix-1', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);

@@ -1,3 +1,7 @@
+import type { CompositionClockDirection } from './composition-source-time';
+import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
+import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
+import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
@@ -86,9 +90,16 @@ import {
 import {
   mixCharacterActionSegments,
   resolveActionEventEffectiveWeight,
-  type CharacterActionMixSegment,
+  compareCharacterActionMixSegments,
+  type CharacterActionMixSegment, type CharacterActionChannelMix,
 } from './character-action-mix';
-import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
+import { evaluateLayerPinWarp, pinWarpRectForGraphic, type EvaluatedPinWarp } from './pin-warp';
+
+function activeExpressionBake(event: Extract<TimelineEvent, { type: 'expression' }>, layer: Layer, timeMs: number) {
+  return !event.localControllerBakeId || (layer.controllerUnboundRanges ?? []).some(range =>
+    range.controllerId === event.localControllerBakeId && event.startMs >= range.startMs && event.startMs <= range.endMs &&
+      timeMs >= range.startMs && timeMs <= range.endMs);
+}
 
 /**
  * A single evaluated layer at one exact moment. Its formal fields remain
@@ -98,7 +109,12 @@ import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
  * the active expression's asset).
  */
 export interface EvaluatedLayer {
+  /** The owning composition has already converted the parent sample to a continuous clock. */
+  continuousCompositionClock?: true;
+  compositionClockDirection?: CompositionClockDirection;
   visualEffects?: import('./models/layerVisualEffects').LayerVisualEffects;
+  effectStack?: import('./models/layerEffectStack').EvaluatedLayerEffect[];
+  adjustments?: LayerAdjustmentPass[];
   /**
    * Resolved author-level coverage mask relation for this exact frame (#1454).
    * A `mask-layer` Layer supplies coverage and must not be drawn as ordinary
@@ -110,10 +126,13 @@ export interface EvaluatedLayer {
   parentSpaceUnavailable?: true;
   parentAttachmentFallback?: true;
   control?: true;
+  proceduralMotion?: { readonly activeIds: readonly string[]; readonly contactId?: string; readonly surfaceLimited?: 'multiple-locked-contacts' };
   effectiveDepth?: number;
   effectiveCameraSpace?: 'world' | 'screen';
   /** Transient Animation Core values at the same absolute Shot time. */
   animationValues?: EvaluatedAnimationValue[];
+  /** Unconstrained Bone channels from action mixing, separate from the Clip contract. */
+  actionBoneValues?: readonly EvaluatedAnimationValue[];
   /** Absolute Shot timestamp used for both outer motion and Graphic internal playback. */
   animationTimeMs?: number;
   /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
@@ -159,6 +178,9 @@ export interface EvaluatedLayer {
   layeredCharacterAction?: {
     /** Export can floor the continuous sample below the authored on-frame visibility switch. */
     visibilityTimeMs?: number;
+    /** Present for overlaps or partial-weight playback; each source keeps its own clock. */
+    mix?: readonly CharacterActionMixSegment[];
+    channelMix?: readonly CharacterActionChannelMix[];
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -167,6 +189,8 @@ export interface EvaluatedLayer {
     mapping: CharacterActionSourceMapping;
     /** R006: Full NLA-mixed Part values across overlapping/masked/blended layered action segments. */
     mixedPartValues?: EvaluatedAnimationValue[];
+    mixedPartActions?: ReadonlyMap<string, LayeredCharacterAction>;
+    mixedHeadAnchorPartId?: string | null;
   };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
@@ -259,7 +283,7 @@ function resolveLayerVisualState(
       currentExpressionId: null,
     };
   }
-  if (layer.source.kind === 'animation' || layer.source.kind === 'control') {
+  if (layer.source.kind === 'animation' || layer.source.kind === 'control' || layer.source.kind === 'composition' || layer.source.kind === 'particle') {
     return { assetId: null, currentExpressionId: null };
   }
   const expressionId = layer.source.expressionId;
@@ -604,6 +628,10 @@ function localPoseBoundary(boundaries: readonly number[], timeMs: number): numbe
 }
 
 export interface ShotEvaluationOptions {
+  readonly observeActionMix?: boolean;
+  readonly continuousCompositionClock?: true;
+  readonly compositionClockDirection?: CompositionClockDirection;
+  readonly compositionSampleTimeMs?: number;
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
 }
@@ -753,7 +781,7 @@ export function evaluateLayerPreTrackState(
         break;
       }
       case 'expression': {
-        if (layer.source.kind === 'character') {
+        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, graphicTimeMs)) {
           const resolved = resolveExpressionState(
             project,
             layer,
@@ -1071,21 +1099,24 @@ function evaluatePreparedShot(
   const evaluateLocalLayer = (layer: Layer): EvaluatedLayer => {
     const activity = prepared.localActivityByLayerId.get(layer.id);
     const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
-    const held = boundary !== undefined && !activity!.continuous[boundary];
+    const held = boundary !== undefined && !activity!.continuous[boundary] && !options?.observeActionMix && !layer.proceduralMotion?.some(row => row.enabled);
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
     const preparedEvents = preparedLayerEvents(prepared, layer.id);
-    const actionEvent = layer.source.kind === 'character'
-      ? preparedEvents.characterActions?.find((event) =>
-          event.startMs <= timeMs &&
-          timeMs < event.endMs,
-        )
-      : undefined;
     const characterId = layer.source.kind === 'character'
       ? layer.source.characterId
       : undefined;
     const rawCharacter = characterId ? lookups.characters.get(characterId) : undefined;
     const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
+    const activeActions = layer.source.kind === 'character'
+      ? preparedEvents.characterActions?.filter(event => {
+          if (event.startMs > timeMs || timeMs >= event.endMs || resolveActionEventEffectiveWeight(event, timeMs) <= 0) return false;
+          if (event.sourceEndBehavior !== 'release') return true;
+          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+          return !action || !('kind' in action) || !resolveCharacterActionSourceSample(event, action, timeMs)?.released;
+        })
+      : undefined;
+    const actionEvent = activeActions?.[0];
     // #1449: an instance-scoped action copy is only playable by the Layer
     // that owns it. A foreign reference degrades to the shared origin action
     // and never silently shares the private copy.
@@ -1111,7 +1142,7 @@ function evaluatePreparedShot(
     // #1492: the layered action always samples the single pure source-time
     // resolver. Unsupported authored windows degrade to the legacy
     // `shotTimeMs - event.startMs` clock rather than guessing a window.
-    const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
+    const primaryLayeredAction = characterAction && 'kind' in characterAction && actionEvent
       ? (() => {
           const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
           if (!sample) {
@@ -1202,6 +1233,7 @@ function evaluatePreparedShot(
           pinWarp: layer.pinWarp,
           sourceKind: layer.source.kind,
           asset: pinWarpAsset,
+          vectorRect: layer.source.kind === 'animation' ? pinWarpRectForGraphic(lookups.animations.get(layer.source.animationId)) : null,
           timeMs,
         })
       : undefined;
@@ -1237,8 +1269,11 @@ function evaluatePreparedShot(
     // across BOTH Part tracks AND Bone tracks (even for pure-Part characters without bones!).
     let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
     let actionMixedPartValues: EvaluatedAnimationValue[] | undefined;
+    let channelMix: readonly CharacterActionChannelMix[] | undefined;
+    let mixedPartActions: ReadonlyMap<string, LayeredCharacterAction> | undefined;
+    let mixedHeadAnchorPartId: string | null | undefined;
+    const activeLayeredSegments: CharacterActionMixSegment[] = [];
     if (character?.mode === 'adaptive-parts') {
-      const activeLayeredSegments: CharacterActionMixSegment[] = [];
       for (const ev of preparedEvents.characterActions ?? []) {
         if (timeMs < ev.startMs || timeMs > ev.endMs) continue;
         // Half-open unless at exact shot end matching event end
@@ -1246,6 +1281,7 @@ function evaluatePreparedShot(
         const act = resolveCharacterActionForLayer(character, ev.actionId, layer.id);
         if (!act || !('kind' in act)) continue;
         const sample = resolveCharacterActionSourceSample(ev, act, timeMs);
+        if (sample?.released) continue;
         const localTimeMs = sample ? sample.continuousSourceTimeMs : Math.max(0, timeMs - ev.startMs);
         const effectiveWeight = resolveActionEventEffectiveWeight(ev, timeMs);
         if (effectiveWeight <= 0) continue;
@@ -1256,16 +1292,27 @@ function evaluatePreparedShot(
           weight: effectiveWeight,
           blendMode: ev.blendMode ?? 'override',
           ...(ev.mask ? { mask: ev.mask } : {}),
+          ...(ev.referenceTimeMs !== undefined ? { referenceTimeMs: ev.referenceTimeMs } : {}),
           action: act,
           localTimeMs,
+          ...(options?.graphicFrameTimeMs !== undefined ? {
+            visibilityTimeMs: resolveCharacterActionSourceSample(ev, act, options.graphicFrameTimeMs)?.continuousSourceTimeMs ?? localTimeMs,
+          } : {}),
           ...(ev.amplitudeScale !== undefined ? { amplitudeScale: ev.amplitudeScale } : {}),
           ...(ev.directionSign !== undefined ? { directionSign: ev.directionSign } : {}),
         });
       }
       const hasBoneActionTracks = activeLayeredSegments.some((seg) => (seg.action.boneTracks?.length ?? 0) > 0);
       const hasPartActionTracks = activeLayeredSegments.some((seg) => seg.action.tracks.length > 0);
-      const requiresNlaPartMix =
-        hasPartActionTracks &&
+      // A primary segment may be present for timeline metadata but contribute
+      // no pose (e.g. at the first frame of a fade). Do not render its legacy
+      // tracks or pivot as a fallback.
+      const inactivePrimaryPartPose = Boolean(primaryLayeredAction &&
+        (primaryLayeredAction.action.tracks.length || primaryLayeredAction.action.partPivotOffsets?.length ||
+          primaryLayeredAction.action.headAnchorPartId) &&
+        !activeLayeredSegments.some(segment => segment.eventId === actionEvent?.id));
+      const requiresNlaPartMix = inactivePrimaryPartPose ||
+        (hasPartActionTracks &&
         (activeLayeredSegments.length > 1 ||
           activeLayeredSegments.some(
             (seg) =>
@@ -1274,21 +1321,48 @@ function evaluatePreparedShot(
               seg.mask !== undefined ||
               seg.amplitudeScale !== undefined ||
               seg.directionSign !== undefined,
-          ));
-      if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix) {
+          )));
+      const needsPartAnchors = requiresNlaPartMix && (inactivePrimaryPartPose || activeLayeredSegments.some(({ action }) =>
+        action.headAnchorPartId !== undefined || Boolean(action.partPivotOffsets?.length)));
+      if ((hasBoneActionTracks && (character.bones?.length ?? 0) > 0) || requiresNlaPartMix || options?.observeActionMix) {
         const mixed = mixCharacterActionSegments({
           layerId: layer.id,
           character,
           segments: activeLayeredSegments,
           baseValues: animationValues ?? [],
+          observe: options?.observeActionMix || needsPartAnchors,
         });
+        if (options?.observeActionMix) channelMix = mixed.channelMix;
+        if (needsPartAnchors) {
+          const segments = new Map(activeLayeredSegments.map(segment => [segment.eventId, segment]));
+          const drivers = new Map<string, CharacterActionMixSegment>();
+          let anchor: CharacterActionMixSegment | undefined;
+          for (const { target, property, contributors } of mixed.channelMix) {
+            if (target.kind !== 'character-part' || !property.startsWith('transform.')) continue;
+            const partId = target.partId;
+            for (const contributor of contributors) {
+              const segment = segments.get(contributor.eventId)!;
+              // Translation follows the combined pose but does not define a
+              // pivot. A mask that leaves only offsets cannot seize rotation's basis.
+              if ((property === 'transform.rotationDeg' || property === 'transform.scaleX' || property === 'transform.scaleY') &&
+                  segment.action.partPivotOffsets?.some(entry => entry.partId === partId)) {
+                const incumbent = drivers.get(partId);
+                if (!incumbent || compareCharacterActionMixSegments(incumbent, segment) < 0) drivers.set(partId, segment);
+              }
+              if (segment.action.headAnchorPartId === partId &&
+                  (!anchor || compareCharacterActionMixSegments(anchor, segment) < 0)) anchor = segment;
+            }
+          }
+          mixedPartActions = new Map([...drivers].map(([partId, segment]) => [partId, segment.action]));
+          mixedHeadAnchorPartId = anchor?.action.headAnchorPartId ?? null;
+        }
         if (hasBoneActionTracks && (character.bones?.length ?? 0) > 0) {
           const boneOnly = mixed.values.filter((v) => v.target.kind === 'character-bone');
           if (boneOnly.length > 0) actionMixedBoneValues = boneOnly;
         }
         if (requiresNlaPartMix) {
           const partOnly = mixed.values.filter((v) => v.target.kind === 'character-part');
-          if (partOnly.length > 0) actionMixedPartValues = partOnly;
+          actionMixedPartValues = partOnly;
         }
       }
     }
@@ -1355,24 +1429,43 @@ function evaluatePreparedShot(
         ? resolveAuthoredMouthOpenOverride(project, layer)
         : null;
 
+    const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
+    const adjustments = shot.layers.some(row => row.adjustment?.enabled) ? layerAdjustmentPasses(shot, layer, timeMs) : undefined;
+    const controllerRoot = layer.proceduralMotion?.length
+      ? sampleLayerProceduralRoot(finalTransform, layer.proceduralMotion, timeMs) : undefined;
     const pose: EvaluatedLayer = {
+      ...(effectStack ? { effectStack } : {}),
+      ...(adjustments?.length ? { adjustments } : {}),
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+      ...(layer.source.kind === 'composition' ? {
+        animationTimeMs: options?.continuousCompositionClock || options?.compositionSampleTimeMs !== undefined
+          ? Math.max(0, Math.min(options.compositionSampleTimeMs ?? requestedTimeMs, prepared.durationMs)) : timeMs,
+        ...(options?.continuousCompositionClock || options?.compositionSampleTimeMs !== undefined ? {
+          continuousCompositionClock: true as const, compositionClockDirection: options.compositionClockDirection,
+        } : {}),
+      } : {}),
+      ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),
       ...(faceTransform ? { faceTransform } : {}),
       ...(characterBonePose?.length ? { characterBonePose } : {}),
       assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
       currentExpressionId:
-        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs)
+        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs && activeExpressionBake(event, layer, timeMs))
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
-      ...(layeredCharacterAction ? {
-        layeredCharacterAction: actionMixedPartValues
-          ? { ...layeredCharacterAction, mixedPartValues: actionMixedPartValues }
-          : layeredCharacterAction,
+      ...(primaryLayeredAction ? {
+        layeredCharacterAction: {
+          ...primaryLayeredAction,
+          ...(channelMix ? { channelMix } : {}),
+          ...(mixedPartActions ? { mixedPartActions, mixedHeadAnchorPartId } : {}),
+          ...(actionMixedPartValues ? { mixedPartValues: actionMixedPartValues } : {}),
+          ...(options?.observeActionMix || activeLayeredSegments.length > 1 || activeLayeredSegments.some(segment => segment.weight < 1)
+            ? { mix: activeLayeredSegments } : {}),
+        },
       } : {}),
       mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
       ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
@@ -1398,8 +1491,9 @@ function evaluatePreparedShot(
         : {}),
       ...(layer.source.kind === 'control' ? { control: true } : {}),
       anchor: layer.anchor,
-      x: finalTransform.x,
-      y: finalTransform.y,
+      x: controllerRoot?.x ?? finalTransform.x,
+      y: controllerRoot?.y ?? finalTransform.y,
+      ...(controllerRoot?.activeIds.length ? { proceduralMotion: { activeIds: controllerRoot.activeIds, contactId: controllerRoot.contactId } } : {}),
       scaleX: finalTransform.scaleX,
       scaleY: finalTransform.scaleY,
       flipX: preTrack.flipX,
@@ -1434,7 +1528,7 @@ function evaluatePreparedShot(
       (prepared.hasLayerWorldSpace || prepared.hasEndEffectorLocks) &&
       prepared.layersById.size === prepared.layers.length
     ? resolvePreparedConstraintGroups(prepared.layersById, timeMs) : undefined;
-  const program = groups && constraintProgram(groups, scopedLayers);
+  const program = !options?.observeActionMix && groups ? constraintProgram(groups, scopedLayers) : undefined;
   let lockedLayers: EvaluatedLayer[];
   if (program?.reusable.length) {
     const byId = new Map<string, EvaluatedLayer>();
@@ -1442,7 +1536,7 @@ function evaluatePreparedShot(
       const layer = members[0]!;
       const inputs = members.map(member => {
         const activity = prepared.localActivityByLayerId.get(member.id);
-        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length &&
+        const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length && !member.proceduralMotion?.some(row => row.enabled) &&
           Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
         return {
           layer: member,
@@ -1498,7 +1592,20 @@ function evaluatePreparedShot(
     shotId: shot.id,
     timeMs,
     backgroundLayerId: shot.backgroundLayerId,
-    layers: applyResolvedCoverageMasks(lockedLayers, coverageMaskResolution),
+    layers: applyResolvedCoverageMasks(lockedLayers.map(row => {
+      const authored = prepared.layersById.get(row.id);
+      const controllers = authored?.proceduralMotion;
+      if (!controllers?.some(controller => controller.kind === 'squash' &&
+        Boolean(sampleLayerProceduralController(controller, timeMs)?.amount))) return row;
+      const center = authored?.shotMotion?.adaptiveBasis?.fixedCharacterCenter;
+      const lockedIds = new Set(authored?.endEffectorLocks?.filter(lock => characterEndEffectorLockActiveAt(lock, timeMs)).map(lock => lock.boneId));
+      const locks = center ? row.characterBonePose?.filter(pose => lockedIds.has(pose.boneId)) ?? [] : [];
+      if (locks.length > 1 && row.proceduralMotion)
+        return { ...row, proceduralMotion: { ...row.proceduralMotion, surfaceLimited: 'multiple-locked-contacts' as const } };
+      const foot = locks[0]?.world;
+      return sampleLayerProceduralSurface(row, controllers, timeMs, foot && center
+        ? { x: foot.tx - center.x, y: foot.ty - center.y } : undefined);
+    }), coverageMaskResolution),
   };
 }
 
@@ -1571,7 +1678,9 @@ function applyEndEffectorLocks(
       );
       const applied = applyCharacterEndEffectorLocksToValues({
         character: candidate.character,
-        values: baseValues,
+        values: baseLayer.actionBoneValues
+          ? [...baseValues.filter(value => value.target.kind !== 'character-bone'), ...baseLayer.actionBoneValues]
+          : baseValues,
         layerId: layer.id,
         locks: candidate.locks,
         localToStage,
@@ -1598,9 +1707,17 @@ function applyEndEffectorLocks(
         values: applied.values,
         layerId: layer.id,
       });
+      // The visual evaluator expects authored Clip slots plus complete
+      // all-channel replacements for solver-owned Bones. Other mixed Bone
+      // channels remain represented by the authoritative FK pose.
+      const solvedBones = new Set(applied.solvedBoneIds);
+      const baseBoneSlots = new Set(baseValues.flatMap(value => value.target.kind === 'character-bone'
+        ? [`${value.target.boneId}:${value.property}`] : []));
       return {
         ...layer,
-        animationValues: applied.values,
+        animationValues: baseLayer.actionBoneValues ? applied.values.filter(value =>
+          value.target.kind !== 'character-bone' || solvedBones.has(value.target.boneId) ||
+          baseBoneSlots.has(`${value.target.boneId}:${value.property}`)) : applied.values,
         characterBonePose: evaluatedCharacterBonePoseList(poses),
       };
     });

@@ -32,6 +32,7 @@ interface CanvasStageProps {
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
   solidClear?: boolean;
+  stageSize?: { width: number; height: number };
   directOutput?: DirectExportViewport;
   dirtyRectScope?: string;
   previewDirtyRectScope?: string;
@@ -40,12 +41,14 @@ interface CanvasStageProps {
 
 export function CanvasStage(props: CanvasStageProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
+  const width = props.stageSize?.width ?? props.project.width;
+  const height = props.stageSize?.height ?? props.project.height;
   const viewportRef = useRef<HTMLDivElement>(null);
   const [transform, setTransform] = useState(() =>
     calculateViewportTransform(
-      { width: props.project.width, height: props.project.height },
+      { width, height },
       'fit',
-      { width: props.project.width, height: props.project.height },
+      { width, height },
     ),
   );
 
@@ -64,8 +67,7 @@ export function CanvasStage(props: CanvasStageProps): React.JSX.Element {
           },
           'fit',
           {
-            width: props.project.width,
-            height: props.project.height,
+            width, height,
           },
         ),
       );
@@ -74,7 +76,7 @@ export function CanvasStage(props: CanvasStageProps): React.JSX.Element {
     observer.observe(viewport);
     updateScale();
     return () => observer.disconnect();
-  }, [props.project.width]);
+  }, [height, width]);
 
   useLayoutEffect(() => {
     recordPreviewDuration('canvas-stage-render-to-commit', renderStartedAt, {

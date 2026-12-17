@@ -1,3 +1,4 @@
+import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
@@ -386,6 +387,15 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       }) : { contextMode: 'snapshot', sections }) });
     }
     case 'subtitle-styles': return ok(projectPage(project.subtitleStyles, target, style => style.name, style => style));
+    case 'vector-skin-anchors':
+      try {
+        const source = new CharacterVectorSkinService().brushSource(project, target.characterId, target.skinId);
+        return ok({ boneIds: source.skin.boneIds, ...projectPage(source.anchors, target, anchor => anchor.key, anchor => ({
+          ...anchor, influences: source.overrides.get(anchor.key) ?? source.overrides.get(anchor.legacyKey) ?? source.automatic(anchor.point),
+        })) });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Skin anchors unavailable.' };
+      }
     case 'vector-skin-status':
       try {
         const rows = new CharacterVectorSkinService().describe(project, target);
@@ -419,7 +429,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         return { ok: false, code: 'NOT_FOUND', message: 'The selected recipe target is not in this Shot.' };
       }
       const result = projectPage(project.actionRecipes ?? [], target, item => item.name, item => {
-        const summary = { id: item.id, name: item.name, stepCount: item.steps.length };
+        const summary = { id: item.id, name: item.name, stepCount: item.ensemble?.steps.length ?? item.steps.length,
+          ...(item.ensemble ? { roles: item.ensemble.roles } : {}) };
+        if (item.ensemble) return { ...summary, ...(address ? { candidate: { status: 'ensemble-slots-required' } } : {}) };
         if (!address) return summary;
         const info = readDesktopActionRecipe(project, { kind: 'action-recipe', recipeId: item.id, target: address });
         const missingMotion = info.motionDependencies.filter(entry => entry.name === null).map(entry => entry.id);
@@ -515,6 +527,19 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const references = scanAssetReferences(project, target.assetId);
       return ok({ assetId: target.assetId, referenced: references.length > 0, referenceCount: references.length,
         ...projectPage(references, target, ref => `${ref.kind} ${ref.label} ${ref.path}`, ref => ref) });
+    }
+    case 'character-swap': {
+      const shot = project.shots.find(row => row.id === target.shotId);
+      const layer = shot?.layers.find(row => row.id === target.layerId);
+      const sourceId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+      const source = project.characters.find(row => row.id === sourceId);
+      const next = project.characters.find(row => row.id === target.targetCharacterId);
+      if (!source || !next) throw new Error('Choose a Character Layer and a replacement Character.');
+      return ok({ ...previewCharacterDefinitionReplacement(source, next, target.targetOverrides),
+        mixedAxisSegments: layer?.locked ? [] : previewCharacterReplacementMotion(project, {
+          shotId: target.shotId, layerId: target.layerId, targetCharacterId: target.targetCharacterId,
+          targetOverrides: target.targetOverrides,
+        }) });
     }
     case 'character-references': {
       if (!project.characters.some(({ id }) => id === target.characterId)) {

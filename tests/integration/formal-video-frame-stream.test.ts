@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import * as compositionPlayback from '../../src/domain/composition-playback';
+import { sealComposition } from '../../src/domain/services/CompositionService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -287,6 +289,67 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
     expect(recovered.render).not.toHaveProperty('reusedEncodedVideo');
     expect(await decoded(afterDamage)).toEqual(await decoded(baseline));
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+
+it('estimates reuse and exports silent MP4 without expanding nested audio occurrences', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-silent-composition-'));
+  const occurrences = vi.spyOn(compositionPlayback, 'resolveCompositionAudioClips');
+  try {
+    const base = buildProject();
+    const clean = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({
+      ...shot, durationMs: 500, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: shot.layers.filter(layer => layer.source.kind === 'asset'),
+    })) });
+    const plain = clean.shots[0]!;
+    const nestedId = crypto.randomUUID(), sequenceId = crypto.randomUUID();
+    const both = ProjectSchema.parse({ ...clean, shots: [plain, { ...plain, id: nestedId, name: '循环素材',
+      layers: plain.layers.map(layer => ({ ...layer, id: crypto.randomUUID() })), backgroundLayerId: null,
+    }] });
+    const inner = sealComposition(both, nestedId, { name: '循环内层', layerIds: [both.shots[1]!.layers[0]!.id] });
+    const outer = sealComposition(inner.project, nestedId, { name: '循环外层', layerIds: [inner.instance.id] });
+    const project = ProjectSchema.parse({ ...outer.project, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '无声出片', occurrences: [plain.id, nestedId].map(shotId => ({
+        id: crypto.randomUUID(), shotId, sourceInMs: 0, sourceOutMs: 125,
+      })) }],
+    });
+    const width = 16, height = 16, fps = 24;
+    const pngBytes = Uint8Array.from(encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4) }));
+    const sha256 = createHash('sha256').update(pngBytes).digest('hex');
+    const media = project.assets.filter(asset => asset.kind === 'image').map(asset => ({
+      assetId: asset.id, kind: 'image', mimeType: 'image/png', bytes: pngBytes,
+    }));
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Expected formal export'); },
+      loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+      renderFrame: async request => ({ ...request, width, height, pngBytes }),
+      cancelJob: () => true,
+    };
+    const fileSystem = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    // PATH ffmpeg is sufficient for real encoding but normally disables disk reuse.
+    adapter.getResumeEncoderIdentity = async () => 'installed-test-encoder';
+    const service = new ExportService(renderer, fileSystem, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'gpu'));
+    const input = { media, candidate: { project, projectId: project.id, projectRoot: root, dirtyAtCapture: false,
+      openInstanceId: 1, cameraMode: 'static', mediaManifest: media.map(({ assetId, kind, mimeType }) => ({ assetId, kind, mimeType, sha256 })),
+      outputIntent: { targetPath: path.join(root, 'silent.mp4'), overwriteApproved: false },
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
+    } } as unknown as FrozenExportInput;
+    // The scoped pictures are eligible for estimation, but the active
+    // sequence still has a nested shot outside that visual range.
+    expect(await service.estimateReuse({ ...input.candidate, scope: { kind: 'range', startMs: 0, endMs: 125 } }))
+      .toEqual({ status: 'unavailable', reason: 'no-segment-plan' });
+    const estimatedAudioCalls = occurrences.mock.calls.length;
+    occurrences.mockClear();
+    const result = await service.startFormalExport(input, async () => {}).completion;
+    expect(result.probe).toMatchObject({ frameCount: 6, hasAudio: false });
+    expect({ estimate: estimatedAudioCalls, export: occurrences.mock.calls.length }).toEqual({ estimate: 0, export: 0 });
+  } finally {
+    occurrences.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);

@@ -42,10 +42,17 @@ export const PinWarpMeshDensitySchema = z.strictObject({
 });
 export type PinWarpMeshDensity = z.infer<typeof PinWarpMeshDensitySchema>;
 
+export const PinWarpIdSchema = z.string().trim().min(1).max(128);
 export const PinWarpPoseSchema = z.strictObject({
   /** Shot-local authored time; must be a project frame-grid time inside the Shot. */
   timeMs: FiniteNumberSchema.int().nonnegative(),
   pins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
+  /** An authored zero is a constraint, not an undragged detail handle. */
+  authoredDetailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS).optional(),
+  /** Sparse neighbor influence for an in-between pose keyed during a detail's fade. */
+  detailInfluences: z.array(z.strictObject({
+    id: PinWarpIdSchema, weight: FiniteNumberSchema.min(0).max(1),
+  })).max(PIN_WARP_MAX_PINS).optional(),
 });
 
 /**
@@ -56,10 +63,23 @@ export const PinWarpPoseSchema = z.strictObject({
  * and every evaluation returns an explicit invalid result so a broken warp
  * degrades to the ordinary un-warped image locally (never NaN, never a crash).
  */
+const PinWarpTopologySchema = z.strictObject({
+  version: z.number().int().nonnegative(),
+  ids: z.array(PinWarpIdSchema).min(PIN_WARP_MIN_PINS).max(PIN_WARP_MAX_PINS),
+  /** Local detail entries store offsets from the existing deformation, not new global MLS constraints. */
+  detailIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
+  /** New undragged detail handles read the underlying field rather than constraining it to zero. */
+  passiveZeroIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS).optional(),
+  /** Retired influential controls become support samples so deleting a handle does not repaint all poses. */
+  retiredIds: z.array(PinWarpIdSchema).max(PIN_WARP_MAX_PINS),
+});
+export type PinWarpTopology = z.infer<typeof PinWarpTopologySchema>;
+
 export const PinWarpSchema = z.strictObject({
   mesh: PinWarpMeshDensitySchema,
   restPins: z.array(PinWarpPointSchema).max(PIN_WARP_MAX_PINS),
   poses: z.array(PinWarpPoseSchema).min(1).max(PIN_WARP_MAX_POSES),
+  topology: PinWarpTopologySchema.optional(),
 });
 export type PinWarp = z.infer<typeof PinWarpSchema>;
 
@@ -97,8 +117,22 @@ export const PinWarpAuthoringSchema = PinWarpSchema.superRefine(
         message: '控制点坐标必须是有限数字。',
       });
     }
+    const topology = pinWarp.topology;
+    if (topology && (topology.ids.length !== restPins.length || new Set(topology.ids).size !== topology.ids.length ||
+      [...topology.detailIds, ...topology.retiredIds].some(id => !topology.ids.includes(id)) ||
+      topology.passiveZeroIds?.some(id => !topology.detailIds.includes(id)) ||
+      topology.ids.filter(id => !topology.retiredIds.includes(id)).length < PIN_WARP_MIN_PINS ||
+      topology.ids.filter(id => !topology.detailIds.includes(id)).length < PIN_WARP_MIN_PINS)) {
+      context.addIssue({ code: 'custom', path: ['topology'], message: '控制点身份和姿态数据不一致。' });
+    }
     let previousTimeMs = -1;
     for (const [poseIndex, pose] of poses.entries()) {
+      if (pose.authoredDetailIds?.some(id => !topology?.detailIds.includes(id)) ||
+          pose.authoredDetailIds && new Set(pose.authoredDetailIds).size !== pose.authoredDetailIds.length)
+        context.addIssue({ code: 'custom', path: ['poses', poseIndex, 'authoredDetailIds'], message: '姿态含无效的局部控制点身份。' });
+      if (pose.detailInfluences && (pose.detailInfluences.some(({ id }) => !topology?.passiveZeroIds?.includes(id)) ||
+          new Set(pose.detailInfluences.map(({ id }) => id)).size !== pose.detailInfluences.length))
+        context.addIssue({ code: 'custom', path: ['poses', poseIndex, 'detailInfluences'], message: '姿态含无效的局部控制点影响。' });
       if (pose.pins.length !== restPins.length) {
         context.addIssue({
           code: 'custom',

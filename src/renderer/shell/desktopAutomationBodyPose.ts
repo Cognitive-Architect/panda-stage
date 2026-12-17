@@ -1,17 +1,18 @@
-import { deleteCharacterBodyPose, planCharacterBodyPose, saveCharacterBodyPose, type Project } from '../../domain';
+import { deleteCharacterBodyPose, planCharacterBodyPose, saveCharacterBodyPose, saveCharacterBodyPoseAsAction, type Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 type Command = DesktopAutomationRendererRequest['command'];
 type PosePlan = Extract<Command, { name: 'character.body-pose.plan' | 'character.body-pose.apply' }>;
 type PoseEdit = Extract<Command, {
-  name: 'character.body-pose.save' | 'character.body-pose.apply' | 'character.body-pose.delete';
+  name: 'character.body-pose.save' | 'character.body-pose.apply' | 'character.body-pose.delete' | 'character.body-pose.action';
 }>;
 
 export function planDesktopBodyPose(project: Project, command: PosePlan) {
   return planCharacterBodyPose(project, {
     shotId: command.shotId, layerId: command.layerId, timeMs: command.timeMs,
     autoKey: command.editMode === 'keyframe',
-  }, command.poseId);
+  }, command.poseId, { mirrorX: command.mirrorX, partIds: command.partIds, boneIds: command.boneIds,
+    partMap: command.partMap, boneMap: command.boneMap, properties: command.properties, privateAction: command.privateAction });
 }
 
 export function applyDesktopBodyPose(project: Project, command: PoseEdit) {
@@ -25,6 +26,12 @@ export function applyDesktopBodyPose(project: Project, command: PoseEdit) {
     const { project: updated, ...details } = planDesktopBodyPose(project, command);
     return { project: updated,
       value: { ...address, poseId: command.poseId, editMode: command.editMode, ...details } };
+  }
+  if (command.name === 'character.body-pose.action') {
+    const actionId = crypto.randomUUID();
+    const source = command.source.kind === 'pose' ? { ...command.source, placement: command.source } : command.source;
+    return { project: saveCharacterBodyPoseAsAction(project, address, source, command.title, () => actionId),
+      value: { ...address, actionId, mode: source.kind } };
   }
   const poseId = crypto.randomUUID();
   const partIds = [...new Set(command.partIds ?? [])];

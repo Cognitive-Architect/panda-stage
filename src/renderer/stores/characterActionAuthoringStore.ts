@@ -8,6 +8,7 @@ import {
   upsertCharacterActionEvent,
   type CharacterActionEventSourceMappingInput,
 } from '../../domain';
+import type { CharacterActionBlendEdit } from '../../domain/models/character-performance-event';
 import { editorProjectStore } from './EditorProjectStore';
 import { selectionStore } from './selectionStore';
 import { shotStore } from './shotStore';
@@ -41,10 +42,10 @@ export class CharacterActionAuthoringStore {
     }
   }
 
-  upsert(actionId: string, startMs: number, endMs: number, eventId?: string): CharacterActionAuthoringResult {
+  upsert(actionId: string, startMs: number, endMs: number, eventId?: string, weight?: number, blend?: CharacterActionBlendEdit): CharacterActionAuthoringResult {
     return this.editSelectedLayer(
       (project, shotId, layerId) =>
-        upsertCharacterActionEvent(project, shotId, layerId, { actionId, startMs, endMs, ...(eventId ? { eventId } : {}) }),
+        upsertCharacterActionEvent(project, shotId, layerId, { actionId, startMs, endMs, ...(eventId ? { eventId } : {}), ...(weight === undefined ? {} : { weight }), ...(blend ? { blend } : {}) }),
       '设置角色动作段',
       '无法设置角色动作段。',
     );

@@ -13,7 +13,9 @@ import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'nod
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService } from '../../src/domain';
+import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService, type Project } from '../../src/domain';
+import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
+import { directorPreviewProject } from '../../src/domain/scene/director-intent-report';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
@@ -80,6 +82,65 @@ async function harness(fileSystem?: ProjectFileSystemService, keep = false, edit
     capture: () => ({ projectRoot: root, project: editor.getSnapshot()!.project,
       baseRevision: editor.getSnapshot()!.revision, openInstanceId: sessionId }) };
 }
+
+it.each([false, true])('commits and reopens retargeted actions on an existing actor in both takes (append: %s)', async append => {
+  const { root, editor, projects, scripts, sync, capture } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const seed = scripts.plan({ ...initial, script: '镜头：演员存档\n时长：2s\n出场：张三、李四[整图]' });
+  if (!seed.ok) throw new Error(seed.message);
+  const created = await controller.startScript({ ...initial, token: seed.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '已有演员', () => true);
+  if (!created.ok) throw new Error(created.message);
+  const actor = created.project.characters.find(row => row.name === '张三');
+  if (actor?.mode !== 'adaptive-parts') throw new Error('Missing existing actor');
+  const bone = actor.bones?.find(row => row.name === '躯干');
+  if (!bone) throw new Error('Missing torso');
+  const motionId = randomUUID();
+  const configured = ProjectSchema.parse({ ...created.project, universalMotions: [{
+    id: motionId, name: '正式骨骼递件', category: 'custom', durationMs: 1000,
+    referenceSkeleton: [{ slot: 'torso', parentSlot: null, length: bone.length ?? 20,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 } }],
+    rootMotion: { hasTranslation: true, defaultMode: 'preserve' },
+    channels: [{ slot: 'torso', property: 'transform.offsetY', keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' },
+    ] }],
+  }] });
+  editor.updateProject(saveActionRecipe(configured, { name: '首次正式递件', steps: [], ensemble: {
+    roles: [{ id: 'sender', label: '演员', kind: 'actor' }, { id: 'receiver', label: '对手', kind: 'actor' }],
+    markers: [{ id: 'hand-off', label: '交接', offsetMs: 0 }],
+    steps: [0, 1000, 2000].map(offsetMs => ({ id: randomUUID(), kind: 'action' as const,
+      slot: 'sender', preferredName: '正式骨骼递件', offsetMs, syncId: 'hand-off', durationMs: 1000 })),
+  } }), '添加正式动作配方');
+  await sync();
+  const input = capture();
+  const update = append ? { sourceId: created.project.genesisScriptSources![0]!.id, blocks: { '1': null } } : undefined;
+  const plan = scripts.plan({ ...input, update, script: '镜头：正式应用递件\n时长：4s\n出场：张三、李四\n表演：镜头时间=0ms｜配方｜首次正式递件｜槽=sender:角色1｜槽=receiver:角色2',
+    direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true } });
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.plan.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'ready' });
+  if (append) expect(plan.update?.rows).toContainEqual(expect.objectContaining({ kind: 'shot', status: 'add' }));
+  const saved = await controller.startScript({ ...input, token: plan.token, allowPartialConfirm: true, updateSourceId: update?.sourceId },
+    sync, request => scripts.commit(request), '保存两版正式递件', () => true);
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const target = reopened.characters.find(row => row.id === actor.id);
+  if (target?.mode !== 'adaptive-parts') throw new Error('Missing saved actor');
+  const sources = target.universalMotionActionSources?.filter(row => row.universalMotionId === motionId);
+  expect(sources).toHaveLength(1);
+  expect(target.actions?.slice(0, actor.actions?.length)).toEqual(actor.actions);
+  const show = saved.createdShotIds[0]!;
+  expect(reopened.shotTakes?.find(row => row.shotId === show)?.takes).toHaveLength(2);
+  const positions = [reopened, directorPreviewProject(reopened, show, 'alternate')!].map(project => {
+    const shot = project.shots.find(row => row.id === show)!;
+    const events = shot.timelineEvents.filter(row => row.type === 'character-action');
+    expect(events.map(row => row.actionId)).toEqual(Array(3).fill(sources![0]!.generatedActionId));
+    return evaluateShotAtTime(shot, 500, project).layers.find(row => row.id === events[0]!.layerId)
+      ?.characterBonePose?.find(row => row.boneId === bone.id)?.values.offsetY ?? 0;
+  });
+  expect(positions[0]).toBeGreaterThan(0);
+  expect(positions[1]).toBeGreaterThan(positions[0]!);
+});
 
 it('plans from an empty project without writes, then creates two editable shots and one History entry', async () => {
   const keep = Boolean(process.env.GENESIS_SCRIPT_FIXTURE);
@@ -1171,4 +1232,82 @@ it('binds dependent production slots by committed IDs and delivers a native copy
       ok: true, data: { status: 'completed', steps: status.data.steps },
     });
   } finally { close(); editor.clear(); }
+});
+
+it('commits an alternate director take through Main, with materialized images after reopen', async () => {
+  const { root, projects, scripts, capture } = await harness();
+  const before = capture();
+  const planned = scripts.plan({ ...before, script: TWO_SHOTS,
+    direction: { styleId: 'exaggerated', alternateStyleId: 'restrained', keepTake: true } });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.plan.candidateProject?.shotTakes).toHaveLength(2);
+  const saved = await scripts.commit({ ...before, token: planned.token, allowPartialConfirm: true });
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  expect(reopened.shotTakes?.map(set => set.shotId)).toEqual(saved.createdShotIds);
+  expect(reopened.shotTakes).toEqual(saved.project.shotTakes);
+});
+
+it.each([['restrained', '克制'], [undefined, '无风格基准']] as const)(
+  'previews director alternate %s without writing and commits only its live token', async (alternateStyleId, label) => {
+  const { root, projects, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const controller = new GenesisActorCreationController(editor);
+    const preview = vi.fn<(candidate: Project, shotId: string) => boolean>(() => true);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview,
+    };
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: editor.getSnapshot()!.project.id, instanceId: editor.getProjectInstanceId()! };
+    const run = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000, command: { ...command, session },
+    }), actions);
+    const script = TWO_SHOTS.replaceAll('1s', '3s');
+    const direction = { styleId: 'exaggerated', alternateStyleId, keepTake: true,
+      intent: { focus: '张三抢笑点，李四只探身', preserve: ['camera'],
+        roles: [{ actor: '张三', mode: 'accent' }, { actor: '李四', mode: 'lean' }] } };
+    const planned = await run({ name: 'script.plan', script, direction,
+      directorPreview: { variant: 'alternate', sampleTimesMs: [300, 700] } });
+    if (!planned.ok) throw new Error(planned.message);
+    expect(planned.data).toMatchObject({ changed: false, previewed: true, selectedCandidate: 'alternate',
+      director: { shots: expect.arrayContaining([expect.objectContaining({ candidates: expect.arrayContaining([
+        expect.objectContaining({ style: label, poses: expect.any(Array), cameraKeys: [] }),
+        expect.objectContaining({ style: '夸张', poses: expect.any(Array), cameraKeys: [] }),
+      ]) })]) } });
+    expect(preview).toHaveBeenCalledOnce();
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+    const token = planned.data.planToken;
+    const applied = await run({ name: 'script.apply', script, planToken: token, allowPartialConfirm: true, expectedRevision: 0 });
+    if (!applied.ok) throw new Error(applied.message);
+    const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.shots.every(shot => shot.direction?.style.id === alternateStyleId && !shot.camera?.keys.length)).toBe(true);
+    const [shown, shotId] = preview.mock.calls[0]!;
+    const original = shown.shots.find(row => row.id === shotId)!;
+    const saved = reopened.shots.find(row => row.id === shotId)!;
+    expect(saved.camera).toEqual(original.camera);
+    expect(saved.dialogues).toEqual(original.dialogues);
+    expect(saved.audioClips).toEqual(original.audioClips);
+    expect(saved.timelineEvents).toEqual(original.timelineEvents);
+    if (!alternateStyleId) {
+      const source = reopened.genesisScriptSources![0]!;
+      expect(source.direction).toBeUndefined();
+      expect(source.directionBaseline).toBe(true);
+      expect(directorPreviewProject(reopened, shotId, 'alternate')?.shots.find(row => row.id === shotId)?.direction?.style.id).toBe('exaggerated');
+      const snapshot = editor.getSnapshot()!;
+      const continued = scripts.plan({ projectRoot: root, project: snapshot.project, baseRevision: snapshot.revision,
+        openInstanceId: editor.getProjectInstanceId()!, script, update: {
+          sourceId: source.id, blocks: Object.fromEntries(source.shots.map((shot, index) => [String(index + 1), shot.shotId])),
+        } });
+      if (!continued.ok) throw new Error(continued.message);
+      expect(continued.plan.performances.filter(row => row.directiveId.startsWith('director:'))).toEqual([]);
+      expect(continued.update?.rows.some(row => row.key.startsWith('performance:director:'))).toBe(false);
+    }
+    expect(await run({ name: 'script.apply', script, planToken: token, expectedRevision: 0 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  } finally {
+    editor.clear();
+  }
 });

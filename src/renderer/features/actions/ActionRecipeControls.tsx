@@ -128,7 +128,7 @@ export function ActionRecipeControls({ project, shot, layer, onPreview, embedded
   const [activeStepId, setActiveStepId] = useState<string>();
   const dragStepId = useRef<string>(undefined);
   const editBase = useRef<string>(undefined);
-  const recipes = project.actionRecipes ?? [];
+  const recipes = (project.actionRecipes ?? []).filter(row => !row.ensemble);
   const recipe = recipes.find(({ id }) => id === recipeId);
 
   const beginEdit = (previous?: ActionRecipe): void => {
