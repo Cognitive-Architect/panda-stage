@@ -133,20 +133,34 @@ export class SeriesDeliveryService {
     if (existing.some(item => item.series?.requestFingerprint !== fingerprint)) throw new Error('该批次 ID 已绑定另一份交付规则。');
     const existingById = new Map(existing.map(row => [row.jobId, row]));
     const destinations = new Set<string>();
-    const sources = new Set<string>();
+    const sources = new Map<string, number>();
     const identity = (source: (typeof batch.sources)[number]) => JSON.stringify([source.projectId, source.sequenceId]);
     const identities = new Map<string, number>();
     for (const source of batch.sources) {
       const key = identity(source);
       identities.set(key, (identities.get(key) ?? 0) + 1);
     }
-    const ready = [];
-    const result: Record<string, unknown>[] = [];
-    for (const [sourceIndex, source] of batch.sources.entries()) {
+    const scopeKey = (root: string, sequenceId: string | undefined) =>
+      JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, sequenceId]);
+    const rows = batch.sources.map(source => {
       const sameIds = (identities.get(identity(source)) ?? 0) > 1;
       const expectedJobs = source.presets.map(preset => occurrenceId(batch.batchId, [], sameIds
         ? JSON.stringify([source.projectRoot, source.projectId, source.sequenceId, preset.id])
         : [source.projectId, source.sequenceId, preset.id].join('/')));
+      return { source, expectedJobs, receipts: expectedJobs.map(job => existingById.get(job)) };
+    });
+    // Frozen work owns its canonical cut before any newly online alias can
+    // claim it. Partial rows also own the cut so they can add missing presets.
+    for (const [sourceIndex, { receipts }] of rows.entries()) {
+      for (const receipt of receipts) {
+        if (!receipt?.series) continue;
+        const key = scopeKey(receipt.series.projectRoot, receipt.series.sequenceId);
+        if (!sources.has(key)) sources.set(key, sourceIndex);
+      }
+    }
+    const ready = [];
+    const result: Record<string, unknown>[] = [];
+    for (const [sourceIndex, { source, expectedJobs, receipts }] of rows.entries()) {
       let projectName = path.basename(source.projectRoot), sequenceName = source.sequenceId ? undefined : '源镜头';
       const failure = (presetIndex: number, projectRoot: string, error: unknown) => {
         const preset = source.presets[presetIndex]!;
@@ -154,12 +168,12 @@ export class SeriesDeliveryService {
           presetName: preset.label, format: preset.format, error: errorText(error) };
       };
       const claimRoot = (root: string, sequenceId: string | undefined) => {
-        const scopeKey = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, sequenceId]);
-        if (sources.has(scopeKey)) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
-        sources.add(scopeKey);
+        const key = scopeKey(root, sequenceId);
+        const owner = sources.get(key);
+        if (owner !== undefined && owner !== sourceIndex) throw new Error('这个目录中的同一剪法已经在本批次，请移除重复来源。');
+        sources.set(key, sourceIndex);
       };
       try {
-        const receipts = expectedJobs.map(job => existingById.get(job));
         const saved = receipts[0]?.series;
         if (action.kind === 'submit' && saved && receipts.every(row => !!row)) {
           // Retrying a frozen job doesn't need the live project, but its

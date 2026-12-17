@@ -8,7 +8,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { cp, mkdir, mkdtemp, readdir, realpath, rename, rm, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, realpath, rename, rm, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -138,7 +138,8 @@ it('offers actionable recovery for missing or unreadable delivery files without 
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
 
-it('does not enqueue an alias of the same physical cut on an identical retry', async () => {
+it.each(['already available', 'first row offline', 'second row offline'] as const)(
+  'does not enqueue an alias of the same physical cut on an identical retry (%s)', async (when) => {
   const parent = await mkdtemp(path.join(tmpdir(), 'series-delivery-alias-'));
   const projects = new ProjectService();
   const store = new ExportQueueStore(path.join(parent, 'queue'), {
@@ -154,23 +155,29 @@ it('does not enqueue an alias of the same physical cut on an identical retry', a
     const valid = await projects.save(created.projectRoot, new ShotService().create(created.project, { name: '开场', durationMs: 3000 }));
     const input = { projectRoot: valid.projectRoot, projectId: valid.project.id, expectedUpdatedAt: valid.project.updatedAt,
       presets: [{ id: randomUUID(), label: '横版', format: 'mp4' as const, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION }] };
-    const alias = path.dirname(input.projectRoot) + path.sep + '.' + path.sep + path.basename(input.projectRoot);
-    expect(await realpath(alias)).toBe(await realpath(input.projectRoot));
+    const alias = when === 'already available'
+      ? path.dirname(input.projectRoot) + path.sep + '.' + path.sep + path.basename(input.projectRoot)
+      : path.join(parent, '别名分集.pandastage');
     const batchId = randomUUID(), delivery = new SeriesDeliveryService(projects, queue);
+    const aliasInput = { ...input, projectRoot: alias };
+    const aliasFirst = when === 'first row offline';
     const batch = { batchId, directory: parent, pattern: '{order}-{episode}-{preset}', startPaused: true,
-      sources: [input, { ...input, projectRoot: alias }] };
+      sources: aliasFirst ? [aliasInput, input] : [input, aliasInput] };
     const call = () => delivery.command({ kind: 'submit', batch });
     await call();
     const status = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId }));
     const first = (await status()).items;
     expect(first).toHaveLength(1);
-    expect(await call()).toMatchObject({ results: [
-      { existing: true, jobId: first[0]!.jobId }, { error: expect.stringContaining('重复来源') },
-    ] });
+    expect(path.basename(first[0]!.outputPath)).toMatch(aliasFirst ? /^02-/u : /^01-/u);
+    if (when !== 'already available') await symlink(input.projectRoot, alias, 'junction');
+    expect(await realpath(alias)).toBe(await realpath(input.projectRoot));
+    const repeated = { existing: true, jobId: first[0]!.jobId };
+    const duplicate = { error: expect.stringContaining('重复来源') };
+    expect(await call()).toMatchObject({ results: aliasFirst ? [duplicate, repeated] : [repeated, duplicate] });
     expect((await status()).items.map(row => row.jobId)).toEqual([first[0]!.jobId]);
   } finally {
     await queue.close();
-    await rm(parent, { recursive: true, force: true });
+    await rm(parent, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
