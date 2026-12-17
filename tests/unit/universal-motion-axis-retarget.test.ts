@@ -3,6 +3,7 @@ import {
   applyUniversalMotionRetarget, createCharacterPartAnimationClip, evaluateAnimationTrackAtTime, evaluateShotAtTime, planUniversalMotionRetarget,
   ProjectSchema, replaceCharacterDefinitionInPlace, type Project,
 } from '../../src/domain';
+import { previewCharacterReplacementMotion } from '../../src/domain/services/CharacterSkinAndMigrationService';
 import { applyEnsembleRecipe } from '../../src/domain/actions/ensemble-recipe';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { directorPreviewProject } from '../../src/domain/scene/director-intent-report';
@@ -254,6 +255,36 @@ describe('Expansion #1777 axis retargeting', () => {
         ] },
       ] })) });
     const placed = applyUniversalMotionRetarget(ready, motionId, { shotId, layerId, startMs: 125, endMs: 1125 }).project;
+    const input = { shotId, layerId, targetCharacterId: targetId };
+    expect(previewCharacterReplacementMotion(placed, input)).toMatchObject([
+      { kind: 'action', startMs: 125, endMs: 1125, canBake: true, baked: false },
+    ]);
+    const native = ProjectSchema.parse({ ...ready, shots: ready.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id !== layerId ? layer : { ...layer,
+        shotMotion: { ...createCharacterPartAnimationClip(ready, shotId, layerId), tracks: [
+          { target: { kind: 'character-bone', layerId, boneId: torso }, property: 'transform.offsetX',
+            keys: [{ timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' }] },
+          { target: { kind: 'character-bone', layerId, boneId: torso }, property: 'transform.offsetY',
+            keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 10, interpolationToNext: 'linear' }] },
+          { target: { kind: 'character-bone', layerId, boneId: torso }, property: 'transform.rotationDeg',
+            keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 20, interpolationToNext: 'linear' }] },
+        ] },
+      }),
+    })) });
+    expect(previewCharacterReplacementMotion(native, input)).toMatchObject([
+      { kind: 'native', boneId: boneIds.get(torso), startMs: 0, endMs: 1000, canBake: true, baked: false },
+    ]);
+    const withoutBake = replaceCharacterDefinitionInPlace(native, input);
+    expect(withoutBake.parkedTrackCount).toBe(2);
+    expect(withoutBake.project.shots[0]!.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks.map(track => track.property))
+      .toEqual(['transform.rotationDeg']);
+    const withBake = replaceCharacterDefinitionInPlace(native, { ...input, targetOverrides: { bakeMixedAxes: true } });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(withBake.project)));
+    const sample = evaluateShotAtTime(reopened.shots[0]!, 500, reopened).layers.find(layer => layer.id === layerId)!;
+    const translation = sample.animationValues?.filter(row => row.target.kind === 'character-bone' &&
+      row.target.boneId === boneIds.get(torso) && row.property.startsWith('transform.offset')) ?? [];
+    expect(translation).toHaveLength(2);
+    for (const row of translation) expect(row.value).toBeCloseTo(5 / Math.sqrt(2), 5);
     function replace(bakeMixedAxes: boolean) {
       const result = replaceCharacterDefinitionInPlace(placed, { shotId, layerId, targetCharacterId: targetId, targetOverrides: { bakeMixedAxes } });
       expect(result.mixedAxisSegments).toMatchObject([{ startMs: 125, endMs: 1125, slots: ['torso'], baked: bakeMixedAxes }]);

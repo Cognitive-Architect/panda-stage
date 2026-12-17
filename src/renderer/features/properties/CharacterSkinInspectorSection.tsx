@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { previewCharacterReplacementMotion } from '../../../domain/services/CharacterSkinAndMigrationService';
 import {
   assignCharacterSkinToTargets,
   computeCharacterStructureSignature,
@@ -42,6 +43,8 @@ export function CharacterSkinInspectorSection({
   const [skinName, setSkinName] = useState('');
   const [swapDraft, setSwapDraft] = useState<{ scope: string; overrides: CharacterReplacementMappingOverrides }>();
   const [status, setStatus] = useState('');
+  const [motionPreview, setMotionPreview] = useState<{ project: Project; key: string;
+    rows: ReturnType<typeof previewCharacterReplacementMotion> }>();
 
   const layer = layerId ? shot.layers.find((candidate) => candidate.id === layerId) : undefined;
   if (!layer || layer.source.kind !== 'character') return null;
@@ -62,6 +65,8 @@ export function CharacterSkinInspectorSection({
     swapTarget?.mode === 'adaptive-parts' ? computeCharacterStructureSignature(swapTarget) : swapTarget?.mode]);
   const targetOverrides = swapDraft?.scope === scope ? swapDraft.overrides : undefined;
   const compatibility = swapTarget ? previewCharacterDefinitionReplacement(character, swapTarget, targetOverrides) : null;
+  const motionPreviewKey = JSON.stringify([scope, targetOverrides?.partMap, targetOverrides?.boneMap]);
+  const previewRows = motionPreview?.project === project && motionPreview.key === motionPreviewKey ? motionPreview.rows : undefined;
   const hasParked = Boolean(layer.parkedRigPerformance || layer.parkedRigBacklog?.length);
   const activeSkinId =
     typeof layer.characterAppearance?.skinId === 'string' ? layer.characterAppearance.skinId : '';
@@ -251,11 +256,26 @@ export function CharacterSkinInspectorSection({
               })}
             </div>)}
           </details>}
-          {character.mode === 'adaptive-parts' && swapTarget?.mode === 'adaptive-parts' && <label>
-            <input type="checkbox" checked={targetOverrides?.bakeMixedAxes ?? false} disabled={locked}
-              onChange={event => setSwapDraft({ scope, overrides: { ...targetOverrides, bakeMixedAxes: event.target.checked } })} />
-            仅对缓动不兼容的动作位移轴逐帧烘焙
-          </label>}
+          {character.mode === 'adaptive-parts' && swapTarget?.mode === 'adaptive-parts' && <>
+            <Button type="button" variant="secondary" disabled={locked} onClick={() => {
+              try {
+                const rows = previewCharacterReplacementMotion(project, { shotId: shot.id, layerId: layer.id,
+                  targetCharacterId: swapTarget.id, targetOverrides });
+                setMotionPreview({ project, key: motionPreviewKey, rows });
+                setStatus('');
+              } catch (cause) { setStatus(cause instanceof Error ? cause.message : '无法预览位移轴。'); }
+            }}>预览混轴与烘焙范围</Button>
+            {previewRows && (previewRows.length ? <ul>{previewRows.map((row, index) =>
+              <li key={index}>{row.kind === 'native' ? '原生骨轨' : '通用动作'} · {row.slots.join('、')} ·
+                {' '}{row.startMs}–{row.endMs} 毫秒 · {row.canBake ? '可逐帧烘焙' : '不可安全烘焙，保留原轨'}</li>)}</ul>
+              : <p>没有需要逐帧烘焙的混轴。</p>)}
+            <label>
+              <input type="checkbox" checked={!!previewRows?.some(row => row.canBake) && !!targetOverrides?.bakeMixedAxes}
+                disabled={locked || !previewRows?.some(row => row.canBake)}
+                onChange={event => setSwapDraft({ scope, overrides: { ...targetOverrides, bakeMixedAxes: event.target.checked } })} />
+              仅对预览中可烘焙的混合位移轴逐帧烘焙
+            </label>
+          </>}
           <Button
             type="button"
             variant="secondary"
@@ -267,7 +287,7 @@ export function CharacterSkinInspectorSection({
                   shotId: shot.id,
                   layerId: layer.id,
                   targetCharacterId: effectiveSwapTargetId,
-                  targetOverrides,
+                  targetOverrides: targetOverrides && { ...targetOverrides, bakeMixedAxes: !!previewRows?.some(row => row.canBake) && !!targetOverrides?.bakeMixedAxes },
                 });
                 return {
                   project: res.project,

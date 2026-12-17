@@ -1,4 +1,4 @@
-import { previewCharacterDefinitionReplacement } from '../../domain/services/CharacterSkinAndMigrationService';
+import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
@@ -535,7 +535,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const source = project.characters.find(row => row.id === sourceId);
       const next = project.characters.find(row => row.id === target.targetCharacterId);
       if (!source || !next) throw new Error('Choose a Character Layer and a replacement Character.');
-      return ok(previewCharacterDefinitionReplacement(source, next, target.targetOverrides));
+      return ok({ ...previewCharacterDefinitionReplacement(source, next, target.targetOverrides),
+        mixedAxisSegments: layer?.locked ? [] : previewCharacterReplacementMotion(project, {
+          shotId: target.shotId, layerId: target.layerId, targetCharacterId: target.targetCharacterId,
+          targetOverrides: target.targetOverrides,
+        }) });
     }
     case 'character-references': {
       if (!project.characters.some(({ id }) => id === target.characterId)) {
