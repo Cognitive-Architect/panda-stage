@@ -727,7 +727,7 @@ export class ExportPreparationService {
         { imagesOnly, workbench: output !== undefined });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
-        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, Boolean(projection))
+        ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined)
         .filter(({ asset }) => !imagesOnly || asset.kind === 'image' || asset.kind === 'video');
       if (!imagesOnly) {
         const existing = new Set(media.map(row => row.asset.id));

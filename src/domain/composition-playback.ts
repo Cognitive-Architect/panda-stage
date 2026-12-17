@@ -2,22 +2,53 @@ import { collectCompositionAudioOccurrences, linearInterval, occurrenceId, visit
 import type { Dialogue } from './models/dialogue';
 import type { Project } from './models/project';
 import type { Shot } from './models/shot';
+import { effectiveCompositionContent } from './services/CompositionParameterService';
 
-/** Optional layer isolation is only applied at the outermost selection. */
-export function reachableCompositionShots(project: Project, roots: readonly Shot[], outputLayerId?: string, visibleRootsOnly = false) {
-  const definitions = new Map((project.compositions ?? []).map(item => [item.id, item.content]));
-  const seen = new Set<string>();
-  const pending = roots.flatMap(shot => (shot.layers ?? []).flatMap(layer => layer.source.kind === 'composition' &&
-    (!outputLayerId || outputLayerId === layer.id) && (!visibleRootsOnly || layer.visible) ? [layer.source.compositionId] : []));
+function contributingLayers(shot: Shot, outputLayerId?: string) {
+  const byId = new Map(shot.layers.map(layer => [layer.id, layer]));
+  const shown = new Set(shot.timelineEvents.flatMap(event =>
+    event.type === 'visibility' && event.visible && event.startMs < shot.durationMs ? [event.layerId] : []));
+  const required = new Set(shot.layers.flatMap(layer =>
+    (!outputLayerId || layer.id === outputLayerId) && (layer.visible || shown.has(layer.id)) ? [layer.id] : []));
+  const masks = new Map<string, string[]>();
+  for (const layer of shot.layers) {
+    if (!layer.visible && !shown.has(layer.id)) continue;
+    for (const target of layer.maskTargets ?? []) {
+      const owners = masks.get(target);
+      if (owners) owners.push(layer.id);
+      else masks.set(target, [layer.id]);
+    }
+  }
+  for (const id of required) {
+    const layer = byId.get(id);
+    if (!layer) continue;
+    const adjustment = layer.adjustment?.scope;
+    const references = [layer.parentLayerId, layer.animationTimeLink?.sourceLayerId, layer.particleEmitter?.anchor?.layerId,
+      adjustment?.kind === 'mask' ? adjustment.maskLayerId : undefined,
+      ...layer.parentKeys?.map(key => key.parentLayerId) ?? [], ...masks.get(id) ?? []];
+    for (const ref of references) if (ref) required.add(ref);
+  }
+  return shot.layers.filter(layer => required.has(layer.id));
+}
+
+/** Optional isolation applies to outer layers; export reachability checks every nested occurrence. */
+export function reachableCompositionShots(project: Project, roots: readonly Shot[], outputLayerId?: string, visibleOnly = false) {
+  const definitions = new Map((project.compositions ?? []).map(item => [item.id, item]));
+  const seen = new Set<Shot>();
+  const layers = (shot: Shot, selected?: string) => visibleOnly ? contributingLayers(shot, selected)
+    : shot.layers.filter(layer => !selected || selected === layer.id);
+  const pending = roots.flatMap(shot => layers(shot, outputLayerId));
   const shots: Shot[] = [];
   for (let i = 0; i < pending.length; i++) {
-    const id = pending[i]!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const content = definitions.get(id);
-    if (!content) continue;
+    const layer = pending[i]!;
+    if (layer.source.kind !== 'composition') continue;
+    const definition = definitions.get(layer.source.compositionId);
+    if (!definition) continue;
+    const content = visibleOnly ? effectiveCompositionContent(project, definition, layer).content : definition.content;
+    if (seen.has(content)) continue;
+    seen.add(content);
     shots.push(content);
-    for (const layer of content.layers) if (layer.source.kind === 'composition') pending.push(layer.source.compositionId);
+    pending.push(...layers(content));
   }
   return shots;
 }

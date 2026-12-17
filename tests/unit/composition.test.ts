@@ -482,3 +482,25 @@ it.each([64, 65])('preserves a below adjustment on %i flattened internal layers 
   expect(unwrapped.shots[0]?.layers.find(row => row.id === adjustment.layer.id)?.adjustment?.scope)
     .toEqual({ kind: 'below', layerIds: layers.map(row => row.id) });
 });
+
+it('excludes the private media of a permanently hidden nested composition but includes it on reveal', () => {
+  const base = buildProject(), privateAsset = randomUUID();
+  const raw = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    ...base.assets.find(row => row.id === IDS.assetBg)!, id: privateAsset, name: '仅隐藏层使用', relativePath: 'hidden.png',
+  }], shots: base.shots.map(shot => ({ ...shot, layers: shot.layers.map(row =>
+    row.id === IDS.layerAsset ? { ...row, source: { kind: 'asset', assetId: privateAsset } } : row),
+  })) });
+  const a = sealComposition(raw, IDS.shot, { name: '可见内层', layerIds: [IDS.layerChar] });
+  const b = sealComposition(a.project, IDS.shot, { name: '隐藏内层', layerIds: [IDS.layerAsset] });
+  const w = sealComposition(b.project, IDS.shot, { name: '外层', layerIds: [a.instance.id, b.instance.id] });
+  const secret = raw.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.source;
+  if (secret.kind !== 'asset') throw new Error('Expected an ordinary source image.');
+  const content = { ...w.definition.content,
+    layers: w.definition.content.layers.map(row => row.id === b.instance.id ? { ...row, visible: false } : row) };
+  const hidden = saveCompositionContent(w.project, w.definition.id, content);
+  const assets = (project: typeof hidden) => collectExportPreparationMedia(project).map(row => row.asset.id);
+  expect(assets(hidden)).not.toContain(secret.assetId);
+  const revealed = saveCompositionContent(hidden, w.definition.id, { ...content, timelineEvents: [...content.timelineEvents,
+    { id: randomUUID(), type: 'visibility', layerId: b.instance.id, startMs: 500, endMs: 700, visible: true }] });
+  expect(assets(revealed)).toContain(secret.assetId);
+});
