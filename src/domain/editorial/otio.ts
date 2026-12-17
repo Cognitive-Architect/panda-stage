@@ -326,7 +326,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     const origin = authored && provided.success && id === provided.data ? originOccurrences.get(id + ':' + authored.id) : undefined;
     const recovered = metadata.dialogueOffsetMs === undefined && origin?.length === 1 ? origin[0] : undefined;
     const dialogueOffsetMs = authored && offset.success ? offset.data ?? recovered?.dialogueOffsetMs : undefined;
-    if (metadata.dialogueOffsetMs !== undefined && (!authored || !offset.success) ||
+    if (metadata.dialogueOffsetMs !== undefined && (!offset.success || !authored && offset.data !== 0) ||
         authored && metadata.dialogueOffsetMs === undefined && !recovered)
       findings.push({ status: 'unexchanged', at: name, occurrenceId: id,
         details: '这一处的原生对白偏移不能唯一确认；请核对原序列或标准交换音轨中的对白位置。' });
@@ -347,6 +347,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
   const nativeAudio = new Map(sameProject ?
     (editorialMixClips(audioReferenceView) ?? []).map(row => [row.id, row]) : []);
   const matchedAudio = new Set<string>();
+  const inferredEnabledNative = new Set<string>();
   const disabledNative = new Set<string>();
   const mediaOffsetKey = (assetId: string, offset: number) => `${assetId}:${offset}`;
   const nativeByMedia = new Map<string, EditorialMixClip[]>();
@@ -422,7 +423,8 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
           continue;
         }
         if (matchingRanges.length) {
-          // An inferred duplicate must not consume the explicit native track identity.
+          // Enabled evidence can prevent an inferred mute without consuming the explicit identity.
+          if (matchingRanges.length === 1) inferredEnabledNative.add(matchingRanges[0]!.id);
           findings.push({ status: 'unexchanged', at: label(node.name, key), occurrenceId: key,
             details: '音轨缺少来源标记，且与保留的原生声音使用同一素材和入点、时段高度重叠；未叠加，若确为副本，请显式重连这一处。' });
           cursor += range.durationMs;
@@ -453,7 +455,7 @@ export function importEditorialOtio(project: Project, text: string, options: Imp
     occurrences.push({ id: generated(), shotId: gapShot.id, sourceInMs: 0, sourceOutMs: lastAudio - durationMs, exchange: { gap: true } });
     durationMs = lastAudio;
   }
-  const muteIds = [...new Set([...mutedNativeClipIds, ...[...disabledNative].filter(id => !matchedAudio.has(id))])];
+  const muteIds = [...new Set([...mutedNativeClipIds, ...[...disabledNative].filter(id => !matchedAudio.has(id) && !inferredEnabledNative.has(id))])];
   if (muteIds.length > 4096) findings.push({ status: 'unexchanged', at: '混音', details: '静音出现超过交换上限，部分原生静音未记录。' });
   draftSequence.audioMix = audio.length || muteIds.length ? {
     ...(audio.length ? { clips: audio } : {}), ...(muteIds.length ? { mutedNativeClipIds: muteIds.slice(0, 4096) } : {}),

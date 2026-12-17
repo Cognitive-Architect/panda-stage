@@ -106,6 +106,28 @@ it('reopens, restores one character bake, then regenerates from the changed live
     .filter(event => event.id !== insideManual).map(event => event.id) });
   expect(picked.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === insideManual)).toBe(true);
 
+  const terminalSmile = crypto.randomUUID();
+  const earlierFace = crypto.randomUUID();
+  const withEarlierFace = upsertCharacterController(bodyOnly, characterId, {
+    id: earlierFace, name: 'Earlier face', dimension: '1d', priority: 3, xRange: { min: 0, max: 1, defaultValue: 0 },
+    samples: [{ id: crypto.randomUUID(), x: 0, expressionId: plain }, { id: crypto.randomUUID(), x: 1, expressionId: smile }],
+  });
+  const terminal = ProjectSchema.parse({ ...withEarlierFace, shots: withEarlierFace.shots.map(row => row.id !== shotId ? row : {
+    ...row, layers: row.layers.map(l => l.id !== layerId ? l : { ...l, controllerUnboundRanges: [
+      ...l.controllerUnboundRanges ?? [], { controllerId: earlierFace, startMs: 500, endMs: 833 },
+    ] }), timelineEvents: [...row.timelineEvents, {
+      id: terminalSmile, type: 'expression', layerId, expressionId: smile, startMs: 2000, endMs: 2001,
+    }],
+  }) });
+  const terminalShot = terminal.shots.find(row => row.id === shotId)!;
+  const terminalLayer = terminalShot.layers.find(row => row.id === layerId)!;
+  const terminalCandidates = legacyCharacterBakeExpressions(terminal, terminalShot, terminalLayer, CTRL_B, 1000);
+  expect(terminalCandidates.map(row => row.id)).toContain(terminalSmile);
+  const removed = editLayerMotionBake(terminal, { ...request, legacyExpressionIds: terminalCandidates.map(row => row.id) });
+  expect(removed.shots.find(row => row.id === shotId)?.timelineEvents.some(event => event.id === terminalSmile)).toBe(false);
+  expect(removed.shots.find(row => row.id === shotId)?.layers.find(row => row.id === layerId)?.controllerUnboundRanges)
+    .toContainEqual({ controllerId: earlierFace, startMs: 500, endMs: 833 });
+
   const regenerated = bake(restored, 1000, 2000).project;
   expect(formal(regenerated, 1500)).toEqual(formal(liveChanged, 1500));
   // Replacing the exact same bake samples the live value, not its old keys.

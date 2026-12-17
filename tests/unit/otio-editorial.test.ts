@@ -163,6 +163,18 @@ describe('OpenTimelineIO editorial interchange', () => {
       expect(restored.findings).toContainEqual(expect.objectContaining({ details: expect.stringContaining('未叠加') }));
     }
 
+    for (const marked of [false, true]) {
+      const disabledCopy = structuredClone(marked ? audioTrack : unmarked);
+      disabledCopy.enabled = false;
+      for (const audioTracks of [[unmarked, disabledCopy], [disabledCopy, unmarked]]) {
+        const restored = importEditorialOtio(project, JSON.stringify({ ...parsed,
+          tracks: { ...parsed.tracks, children: [parsed.tracks.children[0], ...audioTracks] },
+        }));
+        expect(editorialMixClips(restored.project)).toMatchObject([{ assetId: audioId, role: 'dialogue' }]);
+        expect(editorialSequence(restored.project, restored.sequenceId)?.audioMix).toBeUndefined();
+      }
+    }
+
     parsed.tracks.children.push(structuredClone(audioTrack));
     const copied = importEditorialOtio(project, JSON.stringify(parsed));
     expect(editorialMixClips(copied.project)?.map(row => row.assetId)).toEqual([audioId, audioId]);
@@ -226,6 +238,7 @@ it('replaces only the video occurrence whose standard URL changed, even with sta
   expect(cut.occurrences.at(-1)).toMatchObject({ id: repeat, sourceInMs: 100, sourceOutMs: 900 });
   expect(result.project.shots.find(row => row.id === cut.occurrences.at(-1)?.shotId)?.layers[0]?.source)
     .toEqual({ kind: 'video', assetId: replacement.id });
+  expect(result.findings).not.toContainEqual(expect.objectContaining({ details: expect.stringContaining('对白偏移') }));
   changed.target_url = 'assets/unavailable.mp4';
   const missing = importEditorialOtio(project, JSON.stringify(parsed));
   expect(missing.findings).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'missing', occurrenceId: repeat })]));

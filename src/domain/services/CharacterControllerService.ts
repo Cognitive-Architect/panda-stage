@@ -524,7 +524,8 @@ export function legacyCharacterBakeExpressions(project: Project, shot: Shot, lay
   return expressions.filter(event => !event.localControllerBakeId &&
     event.endMs <= Math.max(target.endMs, event.startMs + 1) &&
     (canStillAuthorExpression || !ranges.some(row => faceOwners.has(row.controllerId) &&
-      row.startMs <= event.startMs && event.endMs <= Math.max(row.endMs, event.startMs + 1))));
+      row.startMs <= event.startMs && event.startMs <= row.endMs &&
+      event.endMs <= Math.max(row.endMs, event.startMs + 1))));
 }
 
 export function restoreCharacterControllerRange(project: Project, shotId: string, layerId: string, controllerId: string, startMs: number,
