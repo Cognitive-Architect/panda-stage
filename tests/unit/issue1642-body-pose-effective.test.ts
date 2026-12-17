@@ -4,7 +4,7 @@ import {
   CharacterBoneService, CharacterMotionService, LayerService, ProjectSchema,
   characterBonePoseValues, characterMotionValues, evaluateShotAtTime, planCharacterBodyPose,
   resolveLayerVisualParts, saveCharacterBodyPose, saveCharacterBodyPoseAsAction, upsertCharacterActionEvent,
-  duplicateCharacterActionForInstance, type Project,
+  duplicateCharacterActionForInstance, duplicateCharacterBodyPoseMirrored, renameCharacterBodyPose, type Project,
 } from '../../src/domain';
 import { adaptiveCharacterOf, buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
@@ -40,6 +40,36 @@ function equalMatrix(actual: ReturnType<typeof matrix>, expected: ReturnType<typ
 }
 
 describe('#1642 Body Pose effective Part and Bone application', () => {
+  it('renames in place and saves a separate mirror without changing the performance', () => {
+    const f = fixture();
+    const left = randomUUID(), right = randomUUID(), orphan = randomUUID();
+    const rig = withBones(f.project, f.characterId, [
+      { id: left, parentBoneId: null, semanticSlot: 'hand.L', restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+      { id: right, parentBoneId: left, semanticSlot: 'hand.R', restLocal: { x: 12, y: 0, rotationDeg: 0 } },
+      { id: orphan, parentBoneId: left, semanticSlot: 'foot.L', restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+    ]);
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 500 };
+    const moved = new CharacterBoneService().applyBonePose(rig, { ...address, boneId: left }, { [P.angle]: 20 });
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(moved, { ...address, boneIds: [left, orphan] }, 'Left', [], () => poseId);
+    const original = adaptiveCharacterOf(saved, f.characterId).bodyPoses![0]!;
+    const renamed = renameCharacterBodyPose(saved, address, poseId, ' Reach ');
+    expect(adaptiveCharacterOf(renamed, f.characterId).bodyPoses).toEqual([{ ...original, name: 'Reach' }]);
+    expect(renameCharacterBodyPose(renamed, address, poseId, 'Reach')).toBe(renamed);
+    expect(() => duplicateCharacterBodyPoseMirrored(renamed, address, poseId, 'reach')).toThrow();
+    const copy = duplicateCharacterBodyPoseMirrored(renamed, address, poseId, 'Right');
+    expect(copy.omittedCount).toBe(1);
+    expect(copy.poseId).not.toBe(poseId);
+    expect(copy.project.shots).toEqual(saved.shots);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(copy.project)));
+    const [first, second] = adaptiveCharacterOf(reopened, f.characterId).bodyPoses!;
+    expect(first).toEqual({ ...original, name: 'Reach' });
+    expect(second).toMatchObject({ id: copy.poseId, name: 'Right', bones: [{ boneId: right, pose: { rotationDeg: -20 } }] });
+    const reapplied = planCharacterBodyPose(reopened, address, copy.poseId);
+    expect(reapplied.targetBoneIds).toEqual([right]);
+    expect(planCharacterBodyPose(reopened, address, poseId, { partIds: [], boneIds: [] }).project).toBe(reopened);
+  });
+
   it('mirrors only the selected wrist onto the opposite private source and rejects a stale owner', () => {
     const f = fixture();
     const root = randomUUID(), left = randomUUID(), right = randomUUID();

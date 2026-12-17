@@ -1,6 +1,7 @@
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  characterFaceAndMouthPartIds, deleteCharacterBodyPose, planCharacterBodyPose, resolveCharacterBoneTree,
+  characterFaceAndMouthPartIds, deleteCharacterBodyPose, duplicateCharacterBodyPoseMirrored, planCharacterBodyPose,
+  renameCharacterBodyPose, resolveCharacterBoneTree,
   resolveTimelineFrameTime, saveCharacterBodyPose, saveCharacterBodyPoseAsAction,
   type CharacterBodyPosePlacement,
   type AdaptivePartsCharacter, type CharacterBodyPose, type Layer, type Shot,
@@ -54,6 +55,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const [expanded, setExpanded] = useState(false);
   const [name, setName] = useState('');
   const [activePoseId, setActivePoseId] = useState('');
+  const [libraryName, setLibraryName] = useState<{ poseId: string; name: string }>();
   const [selectedParts, setSelectedParts] = useState<readonly string[]>([]);
   const [selectedBones, setSelectedBones] = useState<readonly string[]>([]);
   const [captureMode, setCaptureMode] = useState<'whole' | 'selection'>('whole');
@@ -80,8 +82,8 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const placement: CharacterBodyPosePlacement = {
     mirrorX, properties: axes,
     ...(onlySelection ? {
-      partIds: selectedItems?.kind === 'part' ? selectedItems.ids : selectedParts,
-      boneIds: selectedItems?.kind === 'bone' ? selectedItems.ids : selectedBones,
+      partIds: scope ? selectedItems?.kind === 'part' ? selectedItems.ids : [] : selectedParts,
+      boneIds: scope ? selectedItems?.kind === 'bone' ? selectedItems.ids : [] : selectedBones,
     } : {}),
     ...(destination === 'private' && privateEvent ? { privateAction: {
       eventId: privateEvent.id, expectedActionId: privateEvent.actionId,
@@ -90,6 +92,7 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const canPreview = axes.length > 0 && (scope ? Boolean(setCanvasDraft) : Boolean(onDraft));
   const assemblingArm = Boolean(useCharacterArmTool({ ...address, projectInstanceId: instance }).assembly);
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
+  const nextLibraryName = libraryName && libraryName.poseId === pose?.id ? libraryName.name : '';
   const protectedParts = characterFaceAndMouthPartIds(character);
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
     (!layer.shotMotion?.adaptiveBasis || layer.shotMotion.adaptiveBasis.parts.some(({ target, visible }) => visible && target.partId === partId)));
@@ -231,6 +234,26 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     }
   }
 
+  function editLibrary(mirror: boolean): void {
+    if (!pose || !isCurrent()) return;
+    cancelPreview();
+    try {
+      if (mirror) {
+        const result = duplicateCharacterBodyPoseMirrored(snapshot.project, address, pose.id, nextLibraryName);
+        editorProjectStore.updateProject(result.project, '另存镜像姿势');
+        setActivePoseId(result.poseId);
+        if (result.omittedCount) setNotice(`已略过 ${result.omittedCount} 个缺少明确对侧的部件或骨骼。`);
+      } else {
+        const project = renameCharacterBodyPose(snapshot.project, address, pose.id, nextLibraryName);
+        if (project !== snapshot.project) editorProjectStore.updateProject(project, '重命名身体姿势');
+      }
+      setLibraryName(undefined);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法修改姿势库。');
+    }
+  }
+
   function remove(): void {
     if (!pose) return;
     cancelPreview();
@@ -249,6 +272,17 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     {(embedded || expanded) && pose ? <>
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
         layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !canPreview || assemblingArm || !taskActive} onSelect={previewPose} />
+      <details className="animation-key-selection">
+        <summary>管理姿势</summary>
+        <div className="animation-curve-fields">
+          <label>新名称 <input maxLength={64} value={nextLibraryName} disabled={layer.locked || !taskActive}
+            onChange={event => setLibraryName({ poseId: pose.id, name: event.currentTarget.value })} /></label>
+          <Button variant="secondary" disabled={layer.locked || !taskActive || !nextLibraryName.trim()}
+            onClick={() => editLibrary(false)}>重命名</Button>
+          <Button variant="secondary" disabled={layer.locked || !taskActive || !nextLibraryName.trim()}
+            onClick={() => editLibrary(true)}>另存镜像</Button>
+        </div>
+      </details>
       <details className="animation-key-selection">
         <summary>应用位置和镜像</summary>
         <label>写入位置 <select value={destination} onChange={event =>

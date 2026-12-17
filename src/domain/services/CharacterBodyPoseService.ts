@@ -158,16 +158,52 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
   createId: () => string = () => crypto.randomUUID()): Project {
   const context = resolveBodyPoseTarget(project, address);
   const { character } = context;
-  const name = nameInput.trim();
   const saved = character.bodyPoses ?? [];
   if (saved.length >= 64) throw new Error('一个角色最多可保存 64 个身体姿势。');
-  if (!name || name.length > 64 || saved.some(pose => pose.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
-    throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
-  }
+  const name = uniqueBodyPoseName(saved, nameInput);
   const { parts, bones } = capturePoseContents(project, address, partIds, address.boneIds ?? [], context);
   const pose = CharacterBodyPoseSchema.parse({ id: createId(), name, parts, ...(bones.length ? { bones } : {}) });
   return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
     ? { ...character, bodyPoses: [...saved, pose] } : entry) });
+}
+
+function uniqueBodyPoseName(poses: readonly CharacterBodyPose[], input: string, exceptId?: string): string {
+  const name = input.trim();
+  if (!name || name.length > 64 ||
+    poses.some(pose => pose.id !== exceptId && pose.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
+  }
+  return name;
+}
+
+export function renameCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string, input: string): Project {
+  const { character } = resolveBodyPoseTarget(project, address);
+  const saved = character.bodyPoses ?? [];
+  const pose = saved.find(entry => entry.id === poseId);
+  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const name = uniqueBodyPoseName(saved, input, poseId);
+  if (pose.name === name) return project;
+  return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
+    ? { ...character, bodyPoses: saved.map(item => item === pose ? { ...item, name } : item) } : entry) });
+}
+
+export function duplicateCharacterBodyPoseMirrored(project: Project, address: BodyPoseAddress, poseId: string, input: string,
+  createId: () => string = () => crypto.randomUUID()): { project: Project; poseId: string; omittedCount: number } {
+  const { character } = resolveBodyPoseTarget(project, address);
+  const saved = character.bodyPoses ?? [];
+  const pose = saved.find(entry => entry.id === poseId);
+  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  if (saved.length >= 64) throw new Error('一个角色最多可保存 64 个身体姿势。');
+  const name = uniqueBodyPoseName(saved, input);
+  const mirrored = projectedBodyPose(character, pose, { mirrorX: true });
+  if (!mirrored.pose.parts.length && !mirrored.pose.bones.length) throw new Error('没有可安全镜像的部件或骨骼。');
+  const copy = CharacterBodyPoseSchema.parse({ ...mirrored.pose, name, id: createId() });
+  return {
+    project: ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
+      ? { ...character, bodyPoses: [...saved, copy] } : entry) }),
+    poseId: copy.id,
+    omittedCount: mirrored.missingPartIds.length + mirrored.missingBoneIds.length,
+  };
 }
 
 function capturePoseContents(project: Project, address: BodyPoseAddress, partIds: readonly string[], boneIds: readonly string[],
