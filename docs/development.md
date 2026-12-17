@@ -220,25 +220,16 @@ pnpm exec vitest run --config vitest.integration.config.ts tests/integration/ass
 
 ## Media metadata and thumbnail verification
 
-Run the real metadata and cache verifier on Windows:
+Run the focused integration test with the configured FFmpeg and FFprobe:
 
 ```powershell
-pnpm verify:day17
+pnpm exec vitest run --config vitest.integration.config.ts tests/integration/asset-metadata.test.ts
 ```
 
-The command builds the app, reruns integration tests, imports real PNG, JPG,
-MP3, and WAV fixtures, deletes their external source copies, then extracts
-metadata only from the project `assets/` copies. It generates real thumbnails,
-checks their dimensions, compares real FFprobe durations, deletes and rebuilds
-cache, injects an unwritable cache, exercises corrupt image/audio files, and
-checks the oversized-image preflight.
-
-Machine evidence is written to `dist/verification/day-17/results.json`; the
-generated PNG/JPG samples are copied to the same directory for visual
-inspection. The verifier records per-asset elapsed time and Main-process RSS.
-Thumbnail decode memory belongs primarily to the FFmpeg child process; the
-40,000,000-pixel header preflight prevents oversized inputs from starting that
-decode.
+This checks project copies after external-source deletion, real audio metadata,
+thumbnail bounds and rebuilds, unwritable caches, corrupted media, and oversized
+images. The 512×300 PNG remains readable after cache rebuild fails and the
+project is reopened. Cache paths are not persisted in `project.json`.
 
 ## Product Preview pixel comparison
 
