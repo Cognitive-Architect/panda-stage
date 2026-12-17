@@ -260,9 +260,11 @@ function compositionAttachmentFrame(project: Project, owner: Layer, evaluated: E
   const definition = project.compositions?.find(item => item.id === id);
   if (!definition) return undefined;
   const { content } = effectiveCompositionContent(project, definition, owner);
-  const sample = sampleCompositionSource(content.durationMs, project.fps, evaluated.animationTimeMs ?? 0, owner.compositionTiming);
+  const sample = sampleCompositionSource(content.durationMs, project.fps, evaluated.animationTimeMs ?? 0, owner.compositionTiming,
+    !owner.compositionTiming || evaluated.continuousCompositionClock ? 'continuous' : 'frame-sample');
   if (!sample) return undefined;
-  const frame = evaluateShotAtTime(content, owner.compositionTiming ? sample.frameStartMs : sample.sourceTimeMs, project);
+  const frame = evaluateShotAtTime(content, owner.compositionTiming ? sample.frameStartMs : sample.sourceTimeMs, project,
+    { continuousCompositionClock: true });
   const center = { a: 1, b: 0, c: 0, d: 1, tx: -definition.width / 2, ty: -definition.height / 2 };
   function locate(id: string) {
     const inner = content.layers.find(layer => layer.id === id);

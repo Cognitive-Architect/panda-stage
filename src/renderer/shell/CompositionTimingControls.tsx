@@ -33,7 +33,7 @@ export function CompositionTimingControls({ definition, layer, shotId, fps, disa
   const audible = shot && snapshot ? collectCompositionAudioOccurrences(snapshot.project, shot)
     .filter(clip => clip.instancePath?.[0]?.layerId === layer.id) : [];
   const total = Math.ceil(definition.content.durationMs * fps / 1000);
-  const sample = sampleCompositionSource(definition.content.durationMs, fps, time, timing);
+  const sample = sampleCompositionSource(definition.content.durationMs, fps, time, timing, timing ? 'frame-sample' : 'continuous');
   function save(value: CompositionPlayback | null) {
     try {
       editorProjectStore.editProject(project => setCompositionTiming(project, shotId, layer.id, value), '设置合成实例播放');

@@ -251,17 +251,27 @@ async function verify() {
           effectStack={[{ id: 'halo', settings: { kind: 'glow', radius: 7, color: '#ffb52e' } }]} />
       </Group></Layer>
     </Stage>));
-    return [...(stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 }).getContext('2d')!.getImageData(29, 10, 1, 1).data];
+    const surface = (stage as Konva.Stage | null)!.toCanvas({ pixelRatio: 1 });
+    const rgba = [...surface.getContext('2d')!.getImageData(29, 10, 1, 1).data];
+    const on = (color: string) => {
+      const backdrop = document.createElement('canvas'); backdrop.width = 48; backdrop.height = 32;
+      const ctx = backdrop.getContext('2d')!;
+      ctx.fillStyle = color; ctx.fillRect(0, 0, backdrop.width, backdrop.height);
+      ctx.drawImage(surface, 0, 0);
+      return [...ctx.getImageData(29, 10, 1, 1).data];
+    };
+    return { rgba, png: surface.toDataURL('image/png'), black: on('black'), white: on('white') };
   };
-  const halo = captureGlow(false);
-  const croppedHalo = captureGlow(true);
+  const renderedGlow = captureGlow(false);
+  const halo = renderedGlow.rgba;
+  const croppedHalo = captureGlow(true).rgba;
   const maskedCanvas = new ImageData(new Uint8ClampedArray(before.data), before.width, before.height);
   processOrderedLayerEffects(maskedCanvas, [{ id: 'local-grade', settings: { kind: 'silhouette', color: '#22ccff' },
     coverage: { clip: { maskLayerId: 'stencil', paths: [{ d: 'M 4 2 L 15 2 L 15 15 L 4 15 Z' }], empty: false,
       issues: [], fillRule: 'nonzero' }, local: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } } }],
     { x: 0, y: 0, width: 48, height: 27 });
   const maskSample = (x: number) => [...maskedCanvas.data.slice((8 * 48 + x) * 4, (8 * 48 + x) * 4 + 4)];
-  const adjusted = { halo, croppedHalo, inside: maskSample(6), outside: maskSample(29) };
+  const adjusted = { halo, croppedHalo, renderedGlow, inside: maskSample(6), outside: maskSample(29) };
   const native = createBlankNativeGraphicDefinition(buildProject(), { name: 'Eye', width: 60, height: 45 });
   const painted = setNativeGraphicDrawing(native.project, { animationId: native.animationId, frameOrdinal: 0, drawing: {
     geometry: { kind: 'ellipse', x: 10, y: 10, width: 40, height: 25 }, fill: '#25bbee', stroke: null, opacity: 1,

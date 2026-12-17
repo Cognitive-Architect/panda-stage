@@ -1684,12 +1684,14 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const definition = project.compositions?.find(item => item.id === compositionId);
   if (!definition) throw new Error('找不到合成定义。');
   const { content } = effectiveCompositionContent(project, definition, layer);
-  const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming);
   const quantize = !!layer.compositionTiming || !!options?.quantizeComposition;
+  const sample = sampleCompositionSource(content.durationMs, project.fps, timeMs, layer.compositionTiming,
+    options?.nestedCompositionClock || !quantize ? 'continuous' : 'frame-sample');
+  const childOptions = { ...options, nestedCompositionClock: true, ...(quantize ? { quantizeComposition: true } : {}) };
   const localTime = sample?.sourceTimeMs ?? 0;
   const frameTime = quantize ? sample?.frameStartMs ?? 0 : localTime;
   const at = (time: number) => {
-    const frame = evaluateShotAtTime(content, time, project);
+    const frame = evaluateShotAtTime(content, time, project, { continuousCompositionClock: true });
     return content.dialogues.length ? projectShotDialogueVisual(project, content, frame) : frame;
   };
   const frame = sample ? at(frameTime) : undefined;
@@ -1704,7 +1706,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   const maskIssues: CoverageMaskGeometryIssue[] = [];
   const stage = { width: definition.width, height: definition.height };
   const maskResult = masks.length ? buildCoverageMaskClips({ ...stage, layers: masks.map(mask => {
-    const visual = resolveLayerVisualParts(project, content, mask, frameTime, unavailable, options);
+    const visual = resolveLayerVisualParts(project, content, mask, frameTime, unavailable, childOptions);
     for (const key of ['required', 'candidates', 'fallback'] as const) resources[key].push(...visual.resources[key]);
     return { evaluated: mask, visual, render: buildStageLayerRenderInstruction({ ...visual.ownerTransform, id: mask.id,
       assetId: visual.parts[0]?.assetId ?? mask.id, assetWidth: Math.max(1, visual.combinedLocalBounds.width),
@@ -1716,8 +1718,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
     if (child.control || !child.visible || child.opacity === 0 || child.coverageMask?.role === 'mask-layer') continue;
     const mask = maskResult?.clips.get(child.id);
     if (mask?.empty) continue;
-    const inner = resolveLayerVisualParts(project, content, child, nestedIds.has(child.id) ? localTime : frameTime, unavailable,
-      quantize ? { ...options, quantizeComposition: true } : options);
+    const inner = resolveLayerVisualParts(project, content, child, nestedIds.has(child.id) ? localTime : frameTime, unavailable, childOptions);
     const { x, y, scaleX, scaleY, flipX, rotationDeg } = inner.ownerTransform;
     maskIssues.push(...(inner.compositionMaskIssues ?? []));
     const direct = groupAffine(x, y, flipX ? -scaleX : scaleX, scaleY, rotationDeg);
@@ -1769,7 +1770,7 @@ function resolveCompositionLayer(project: Project, layer: Layer, evaluated: Eval
   };
 }
 
-type LayerVisualOptions = { collectCandidates?: boolean; quantizeComposition?: boolean; omitTemporalEffects?: boolean };
+type LayerVisualOptions = { collectCandidates?: boolean; quantizeComposition?: boolean; nestedCompositionClock?: boolean; omitTemporalEffects?: boolean };
 
 function withLayerAdjustmentVisuals(project: Project, shot: Shot, evaluated: EvaluatedLayer, timeMs: number,
   visual: LayerVisualParts, options: LayerVisualOptions | undefined): LayerVisualParts {

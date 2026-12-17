@@ -5,6 +5,7 @@ import { addCompositionInstance, createBlankComposition, saveCompositionContent,
 import { observeCompositionPath, locateCompositionSourceFrame } from '../../src/domain/services/CompositionPathService';
 import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { exportFrameTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { parentTimeForCompositionSample, sampleCompositionSource } from '../../src/domain/composition-source-time';
 import type { CompositionPlayback } from '../../src/domain/models/compositionPlayback';
 
@@ -25,6 +26,17 @@ it('samples every frame once across a reversed window on the exact frame grid', 
   const timing = { ...firstPass, firstFrame: 0, endFrameExclusive: 24, rate: 1, reverse: true, loop: false, passes: undefined };
   const frames = Array.from({ length: 24 }, (_, frame) => sampleCompositionSource(1000, 24, frame * 1000 / 24, timing)?.frameIndex);
   expect(frames).toEqual(Array.from({ length: 24 }, (_, frame) => 23 - frame));
+});
+
+it('normalizes outer authoring and export frames relative to a framed instance start, not intermediate clocks', () => {
+  const start = frameTimeMs(1, 24);
+  const timing = { ...firstPass, startMs: start, firstFrame: 0, endFrameExclusive: 24, rate: 1, loop: false, passes: undefined };
+  const authored = frameTimeMs(3, 24);
+  const delivered = exportFrameTimeMs(3, 24);
+  for (const time of [authored, delivered]) {
+    expect(sampleCompositionSource(1000, 24, time, timing, 'frame-sample')?.frameIndex).toBe(2);
+  }
+  expect(sampleCompositionSource(1000, 24, authored, timing, 'continuous')?.sourceTimeMs).toBe(83);
 });
 
 it('does not round a nested source between two reversals', () => {

@@ -20,15 +20,26 @@ export function compositionClockBounds(durationMs: number, fps: number, timing?:
   return { start, end, first, last, span: end - start };
 }
 
+function exactGridTime(timeMs: number, fps: number): number | undefined {
+  if (!Number.isInteger(timeMs)) return undefined;
+  const index = frameIndexForTimeMs(timeMs, fps);
+  return timeMs === exportFrameTimeMs(index, fps) || timeMs === frameTimeMs(index, fps) ? index * 1000 / fps : undefined;
+}
+
 /** Convert one occurrence clock without quantizing any intermediate source time. */
-export function sampleCompositionSource(durationMs: number, fps: number, parentTimeMs: number, timing?: CompositionPlayback): CompositionSample | undefined {
+export function sampleCompositionSource(durationMs: number, fps: number, parentTimeMs: number, timing?: CompositionPlayback,
+  parentClock?: 'frame-sample' | 'continuous'): CompositionSample | undefined {
   const range = compositionClockBounds(durationMs, fps, timing);
   const startMs = timing?.startMs ?? 0;
   if (!range || !Number.isFinite(parentTimeMs) || parentTimeMs < startMs) return undefined;
   const delta = parentTimeMs - startMs;
-  const gridIndex = timing?.frameWindow && Number.isInteger(delta) ? frameIndexForTimeMs(delta, fps) : undefined;
-  const continuous = gridIndex !== undefined && (delta === exportFrameTimeMs(gridIndex, fps) || delta === frameTimeMs(gridIndex, fps))
-    ? gridIndex * 1000 / fps : delta;
+  // Authoring and export encode a frame boundary as rounded integer milliseconds.
+  // Normalizing the outer clock prevents an integer such as 333 ms from
+  // repeating the previous source frame. Nested clocks are already continuous.
+  const exactParent = parentClock === 'frame-sample' ? exactGridTime(parentTimeMs, fps) : undefined;
+  const continuous = exactParent !== undefined
+    ? Math.max(0, exactParent - (exactGridTime(startMs, fps) ?? startMs))
+    : parentClock === undefined && timing?.frameWindow ? exactGridTime(delta, fps) ?? delta : delta;
   const elapsed = continuous * (timing?.rate ?? 1);
   const plays = timing?.loop ? timing.passes ?? Infinity : 1;
   const held = elapsed >= range.span * plays;

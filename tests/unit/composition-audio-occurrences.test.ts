@@ -8,7 +8,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { collectCompositionAudioOccurrences, trimCompositionAudioOccurrence } from '../../src/domain/composition-audio-occurrences';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
-import { ProjectSchema } from '../../src/domain';
+import { ProjectSchema, evaluateShotAtTime } from '../../src/domain';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { resolveLayerAttachmentTargets } from '../../src/domain/layer-attachment';
+import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { exportFrameTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionTiming, setCompositionVolume } from '../../src/domain/services/CompositionService';
 import { reversePreviewPcm } from '../../src/renderer/shell/productPreviewAudio';
 import { CompositionTimingControls } from '../../src/renderer/shell/CompositionTimingControls';
@@ -65,6 +69,53 @@ it('makes two nested reversals cancel and retains stable occurrence identity aft
     instancePath: [{ layerId: outer.layer.id, pass: 0 }, { layerId: child.layer.id, pass: 0 }] }]);
   expect(clips[0]?.reverse).toBeUndefined();
   expect(collectCompositionAudioOccurrences(parent, parent.shots[0]!)).toEqual(clips);
+});
+
+it('keeps a moving clap pose and its audible window on the same frame across simultaneous reversal and reopen', () => {
+  const { project, definitionId } = audioStory();
+  const definition = project.compositions!.find(row => row.id === definitionId)!;
+  const prop = { ...project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!, id: crypto.randomUUID() };
+  const stored = saveCompositionContent(project, definitionId, { ...definition.content, layers: [prop],
+    timelineEvents: [{ id: crypto.randomUUID(), layerId: prop.id, type: 'move', startMs: 250, endMs: 500,
+      from: { x: 100, y: 200 }, to: { x: 250, y: 200 }, easing: 'linear' }],
+    audioClips: definition.content.audioClips.map(clip => ({ ...clip, startMs: 250, endMs: 500 })),
+  });
+  const forward = addCompositionInstance(stored, IDS.shot, definitionId);
+  const reverse = addCompositionInstance(forward.project, IDS.shot, definitionId);
+  const timing = { startMs: 0, firstFrame: 0, endFrameExclusive: 24, rate: 1, loop: false, endBehavior: 'release' as const };
+  const native = setCompositionTiming(setCompositionTiming(reverse.project, IDS.shot, forward.layer.id, { ...timing, reverse: false }),
+    IDS.shot, reverse.layer.id, { ...timing, reverse: true });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(native)));
+  const shot = reopened.shots[0]!;
+  const audio = collectCompositionAudioOccurrences(reopened, shot);
+  expect(audio.map(clip => [clip.instancePath[0]!.layerId, clip.startMs, clip.endMs, !!clip.reverse])).toEqual([
+    [forward.layer.id, 250, 500, false], [reverse.layer.id, 500, 750, true],
+  ]);
+  const sources = Object.fromEntries(reopened.assets.map(asset => [asset.id, asset.relativePath]));
+  const positions = (layerId: string, clip: typeof audio[number], formal: boolean) => Array.from({ length: 24 }, (_, i) => formal ? exportFrameTimeMs(i, 24) : frameTimeMs(i, 24))
+    .filter(time => time >= clip.startMs && time < clip.endMs).map(time => {
+      const evaluated = formal ? evaluateExportShotAtTime(reopened, shot, time) : evaluateShotAtTime(shot, time, reopened);
+      return buildStageRenderModel(reopened, evaluated, sources).layers.find(layer => layer.id === layerId)!.parts[0]!.render.x;
+    });
+  const regular = positions(forward.layer.id, audio[0]!, false);
+  const backwards = positions(reverse.layer.id, audio[1]!, false);
+  expect(new Set(regular).size).toBe(6);
+  backwards.forEach((value, index) => expect(value).toBeCloseTo(regular[regular.length - 1 - index]!, 9));
+  expect(positions(forward.layer.id, audio[0]!, true)).toEqual(regular);
+  expect(positions(reverse.layer.id, audio[1]!, true)).toEqual(backwards);
+  for (const clip of audio) {
+    const id = clip.instancePath[0]!.layerId;
+    const owner = shot.layers.find(layer => layer.id === id)!;
+    const expected = clip.reverse ? backwards : regular;
+    const samples = expected.map((_, index) => {
+      const time = exportFrameTimeMs((clip.reverse ? 12 : 6) + index, 24);
+      const layer = evaluateExportShotAtTime(reopened, shot, time).layers.find(row => row.id === id)!;
+      const attachment = resolveLayerAttachmentTargets(reopened, owner, layer)
+        .find(item => item.target.kind === 'composition-child' && item.target.layerId === prop.id);
+      return attachment!.transform.tx;
+    });
+    samples.forEach((value, i) => expect(value - samples[0]!).toBeCloseTo(expected[i]! - expected[0]!, 9));
+  }
 });
 
 it('disambiguates simultaneous nested audio in the inspector and warns that composition MP4 loses alpha', () => {

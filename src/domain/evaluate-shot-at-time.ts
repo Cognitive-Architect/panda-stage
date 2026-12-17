@@ -108,6 +108,8 @@ function activeExpressionBake(event: Extract<TimelineEvent, { type: 'expression'
  * the active expression's asset).
  */
 export interface EvaluatedLayer {
+  /** The owning composition has already converted the parent sample to a continuous clock. */
+  continuousCompositionClock?: true;
   visualEffects?: import('./models/layerVisualEffects').LayerVisualEffects;
   effectStack?: import('./models/layerEffectStack').EvaluatedLayerEffect[];
   adjustments?: LayerAdjustmentPass[];
@@ -625,6 +627,7 @@ function localPoseBoundary(boundaries: readonly number[], timeMs: number): numbe
 
 export interface ShotEvaluationOptions {
   readonly observeActionMix?: boolean;
+  readonly continuousCompositionClock?: true;
   graphicFrameTimeMs?: number;
   includeShake?: boolean;
 }
@@ -1420,7 +1423,8 @@ function evaluatePreparedShot(
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
-      ...(layer.source.kind === 'composition' ? { animationTimeMs: timeMs } : {}),
+      ...(layer.source.kind === 'composition' ? { animationTimeMs: timeMs,
+        ...(options?.continuousCompositionClock ? { continuousCompositionClock: true as const } : {}) } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),

@@ -25,7 +25,8 @@ export function enterCompositionEditor(definitionId: string, layerId?: string) {
   canvasViewportStore.reset();
   const composition = editorProjectStore.getCompositionDefinition()!;
   const instance = view?.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
-  const sourceTime = instance ? sampleCompositionSource(composition.content.durationMs, view!.project.fps, parent.timeMs, instance.compositionTiming)?.sourceTimeMs : undefined;
+  const sourceTime = instance ? sampleCompositionSource(composition.content.durationMs, view!.project.fps, parent.timeMs, instance.compositionTiming,
+    instance.compositionTiming ? 'frame-sample' : 'continuous')?.sourceTimeMs : undefined;
   timelineUiStore.seek(sourceTime ?? 0, composition.content.durationMs);
   return { editShotId, definitionId, contentId: composition.content.id };
 }

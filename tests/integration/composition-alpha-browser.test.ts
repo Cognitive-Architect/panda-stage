@@ -73,7 +73,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
-    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
     const { transitions } = JSON.parse(report!) as { transitions: Record<string, number[]> };
     expect(transitions.dissolve?.[0]).toBeGreaterThan(120);
     expect(transitions.dissolve?.[2]).toBeGreaterThan(120);
@@ -141,6 +141,27 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const packed = atlasPage.frames[0]!;
     const sprite = decodeRgbaPng(atlasPage.pngBytes);
     expect(read(sprite, packed.frame.x + 16 - packed.spriteSourceSize.x, packed.frame.y + 8 - packed.spriteSourceSize.y)).toEqual(pixels.top);
+    // Pack the rendered effect, not its source PNG. Compare a genuine semi-transparent
+    // orange halo against Chromium's white and black background compositing.
+    const glowPng = decodeRgbaPng(Buffer.from(pixels.adjusted.renderedGlow.png.split(',')[1]!, 'base64'));
+    const sourceHalo = read(glowPng, 29, 10);
+    expect(sourceHalo).toEqual(pixels.adjusted.halo);
+    expect(sourceHalo[3]).toBeLessThan(255);
+    const glowPacker = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });
+    glowPacker.addFrame({ index: 0, name: 'Glow', timeMs: 0, durationMs: 42 }, trimRgbaImage(glowPng, true));
+    const glowAtlas = glowPacker.flushCurrentPage()!;
+    const glowSprite = decodeRgbaPng(glowAtlas.pngBytes);
+    const glowFrame = glowAtlas.frames[0]!;
+    const atlasHalo = read(glowSprite, glowFrame.frame.x + 29 - glowFrame.spriteSourceSize.x,
+      glowFrame.frame.y + 10 - glowFrame.spriteSourceSize.y);
+    expect(atlasHalo).toEqual(sourceHalo);
+    for (const [backdrop, level] of [[pixels.adjusted.renderedGlow.black, 0], [pixels.adjusted.renderedGlow.white, 255]] as const) {
+      const blend = atlasHalo[3]! / 255;
+      expect(backdrop[3]).toBe(255);
+      atlasHalo.slice(0, 3).forEach((channel, index) => {
+        expect(Math.abs(backdrop[index]! - Math.round(channel * blend + level * (1 - blend)))).toBeLessThanOrEqual(1);
+      });
+    }
     // A premultiplied dark fringe would make the foreground blue visibly darker on white.
     expect(pixels.top[2]).toBeGreaterThan(195);
   } finally { await rm(dir, { recursive: true, force: true }); }
