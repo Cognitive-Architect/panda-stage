@@ -146,6 +146,18 @@ it('retargets the hand and hat in one editable action, skipping an unmatched bon
   });
   expect(partial.missingSourceBoneIds).not.toContain(sourceHand);
   expect(partial.boneMappingWarnings).toEqual(expect.arrayContaining([expect.stringContaining('已跳过'), expect.stringContaining('限制裁剪')]));
+  expect(partial.skippedSourceBoneProperties).toEqual([
+    { boneId: sourceHand, property: 'transform.offsetX' }, { boneId: sourceHand, property: 'transform.offsetY' },
+  ]);
+  const strict = DesktopAutomationCommandSchema.parse({ ...command, rules, allowPartial: false, boneRules: [
+    { ...boneRules[0]!, properties: ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg'] },
+  ] });
+  if (strict.name !== 'motion.mapping.apply') throw new Error('Unexpected motion command');
+  expect(() => prepareMotionMapping(long, strict)).toThrow(/transform.offsetX, transform.offsetY/);
+  expect(adaptiveCharacterOf(long, targetId).actions ?? []).toHaveLength(0);
+  const allowed = prepareMotionMapping(long, { ...strict, allowPartial: true });
+  expect(allowed.receipt.skippedSourceBoneProperties).toEqual(partial.skippedSourceBoneProperties);
+  expect(adaptiveCharacterOf(allowed.project, targetId).actions).toHaveLength(1);
   expect(() => planMappedCharacterMotion(long, f.shotId, layer.id, 0, { ...input, rules: [], boneRules: [
     { ...boneRules[0]!, properties: ['transform.offsetX', 'transform.offsetY'] },
   ] })).toThrow(/缩短源动作/);

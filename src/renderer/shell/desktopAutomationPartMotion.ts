@@ -85,6 +85,10 @@ export function prepareMotionMapping(project: Project, command: Extract<Command,
   const applyBones = command.rules === undefined || command.boneRules !== undefined;
   const { project: next, ...plan } = planMappedCharacterMotion(project, shotId, layerId, startMs,
     { sourceCharacterId, sourceActionId, rules, boneRules: command.boneRules, applyBones });
+  if (command.name === 'motion.mapping.apply' && !command.allowPartial && plan.skippedSourceBoneProperties.length) {
+    const properties = [...new Set(plan.skippedSourceBoneProperties.map(row => row.property))].join(', ');
+    throw new Error(`Requested bone channels were skipped (${properties}). ${plan.boneMappingWarnings.join(' ')}`);
+  }
   const event = next.shots.find(item => item.id === shotId)?.timelineEvents.at(-1);
   if (event?.type !== 'character-action') throw new Error('Mapped action was not placed.');
   return { project: next, receipt: { ...plan, rules }, actionId: event.actionId, eventId: event.id };

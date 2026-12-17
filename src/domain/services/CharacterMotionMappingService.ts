@@ -74,7 +74,8 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
   const missingSourceBoneIds = new Set(authored.map(track => track.boneId));
   const boneTracks: NonNullable<LayeredCharacterAction['boneTracks']> = [];
   const warnings: string[] = [];
-  if (!authored.length || !sourceTree.ok || !targetTree.ok) return { boneTracks, missingSourceBoneIds: [...missingSourceBoneIds], warnings };
+  const skippedSourceBoneProperties: Array<{ boneId: string; property: 'transform.offsetX' | 'transform.offsetY' }> = [];
+  if (!authored.length || !sourceTree.ok || !targetTree.ok) return { boneTracks, missingSourceBoneIds: [...missingSourceBoneIds], skippedSourceBoneProperties, warnings };
   const sourceWorlds = characterBoneWorldRestTransforms(source);
   const targetWorlds = characterBoneWorldRestTransforms(target);
   for (const rule of rules) {
@@ -103,6 +104,10 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
       if (!samples || samples.length > 1200) {
         const skipped = new Set<string>(mapped.mixedTranslationProperties);
         const retained = mapped.boneTracks.filter(track => !skipped.has(track.property));
+        for (const track of allowed) {
+          if (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
+            skippedSourceBoneProperties.push({ boneId: sourceBone.id, property: track.property });
+        }
         if (retained.length) missingSourceBoneIds.delete(rule.sourceBoneId);
         boneTracks.push(...retained);
         warnings.push(...mapped.warnings);
@@ -115,7 +120,7 @@ function mapBoneTracks(source: AdaptivePartsCharacter, action: LayeredCharacterA
     boneTracks.push(...mapped.boneTracks);
     warnings.push(...mapped.warnings);
   }
-  return { boneTracks, missingSourceBoneIds: [...missingSourceBoneIds], warnings };
+  return { boneTracks, missingSourceBoneIds: [...missingSourceBoneIds], skippedSourceBoneProperties, warnings };
 }
 
 /** Prepare the target occurrence and the saved mapping together so confirmation is one History entry. */
@@ -164,7 +169,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     const multiplier = (translation ? rule.translationScale : 1) * (flip ? -1 : 1);
     tracks.push({ ...track, partId: rule.targetPartId, keys: track.keys.map(key => ({ ...key, value: key.value * multiplier })) });
   }
-  const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], warnings: [] }
+  const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], skippedSourceBoneProperties: [], warnings: [] }
     : mapBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
   if (!tracks.length && !bones.boneTracks.length) throw new Error(bones.warnings.join('；') || '没有可应用的身体部件或骨骼属性。');
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
@@ -197,5 +202,5 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const endMs = Math.min(shot.durationMs, startMs + durationMs);
   return { project: upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, createId),
     missingSourcePartIds: [...missingSourcePartIds], missingSourceBoneIds: bones.missingSourceBoneIds,
-    boneRules, boneMappingWarnings: bones.warnings, startMs, endMs };
+    boneRules, skippedSourceBoneProperties: bones.skippedSourceBoneProperties, boneMappingWarnings: bones.warnings, startMs, endMs };
 }
