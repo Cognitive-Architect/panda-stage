@@ -1,7 +1,7 @@
 // R06-B (#1497) focused Electron check: the composite assembly preview must fit the
 // real Dockview stage panel and subtract only overlays that actually cover it.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-assembly.cjs
+//   electron scripts/verify-character-assembly.cjs
 /* global document, getComputedStyle, window */
 'use strict';
 

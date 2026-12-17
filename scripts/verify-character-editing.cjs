@@ -1,7 +1,7 @@
 // R06-C (#1500) focused Electron check: the desktop character detail host exposes
 // the existing expression and mouth workflows without extra project writes.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-character.cjs
+//   electron scripts/verify-character-editing.cjs
 /* global document, window */
 'use strict';
 

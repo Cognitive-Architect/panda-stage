@@ -1,7 +1,7 @@
 // R06-E (#1498) focused Electron check: the desktop subtitle workspace still
 // creates single and batch pending subtitles through the real business path.
 // Run after `pnpm build`:
-//   electron scripts/verify-r06-subtitles.cjs
+//   electron scripts/verify-dialogue-subtitles.cjs
 /* global document, window */
 'use strict';
 

@@ -37,7 +37,7 @@
  * dependency is used or added.
  *
  * Usage:
- *   node scripts/verify-issue1472-pin-warp-pixels.cjs
+ *   node scripts/verify-canvas-pin-warp-pixels.cjs
  *
  * Chrome discovery: `ISSUE1472_CHROME_PATH` / `CHROME_PATH` env override, then
  * the standard Windows Chrome install locations, then `where chrome`.

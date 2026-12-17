@@ -1,7 +1,7 @@
 // R06-H (#1504) focused Electron check: the export settings dialog drives the real
 // export task, cancels a live Job, retries, probes the result and protects source bytes.
 // Run on Windows with a local NTFS acceptance root after `pnpm build`:
-//   electron scripts/verify-r06-export.cjs
+//   electron scripts/verify-export-task.cjs
 /* global document, window */
 'use strict';
 
