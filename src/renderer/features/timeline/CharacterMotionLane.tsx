@@ -1184,6 +1184,8 @@ export function CharacterMotionLane({
     }
     if (
       !snapshot ||
+      timelineUiStore.getSnapshot().currentTimeMs !== currentTimeMs ||
+      actionSelection() !== selectedTarget ||
       !isCurrentCharacterMotionContext({
         adapter: activeTargetAdapter,
         snapshot,
@@ -1198,12 +1200,20 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
+      const currentSource = sourceClipboardEdit && resolveCharacterActionInstanceEditForInput(snapshot.project, {
+        shotId: shot.id, layerId: layer.id, timeMs: timelineUiStore.getSnapshot().currentTimeMs,
+        actionEdit: sourceClipboardEdit,
+      });
+      if (sourceClipboardEdit && !currentSource?.mapping) {
+        reportStale();
+        return;
+      }
       const next = editMotionKeys(
         snapshot,
         instanceId,
         activeTargetAdapter.undoLabels.paste,
-        (project) => sourceClipboardEdit
-          ? pasteCharacterActionInstancePose(project, sourceClipboardEdit, sourceTarget(activeTarget), clipboard.pose)
+        (project) => currentSource
+          ? pasteCharacterActionInstancePose(project, currentSource, sourceTarget(activeTarget), clipboard.pose)
           : activeTargetAdapter.pastePose(project, {
           shotId: shot.id,
           layerId: layer.id,

@@ -216,8 +216,7 @@ export function resolveCharacterActionSourceMapping(
   if (!Number.isInteger(sourceEndMs) || !isValidFrameTime(sourceEndMs) || sourceEndMs <= sourceStartMs) {
     return { supported: false, reason: '源片段范围非法。' };
   }
-  const spanMs = sourceEndMs - sourceStartMs;
-  const passDurationMs = spanMs / playbackRate;
+  const passDurationMs = (sourceFrameIndexForMs(sourceEndMs) - sourceFrameIndexForMs(sourceStartMs)) * FRAME_MS / playbackRate;
   if (!(passDurationMs > 0)) {
     return { supported: false, reason: '源片段时长非法。' };
   }
@@ -256,34 +255,47 @@ export function resolveCharacterActionSourceSample(
   return sampleActionMapping(resolved.mapping, event.startMs, shotTimeMs);
 }
 
+const FRAME_MS = 1000 / TIMELINE_FPS;
+
+/** Persisted frame positions are rounded. Map the space between them too,
+ * so a fractional sample never falls behind a preceding saved frame. */
+function exactFrameClock(timeMs: number) {
+  if (!Number.isFinite(timeMs) || timeMs < 0) return timeMs;
+  let lower = Math.floor(timeMs / FRAME_MS);
+  if (frameTimeMs(lower) > timeMs) lower--;
+  else if (frameTimeMs(lower + 1) <= timeMs) lower++;
+  const before = frameTimeMs(lower), after = frameTimeMs(lower + 1);
+  return (lower + (timeMs - before) / (after - before)) * FRAME_MS;
+}
+
+function savedFrameClock(timeMs: number) {
+  const position = timeMs / FRAME_MS;
+  const nearest = Math.round(position);
+  if (Math.abs(position - nearest) <= 1e-10) return frameTimeMs(nearest);
+  const lower = Math.floor(position);
+  const before = frameTimeMs(lower);
+  const saved = before + (position - lower) * (frameTimeMs(lower + 1) - before);
+  const integer = Math.round(saved);
+  return Math.abs(saved - integer) <= 1e-9 ? integer : saved;
+}
+
 function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs: number, shotTimeMs: number): CharacterActionSourceSample {
-  // A persisted grid position is integer milliseconds, not the actual
-  // frame boundary. Do clock math in exact frames when both Shot inputs are
-  // on-grid, then canonicalize exact source boundaries back to authored keys.
-  const onGrid = mapping.usesAuthoredSource && isValidFrameTime(eventStartMs) && isValidFrameTime(shotTimeMs);
-  const elapsedMs = Math.max(0, onGrid
-    ? (sourceFrameIndexForMs(shotTimeMs) - sourceFrameIndexForMs(eventStartMs)) * 1000 / TIMELINE_FPS
-    : shotTimeMs - eventStartMs);
+  const clock = mapping.usesAuthoredSource ? exactFrameClock : (timeMs: number) => timeMs;
+  const elapsedMs = Math.max(0, clock(shotTimeMs) - clock(eventStartMs));
   const startFrame = mapping.sourceStartFrameIndex;
-  const start = onGrid ? startFrame * 1000 / TIMELINE_FPS : mapping.sourceStartMs;
-  const end = onGrid ? mapping.sourceEndFrameIndex * 1000 / TIMELINE_FPS : mapping.sourceEndMs;
-  const passDurationMs = onGrid ? (mapping.sourceEndFrameIndex - startFrame) * 1000 / TIMELINE_FPS / mapping.playbackRate
-    : mapping.passDurationMs;
+  const start = clock(mapping.sourceStartMs), end = clock(mapping.sourceEndMs);
+  const passDurationMs = mapping.passDurationMs;
   const passes = mapping.loop ? mapping.loopCount ?? Number.POSITIVE_INFINITY : 1;
   const progressed = elapsedMs / passDurationMs;
   const holding = progressed + 1e-10 >= passes;
   const loopIndex = mapping.loop ? Math.min(Math.floor(progressed + 1e-10), passes - 1) : 0;
   const passElapsedMs = holding ? passDurationMs : Math.max(0, elapsedMs - loopIndex * passDurationMs);
-  const reverseOrigin = onGrid ? mapping.lastEditableFrameIndex * 1000 / TIMELINE_FPS : reverseSourceOrigin(mapping);
+  const lastEditable = clock(frameTimeMs(mapping.lastEditableFrameIndex));
   const rawSourceTimeMs = mapping.reverse
-    ? Math.max(start, reverseOrigin - passElapsedMs * mapping.playbackRate)
-    : Math.min(mapping.loop ? holding
-      ? onGrid ? mapping.lastEditableFrameIndex * 1000 / TIMELINE_FPS : frameTimeMs(mapping.lastEditableFrameIndex)
-      : end - 1e-6 : end, start + passElapsedMs * mapping.playbackRate);
-  const sourcePosition = rawSourceTimeMs * TIMELINE_FPS / 1000;
-  const nearestFrame = Math.round(sourcePosition + 1e-10);
-  const continuousSourceTimeMs = onGrid && Math.abs(sourcePosition - nearestFrame) <= 1e-10
-    ? frameTimeMs(nearestFrame) : rawSourceTimeMs;
+    ? Math.max(start, lastEditable - passElapsedMs * mapping.playbackRate)
+    : Math.min(mapping.loop ? holding ? lastEditable : end - 1e-6 : end, start + passElapsedMs * mapping.playbackRate);
+  const nearestFrame = Math.round(rawSourceTimeMs / FRAME_MS + 1e-10);
+  const continuousSourceTimeMs = mapping.usesAuthoredSource ? savedFrameClock(rawSourceTimeMs) : rawSourceTimeMs;
   let sourceFrameIndex = Math.min(nearestFrame, mapping.lastEditableFrameIndex);
   sourceFrameIndex = Math.max(startFrame, sourceFrameIndex);
   return {
@@ -296,10 +308,6 @@ function sampleActionMapping(mapping: CharacterActionSourceMapping, eventStartMs
     sourceFrameIndex,
     sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
   };
-}
-
-function reverseSourceOrigin(mapping: CharacterActionSourceMapping) {
-  return Math.max(mapping.sourceStartMs, frameTimeMs(mapping.lastEditableFrameIndex));
 }
 
 function isPastSourceEnd(mapping: CharacterActionSourceMapping, timeMs: number) {
@@ -319,21 +327,20 @@ export function resolveShotTimeForCharacterActionSource(
   // A non-loop may display its terminal source pose during a hold, but
   // neither a loop nor an event owns its exclusive Shot end boundary.
   if (isPastSourceEnd(mapping, sourceTimeMs)) return null;
-  const passStart = event.startMs + loopIndex * mapping.passDurationMs;
+  const clock = mapping.usesAuthoredSource ? exactFrameClock : (timeMs: number) => timeMs;
+  const eventEnd = clock(event.endMs);
+  const passStart = clock(event.startMs) + loopIndex * mapping.passDurationMs;
   const passEnd = mapping.loop || mapping.sourceEndBehavior === 'release'
-    ? Math.min(event.endMs, passStart + mapping.passDurationMs) : event.endMs;
+    ? Math.min(eventEnd, passStart + mapping.passDurationMs) : eventEnd;
   const exact = passStart + (mapping.reverse
-    ? reverseSourceOrigin(mapping) - sourceTimeMs
-    : sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate;
-  // Correct rounding within a real occurrence, never pull a trimmed or
-  // terminal source key back into the visible span just because it shares a frame.
-  if (exact < passStart || exact >= passEnd) return null;
-  const first = Math.ceil(passStart), last = Math.ceil(passEnd) - 1;
-  if (last < first) return null;
+    ? clock(frameTimeMs(mapping.lastEditableFrameIndex)) - clock(sourceTimeMs)
+    : clock(sourceTimeMs) - clock(mapping.sourceStartMs)) / mapping.playbackRate;
+  // Reject trimmed source keys before trying the nearest saved Shot sample.
+  if (exact < passStart - 1e-8 || exact >= passEnd - 1e-8) return null;
+  const closest = Math.max(Math.ceil(passStart - 1e-8), Math.round(exact));
   const frame = sourceFrameIndexForMs(sourceTimeMs);
-  const closest = Math.max(first, Math.min(last, Math.round(exact)));
   for (const shotTimeMs of [closest, closest + 1, closest - 1]) {
-    if (shotTimeMs < first || shotTimeMs > last) continue;
+    if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) continue;
     const sample = sampleActionMapping(mapping, event.startMs, shotTimeMs);
     if (sample.loopIndex === loopIndex && !sample.released && sample.sourceFrameIndex === frame)
       return { shotTimeMs, loopIndex };

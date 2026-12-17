@@ -630,3 +630,32 @@ it('does not let a stale toolbar delete a selected source key after the explicit
     await lane.cleanup();
   }
 });
+
+it('does not paste through a stale toolbar after the playhead leaves the private source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = twoCopyRig();
+  const project = applyCharacterActionEventSourceMapping(rig.project, { shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_B },
+    { sourceEndBehavior: 'release' });
+  openRig({ ...rig, project }, 'D:/g1-release-paste');
+  selectionStore.selectCharacterAction(EVENT_B);
+  timelineUiStore.seek(1600, 3000);
+  const lane = await renderLane({ ...rig, project });
+  try {
+    await act(async () => lane.marker(1521)!.click());
+    await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
+    await lane.seek(1625);
+    const paste = lane.button('[data-testid="character-motion-paste-pose"]');
+    expect(paste.disabled).toBe(false);
+    const before = editorProjectStore.getSnapshot()!.project;
+    await act(async () => {
+      timelineUiStore.seek(2125, 3000);
+      paste.click();
+    });
+    expect(editorProjectStore.getSnapshot()!.project).toBe(before);
+    await lane.seek(1625);
+    await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
+    expect(editorProjectStore.getSnapshot()!.project).not.toBe(before);
+  } finally {
+    await lane.cleanup();
+  }
+});

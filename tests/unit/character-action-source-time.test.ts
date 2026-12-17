@@ -1013,3 +1013,16 @@ describe('Expansion #1775 finite and reverse source clock', () => {
     expect(layerAt(600, true).layeredCharacterAction).toBeUndefined();
   });
 });
+
+it.each([false, true])('keeps a single clock around a fractional loop boundary (release %s)', release => {
+  const r = sourceRig();
+  const action = layeredAction(r.project, r.characterId, ACTION_ID);
+  const event = { startMs: 0, endMs: 2500, sourceStartMs: 0, sourceEndMs: 167, playbackRate: 1,
+    reverse: true, loop: true, loopCount: release ? 10 : 11, sourceEndBehavior: 'release' as const };
+  const times = [1666, 1666.9, 1667, 1667.1, 1668, 1670];
+  const samples = times.map(time => resolveCharacterActionSourceSample(event, action, time)!);
+  expect(samples.map(sample => sample.loopIndex)).toEqual(release ? [9, 9, 9, 9, 9, 9] : [9, 9, 10, 10, 10, 10]);
+  expect(samples.map(sample => !!sample.released)).toEqual([false, false, release, release, release, release]);
+  if (!release) expect(resolveShotTimeForCharacterActionSource(event, samples[0]!.mapping, 125, 10))
+    .toEqual({ shotTimeMs: 1667, loopIndex: 10 });
+});
