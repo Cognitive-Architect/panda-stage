@@ -8,7 +8,7 @@ import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rename, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -146,6 +146,15 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       operationId: randomUUID(), expectedProjectUpdatedAt: first.projectUpdatedAt!, input: { script: script(1), allowPartial: true },
     } })).rejects.toThrow(/待核对/);
     const restarted = new SeriesProductionService(journalDirectory, projects);
+    const displaced = path.join(parent, 'moved-episode');
+    await rename(first.projectRoot!, displaced);
+    await restarted.command({ kind: 'recover', batchId });
+    await restarted.settled(batchId);
+    expect(await readdir(parent)).not.toContain(path.basename(first.projectRoot!));
+    const awaitingReceipt = (await restarted.command({ kind: 'status', batchId })).episodes[0];
+    expect(awaitingReceipt).toMatchObject({ state: 'uncertain', projectId: first.projectId,
+      projectRoot: first.projectRoot, projectUpdatedAt: first.projectUpdatedAt, operationId: first.operationId });
+    await rename(displaced, first.projectRoot!);
     await restarted.command({ kind: 'recover', batchId });
     await restarted.settled(batchId);
     const result = await worker.command({ kind: 'status', batchId });

@@ -3,6 +3,8 @@ import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from
 import type { EditorProjectStore, EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { commitCrossProjectResourceImport, type ProjectResourceImportApi } from './projectResourceImportFlow';
 
+const blockedInstances = new WeakMap<EditorProjectStore, number>();
+
 export const LIBRARY_RELEASE_PUBLISHED = 'panda-stage:library-release-published';
 
 function followed(project: Project) {
@@ -30,7 +32,8 @@ export async function autoFollowLibrary({
   const result = { updated: 0, uncertain: false };
   const initial = store.getSnapshot(), instance = store.getProjectInstanceId();
   const canWrite = (snapshot: EditorProjectSnapshot) => !snapshot.dirty && !snapshot.project.shotFinals?.length;
-  if (!initial || !canWrite(initial) || instance === null || !followed(initial.project).length || !stillOpen()) return result;
+  if (!initial || !canWrite(initial) || instance === null || blockedInstances.get(store) === instance ||
+    !followed(initial.project).length || !stillOpen()) return result;
   const catalog = await library({ kind: 'resume' });
   if (catalog.status !== 'catalog') return result;
   const snapshotIfSafe = () => {
@@ -61,7 +64,12 @@ export async function autoFollowLibrary({
     const applied = await commit({ store, api, sourceToken: planned.selection.sourceToken, resources: [selected],
       reuseIdenticalAssets: true, historyLabel: `跟随资源库：${source.name}` });
     if (applied.ok) result.updated++;
-    else if (applied.outcomeUnknown || applied.recovery) { result.uncertain = true; break; }
+    else if (applied.outcomeUnknown || applied.recovery) {
+      // A release notification or effect remount is not a new project session.
+      blockedInstances.set(store, instance);
+      result.uncertain = true;
+      break;
+    }
   }
   return result;
 }

@@ -191,9 +191,12 @@ export class SeriesProductionService {
   }
 
   private async perform(journal: Journal, row: Receipt) {
-    let needsProof = row.state === 'uncertain';
+    // 'running' with a token can be the last journal write before a process crash.
+    let needsProof = row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
+      if (needsProof && (!row.projectRoot || !row.projectId))
+        throw new Error('缺少待核对分集的原工程身份，没有重新创建或写入。');
       if (this.editorOwns(root)) throw new Error('该分集工程在编辑器打开，不能从后台覆盖。');
       let project: Project;
       const existing = await lstat(root).catch(error => {
@@ -203,9 +206,11 @@ export class SeriesProductionService {
       if (existing) {
         if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('目标不是安全的分集工程目录。');
         project = (await this.projects.openReadOnly(root)).project;
-        if (project.seriesTemplate?.episode?.operationId !== row.episode.operationId)
+        if (project.seriesTemplate?.episode?.operationId !== row.episode.operationId || (row.projectId && project.id !== row.projectId))
           throw new Error('同名目录属于另一份工程，未覆盖。');
       } else {
+        if (needsProof || row.projectRoot || row.projectId)
+          throw new Error('找不到记录中的原分集工程，请恢复原目录再核对；没有重新创建或写入。');
         const template = await this.projects.readSeriesTemplate(journal.templateRoot);
         if (digest(template) !== journal.templateSignature) throw new Error('模板内容已变化，不能自动替换冻结的模板输入。');
         const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
@@ -213,12 +218,6 @@ export class SeriesProductionService {
         if (!preview.project) throw new Error([...preview.issues, ...preview.missing.map(item => `缺少“${item.label}”`)].join('；'));
         project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned)).project;
       }
-      row.projectRoot = root;
-      row.projectId = project.id;
-      row.projectUpdatedAt = project.updatedAt;
-      if (!needsProof) row.state = 'running';
-      await this.write(journal);
-
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
       if (previous) {
@@ -235,6 +234,12 @@ export class SeriesProductionService {
         await this.write(journal);
         return;
       }
+      row.projectRoot = root;
+      row.projectId = project.id;
+      row.projectUpdatedAt = project.updatedAt;
+      row.state = 'running';
+      await this.write(journal);
+
       if (row.priorSignature && row.priorSignature !== digest(project))
         throw new Error('上次运行后工程已修改，未覆盖；请以新修订发起局部续作。');
       if (row.attempt.expectedProjectUpdatedAt && row.attempt.expectedProjectUpdatedAt !== project.updatedAt)

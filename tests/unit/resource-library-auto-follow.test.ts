@@ -91,3 +91,18 @@ it('sends compatible character changes through formal slot sync even when anothe
   expect(fixture.library.mock.calls[1]?.[0]).toMatchObject({ kind: 'sync', characterId: character.id, versionId: latestId });
   expect(fixture.commit.mock.calls[0]?.[0].resources).toEqual([{ kind: 'character', id: definitionId }]);
 });
+
+
+it('does not automatically retry a rollback with residual files until the project is reopened', async () => {
+  const fixture = setup();
+  fixture.commit.mockResolvedValueOnce({ ok: false, message: '清理失败',
+    recovery: { reason: 'rollback', residualPaths: ['assets/residual.png'] } });
+  const poll = () => autoFollowLibrary({ ...fixture, stillOpen: () => true });
+  expect(await poll()).toEqual({ updated: 0, uncertain: true });
+  expect(await poll()).toEqual({ updated: 0, uncertain: false });
+  expect(fixture.commit).toHaveBeenCalledOnce();
+  expect(fixture.library.mock.calls.map(([row]) => row.kind)).toEqual(['resume', 'sync-installation']);
+  fixture.store.open('/library-project', fixture.raw);
+  expect(await poll()).toEqual({ updated: 1, uncertain: false });
+  expect(fixture.commit).toHaveBeenCalledTimes(2);
+});
