@@ -374,6 +374,27 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect(afterPickup.shots[0]?.audioClips.find(clip => clip.id === afterPickup.shots[0]?.dialogues[1]?.audioClipId)?.assetId)
       .toBe(pickedSound);
 
+    // Compatibility with a partial journal written before it stored the
+    // formal dialogue identity, even though the recording itself was saved.
+    const oldJournalPath = path.join(journalDirectory, missingBatch + '.json');
+    const oldJournal = JSON.parse(await readFile(oldJournalPath, 'utf8'));
+    oldJournal.episodes[0].state = 'partial';
+    oldJournal.episodes[0].voicePickups = [{ ordinal: 2, label: '必须的开场配音' }];
+    await writeFile(oldJournalPath, JSON.stringify(oldJournal));
+    const currentShot = afterPickup.shots[0]!;
+    const recheckOp = randomUUID();
+    const recheckInput = { ...missingInput, expectedProjectUpdatedAt: afterPickup.updatedAt, operationId: recheckOp,
+      input: { ...missingInput.input, update: { ...missingInput.input.update,
+        dialogues: { '1': currentShot.dialogues[0]!.id, '2': currentShot.dialogues[1]!.id },
+        scope: { ...missingInput.input.update.scope, operationId: recheckOp },
+      } } };
+    await recovery.command({ kind: 'continue', value: recheckInput });
+    await recovery.settled(missingBatch);
+    expect((await recovery.command({ kind: 'status', batchId: missingBatch })).episodes[0])
+      .toMatchObject({ state: 'completed', notices: [] });
+    const rechecked = (await projects.openReadOnly(missing.projectRoot!)).project;
+    expect(rechecked.shots[0]).toEqual(currentShot);
+
     const preparedQueue = new ExportQueueStore(path.join(parent, 'export-queue'), {
       encryptStringAsync: async (value: string) => Buffer.from(value), decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString(), shouldReEncrypt: false }),
     }, { getCurrentProjectSnapshot: () => null });

@@ -83,7 +83,7 @@ async function harness(fileSystem?: ProjectFileSystemService, keep = false, edit
       baseRevision: editor.getSnapshot()!.revision, openInstanceId: sessionId }) };
 }
 
-it('commits and reopens new retargeted recipe actions on an existing actor in both director takes', async () => {
+it.each([false, true])('commits and reopens retargeted actions on an existing actor in both takes (append: %s)', async append => {
   const { root, editor, projects, scripts, sync, capture } = await harness();
   const controller = new GenesisActorCreationController(editor);
   const initial = capture();
@@ -114,11 +114,13 @@ it('commits and reopens new retargeted recipe actions on an existing actor in bo
   } }), '添加正式动作配方');
   await sync();
   const input = capture();
-  const plan = scripts.plan({ ...input, script: '镜头：正式应用递件\n时长：4s\n出场：张三、李四\n表演：镜头时间=0ms｜配方｜首次正式递件｜槽=sender:角色1｜槽=receiver:角色2',
+  const update = append ? { sourceId: created.project.genesisScriptSources![0]!.id, blocks: { '1': null } } : undefined;
+  const plan = scripts.plan({ ...input, update, script: '镜头：正式应用递件\n时长：4s\n出场：张三、李四\n表演：镜头时间=0ms｜配方｜首次正式递件｜槽=sender:角色1｜槽=receiver:角色2',
     direction: { styleId: 'restrained', alternateStyleId: 'exaggerated', keepTake: true } });
   if (!plan.ok) throw new Error(plan.message);
   expect(plan.plan.performances.find(row => row.property === 'ensemble-recipe')).toMatchObject({ status: 'ready' });
-  const saved = await controller.startScript({ ...input, token: plan.token, allowPartialConfirm: true },
+  if (append) expect(plan.update?.rows).toContainEqual(expect.objectContaining({ kind: 'shot', status: 'add' }));
+  const saved = await controller.startScript({ ...input, token: plan.token, allowPartialConfirm: true, updateSourceId: update?.sourceId },
     sync, request => scripts.commit(request), '保存两版正式递件', () => true);
   if (!saved.ok) throw new Error(saved.message);
   const reopened = (await projects.openReadOnly(root)).project;

@@ -1,4 +1,4 @@
-import { rehearsalChanges } from '../services/RehearsalChanges';
+import { readShotTake, rehearsalChanges } from '../services/RehearsalChanges';
 import { ScriptReworkReceiptSchema, type ScriptReworkReceipt, type ScriptReworkScope } from '../models/scriptRework';
 import { applyActionRecipe } from '../actions/action-recipe';
 import { resolveRecipeBindings } from './scriptPerformancePlanner';
@@ -48,6 +48,7 @@ export interface GenesisScriptUpdateRow {
   readonly targetId: string | null;
   readonly details?: readonly string[];
   readonly timing?: ReturnType<typeof timing>;
+  readonly confirmedAudioAssetId?: string;
   readonly anchorCoverage?: PlannedPerformanceRow['anchorCoverage'];
   readonly candidates?: readonly { readonly id: string; readonly label: string }[];
 }
@@ -63,6 +64,46 @@ export interface GenesisScriptUpdatePlan {
   readonly hasIssues: boolean;
   readonly receiptId?: string;
   readonly replayed?: boolean;
+}
+
+/** Persist only new generated actions actually referenced by the authored
+ * shots or takes. Existing actors, actions and preferred mappings stay owned
+ * by the current Project, not by the scratch planner. */
+export function retainGenesisActionDependencies(project: Project, authored: Project, shots: readonly Shot[]) {
+  const needs = new Map<string, Set<string>>();
+  for (const shot of shots) {
+    const takes = authored.shotTakes?.find(set => set.shotId === shot.id)?.takes ?? [];
+    for (const entry of [shot, ...takes.filter(take => take.overrides.length).map(take => readShotTake(shot, take.overrides))]) {
+      const owners = new Map(entry.layers.flatMap(layer => layer.source.kind === 'character'
+        ? [[layer.id, layer.source.characterId] as const] : []));
+      for (const event of entry.timelineEvents) {
+        if (event.type !== 'character-action') continue;
+        const actor = owners.get(event.layerId);
+        if (!actor) continue;
+        const ids = needs.get(actor) ?? new Set<string>();
+        ids.add(event.actionId);
+        needs.set(actor, ids);
+      }
+    }
+  }
+  return project.characters.map(actor => {
+    const required = needs.get(actor.id);
+    if (!required || actor.mode !== 'adaptive-parts') return actor;
+    const candidate = authored.characters.find(row => row.id === actor.id);
+    if (candidate?.mode !== 'adaptive-parts') return actor;
+    const existingActionIds = new Set(actor.actions?.map(action => action.id));
+    const missing = (candidate.actions ?? []).filter(action => required.has(action.id) && !existingActionIds.has(action.id));
+    if (!missing.length) return actor;
+    const newIds = new Set(missing.map(action => action.id));
+    const actionSources = (candidate.universalMotionActionSources ?? []).filter(row => newIds.has(row.generatedActionId));
+    const knownMotions = new Set(actor.universalMotionMappings?.map(row => row.universalMotionId));
+    const newMappings = (candidate.universalMotionMappings ?? []).filter(row => newIds.has(row.generatedActionId) &&
+      !knownMotions.has(row.universalMotionId));
+    return { ...actor, actions: [...actor.actions ?? [], ...missing],
+      ...(actionSources.length ? { universalMotionActionSources: [...actor.universalMotionActionSources ?? [], ...actionSources] } : {}),
+      ...(newMappings.length ? { universalMotionMappings: [...actor.universalMotionMappings ?? [], ...newMappings] } : {}),
+    };
+  });
 }
 
 const dialogues = new DialogueService();
@@ -532,10 +573,13 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           .concat(temporary.dialogues.flatMap(line => line.characterId ? [line.characterId] : [])));
         const actors = candidate.characters.filter(actor => actorIds.has(actor.id) && !next.characters.some(item => item.id === actor.id));
         const voiceIds = new Set(actors.map(actor => actor.defaultVoiceProfileId));
-        const additions = { ...candidate, shots: [temporary], characters: actors, shotTemplates: [] };
+        const takes = candidate.shotTakes?.filter(set => set.shotId === temporary.id) ?? [];
+        const additions = { ...candidate, shots: [temporary], characters: actors, shotTemplates: [], shotTakes: takes };
         const assets = candidate.assets.filter(asset => !next.assets.some(item => item.id === asset.id) &&
           scanAssetReferences(additions, asset.id).length > 0);
-        const expanded = ProjectSchema.parse({ ...next, shots: [...next.shots, temporary], characters: [...next.characters, ...actors],
+        const retainedActors = retainGenesisActionDependencies(next, candidate, [temporary]);
+        const expanded = ProjectSchema.parse({ ...next, shots: [...next.shots, temporary], characters: [...retainedActors, ...actors],
+          ...(takes.length ? { shotTakes: [...next.shotTakes ?? [], ...takes] } : {}),
           voiceProfiles: [...next.voiceProfiles, ...candidate.voiceProfiles.filter(voice => voiceIds.has(voice.id) &&
             !next.voiceProfiles.some(item => item.id === voice.id))], assets: [...next.assets, ...assets] });
         nextSource.shots.push(shotBaseline(fresh, block, temporary, receipt, request.revisionKey));
@@ -739,6 +783,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         } else if (status === 'conflict') issues.push('说话对象也被手动修改，保留当前绑定。');
       } catch (error) { issues.push(errorText(error)); }
       let applied = false;
+      let confirmedAudioAssetId: string | undefined;
       if (allowed && (statuses[0] === 'update' || speakerUpdate)) {
         try {
           const mapped = speakerUpdate;
@@ -768,6 +813,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
             if (bound.assetId !== requestedAudio || bound.offsetMs !== scheduledAudio.offsetMs ||
                 bound.endMs - bound.startMs !== recordedLength)
               throw new Error('本句已有正式录音，未覆盖；请用对白工具明确替换。');
+            // A legacy journal may have lost the formal line ID, not the
+            // recording. Only acknowledge an explicitly mapped, scoped match.
+            if (requestedLine === lineId && within(bound.startMs, bound.endMs))
+              confirmedAudioAssetId = requestedAudio;
           } else {
             if (line.preparedAudio) throw new Error('本句已有待用录音，未覆盖。');
             if (line.endMs <= line.startMs || !within(line.startMs, line.startMs + recordedLength))
@@ -805,6 +854,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, shotId: found, targetId: lineId,
         status: applied ? 'update' : issues.length ? 'conflict' : statuses.some(status => status === 'update' || status === 'retained') ? 'retained' : 'noop',
         timing: timing(shotAt(next, found)!.dialogues.find(line => line.id === lineId)!),
+        ...(confirmedAudioAssetId && !issues.length ? { confirmedAudioAssetId } : {}),
         ...(issues.length ? { details: issues } : {}) });
     }
 

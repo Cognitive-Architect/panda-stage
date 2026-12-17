@@ -290,14 +290,14 @@ export class SeriesProductionService {
       const projected = planned.plan.candidateProject;
       const voicePickups = input.update ? (priorPickups ?? []).map(pickup => {
         if (pickup.shotId && pickup.dialogueId) return pickup;
-        // The initial draft omitted this line. Bind its new formal identity
-        // only through the selected, applied dialogue-add row in this plan.
+        // Learn the formal identity only from a selected addition or from
+        // the planner's explicit confirmation of the existing recording.
         const draft = planned.plan.dialogues.find(line => line.ordinal === pickup.ordinal);
-        const addition = draft && planned.update?.rows.find(item => item.kind === 'dialogue' && item.status === 'add' &&
-          item.key === 'dialogue:' + draft.draftRowId);
-        if (!addition?.shotId || !addition.targetId ||
-          !projected?.shots.find(shot => shot.id === addition.shotId)?.dialogues.some(line => line.id === addition.targetId)) return pickup;
-        return { ...pickup, shotId: addition.shotId, dialogueId: addition.targetId };
+        const matched = draft && planned.update?.rows.find(item => item.kind === 'dialogue' &&
+          (item.status === 'add' || item.confirmedAudioAssetId !== undefined) && item.key === 'dialogue:' + draft.draftRowId);
+        if (!matched?.shotId || !matched.targetId ||
+          !projected?.shots.find(shot => shot.id === matched.shotId)?.dialogues.some(line => line.id === matched.targetId)) return pickup;
+        return { ...pickup, shotId: matched.shotId, dialogueId: matched.targetId };
       }) : unboundSlots.map(slot => {
         const pending = planned.plan.dialogues.find(line => line.ordinal === slot.ordinal);
         return { ...slot, shotId: pending?.shotId ?? undefined, dialogueId: pending?.dialogueId ?? undefined };
