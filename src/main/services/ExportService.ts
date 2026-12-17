@@ -1,5 +1,7 @@
-import { editorialMixClips, rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
-import { resolveCompositionAudioClips } from '../../domain/composition-playback';
+import { rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
+import { reachableCompositionShots, resolveCompositionAudioClips } from '../../domain/composition-playback';
+import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
+import type { Project } from '../../domain/models/project';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
@@ -278,6 +280,17 @@ export class ExportJobError extends Error {
 
 type JobListener = (update: ExportJobUpdate) => void;
 
+/** Cache routing only needs potential sound sources. Do not expand looping
+ * compositions or build a mix just to decide whether to reuse picture data.
+ * A conservative hit is safe: the actual encoded checkpoint is verified. */
+function hasAuthoredExportAudio(project: Project, shots: Project['shots']) {
+  const sequence = editorialSequence(project);
+  if (sequence?.audioMix?.clips?.length || shots.some(shot => shot.audioClips.length)) return true;
+  const roots = sequence ? [...new Set([...shots, ...editorialClock(project).spans.map(span => span.shot)])] : shots;
+  return roots.some(shot => shot.audioClips.length) ||
+    reachableCompositionShots(project, roots).some(shot => shot.audioClips.length);
+}
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
@@ -393,7 +406,7 @@ export class ExportService {
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
     if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
-    if ('audio' in settings && ((editorialMixClips(project)?.length ?? 0) > 0 || shots.some(shot => resolveCompositionAudioClips(project, shot).length))) {
+    if ('audio' in settings && hasAuthoredExportAudio(project, shots)) {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
@@ -642,8 +655,8 @@ export class ExportService {
     if (
       (!('format' in settings) || settings.format !== 'gif') &&
       (!('audio' in settings) || settings.audio) &&
-      project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0) &&
-      (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix)
+      (!this.mediaAdapter.probeAudioFile || !this.mediaAdapter.muxAudioMix) &&
+      project.shots.some((shot) => resolveCompositionAudioClips(project, shot).length > 0)
     ) {
       throw new Error('Formal export requires audio preflight and mixing.');
     }
@@ -1534,7 +1547,7 @@ export class ExportService {
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
         (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings &&
-        project.shots.some(shot => resolveCompositionAudioClips(project, shot).length > 0)
+        hasAuthoredExportAudio(project, range?.shots ?? project.shots)
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;
       const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
@@ -1635,7 +1648,7 @@ export class ExportService {
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
       const warmTrack = 'format' in settings && settings.format === 'mp4' && 'audio' in settings &&
-        (idle || !settings.audio) && ((editorialMixClips(project)?.length ?? 0) > 0 || (range?.shots ?? project.shots).some(shot => resolveCompositionAudioClips(project, shot).length));
+        (idle || !settings.audio) && hasAuthoredExportAudio(project, range?.shots ?? project.shots);
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
       const encoderIdentity = (warmTrack || audioMixPlan) && checkpoint && !h264Encoder && !webmAlpha
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
