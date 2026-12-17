@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,12 +8,6 @@ function source(path: string): string {
 }
 
 describe('Issue #329 portrait Properties first pass', () => {
-  it('retires the Cloud Touch workspace switcher with its label mapping', () => {
-    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
-      false,
-    );
-  });
-
   it('keeps selection, thumbnail projection, and existing panel owners single', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
 

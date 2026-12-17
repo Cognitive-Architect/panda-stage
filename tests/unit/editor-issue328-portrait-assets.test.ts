@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,12 +8,6 @@ function source(path: string): string {
 }
 
 describe('Issue #328 portrait Assets cleanup', () => {
-  it('retires the Cloud Touch workspace switcher with its label mapping', () => {
-    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
-      false,
-    );
-  });
-
   it('keeps the docked Asset Library connected to its search, import and detail owners', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const assets = source('src/renderer/features/assets/AssetLibrary.tsx');

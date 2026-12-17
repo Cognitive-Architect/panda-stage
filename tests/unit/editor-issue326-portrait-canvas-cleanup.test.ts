@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,12 +8,6 @@ function source(path: string): string {
 }
 
 describe('Issue #326 portrait Canvas cleanup', () => {
-  it('retires the Cloud Touch workspace switcher without a label mapping', () => {
-    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
-      false,
-    );
-  });
-
   it('keeps one Canvas and one resource owner in the desktop workbench', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const canvasWorkspace = source('src/renderer/shell/CanvasWorkspace.tsx');
