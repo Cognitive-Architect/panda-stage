@@ -167,6 +167,8 @@ function addExpressionsForUniqueImages(projectInput, count, pngBytes, label, act
       id: assetId,
       kind: 'image',
       name: `${label}表情${index}`,
+      usage: 'character',
+      keywords: [],
       relativePath: `assets/${assetId}.png`,
       mimeType: 'image/png',
       width: pngBytes.readUInt32BE(16),
@@ -330,7 +332,7 @@ async function generateIssue816Fixtures(baseDirectory) {
     projectId: missingAudioProject.id,
     assetId: missingAudioAsset.id,
     expectedLocation: missingAudioUsage,
-    expectedIssueCodes: ['UNSUPPORTED_IN_CURRENT_EXPORT_SLICE', 'REQUIRED_MEDIA_UNAVAILABLE'],
+    expectedIssueCodes: ['REQUIRED_MEDIA_UNAVAILABLE'],
   };
 
   const invalidReferenceRoot = path.join(root, 'F05', 'invalid-reference', 'project.pandastage');

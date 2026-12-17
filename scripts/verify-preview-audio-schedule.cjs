@@ -1,3 +1,4 @@
+const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { openProductPreview, selectProductPreviewProjectRange } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const {
@@ -18,7 +19,7 @@ const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 
 // Native Web Audio + the real sandboxed renderer/Preload. This is L1 graph
 // evidence, not speaker-output or OWNER listening acceptance.
-const acceptanceRoot = process.env.PANDA_STAGE_ISSUE884_AU02_ROOT ?? 'D:\\PandaStage-Acceptance\\issue884-au02-native';
+const acceptanceRoot = verificationRunRoot(process.env.PANDA_STAGE_ISSUE884_AU02_ROOT, 'issue884-au02-native');
 const fixtureParent = process.env.PANDA_STAGE_ISSUE884_FIXTURE_PARENT ??
   'D:\\PandaStage-Acceptance\\issue884-au02-c01';
 mkdirSync(acceptanceRoot, { recursive: true });
@@ -241,13 +242,16 @@ function registerFixtureIpc(projectRoot, project, media, audioReads) {
   register(IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ, async (_event, request) => {
     const asset = assetFor(request.assetId);
     const bytes = media.get(request.assetId);
-    const record = { assetId: request.assetId, startedAtMs: Date.now(), delayStartedAtMs: null, completedAtMs: null };
+    const playGate = audioReads.playGate;
+    const record = { assetId: request.assetId, phase: audioReads.phase, startedAtMs: Date.now(), delayStartedAtMs: null, completedAtMs: null };
     audioReads.records.push(record);
     audioReads.active += 1;
     audioReads.maxActive = Math.max(audioReads.maxActive, audioReads.active);
-    await audioReads.observeStartup;
-    record.delayStartedAtMs = Date.now();
-    if (readDelayMs > 0) await delay(readDelayMs);
+    if (playGate) {
+      await playGate;
+      record.delayStartedAtMs = Date.now();
+      if (readDelayMs > 0) await delay(readDelayMs);
+    }
     audioReads.active -= 1;
     record.completedAtMs = Date.now();
     if (path.resolve(request.projectRoot) !== resolvedRoot || !asset || asset.kind !== 'audio' || !bytes ||
@@ -478,7 +482,7 @@ async function run() {
   const projectRoot = findFixtureRoot();
   const { project, media, cueAssetId, originalAudioAssetId, nextShotId } = createFixture(projectRoot);
   const startupObservation = Promise.withResolvers();
-  const audioReads = { records: [], active: 0, maxActive: 0, observeStartup: startupObservation.promise };
+  const audioReads = { records: [], active: 0, maxActive: 0, phase: 'editor', playGate: null };
   registerFixtureIpc(projectRoot, project, media, audioReads);
   const originalHash = sha256(readFileSync(path.join(projectRoot, 'project.json')));
   const receipt = {
@@ -514,28 +518,48 @@ async function run() {
       undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null })`);
     await installNativeProbe(window);
     debuggerSession = await attachRendererDebugger(window);
+    await waitForMain(() => audioReads.active === 0, 'Editor audio reads did not settle.');
+    audioReads.phase = 'paused-preview';
     await openProductPreview(window);
-
-    await waitForMain(() => audioReads.records.length >= STARTUP_READ_TARGETS,
-      'Startup preparation did not request both the first Dialogue and the first SFX assets.');
-    const pending = await readState(window);
-    receipt.startupGate.pendingReadCount = audioReads.records.filter((record) => record.completedAtMs === null).length;
-    receipt.startupGate.previewWasPlayingBeforeAudioReady = pending.playing;
-    receipt.startupGate.sourcesBeforeAudioReady = pending.sources.filter((source) => source.startCount > 0).length;
-    assert(receipt.startupGate.pendingReadCount === STARTUP_READ_TARGETS, 'The bounded startup gate did not wait for both required audio assets.');
-    assert(!pending.playing && receipt.startupGate.sourcesBeforeAudioReady === 0,
-      'Preview clock or an audio source started before required audio preparation finished.');
-    const startupReleasedAtMs = Date.now();
-    startupObservation.resolve();
     await waitForPreviewDisplay(window, project.shots[0].id);
-
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewRange === 'shot' &&
         document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false' &&
         Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled'))`,
-      'Prepared preview did not stay paused with a ready Play control.');
+      'Preview did not open paused with an enabled Play control.');
+    await waitForMain(() => audioReads.active === 0, 'Paused-preview audio reads did not settle.');
+
+    const beforePlay = await readState(window);
+    const readsBeforePlay = audioReads.records.length;
     const explicitPlayAtMs = Date.now();
+    audioReads.phase = 'first-play';
+    audioReads.playGate = startupObservation.promise;
     await click(window, '[data-testid="product-preview-play-pause"]:enabled');
+    const firstPlayReads = () => audioReads.records.filter(record => record.phase === 'first-play');
+    await waitForMain(() => firstPlayReads().length >= STARTUP_READ_TARGETS,
+      'Explicit Play did not request both required startup assets.');
+    const pending = await readState(window);
+    const pendingReads = firstPlayReads().filter(record => record.completedAtMs === null);
+    receipt.startupGate = {
+      readsBeforePlay,
+      editorReadCount: audioReads.records.filter(record => record.phase === 'editor').length,
+      pausedPreviewReadCount: audioReads.records.filter(record => record.phase === 'paused-preview').length,
+      pendingReadCount: pendingReads.length,
+      pendingAssetIds: pendingReads.map(record => record.assetId),
+      previewWasPlayingBeforeAudioReady: pending.playing,
+      previewTimeBeforePlay: beforePlay.previewTimeMs,
+      previewTimeBeforeAudioReady: pending.previewTimeMs,
+      sourcesBeforeAudioReady: pending.sources.filter(source => source.startCount > 0).length,
+    };
+    assert(pendingReads.length === STARTUP_READ_TARGETS &&
+      [originalAudioAssetId, cueAssetId].every(id => pendingReads.some(record => record.assetId === id)),
+    'The explicit Play gate did not wait for one read of each required asset.');
+    assert(!pending.playing && pending.playbackStartedAtMs === null &&
+      pending.previewTimeMs === beforePlay.previewTimeMs && receipt.startupGate.sourcesBeforeAudioReady === 0,
+    'Preview clock or an audio source started before required audio preparation finished.');
+    const startupReleasedAtMs = Date.now();
+    startupObservation.resolve();
+    audioReads.playGate = null;
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
         window.__issue884Au02?.sources.filter(source => source.startCount > 0).length === 2`,
@@ -543,14 +567,15 @@ async function run() {
     const afterGate = await readState(window);
     const readsAfterFirstPlay = audioReads.records.length;
     const startupStartedAtMs = afterGate.playbackStartedAtMs;
-    const firstReadAtMs = Math.min(...audioReads.records.map((record) => record.startedAtMs));
+    const firstReadAtMs = Math.min(...firstPlayReads().map((record) => record.startedAtMs));
     receipt.startupGate = {
       ...receipt.startupGate,
       waitedMs: startupStartedAtMs - startupReleasedAtMs,
       totalSinceFirstReadMs: startupStartedAtMs - firstReadAtMs,
       readsAfterFirstPlay,
+      firstPlayReadCount: firstPlayReads().length,
       explicitPlayLatencyMs: startupStartedAtMs - explicitPlayAtMs,
-      readMs: audioReads.records.map((record) => ({ assetId: record.assetId,
+      readMs: firstPlayReads().map((record) => ({ assetId: record.assetId,
         durationMs: record.completedAtMs - record.startedAtMs,
         injectedWaitMs: record.completedAtMs === null || record.delayStartedAtMs === null
           ? null : record.completedAtMs - record.delayStartedAtMs })),
@@ -564,6 +589,7 @@ async function run() {
     'A cold fixture read returned before its injected delay.');
     assert(receipt.startupGate.waitedMs < 1_000,
       `Preview did not start within one second of releasing the cold-read gate (${receipt.startupGate.waitedMs}ms).`);
+    audioReads.phase = 'warm';
     assert(afterGate.warning === null, `Unexpected Preview warning after successful startup: ${afterGate.warning}.`);
 
     await waitFor(window,
@@ -755,8 +781,12 @@ async function run() {
       'Synthetic decoded PCM exceeded the existing decoded-cache budget.');
     assert(receipt.nextShotHandoff.audioReadsAfterWarmup === readsAfterFirstPlay,
       'Warm replay or next-Shot handoff performed an unexpected duplicate source read.');
-    assert(readsAfterFirstPlay === STARTUP_READ_TARGETS,
-      `Cold preparation and first Play read ${readsAfterFirstPlay} sources; expected one read per required asset (${STARTUP_READ_TARGETS}).`);
+    receipt.startupGate.warmReadCount = receipt.nextShotHandoff.audioReadsAfterWarmup - readsAfterFirstPlay;
+    receipt.startupGate.readCountAfterReopen = audioReads.records.length - receipt.nextShotHandoff.audioReadsAfterWarmup;
+    receipt.startupGate.totalReadCount = audioReads.records.length;
+    assert(firstPlayReads().length === STARTUP_READ_TARGETS &&
+      [originalAudioAssetId, cueAssetId].every(id => firstPlayReads().filter(record => record.assetId === id).length === 1),
+    'First Play must read each required asset exactly once; editor reads are accounted for separately.');
     receipt.passed = true;
   } catch (error) {
     failure = error;

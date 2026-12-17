@@ -1,3 +1,4 @@
+const { rejects } = require('node:assert/strict');
 const { app, dialog, ipcMain } = require('electron');
 const { createHash, randomUUID } = require('node:crypto');
 const { existsSync, readFileSync } = require('node:fs');
@@ -406,10 +407,11 @@ async function runF05(fixture, evidenceRoot) {
         : null,
     });
     assert(testCase.result.status === 'BLOCK', `${name} fixture unexpectedly prepared.`);
+    await rejects(fsp.access(targetPath), { code: 'ENOENT' }, `${name} failure created a formal output file.`);
     assert(testCase.result.issues.some((item) => item.code === 'REQUIRED_MEDIA_UNAVAILABLE'), `${name} did not classify unavailable media.`);
     assert(testCase.result.issues.some((item) => item.code === 'REQUIRED_MEDIA_UNAVAILABLE' && item.location === cases[name].expectedLocation), `${name} did not locate the unavailable media.`);
     if (name === 'missingAudio') {
-      assert(testCase.result.issues.some((item) => item.code === 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE'), 'Missing audio did not preserve the unsupported-slice classification.');
+      assert(!testCase.result.issues.some((item) => item.code === 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE'), 'Supported WAV was incorrectly classified as unsupported instead of unavailable.');
     }
     f05Results[name] = {
       status: testCase.result.status,

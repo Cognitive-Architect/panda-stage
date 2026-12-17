@@ -1,5 +1,7 @@
+const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
+const { canvasClientPoint, ensureCanvasGestureScale } = require('./lib/verification-canvas.cjs');
 const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
-const { app, ipcMain, dialog } = require('electron');
+const { app, ipcMain } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { deflateSync } = require('node:zlib');
 const { mkdirSync, writeFileSync } = require('node:fs');
@@ -14,7 +16,7 @@ const {
 // Focused S04 proof: the production Editor Canvas renders a composite
 // Character as one complete visual, keeps Body/Face under one selection root,
 // and retains a complete visual while a Mouth resource is pending.
-const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue602-composite';
+const acceptanceRoot = verificationRunRoot(process.env.PANDA_STAGE_ISSUE602_ROOT, 'issue602-composite');
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const userDataRoot = path.join(acceptanceRoot, 'electron-user-data');
 const projectRoot = path.join(
@@ -346,7 +348,8 @@ function registerAcceptanceHandlers(project) {
   const assetBytes = new Map();
   register(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY, () => ({
     ok: true,
-    status: 'cancelled',
+    status: 'selected',
+    projectRoot,
   }));
   register(IPC_CHANNELS.PROJECT_OPEN, (_event, request) =>
     request.projectRoot === projectRoot
@@ -433,17 +436,7 @@ function registerAcceptanceHandlers(project) {
   });
 }
 
-async function logicalPoint(window, x, y) {
-  return window.webContents.executeJavaScript(`(() => {
-    const viewport = document.querySelector('[data-testid="project-canvas-viewport"]');
-    if (!(viewport instanceof HTMLElement)) throw new Error('Canvas viewport missing.');
-    const rect = viewport.getBoundingClientRect();
-    const scale = Number(viewport.dataset.displayScale);
-    const offsetX = Number(viewport.dataset.offsetX);
-    const offsetY = Number(viewport.dataset.offsetY);
-    return { x: Math.round(rect.left + offsetX + ${x} * scale), y: Math.round(rect.top + offsetY + ${y} * scale) };
-  })()`);
-}
+const logicalPoint = canvasClientPoint;
 
 async function clickLogical(window, x, y) {
   const point = await logicalPoint(window, x, y);
@@ -467,32 +460,24 @@ async function dragLogical(window, fromX, fromY, toX, toY) {
 }
 
 async function seekFraction(window, fraction) {
-  await window.webContents.executeJavaScript(`(() => {
-    if (!Element.prototype.__issue602CapturePatched) {
-      Element.prototype.setPointerCapture = function () {};
-      Element.prototype.releasePointerCapture = function () {};
-      Element.prototype.hasPointerCapture = function () { return false; };
-      Element.prototype.__issue602CapturePatched = true;
-    }
+  const position = await window.webContents.executeJavaScript(`(() => {
     const track = document.querySelector('[data-testid="timeline-ruler-track"]');
+    const ruler = document.querySelector('[data-testid="timeline-ruler"]');
     const dock = document.querySelector('[data-testid="timeline-dock"]');
-    if (!(track instanceof HTMLElement) || !(dock instanceof HTMLElement)) throw new Error('Timeline ruler is not mounted.');
-    const rect = track.getBoundingClientRect();
-    const laneWidth = Number(dock.dataset.laneLabelWidth ?? 0);
-    const durationWidth = Math.max(1, rect.width - laneWidth);
-    const init = {
-      bubbles: true,
-      cancelable: true,
-      clientX: rect.left + durationWidth * ${fraction},
-      clientY: rect.top + rect.height / 2,
-      pointerId: 602,
-      pointerType: 'mouse',
-      button: 0,
-      buttons: 1,
+    const scroll = document.querySelector('[data-testid="timeline-ruler-scroll"]');
+    const scale = Number(scroll?.dataset.pixelsPerMs);
+    const duration = Number(track?.dataset.duration);
+    if (!track || !ruler || !dock || !(scale > 0) || !(duration > 0)) throw new Error('Timeline geometry is not ready.');
+    const timeMs = duration * ${fraction};
+    const rect = ruler.getBoundingClientRect();
+    return {
+      x: Math.round(track.getBoundingClientRect().left + Number(dock.dataset.laneLabelWidth) + timeMs * scale),
+      y: Math.round(rect.top + rect.height / 2),
     };
-    track.dispatchEvent(new PointerEvent('pointerdown', init));
-    track.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
   })()`);
+  window.webContents.sendInputEvent({ type: 'mouseMove', ...position });
+  window.webContents.sendInputEvent({ type: 'mouseDown', ...position, button: 'left', clickCount: 1 });
+  window.webContents.sendInputEvent({ type: 'mouseUp', ...position, button: 'left', clickCount: 1 });
   await delay(260);
 }
 
@@ -512,6 +497,7 @@ function readState(window) {
       evaluatedLayer: find(parse(stage?.dataset.evaluatedLayerJson)),
       baseLayer: find(parse(stage?.dataset.layerJson)),
       backgroundReady: stage?.dataset.backgroundReady === 'true',
+      rootSelectionGeometry: document.querySelector('[data-testid="canvas-selection-geometry"]')?.dataset.layerId === ${JSON.stringify(IDS.characterLayer)},
       transformerVisible: stage?.dataset.transformerVisible === 'true',
     };
   })()`);
@@ -581,7 +567,6 @@ function configureElectronPaths() {
 }
 
 async function openProject(window) {
-  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
   await waitForDom(
     window,
     `document.querySelector('[data-testid="project-center-screen"] [data-testid="open-project"]')`,
@@ -638,6 +623,7 @@ async function run() {
     assert(base.compositeLayerIds.includes(IDS.characterLayer), `Canvas did not consume composite visual parts: ${JSON.stringify(base)}`);
     assert(base.backgroundReady, 'Base background is not ready.');
 
+    await ensureCanvasGestureScale(window, 960, 540);
     await clickLogical(window, 960, 540);
     const bodySelected = await readState(window);
     await clickLogical(window, 1170, 536);

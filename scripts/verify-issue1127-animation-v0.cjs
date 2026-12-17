@@ -1,3 +1,4 @@
+const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { openProductPreview } = require('./lib/verification-menus.cjs');
 /* Bounded production Electron persistence/Preview/MP4 evidence. OWNER UAT remains separate. */
 const { app, BrowserWindow, nativeImage, dialog } = require('electron');
@@ -6,7 +7,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const root = path.join('D:/PandaStage-Acceptance/issue1127', new Date().toISOString().replaceAll(':', '-'));
+const root = path.join(verificationRunRoot(process.env.PANDA_STAGE_ISSUE1127_ROOT, 'issue1127'), new Date().toISOString().replaceAll(':', '-'));
 app.setPath('userData', path.join(root, 'profile'));
 process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE = '1';
 process.env.PANDA_STAGE_ISSUE762_PROFILE = '1';
@@ -25,9 +26,29 @@ async function click(selector) {
 }
 async function screenshot(name) { await fs.writeFile(path.join(root, name + '.png'), (await window.webContents.capturePage()).toPNG()); }
 async function seek(time) {
-  // Existing Timeline handler and store own seek; this merely supplies its pointer position.
-  await page(`(() => { const el=document.querySelector('[data-testid="timeline-ruler-track"]'); const key=Object.keys(el).find(k=>k.startsWith('__reactProps$')); const rect=el.getBoundingClientRect(); const lane=Number(document.querySelector('[data-testid="timeline-dock"]').dataset.laneLabelWidth); el[key].onPointerDown({button:0,pointerId:1,clientX:rect.left+${time}*(rect.width-lane)/Number(el.dataset.duration),currentTarget:{setPointerCapture(){}},preventDefault(){}}); })()`);
-  await wait(`Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime) === ${time}`);
+  const point = await page(`(() => {
+    const track = document.querySelector('[data-testid="timeline-ruler-track"]');
+    const ruler = document.querySelector('[data-testid="timeline-ruler"]');
+    const dock = document.querySelector('[data-testid="timeline-dock"]');
+    const scroll = document.querySelector('[data-testid="timeline-ruler-scroll"]');
+    const left = track.getBoundingClientRect().left + Number(dock.dataset.laneLabelWidth);
+    const scale = Number(scroll.dataset.pixelsPerMs);
+    const y = Math.round(ruler.getBoundingClientRect().top + ruler.getBoundingClientRect().height / 2);
+    const x = Math.round(left + ${time} * scale);
+    const hit = document.elementFromPoint(x, y);
+    if (${time} !== 0 || hit?.closest('[data-testid="timeline-ruler"]') === ruler &&
+        !hit.closest('.timeline-ruler-label-spacer, .timeline-names-resizer')) return { x, y, scale };
+    return { x: Math.ceil(left) + 4, y, scale };
+  })()`);
+  const { x, y, scale } = point;
+  window.show();
+  window.focus();
+  window.webContents.focus();
+  window.webContents.sendInputEvent({ type: 'mouseMove', x, y });
+  window.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+  window.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  const tolerance = Math.max(1, 1 / scale);
+  await wait(`Math.abs(Number(document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.currentTimeMs) - ${time}) <= ${tolerance}`);
   await pause(200);
 }
 async function makeProject(fixture, directory) {
@@ -90,7 +111,8 @@ async function makeProject(fixture, directory) {
   if(await page(`document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying==='true'`)) await click('[data-testid="product-preview-play-pause"]');
   for(const time of [0,250,500]) {
     await page(`(() => {const input=document.querySelector('[data-testid="product-preview-scrubber"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'${time}');input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));})()`);
-    await wait(`Number(document.querySelector('[data-testid="product-preview-scrubber"]').value)===${time}`);
+    await wait(`document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewTime === '${time}' &&
+      document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageDisplayReady === 'true'`);
     await pause(200); await screenshot(`preview-${time}`);
   }
   await click('[data-testid="product-preview-close"]');
