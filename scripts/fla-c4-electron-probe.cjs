@@ -16,7 +16,7 @@ const { join, resolve } = require('node:path');
 const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
 const { tmpdir } = require('node:os');
 const { openFlaImport } = require('./lib/verification-menus.cjs');
-const { unifiedReview, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
+const { unifiedReview, candidate, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
 const { FlaImportService } = require('../dist-electron/main/services/FlaImportService.js');
 const { HiddenWindowManager } = require('../dist-electron/main/windows/hidden-window-manager.js');
 const { FlaStaticSnapshotRenderSession } = require('../dist-electron/main/services/fla-static-snapshot-render-session.js');
@@ -123,10 +123,24 @@ async function inspectAndRoute(userData, observation) {
   const before = sha256(projectPath);
   const editorBefore = await readEditor();
   await openFlaImport(window);
-  const workbench = await readUnifiedFlaHandoff(window, waitForSelector);
+  let workbench = await readUnifiedFlaHandoff(window, waitForSelector);
   const inspection = observation.inspection;
   if (!inspection?.ok) throw new Error('Unified workbench did not record a successful production inspection.');
   const catalog = observation.catalogs.find(item => item.id === inspection.sessionId && item.ok);
+  if (catalog?.targetCount > 0 && workbench.snapshotCount + workbench.sequenceCount === 0) {
+    const graphRows = [candidate('snapshot'), candidate('sequence')].join(', ');
+    const more = `${unifiedReview} [data-testid="fla-c03-candidate-grid"] > .fla-c03-more-candidates button`;
+    await window.webContents.executeJavaScript(`(async () => {
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && !document.querySelector(${JSON.stringify(graphRows)})) {
+        const button = document.querySelector(${JSON.stringify(more)});
+        if (!button || button.disabled) return;
+        button.click();
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      }
+    })()`);
+    workbench = await readUnifiedFlaHandoff(window, waitForSelector);
+  }
   await window.webContents.executeJavaScript(`document.querySelector(${JSON.stringify(unifiedReview + ' [data-testid="fla-review-cancel"]')}).click()`);
   await waitForExpression(window, `!document.querySelector('[data-testid="fla-review-session"]')`);
   await waitForSelector(window, '[data-testid="asset-browser-view"]');

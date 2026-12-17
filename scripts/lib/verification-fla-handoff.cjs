@@ -1,7 +1,7 @@
 'use strict';
 
 const unifiedReview = '[data-testid="fla-review-session"][data-workbench-route="unified"]';
-const candidate = kind => `${unifiedReview} [data-testid="fla-review-assets-panel"]:not([hidden]) [data-candidate-kind="${kind}"]`;
+const candidate = kind => `${unifiedReview} [data-testid="fla-review-assets-panel"]:not([hidden]) [data-testid="fla-c03-candidate-grid"] > li[data-candidate-kind="${kind}"]`;
 const readyReview = `${unifiedReview} [data-testid="fla-c03-catalog-progress"][data-phase="ready"]`;
 
 async function readUnifiedFlaHandoff(window, waitForSelector) {

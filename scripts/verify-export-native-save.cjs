@@ -171,27 +171,25 @@ function createRendererService() {
         openInstanceId: trackedSnapshot.openInstanceId ?? null,
       };
     },
-    confirmOverwrite: async ({ fileName }) => {
-      if (!mainWindow || mainWindow.isDestroyed()) return false;
-      const result = await dialog.showMessageBox(mainWindow, {
-        type: 'warning',
-        title: '确认覆盖现有视频',
-        message: `“${fileName}”已存在。允许后续导出替换这个文件吗？`,
-        detail:
-          '本次只准备并校验素材，不会写入 MP4。正式导出提交前会再次核对目标文件身份。',
-        buttons: ['确认允许覆盖', '取消'],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
-      });
-      return result.response === 0;
-    },
     fileStore,
     mediaReader,
   });
   removeExportPreparationHandlers = registerExportPreparationIpcHandlers({
     getMainWindow: () => mainWindow,
     service: exportPreparationService,
+    confirmReplaceOutput: async (window, canonicalPath) => {
+      const result = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: '替换已有作品？',
+        message: '新作品成功生成并验证后，才会替换这个已有文件。',
+        detail: canonicalPath,
+        buttons: ['另选输出位置', '替换此文件'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return result.response === 1;
+    },
     selectOutputPath: async (window, request) => {
       const selected = await dialog.showSaveDialog(window, {
         title: '选择导出视频位置',
@@ -266,11 +264,11 @@ function clickNativeSaveDialog(
       '-NonInteractive',
       '-File',
       path.join(__dirname, 'issue816-native-dialog.ps1'),
-      action,
-      screenshotPath,
-      createTargetPath,
-      createTargetContent,
-      overwritePromptScreenshotPath,
+      '-Action', action,
+      '-ScreenshotPath', screenshotPath,
+      '-TargetProcessId', String(process.pid),
+      ...(createTargetPath ? ['-CreateTargetPath', createTargetPath, '-CreateTargetContent', createTargetContent] : []),
+      ...(overwritePromptScreenshotPath ? ['-OverwritePromptScreenshotPath', overwritePromptScreenshotPath] : []),
     ], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -293,8 +291,9 @@ function clickNativeOverwriteConfirmation(action, screenshotPath) {
       '-NonInteractive',
       '-File',
       path.join(__dirname, 'issue816-native-dialog.ps1'),
-      action,
-      screenshotPath,
+      '-Action', action,
+      '-ScreenshotPath', screenshotPath,
+      '-TargetProcessId', String(process.pid),
     ], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -499,15 +498,23 @@ async function runF05(fixture, evidenceRoot) {
       path.resolve(requestedRoot) === path.resolve(conflict.projectRoot)
         ? { project: conflictProject, revision: 5, dirty: true, openInstanceId: 11 }
         : null,
-    confirmOverwrite: async () => true,
     fileStore: new NodeExportPreparationFileStore(path.join(fixture.root, 'F05', 'temp', 'output-conflict')),
   });
-  const conflictSelection = await conflictService.selectOutput({
+  const conflictRequest = {
     projectRoot: conflict.projectRoot,
     projectId: conflictProject.id,
     projectName: conflictProject.name,
     openInstanceId: 11,
-  }, conflictFile);
+  };
+  const declined = await conflictService.selectOutput(conflictRequest, conflictFile, async () => false);
+  assert(declined.status === 'cancelled', 'Declining the F05 overwrite did not cancel.');
+  assert((await fsp.readFile(conflictFile)).equals(conflictInitial), 'Declining the F05 overwrite changed the target.');
+  let confirmedPath;
+  const conflictSelection = await conflictService.selectOutput(conflictRequest, conflictFile, async (canonicalPath) => {
+    confirmedPath = canonicalPath;
+    return true;
+  });
+  assert(confirmedPath && path.resolve(confirmedPath) === path.resolve(conflictFile), 'F05 did not confirm the controlled target identity.');
   assert(conflictSelection.status === 'selected', 'Could not select existing conflict target.');
   const replacement = Buffer.from('OWNER REPLACEMENT OUTPUT v2 with a different identity and length');
   await fsp.writeFile(conflictFile, replacement);
