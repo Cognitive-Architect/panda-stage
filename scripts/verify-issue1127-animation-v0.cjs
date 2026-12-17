@@ -111,8 +111,14 @@ async function makeProject(fixture, directory) {
   if(await page(`document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying==='true'`)) await click('[data-testid="product-preview-play-pause"]');
   for(const time of [0,250,500]) {
     await page(`(() => {const input=document.querySelector('[data-testid="product-preview-scrubber"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'${time}');input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));})()`);
-    await wait(`document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewTime === '${time}' &&
-      document.querySelector('.product-preview-stage [data-testid="stage-renderer"]')?.dataset.stageDisplayReady === 'true'`);
+    await wait(`(() => {
+      const overlay = document.querySelector('[data-testid="product-preview-overlay"]');
+      const stage = overlay?.querySelector('[data-testid="stage-renderer"]');
+      return overlay?.dataset.previewTime === '${time}' &&
+        stage?.dataset.stageShotId === ${JSON.stringify(before.project.shots[0].id)} &&
+        Number(stage.dataset.stageTime) === ${time} &&
+        stage.dataset.stageReady === 'true' && stage.dataset.stageDisplayReady === 'true';
+    })()`);
     await pause(200); await screenshot(`preview-${time}`);
   }
   await click('[data-testid="product-preview-close"]');

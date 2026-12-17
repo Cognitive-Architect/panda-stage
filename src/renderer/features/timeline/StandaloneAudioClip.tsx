@@ -57,7 +57,7 @@ export function StandaloneAudioClip({
     timelineUiStore.setSnapGuideTimeMs(null);
   }, []);
   const gesture = useClipPointerSession<Drag>(
-    JSON.stringify([shotId, clip.id]),
+    JSON.stringify([shotId, clip.id, pixelsPerMs]),
     clearPreview,
     suspended,
   );

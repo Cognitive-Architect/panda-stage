@@ -567,12 +567,16 @@ async function run() {
     const afterGate = await readState(window);
     const readsAfterFirstPlay = audioReads.records.length;
     const startupStartedAtMs = afterGate.playbackStartedAtMs;
-    const firstReadAtMs = Math.min(...firstPlayReads().map((record) => record.startedAtMs));
+    const startupReads = firstPlayReads();
+    const latestReadCompletedAtMs = Math.max(...startupReads.map((record) => record.completedAtMs));
+    const firstReadAtMs = Math.min(...startupReads.map((record) => record.startedAtMs));
     receipt.startupGate = {
       ...receipt.startupGate,
       waitedMs: startupStartedAtMs - startupReleasedAtMs,
       totalSinceFirstReadMs: startupStartedAtMs - firstReadAtMs,
       readsAfterFirstPlay,
+      latestReadCompletedAtMs,
+      clockStartedAtMs: startupStartedAtMs,
       firstPlayReadCount: firstPlayReads().length,
       explicitPlayLatencyMs: startupStartedAtMs - explicitPlayAtMs,
       readMs: firstPlayReads().map((record) => ({ assetId: record.assetId,
@@ -587,6 +591,10 @@ async function run() {
     assert(receipt.startupGate.readMs.slice(0, STARTUP_READ_TARGETS).every(read =>
       read.injectedWaitMs !== null && read.injectedWaitMs >= readDelayMs - 15),
     'A cold fixture read returned before its injected delay.');
+    assert(startupReads.length === STARTUP_READ_TARGETS &&
+      startupReads.every(record => Number.isFinite(record.completedAtMs)) &&
+      Number.isFinite(startupStartedAtMs) && startupStartedAtMs >= latestReadCompletedAtMs,
+    'Preview clock started before both first-Play audio reads completed.');
     assert(receipt.startupGate.waitedMs < 1_000,
       `Preview did not start within one second of releasing the cold-read gate (${receipt.startupGate.waitedMs}ms).`);
     audioReads.phase = 'warm';
@@ -782,7 +790,7 @@ async function run() {
     assert(receipt.nextShotHandoff.audioReadsAfterWarmup === readsAfterFirstPlay,
       'Warm replay or next-Shot handoff performed an unexpected duplicate source read.');
     receipt.startupGate.warmReadCount = receipt.nextShotHandoff.audioReadsAfterWarmup - readsAfterFirstPlay;
-    receipt.startupGate.readCountAfterReopen = audioReads.records.length - receipt.nextShotHandoff.audioReadsAfterWarmup;
+    receipt.startupGate.readCountAfterClose = audioReads.records.length - receipt.nextShotHandoff.audioReadsAfterWarmup;
     receipt.startupGate.totalReadCount = audioReads.records.length;
     assert(firstPlayReads().length === STARTUP_READ_TARGETS &&
       [originalAudioAssetId, cueAssetId].every(id => firstPlayReads().filter(record => record.assetId === id).length === 1),

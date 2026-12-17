@@ -1,6 +1,6 @@
 const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { canvasClientPoint: canvasPoint, ensureCanvasGestureScale, setInspectorScalePercent } = require('./lib/verification-canvas.cjs');
-const { openProductPreview, closeCurrentProject, removeInspectorObject } = require('./lib/verification-menus.cjs');
+const { openProductPreview, closeCurrentProject, removeInspectorObject, selectProductPreviewProjectRange } = require('./lib/verification-menus.cjs');
 const { app, ipcMain } = require('electron');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -11,6 +11,7 @@ const { deflateSync } = require('node:zlib');
 const { createMainWindow } = require('../dist-electron/main/windows/main-window.js');
 const { AssetCanvasImageService } = require('../dist-electron/main/services/AssetCanvasImageService.js');
 const { ProjectService } = require('../dist-electron/main/services/ProjectService.js');
+const { LayerService } = require('../dist-electron/domain/services/LayerService.js');
 const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
@@ -25,6 +26,8 @@ const fallbackPng = readFileSync(path.join(__dirname, '..', 'public/probe/panda-
 const ids = {
   project: '89000000-0000-4000-8000-000000000001',
   animation: '89000000-0000-4000-8000-000000000002',
+  handoffShot: '89000000-0000-4000-8000-000000000003',
+  handoffBackground: '89000000-0000-4000-8000-000000000004',
   frames: Array.from({ length: 21 }, (_, index) =>
     '89000000-0000-4000-8000-' + String(index + 11).padStart(12, '0')),
 };
@@ -183,7 +186,7 @@ function makeFixture(projectId) {
       bytesByAsset.get(frame.assetId),
     );
   }
-  return migrateProject({
+  const project = migrateProject({
     ...base,
     assets: [
       ...baseAssets,
@@ -201,18 +204,30 @@ function makeFixture(projectId) {
       })),
     ],
     animations: [animation],
-    shots: base.shots.map((shot, index) => ({
-      ...shot,
-      durationMs: index === 0 ? 15_000 : shot.durationMs,
+    shots: [{
+      ...base.shots[0],
+      durationMs: 15_000,
       timelineEvents: [],
-      backgroundLayerId: shot.layers[0].id,
-      layers: shot.layers.map((layer) => ({
+      backgroundLayerId: base.shots[0].layers[0].id,
+      layers: base.shots[0].layers.map((layer) => ({
         ...layer,
         locked: false,
         flipX: false,
       })),
-    })),
+    }, {
+      id: ids.handoffShot,
+      name: 'Issue 890 handoff Shot',
+      durationMs: 1_600,
+      defaultSubtitleStyleId: base.shots[0].defaultSubtitleStyleId,
+      dialogues: [], audioClips: [], timelineEvents: [],
+      backgroundLayerId: ids.handoffBackground,
+      layers: [{ ...base.shots[0].layers[0], id: ids.handoffBackground, locked: false, flipX: false }],
+    }],
   });
+  return new LayerService().createFromAnimation(project, ids.handoffShot, {
+    animationId: ids.animation, position: { x: 960, y: 540 },
+    startTimeMs: 0, playback: { mode: 'loop', endBehavior: 'hold' },
+  }).project;
 }
 
 function register(channel, handler) {
@@ -729,7 +744,7 @@ async function readPreviewState(window) {
     'const state=s?JSON.parse(s.dataset.layerRenderJson||"[]"):[];' +
     'return {time:Number(o.dataset.previewTime),projectTime:Number(o.dataset.previewProjectTime),' +
     'playing:o.dataset.previewPlaying==="true",surface:o.dataset.previewSurface,' +
-    'stageTime:Number(s?.dataset.stageTime??0),stageReady:s?.dataset.stageReady==="true",' +
+    'stageShotId:s?.dataset.stageShotId,stageTime:Number(s?.dataset.stageTime??0),stageReady:s?.dataset.stageReady==="true",' +
     'stageDisplayReady:s?.dataset.stageDisplayReady==="true",stagePresent:Boolean(s),' +
     'layers:state.map(visual=>({layer:{id:visual.id,x:visual.x,y:visual.y,scaleX:visual.scaleX,scaleY:visual.scaleY},' +
     'visual:{assetId:visual.assetId,visible:visual.visible}}))}; })()',
@@ -1732,7 +1747,7 @@ async function run() {
     assert(projectSaveEvidence.length === saveCountBefore + 1,
       'Quick Save did not call Main ProjectService.save.');
     const savedDocument = JSON.parse(readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
-    const savedLayers = savedDocument.shots.flatMap((shot) => shot.layers)
+    const savedLayers = savedDocument.shots[0].layers
       .filter((layer) => layer.source.kind === 'animation');
     assert(savedDocument.schemaVersion === PROJECT_SCHEMA_VERSION,
       `Expected saved schema v${PROJECT_SCHEMA_VERSION}; received v${savedDocument.schemaVersion}.`);
@@ -1960,7 +1975,7 @@ async function run() {
     assert(projectSaveEvidence.length === opacitySaveCountBefore + 1,
       'Saving animation opacity did not call Main ProjectService.save.');
     const opacitySavedDocument = JSON.parse(readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
-    const opacitySavedLayers = opacitySavedDocument.shots.flatMap((shot) => shot.layers)
+    const opacitySavedLayers = opacitySavedDocument.shots[0].layers
       .filter((layer) => layer.source.kind === 'animation');
     assert(Math.abs(opacitySavedLayers.find((layer) => layer.id === layerAId)?.opacity - committedOpacity) < 1e-12 &&
       Math.abs(opacitySavedLayers.find((layer) => layer.id === layerBId)?.scaleX - 1.79986731171) < 1e-12,
@@ -2039,7 +2054,7 @@ async function run() {
       animationRecord(editor, layerBId).visual?.visible === true,
     'Reopened editor reverse seek did not restore the expected frames.');
     const reopenedDocument = await projectService.open(projectRoot);
-    const reopenedLayers = reopenedDocument.project.shots.flatMap((shot) => shot.layers)
+    const reopenedLayers = reopenedDocument.project.shots[0].layers
       .filter((layer) => layer.source.kind === 'animation');
     assert(reopenedDocument.sourceVersion === savedDocument.schemaVersion && reopenedLayers.length === 2 &&
       reopenedLayers.find((layer) => layer.id === layerAId)?.animationPlayback?.mode === 'loop' &&
@@ -2048,6 +2063,53 @@ async function run() {
     assert(ids.frames.every((assetId) => canvasImageReadEvidence.some((entry) =>
       entry.assetId === assetId && entry.status === 'ready')),
     'Not every synthetic animation frame passed through Main AssetCanvasImageService.');
+    setPhase('whole-project animation crosses into saved second Shot');
+    const secondShot = reopenedDocument.project.shots.find(shot => shot.id === ids.handoffShot);
+    const secondLayer = secondShot?.layers.find(layer => layer.source.kind === 'animation');
+    assert(secondLayer?.source.animationId === ids.animation, 'Reopen lost the second Shot animation source.');
+    const cutTimeMs = reopenedDocument.project.shots[0].durationMs;
+    const historyBeforeHandoff = await historyState(window);
+    await openProductPreview(window);
+    await waitFor(window,
+      'document.querySelector(\'[data-testid="product-preview-overlay"]\')?.dataset.previewDataReady==="true"&&' +
+      'document.querySelector(\'[data-testid="product-preview-range"] [role="tab"]:enabled\')',
+      'Product preview controls did not initialize for the cross-Shot check.');
+    await selectProductPreviewProjectRange(window);
+    await waitFor(window,
+      'document.querySelector(\'[data-testid="product-preview-overlay"]\')?.dataset.previewRange==="project"&&' +
+      'document.querySelector(\'[data-testid="product-preview-play-pause"]:enabled\')',
+      'Entire project preview did not become ready.');
+    await setControlValue(window, '[data-testid="product-preview-scrubber"]', cutTimeMs - 300);
+    const firstShotId = reopenedDocument.project.shots[0].id;
+    await waitFor(window,
+      `(() => {
+        const stage = document.querySelector('[data-testid="product-preview-overlay"] [data-testid="stage-renderer"]');
+        return stage?.dataset.stageShotId === "${firstShotId}" &&
+          Number(stage.dataset.stageTime) === ${cutTimeMs - 300} &&
+          stage.dataset.stageReady === 'true' && stage.dataset.stageDisplayReady === 'true';
+      })()`,
+      'The actual first Shot frame was not displayed before the cut.');
+    await click(window, '[data-testid="product-preview-play-pause"]');
+    await waitFor(window,
+      `(() => {
+        const overlay = document.querySelector('[data-testid="product-preview-overlay"]');
+        const stage = overlay?.querySelector('[data-testid="stage-renderer"]');
+        return overlay?.dataset.previewPlaying === 'true' &&
+          stage?.dataset.stageShotId === "${ids.handoffShot}" &&
+          stage.dataset.stageReady === 'true' && stage.dataset.stageDisplayReady === 'true';
+      })()`,
+      'Playback did not cross to a displayed frame in the second Shot.');
+    const handoff = await readPreviewState(window);
+    const nextVisual = animationRecord(handoff, secondLayer.id).visual;
+    const expectedIndex = Math.floor(handoff.stageTime / 40) % ids.frames.length;
+    assert(handoff.stageShotId === ids.handoffShot && handoff.stageTime >= 0 &&
+      handoff.stageTime < secondShot.durationMs &&
+      nextVisual?.visible && nextVisual.assetId === ids.frames[expectedIndex],
+    'Second Shot did not display its own expected animation frame: ' + JSON.stringify(handoff));
+    await click(window, '[data-testid="product-preview-close"]');
+    assert(JSON.stringify(await historyState(window)) === JSON.stringify(historyBeforeHandoff),
+      'Cross-Shot playback wrote to Project history.');
+
     const dnd = await window.webContents.executeJavaScript('window.__issue890Dnd');
     const starts = dnd.filter((entry) => entry.type === 'dragstart');
     const drops = dnd.filter((entry) => entry.type === 'drop');
@@ -2135,6 +2197,7 @@ async function run() {
         frameManifestCount: frameManifest.length,
         hiddenAt2000,
         reverseEditorTime,
+        crossShot: { from: firstShotId, to: handoff.stageShotId, cutTimeMs, stageTimeMs: handoff.stageTime, frameIndex: expectedIndex },
       },
       issue925Performance: issue925Summary,
       canvasImageReadEvidence,

@@ -1,6 +1,6 @@
 const { verificationRunRoot } = require('./lib/verification-run-root.cjs');
 const { app, ipcMain } = require('electron');
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
@@ -9,8 +9,9 @@ const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
 // Isolated actual Windows Electron renderer / sandboxed Preload, not human acceptance.
-const root = verificationRunRoot(process.env.PANDA_STAGE_ISSUE658_ROOT, 'issue658-inline-audio-controls');
-mkdirSync(root, { recursive: true });
+const acceptanceRoot = verificationRunRoot(process.env.PANDA_STAGE_ISSUE658_ROOT, 'issue658-inline-audio-controls');
+mkdirSync(acceptanceRoot, { recursive: true });
+const root = mkdtempSync(path.join(acceptanceRoot, 'run-'));
 app.setPath('userData', path.join(root, 'user-data'));
 process.env.VITE_DEV_SERVER_URL = '';
 app.on('window-all-closed', () => {});
@@ -161,6 +162,24 @@ async function gesture(selector, dx, end = 'mouseUp') {
   try {
     await send('mouseMoved', start.x, 0);
     await send('mousePressed', start.x, 1);
+    if (end === 'zoom') {
+      const beforeDraft = await state();
+      await send('mouseMoved', start.x + 20, 1);
+      await wait(`window.__audioGestureTrace.events.some(event => event.type === 'gotpointercapture' &&
+        event.target === 'standalone-audio-clip')`);
+      const activeDraft = await state();
+      const movedDraft = activeDraft.clips.find(clip => clip.audioClipId === beforeDraft.selected);
+      const originalClip = beforeDraft.clips.find(clip => clip.audioClipId === beforeDraft.selected);
+      assert(movedDraft?.startMs !== originalClip?.startMs &&
+        activeDraft.revision === beforeDraft.revision && activeDraft.undo === beforeDraft.undo,
+      'Zoom scenario did not begin with a live, uncommitted audio draft.');
+      const readScale = () => js(`Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs)`);
+      const before = await readScale();
+      await input.sendCommand('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: start.x, y: start.y, deltaX: 0, deltaY: -100, modifiers: 2, buttons: 1,
+      });
+      await wait(`Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs) > ${before}`);
+    }
     for (let step = 1; step <= 5; step += 1) {
       await send('mouseMoved', start.x + dx * step / 5, 1);
       await pause(35);
@@ -217,6 +236,13 @@ async function run() {
     const beforeCancel = JSON.stringify(authored);
     await gesture(selected, -30, 'escape');
     assert(JSON.stringify(authored) === beforeCancel && (await state()).revision === 2, 'Escape did not discard draft');
+    const beforeZoom = await state();
+    await gesture(selected, 60, 'zoom');
+    result.states.zoomCancelledGesture = await state();
+    assert(JSON.stringify(authored) === beforeCancel &&
+      result.states.zoomCancelledGesture.revision === beforeZoom.revision &&
+      result.states.zoomCancelledGesture.undo === beforeZoom.undo,
+    'Scale change during the gesture must cancel without Project/History writes.');
     const startDraft = await gesture('[data-testid="standalone-audio-trim-start"]', 25);
     assert(startDraft.revision === 2 && (await state()).revision === 3, 'Trim-start commit count incorrect');
     clip = authored.shots[0].audioClips.find(candidate => candidate.role === 'sfx');

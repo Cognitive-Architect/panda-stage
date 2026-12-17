@@ -524,21 +524,25 @@ function readPixels(window, points) {
   })()`);
 }
 
-function findCanvasColor(window, point) {
-  return window.webContents.executeJavaScript(`(() => {
+function hasRootTransformerPixels(window) {
+  return window.webContents.executeJavaScript(`(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const stage = document.querySelector('[data-testid="project-canvas-stage"]');
-    const canvas = stage?.querySelector('canvas');
+    const konvaStage = window.Konva?.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]') === stage);
+    const overlay = konvaStage?.findOne('.transformer-overlay-layer');
+    const canvas = overlay?.getNativeCanvasElement();
     if (!(canvas instanceof HTMLCanvasElement)) return false;
     const context = canvas.getContext('2d');
     if (!context) return false;
-    const sx = canvas.width / 1920;
-    const sy = canvas.height / 1080;
-    for (let dx = -8; dx <= 8; dx += 1) {
-      for (let dy = -8; dy <= 8; dy += 1) {
-        const x = Math.max(0, Math.min(canvas.width - 1, Math.round((${point.x} + dx) * sx)));
-        const y = Math.max(0, Math.min(canvas.height - 1, Math.round((${point.y} + dy) * sy)));
-        const rgba = [...context.getImageData(x, y, 1, 1).data];
-        if (rgba[1] > rgba[0] + 20 && rgba[1] > rgba[2] + 15) return true;
+    const token = getComputedStyle(stage).getPropertyValue('--ui-color-action-primary').trim();
+    const match = /^#([0-9a-f]{6})$/i.exec(token);
+    if (!match) throw new Error('Canvas action-primary color token is unavailable.');
+    const expected = [0, 2, 4].map(index => parseInt(match[1].slice(index, index + 2), 16));
+    const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    let matchingPixels = 0;
+    for (let i = 0; i < rgba.length; i += 4) {
+      if (rgba[i + 3] >= 128 && expected.every((value, index) => Math.abs(value - rgba[i + index]) <= 16)) {
+        if (++matchingPixels >= 8) return true;
       }
     }
     return false;
@@ -623,15 +627,6 @@ async function run() {
     assert(base.compositeLayerIds.includes(IDS.characterLayer), `Canvas did not consume composite visual parts: ${JSON.stringify(base)}`);
     assert(base.backgroundReady, 'Base background is not ready.');
 
-    await ensureCanvasGestureScale(window, 960, 540);
-    await clickLogical(window, 960, 540);
-    const bodySelected = await readState(window);
-    await clickLogical(window, 1170, 536);
-    const faceSelected = await readState(window);
-    assert(bodySelected.selectedLayerId === IDS.characterLayer, `Body did not select logical Character Layer: ${JSON.stringify(bodySelected)}`);
-    assert(faceSelected.selectedLayerId === IDS.characterLayer, `Face did not select the same logical Character Layer: ${JSON.stringify(faceSelected)}`);
-    assert(faceSelected.transformerVisible, `Combined selection did not expose root Transformer: ${JSON.stringify(faceSelected)}`);
-
     const pixels = await readPixels(window, [
       { name: 'bodyOnly', x: 1_000, y: 540 },
       { name: 'faceOnly', x: 1_180, y: 536 },
@@ -641,11 +636,31 @@ async function run() {
     // the flattened result. A separately-opacity'd child would retain a much
     // stronger red contribution at the overlap point.
     const expectedFaceOverBackground = [40, 84, 142, 255];
-    assert(near(pixels.faceOnly, expectedFaceOverBackground), `Face pixel does not show one group opacity: ${JSON.stringify(pixels)}`);
-    assert(near(pixels.overlap, expectedFaceOverBackground), `Body + Face overlap pixel is not the expected composite: ${JSON.stringify(pixels)}`);
-    assert(pixels.overlap[0] < 70, `Overlap retained an unexpected Body red contribution: ${JSON.stringify(pixels)}`);
-    const selectionGreen = await findCanvasColor(window, { x: 1_195, y: 536 });
-    assert(selectionGreen, 'Combined selection outline was not found in rendered Canvas pixels.');
+
+
+    await ensureCanvasGestureScale(window, 960, 540);
+    await clickLogical(window, 960, 540);
+    const bodySelected = await readState(window);
+    await clickLogical(window, 1170, 536);
+    const faceSelected = await readState(window);
+    assert(bodySelected.selectedLayerId === IDS.characterLayer, `Body did not select logical Character Layer: ${JSON.stringify(bodySelected)}`);
+    assert(faceSelected.selectedLayerId === IDS.characterLayer, `Face did not select the same logical Character Layer: ${JSON.stringify(faceSelected)}`);
+    const rootRow = '[data-testid="character-node-lane"][data-character-node-id="root"]';
+    await waitForDom(window, `document.querySelector(${JSON.stringify(rootRow)})?.checkVisibility()`,
+      'Whole Character Timeline row is unavailable.');
+    await window.webContents.executeJavaScript(`(() => {
+      const row = document.querySelector(${JSON.stringify(rootRow)});
+      row.scrollIntoView({ block: 'nearest' });
+      row.click();
+    })()`);
+    await waitForDom(window, `document.querySelector(${JSON.stringify(rootRow)})?.dataset.selectedPart === 'true' &&
+      document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.transformerVisible === 'true'`,
+      'Whole Character selection did not expose the root Transformer.');
+    const rootSelected = await readState(window);
+    assert(rootSelected.selectedLayerId === IDS.characterLayer, 'Whole Character row selected a different layer.');
+
+    const transformerBorderVisible = await hasRootTransformerPixels(window);
+    assert(transformerBorderVisible, 'Combined selection outline was not found in rendered Canvas pixels.');
     const selectedScreenshot = 'composite-selected.png';
     writeFileSync(path.join(evidenceRoot, selectedScreenshot), (await window.webContents.capturePage()).toPNG());
     screenshots.push(selectedScreenshot);
@@ -706,17 +721,29 @@ async function run() {
     writeFileSync(path.join(evidenceRoot, fallbackScreenshot), (await window.webContents.capturePage()).toPNG());
     screenshots.push(fallbackScreenshot);
 
+    const groupedOpacity = {
+      faceMatchesExpected: near(pixels.faceOnly, expectedFaceOverBackground),
+      overlapMatchesExpected: near(pixels.overlap, expectedFaceOverBackground),
+      overlapHasNoExcessBodyRed: pixels.overlap[0] < 70,
+    };
+    const groupedOpacityPassed = Object.values(groupedOpacity).every(Boolean);
+    if (!groupedOpacityPassed) {
+      console.error('[issue602] Grouped opacity did not match the rendered pixel contract: ' + JSON.stringify({ pixels, expectedFaceOverBackground, groupedOpacity }));
+    }
+
     return {
       issue: 602,
-      passed: true,
+      passed: groupedOpacityPassed,
       commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
       projectRoot,
       syntheticInput: true,
       renderedPixelEvidence: {
         pixels,
-        selectionGreen,
+        transformerBorderVisible,
+        expectedFaceOverBackground,
+        groupedOpacity,
       },
-      states: { base, bodySelected, faceSelected, moved, pending, fallback },
+      states: { base, bodySelected, faceSelected, rootSelected, moved, pending, fallback },
       screenshots,
     };
   } finally {
@@ -729,6 +756,7 @@ async function main() {
   let output;
   try {
     output = await run();
+    return output.passed;
   } catch (error) {
     output = {
       issue: 602,
@@ -744,7 +772,7 @@ async function main() {
 }
 
 main()
-  .then(() => app.exit(0))
+  .then(passed => app.exit(passed ? 0 : 1))
   .catch((error) => {
     console.error(`[issue602] ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
     app.exit(1);
