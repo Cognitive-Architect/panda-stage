@@ -2951,6 +2951,20 @@ export class LayerService {
     );
   }
 
+  setFlipAtTime(project: Project, shotId: string, layerId: string, requestedMs: number, flipped: boolean): Project {
+    const shot = this.shot(project, shotId);
+    this.assertEditable(shot, shot.layers[this.layerIndex(shot, layerId)]!);
+    const timeMs = resolveTimelineFrameTime(requestedMs, shot.durationMs);
+    if (timeMs === undefined || timeMs >= shot.durationMs) throw new Error('Choose a frame strictly inside the Shot.');
+    const existing = shot.timelineEvents.find(item => item.type === 'flip' && item.layerId === layerId && item.startMs === timeMs);
+    if (existing?.type === 'flip' && existing.flipped === flipped) return project;
+    const event: TimelineEvent = { id: existing?.id ?? this.createId(), type: 'flip', layerId,
+      startMs: timeMs, endMs: timeMs, axis: 'horizontal', flipped };
+    return this.replaceShot(project, { ...shot, timelineEvents: existing
+      ? shot.timelineEvents.map(item => item.id === existing.id ? event : item)
+      : [...shot.timelineEvents, event] });
+  }
+
   toggleFlipX(
     project: Project,
     shotId: string,

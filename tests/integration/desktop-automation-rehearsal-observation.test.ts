@@ -114,8 +114,50 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     // batch. Original asset is gone, so no candidate may claim success.
     await run('rehearsal', { session, action: { ...action, jobId: retryId, candidateIds: candidateIds.slice(0, 1) } });
     await observation.whenSettled(retryId);
-    expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0 });
+    expect((await run('job.status', { jobId: retryId })).data).toMatchObject({ status: 'failed', completedCandidates: 0, reusedFrozenImageReads: 0,
+      candidates: [{ anomalies: [{ code: 'missing-asset' }] }] });
     expect(loads).toHaveLength(5);
+    await writeFile(assetFile, png);
+    const beats = { ...action, jobId: randomUUID(), samples: undefined, includeContactSheet: true, includeTrajectory: true,
+      perCandidateSamples: candidateIds.map((candidateId: string, i: number) => ({
+        candidateId, samples: { kind: 'frames', frameIndexes: [[10, 18, 25, 12, 99999][i]] },
+        beatLabels: [i === 3 ? '起跳' : '落地'],
+      })) };
+    expect((await run('rehearsal', { session, action: beats })).ok).toBe(true);
+    await observation.whenSettled(beats.jobId);
+    const sheet = (await run('job.status', { jobId: beats.jobId })).data;
+    expect(sheet).toMatchObject({ status: 'partial', mode: 'independent-beats', completedCandidates: 4 });
+    expect(sheet.candidates[2].diffFromFirst).toMatchObject({ pairs: [{
+      firstTimeMs: frameTimeMs(10, project.fps), candidateTimeMs: frameTimeMs(25, project.fps), beatLabel: '落地',
+    }], differingFiles: 1 });
+    expect(sheet.candidates[3].diffFromFirst).toMatchObject({
+      pairs: [], unmatchedFirst: [{ beatLabel: '落地' }], unmatchedCandidate: [{ beatLabel: '起跳' }],
+    });
+    expect(sheet.candidates[4].status).toBe('failed');
+    expect(await readFile(sheet.contactSheetPath, 'utf8')).toContain('落地');
+    expect(JSON.parse(await readFile(sheet.manifestPath, 'utf8')).candidates[2].id).toBe(candidateIds[2]);
+    const count = loads.length;
+    const geo = { ...beats, jobId: randomUUID(), delivery: 'geometry', output: undefined, includeContactSheet: false };
+    await run('rehearsal', { session, action: geo });
+    await observation.whenSettled(geo.jobId);
+    const comparison = (await run('job.status', { jobId: geo.jobId })).data;
+    expect(comparison.candidates[1].geometry).toMatchObject({ pixelCapture: false });
+    expect(comparison.candidates[1].diffFromFirst).not.toHaveProperty('differingFiles');
+    expect(loads).toHaveLength(count);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    const afterId = randomUUID();
+    const confirmation = (await run('rehearsal', { session, action: { kind: 'confirm', setId: started.setId,
+      candidateId: candidateIds[1], expectedRevision: revision, directorNote: '落地',
+      observeAfter: { jobId: afterId, shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [18] }, delivery: 'geometry' },
+    } })).data;
+    expect(confirmation).toMatchObject({ status: 'confirmed', changed: true, directorReviewStatus: 'recorded',
+      observation: { jobId: afterId, status: 'completed', revision: revision + 1 } });
+    const other = (await run('rehearsal', { session, action: { kind: 'confirm', setId: started.setId,
+      candidateId: candidateIds[1], expectedRevision: confirmation.revision,
+      observeAfter: { jobId: randomUUID(), shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [99999] } },
+    } })).data;
+    expect(other).toMatchObject({ changed: false, observation: { status: 'unavailable' } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await observation.whenSettled(jobId);
     await observation.whenSettled(retryId);

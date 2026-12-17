@@ -1,3 +1,5 @@
+import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
+import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
 import { lstatSync, type BigIntStats } from 'node:fs';
@@ -103,12 +105,14 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
   const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
+  const camera = cameraAt(cameraTimeMs) ?? null;
+  const anomalies = detectFrameObservationAnomalies(project, shot, evaluated, camera, layerIds);
   const projected = evaluated.layers.filter(layer => !layerIds || layerIds.has(layer.id));
   return {
     frameIndex: isValidFrameTime(timeMs, project.fps) ? frameIndexForTimeMs(timeMs, project.fps) : null,
-    shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs,
+    shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs, anomalies,
     state: {
-      camera: cameraAt(cameraTimeMs) ?? null,
+      camera,
       layerCount: projected.length, truncated: projected.length > 24,
       layers: projected.slice(0, 24).map(layer => {
         const { id: layerId, x, y, scaleX, scaleY, rotationDeg, opacity, visible, assetId, flipX, currentExpressionId, characterBonePose, control } = layer;
@@ -127,11 +131,15 @@ function readGeometry(project: Project, shot: Shot, times: readonly number[], cm
   const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
   const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
   const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected));
+  return geometryFromSamples(project, samples);
+}
+
+function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[]) {
   const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
   return {
     source: 'formal-evaluation',
     pixelCapture: false,
-    samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs })),
+    samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs, anomalies }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs, ...(anomalies.length && { anomalies }) })),
     camera: samples.map(sample => sample.state.camera ?? {
       centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
     }),
@@ -172,15 +180,44 @@ type Job = {
   rehearsal?: { baseline: Snapshot; project: Project };
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
-  rehearsalFrames?: Pick<ObservedFrame, 'path' | 'width' | 'height' | 'shotTimeMs'>[];
+  beatLabels?: string[]; trajectory?: boolean;
+  samples?: ReturnType<typeof evaluateSample>[];
   geometry?: ReturnType<typeof readGeometry>;
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
 
+type Sample = ReturnType<typeof evaluateSample>;
+function compareLayers(before: Pick<Sample, 'state'>, after: Pick<Sample, 'state'>) {
+  const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
+  const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
+  const layerIds = new Set([...baseline.keys(), ...observed.keys()]);
+  const truncated = before.state.truncated || after.state.truncated;
+  const sampledLayerIds = [...layerIds].filter(id => {
+    const left = baseline.get(id), right = observed.get(id);
+    return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
+  });
+  return { sampledLayerIds, truncated };
+}
+
+function mediaWarnings(job: Job) {
+  const missing = job.issues?.filter(issue => issue.code === 'REQUIRED_MEDIA_UNAVAILABLE');
+  return missing?.length ? { anomalies: missing.slice(0, 24).map(issue => ({
+    code: 'missing-asset', severity: 'warning', layerIds: [], location: issue.location, message: issue.problem,
+  })) } : {};
+}
+
+type UnpairedSample = { shotTimeMs: number; beatLabel?: string };
+type Difference = {
+  unmatchedFirst: UnpairedSample[]; unmatchedCandidate: UnpairedSample[]; truncated: boolean;
+  pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
+  changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
+};
 type Batch = {
+  mode: 'same-time' | 'independent-beats';
+  sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
   id: string; signature: string; revision: number; status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
-  assessment: { id: string; version: number; label: string; job?: Job; error?: string }[];
+  assessment: { id: string; version: number; label: string; job?: Job; error?: string; diffFromFirst?: Difference }[];
   cancelling: boolean; completion?: Promise<void>; expiry?: ReturnType<typeof setTimeout>;
   frozenMedia: FrozenObservationMedia; cancelPreparation?: (id: string) => void;
 };
@@ -280,7 +317,7 @@ function checkedFramePaths(job: Job) {
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
-async function clearObservation(job: Job): Promise<void> {
+async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promise<void> {
   if (!job.parent || !job.parentIdentity ||
       !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) return;
   const owned = job.owned;
@@ -288,11 +325,13 @@ async function clearObservation(job: Job): Promise<void> {
     const dir = await lstat(owned.directory, { bigint: true }).catch(() => null);
     if (path.dirname(owned.directory) !== job.parent || !sameDirectoryIdentity(dir, owned.identity)) return;
     for (const [file, original] of owned.files) {
+      if (partial && !partial.has(file)) continue;
       const current = await lstat(file, { bigint: true }).catch(() => null);
       if (path.dirname(file) === owned.directory && sameFileIdentity(current, original)) {
         await unlink(file).catch(() => undefined);
       }
     }
+    if (partial) return;
     await rmdir(owned.directory).catch(() => undefined);
   }
   if (job.parent) await rmdir(job.parent).catch(() => undefined);
@@ -342,7 +381,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         : { revision: job.revision, instanceId: job.instanceId }),
       shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
-      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error,
+      ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error, ...mediaWarnings(job),
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
@@ -357,15 +396,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     completedCandidates: batch.assessment.filter(row => row.job?.status === 'completed').length,
     reusedFrozenImageReads: batch.frozenMedia.hits, temporary: true, retentionMs,
-    candidates: batch.assessment.map(({ id, version, label, job, error }) => {
+    mode: batch.mode,
+    ...(batch.sheet && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
+      manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
+    ...(batch.sheetError && { sheetError: batch.sheetError }),
+    candidates: batch.assessment.map(({ id, version, label, job, error, diffFromFirst }) => {
       if (!job) return { id, version, label, status: error ? 'failed' : batch.cancelling ? 'cancelled' : 'pending', ...(error && { error }) };
       // Candidate captures are private subjobs. Do not duplicate the full
       // evaluation state over the CLI; comparisons need exact pixel paths.
       const read = verifiedFrameReader(job);
       return { id, version, label, status: job.status, totalFrames: job.count,
         completedFrames: exporter.getJob(job.nativeJobId ?? '')?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
-        ...(job.status === 'completed' && { frames: job.rehearsalFrames?.map(frame => ({ ...frame, path: read(frame.path) })) }),
-        ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }),
+        ...(job.status === 'completed' && {
+          ...(job.geometry && { geometry: job.geometry }),
+          ...(job.beatLabels && { beatLabels: job.beatLabels }),
+          ...(diffFromFirst && { diffFromFirst }),
+          ...(job.frames && { frames: job.frames.map(({ path, width, height, shotTimeMs, anomalies }, i) =>
+            ({ path: read(path), width, height, shotTimeMs, beatLabel: job.beatLabels?.[i], ...(anomalies.length && { anomalies }) })) }),
+        }),
+        ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }), ...mediaWarnings(job),
       };
     }),
   });
@@ -470,24 +519,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!file) throw new Error('A completed observation frame is missing.');
         return { path: file, width, height, shotTimeMs };
       });
-      if (job.rehearsal) job.rehearsalFrames = captures;
-      else {
+      if (job.cancelling) return;
+      {
         const shot = frozen.candidate.project.shots.find(shot => shot.id === cmd.shotId)!;
         const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
         const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
         job.frames = captures.map(frame => ({ ...frame, ...evaluateSample(frozen.candidate.project, shot, frame.shotTimeMs, cameraAt, layerIds) }));
       }
+      if (job.trajectory) job.geometry = geometryFromSamples(frozen.candidate.project, job.frames);
       if (job.frames && prior?.frames && prior.snapshotId && cmd.compareToJobId) {
         const pairs = job.frames.map((after, index): PairedFrame => {
           const before = prior.frames![index]!;
-          const baseline = new Map(before.state.layers.map(layer => [layer.layerId, layer]));
-          const observed = new Map(after.state.layers.map(layer => [layer.layerId, layer]));
-          const layerIds = new Set([...baseline.keys(), ...observed.keys()]);
-          const truncated = before.state.truncated || after.state.truncated;
-          const sampledLayerIds = [...layerIds].filter(id => {
-            const left = baseline.get(id), right = observed.get(id);
-            return (!truncated || Boolean(left && right)) && JSON.stringify(left) !== JSON.stringify(right);
-          });
+          const { sampledLayerIds, truncated } = compareLayers(before, after);
           return { shotTimeMs: after.shotTimeMs, beforePath: before.path,
             afterPath: after.path, stateChanges: { camera: JSON.stringify(before.state.camera) !== JSON.stringify(after.state.camera),
               sampledLayerIds, truncated } };
@@ -591,7 +634,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const existing = batches.get(action.jobId);
     if (existing) return existing.signature === signature ? ok(describeBatch(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different rehearsal observation.');
-    if (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer)) {
+    const geometryOnly = action.delivery === 'geometry';
+    if (!geometryOnly && (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
       return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
     }
     const baseline = getSnapshot(projectRoot);
@@ -610,27 +654,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (action.region && !observationRegionFits(action.region, renderSettings.width, renderSettings.height)) {
       return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
     }
-    let times: number[];
-    try {
-      times = action.samples.kind === 'milestones'
-        ? milestoneSamples(shot, baseline.project.fps, action.samples.limit ?? 6).map(marker => marker.timeMs)
-        : observationTimes(action.samples, shot.durationMs, baseline.project.fps);
-    } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
-
-    // A batch cannot retain more output pixels than the existing maximum
-    // single observation; ordinary-size five-by-twelve samples fit easily.
+    const per = new Map(action.perCandidateSamples?.map(plan => [plan.candidateId, plan]));
+    const resolveTimes = (samples: Samples, target: Shot) => samples.kind === 'milestones'
+      ? milestoneSamples(target, baseline.project.fps, samples.limit ?? 6, action.layerIds).map(marker => marker.timeMs)
+      : observationTimes(samples, target.durationMs, baseline.project.fps);
+    let common: number[] | undefined;
+    try { if (action.samples) common = resolveTimes(action.samples, shot); }
+    catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
     const delivery = action.region ?? renderSettings;
-    if (delivery.width * delivery.height * times.length * variants.length > 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES) {
+    let remainingPixels = 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES;
+    if (!geometryOnly && common && delivery.width * delivery.height * common.length * variants.length > remainingPixels) {
       return fail('INVALID_REQUEST', 'The batch exceeds the observation pixel budget; reduce output size or samples.');
     }
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
-    const batch: Batch = { id: action.jobId, signature, revision: baseline.revision, status: 'running', cancelling: false,
+    const batch: Batch = { mode: common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       frozenMedia: new FrozenObservationMedia(mediaReader, budget),
     };
     makeRoom(variants.length);
     batches.set(batch.id, batch);
-    activeBatch = batch;
+    if (!geometryOnly) activeBatch = batch;
     const workspace = makePreparation(budget, batch.frozenMedia);
     batch.cancelPreparation = id => { workspace.cancel(id); };
     batch.completion = runCandidates(baseline);
@@ -638,7 +681,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     async function runCandidates(frozenBaseline: Snapshot) {
       let releaseRendererReuse: (() => void) | undefined;
       try {
-        releaseRendererReuse = beginBoundedRendererReuse?.();
+        if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         for (const [index, variant] of variants.entries()) {
           if (batch.cancelling) break;
           const row = batch.assessment[index]!;
@@ -649,21 +692,44 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             // Optional JSON fields become explicit undefined at the domain seam.
             const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-            const candidate = applyRehearsalChanges(frozenBaseline.project, changes);
+            // This projection is read-only. Confirmation checks shared-edit authority separately.
+            const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
+            const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
             if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
             // Recheck authoritative identities and read-only Shot scope after
             // applying the normal rehearsal change contract in Main.
-            rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id));
+            rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
             const preview = ProjectSchema.parse(candidate.project);
             const target = preview.shots.find(shot => shot.id === action.shotId);
-            if (!target || times.some(time => time >= target.durationMs)) throw new Error('The common sample times are outside this candidate.');
+            if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
+            const plan = per.get(variant.id);
+            const times = common ?? (plan && resolveTimes(plan.samples, target));
+            if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
+            const cost = delivery.width * delivery.height * times.length;
+            if (!geometryOnly && cost > remainingPixels) {
+              throw new Error('This candidate exceeds the observation pixel budget.');
+            }
+            if (times.some(time => time >= target.durationMs)) throw new Error('The common sample times are outside this candidate.');
             const id = randomUUID();
             const cmd: ObservationCommand = { name: 'observe.frames', session, expectedRevision: action.expectedRevision,
               jobId: id, shotId: action.shotId, samples: { kind: 'times', timesMs: times }, output: action.output,
-              cameraMode: action.cameraMode, region: action.region };
+              cameraMode: action.cameraMode, region: action.region, layerIds: action.layerIds };
             const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
               revision: batch.revision, shotId: action.shotId, count: times.length, status: 'running', cancelling: false,
               region: action.region, renderSettings, rehearsal: { baseline: frozenBaseline, project: preview } };
+            job.beatLabels = plan?.beatLabels;
+            job.trajectory = action.includeTrajectory;
+            if (geometryOnly) {
+              const camera = prepareShotCamera(preview, target, action.cameraMode ?? 'static');
+              const selected = action.layerIds && new Set(action.layerIds);
+              job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected));
+              job.geometry = geometryFromSamples(preview, job.samples);
+              delete job.rehearsal;
+              job.status = 'completed';
+              row.job = job;
+              continue;
+            }
+            remainingPixels -= cost;
             row.job = job;
             active = job;
             job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, times, undefined, workspace);
@@ -672,6 +738,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
           }
         }
+        if (!batch.cancelling) await summarizeBatch(batch, action, variants, session.projectId);
+      } catch (error) {
+        batch.sheetError = error instanceof Error ? error.message : 'Could not prepare the comparison.';
       } finally {
         batch.frozenMedia.clear();
         delete batch.cancelPreparation;
@@ -686,6 +755,71 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
 
     return ok(describeBatch(batch));
+  }
+
+  async function summarizeBatch(batch: Batch, action: ObserveRehearsalAction, variants: readonly RehearsalObservationVariant[], projectId: string) {
+    const reference = batch.assessment[0]?.job;
+    const first = reference?.frames ?? reference?.samples;
+    if (reference?.status === 'completed' && first) {
+      for (const row of batch.assessment.slice(1)) {
+        const current = row.job;
+        const samples = current?.frames ?? current?.samples;
+        if (!samples || current?.status !== 'completed') continue;
+        const used = new Set<number>(), changed = new Set<string>();
+        const diff: Difference = { unmatchedFirst: [], unmatchedCandidate: [], truncated: false, pairs: [], changedLayerIds: [], cameraChanged: false,
+          ...(current.frames && { comparedFiles: 0, differingFiles: 0 }) };
+        for (const [i, left] of first.entries()) {
+          if (batch.cancelling) return;
+          const beat = reference.beatLabels?.[i];
+          const j = samples.findIndex((frame, index) => !used.has(index) && (batch.mode === 'same-time'
+            ? frame.shotTimeMs === left.shotTimeMs : reference.beatLabels || current.beatLabels
+              ? !!beat && current.beatLabels?.[index] === beat : index === i));
+          if (j < 0) {
+            diff.unmatchedFirst.push({ shotTimeMs: left.shotTimeMs, beatLabel: beat });
+            continue;
+          }
+          used.add(j);
+          const right = samples[j]!;
+          diff.pairs.push({ firstTimeMs: left.shotTimeMs, candidateTimeMs: right.shotTimeMs, beatLabel: beat });
+          if (JSON.stringify(left.state.camera) !== JSON.stringify(right.state.camera)) diff.cameraChanged = true;
+          const layers = compareLayers(left, right);
+          diff.truncated ||= layers.truncated;
+          for (const id of layers.sampledLayerIds) changed.add(id);
+          if (reference.frames && current.frames) {
+            const before = await readCapturedFrame(reference, reference.frames[i]!.path, batch);
+            const after = await readCapturedFrame(current, current.frames[j]!.path, batch);
+            if (before && after) {
+              diff.comparedFiles!++;
+              if (!before.equals(after)) diff.differingFiles!++;
+            }
+          }
+        }
+        samples.forEach((sample, index) => {
+          if (!used.has(index)) diff.unmatchedCandidate.push({ shotTimeMs: sample.shotTimeMs, beatLabel: current.beatLabels?.[index] });
+        });
+        diff.changedLayerIds = [...changed];
+        row.diffFromFirst = diff;
+      }
+    }
+    if (batch.cancelling || !action.includeContactSheet) return;
+    const owner = batch.assessment.find(row => row.job?.status === 'completed')?.job;
+    const owned = owner?.owned;
+    if (!owner || !owned || !verifiedFrameReader(owner)(owner.frames?.[0]?.path ?? null)) return;
+    const partial = new Set<string>();
+    try {
+      const paths = await writeRehearsalContactSheet(owned.directory, {
+        jobId: batch.id, setId: action.setId, goal: '排练对照', projectId, revision: batch.revision, shotId: action.shotId, mode: batch.mode,
+      }, batch.assessment.map(({ id, label, version, job, diffFromFirst, error }, index) => {
+        const read = verifiedFrameReader(job);
+        return { id, label, version, changed: variants[index]!.changes.length, error: error ?? job?.error, diffFromFirst,
+          frames: job?.frames?.map(({ path, frameIndex, shotTimeMs, width, height, anomalies }, i) => ({
+            path: read(path), frameIndex, shotTimeMs, width, height, anomalies, beatLabel: job.beatLabels?.[i],
+          })) ?? [] };
+      }), (file, identity) => { owned.files.set(file, identity); partial.add(file); });
+      if (!batch.cancelling) batch.sheet = { owner, ...paths };
+    } finally {
+      if (!batch.sheet && partial.size) await clearObservation(owner, partial);
+    }
   }
 
   function cancelCapture() {
@@ -708,8 +842,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return job;
   }
 
-  async function readCapturedFrame(job: Job, file: string | null) {
-    const limit = 1024 * 1024;
+  async function readCapturedFrame(job: Job, file: string | null, batch?: Batch) {
+    const limit = (batch ? 8 : 1) * 1024 * 1024;
     const expected = file && job.owned?.files.get(file);
     if (!file || !expected || expected.size > BigInt(limit) || !verifiedFrameReader(job)(file)) return undefined;
     const handle = await open(file, 'r').catch(() => null);
@@ -719,7 +853,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const bytes = Buffer.alloc(Number(expected.size) + 1);
       const read = await handle.read(bytes, 0, bytes.length, 0);
       if (read.bytesRead !== Number(expected.size) || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
-        jobs.get(job.id) !== job || !verifiedFrameReader(job)(file)) return undefined;
+        (batch ? batches.get(batch.id) !== batch : jobs.get(job.id) !== job) || !verifiedFrameReader(job)(file)) return undefined;
       return bytes.subarray(0, read.bytesRead);
     } catch { return undefined; }
     finally { await handle.close().catch(() => undefined); }
@@ -769,7 +903,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (batch) {
         if (cmd.name === 'job.status') return ok(describeBatch(batch));
         const accepted = batch.status === 'running' && !batch.cancelling;
-        if (accepted && activeBatch === batch) cancelCapture();
+        if (accepted) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
         return ok({ ...describeBatch(batch), accepted });
       }
       const job = jobs.get(cmd.jobId);

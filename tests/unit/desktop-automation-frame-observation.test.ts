@@ -30,6 +30,7 @@ async function fixture(run: (setup: {
   root: string;
   observation: ReturnType<typeof createDesktopFrameObservationJobs>;
   renders: ExportRenderFrameRequest[];
+  renderer: FrameRenderer;
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(targetJobId?: string): Promise<Record<string, unknown>>;
@@ -104,7 +105,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, loads, releaseJob, result, moveControl, readProject: () => project });
+    await run({ request, root, observation, renders, renderer, loads, releaseJob, result, moveControl, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -479,4 +480,45 @@ it('cancels a queued rehearsal batch without capturing its remaining candidates'
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     waiting();
   }));
+});
+
+it('keeps the first capture when cancelling a second candidate before it acquires the renderer', async () => {
+  let available = () => true;
+  let second!: () => void;
+  const ready = new Promise<void>(resolve => { second = resolve; });
+  await fixture(async ({ request, root, observation, result, loads }) => {
+    available = () => loads.length !== 1;
+    const ids = [jobId, secondJobId];
+    const action = { kind: 'observe' as const, setId: secondJobId, shotId: request.shotId, jobId,
+      candidateIds: ids, expectedRevision: request.expectedRevision, samples: request.samples, output: request.output };
+    expect(observation.requestRehearsal(action, request.session, root,
+      ids.map(id => ({ id, label: id, version: 1, changes: [] }))).ok).toBe(true);
+    await ready;
+    available = () => true;
+    expect(data(observation.inspect({ name: 'job.cancel', jobId })).accepted).toBe(true);
+    const settled = await result();
+    expect(settled).toMatchObject({ status: 'cancelled', completedCandidates: 1,
+      candidates: [{ status: 'completed' }, { status: 'cancelled' }] });
+    const first = (settled.candidates as { frames: { path: string }[] }[])[0]!.frames[0]!.path;
+    expect((await readFile(first)).length).toBeGreaterThan(0);
+    expect(loads).toHaveLength(1);
+    expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
+    expect((await result(secondJobId)).status).toBe('completed');
+  }, false, false, () => available(), async signal => {
+    second();
+    await new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+});
+
+it('cleans an interrupted PNG sequence after the first frame and allows immediate retry', async () => {
+  await fixture(async ({ request, root, observation, result, renderer, renders }) => {
+    const render = renderer.renderFrame.bind(renderer);
+    vi.spyOn(renderer, 'renderFrame').mockImplementationOnce(render).mockRejectedValueOnce(new Error('Capture failed'));
+    expect(observation.request(request, root).ok).toBe(true);
+    expect(await result()).toMatchObject({ status: 'failed' });
+    expect(renders).toHaveLength(1);
+    expect((await readdir(root)).filter(name => name.startsWith('panda-observe-'))).toEqual([]);
+    expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
+    expect(await result(secondJobId)).toMatchObject({ status: 'completed', completedFrames: 2 });
+  });
 });

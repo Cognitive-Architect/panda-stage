@@ -27,6 +27,9 @@ export function applyDesktopLayerTemporal(project: Project, { shotId, layerId, e
     case 'expression.remove':
       updated = deleteExpressionEvent(project, shotId, layerId, edit.eventId);
       break;
+    case 'flip.set':
+      updated = layers.setFlipAtTime(project, shotId, layerId, edit.timeMs, edit.flipped);
+      break;
     case 'graphic-frame.set':
       updated = setGraphicFrameAtTime(project, shotId, layerId, edit.animationId, edit.sourceFrameIndex, edit.timeMs);
       break;
