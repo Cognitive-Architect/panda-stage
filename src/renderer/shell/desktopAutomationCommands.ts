@@ -57,7 +57,7 @@ import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap,
   planDesktopShift, applyDesktopShift, planDesktopMotionPreset,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
-import { applyDesktopC02Command } from './desktopAutomationC02';
+import { applyDesktopProjectAuthoringCommand } from './desktop-project-authoring';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
@@ -922,7 +922,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       });
     }
     if (command.name === 'c02.batch.plan') {
-      const preview = applyDesktopC02Command(current.project, { ...command, name: 'c02.batch' },
+      const preview = applyDesktopProjectAuthoringCommand(current.project, { ...command, name: 'c02.batch' },
         id => editorProjectStore.assertAssetNotDeleting(id));
       const data = { ...preview.value };
       delete data.eventIds;
@@ -941,7 +941,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       let appliedLabel = '';
       const change = editorProjectStore.editProjectWithResult(project => {
-        const res = applyDesktopC02Command(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+        const res = applyDesktopProjectAuthoringCommand(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
         appliedLabel = res.label;
         return { project: res.project, label: res.label, value: res.value };
       });

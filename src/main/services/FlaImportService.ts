@@ -24,9 +24,9 @@ import {
   flaZeroRasterDiagnostic,
 } from '../../shared/fla-import-diagnostics';
 import {
-  finishIssue762Profile,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
 import { readFlaEmbeddedVideo } from './fla-native-video';
 import type { FFmpegAdapter } from './FFmpegAdapter';
@@ -138,17 +138,17 @@ export class FlaImportService {
     const sessionId = randomUUID();
     const abortController = new AbortController();
     const active: ActiveInspection = { sessionId, requestId, abortController, stage: 'preflight' };
-    const inspectionStartedAt = startIssue762Profile();
+    const inspectionStartedAt = startFlaProfile();
     let trace: FlaInspectionTrace | undefined;
     this.active = active;
     try {
-      const sourceReadStartedAt = startIssue762Profile();
+      const sourceReadStartedAt = startFlaProfile();
       const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion);
-      finishIssue762Profile('fla.source.file-read', sourceReadStartedAt, {
+      finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
         requestId,
         byteLength: source.bytes.byteLength,
       });
-      const preflightStartedAt = startIssue762Profile();
+      const preflightStartedAt = startFlaProfile();
       let preflight: FlaPreflightResult;
       try {
         preflight = preflightFlaBytes(source.bytes, source.basename, source.sourcePath);
@@ -166,7 +166,7 @@ export class FlaImportService {
           classifierReasonCodes: classification.reasonCodes,
         };
         if (classification.state !== 'RECOVERY_CANDIDATE') {
-          finishIssue762Profile('fla.source.preflight', preflightStartedAt, {
+          finishFlaProfile('fla.source.preflight', preflightStartedAt, {
             requestId,
             outcome: 'rejected',
           });
@@ -183,7 +183,7 @@ export class FlaImportService {
           recoveryReasonCode: candidateReason(classification),
         };
         if (!normalized.applied) {
-          finishIssue762Profile('fla.source.preflight', preflightStartedAt, {
+          finishFlaProfile('fla.source.preflight', preflightStartedAt, {
             requestId,
             outcome: 'recovery-not-applied',
           });
@@ -211,7 +211,7 @@ export class FlaImportService {
             postNormalizationStrictResult: 'fail',
           };
           if (postError instanceof FlaPreflightError) {
-            finishIssue762Profile('fla.source.preflight', preflightStartedAt, {
+            finishFlaProfile('fla.source.preflight', preflightStartedAt, {
               requestId,
               outcome: 'recovery-strict-validation-failed',
             });
@@ -232,7 +232,7 @@ export class FlaImportService {
           postNormalizationStrictResult: 'pass',
         };
       }
-      finishIssue762Profile('fla.source.preflight', preflightStartedAt, {
+      finishFlaProfile('fla.source.preflight', preflightStartedAt, {
         requestId,
         outcome: 'accepted',
         byteLength: preflight.byteLength,
@@ -251,7 +251,7 @@ export class FlaImportService {
           containsActionScript: preflight.containsActionScript,
         },
       };
-      const parserStartedAt = startIssue762Profile();
+      const parserStartedAt = startFlaProfile();
       const ir = await this.runParser(() => {
         if (abortController.signal.aborted) {
           throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
@@ -259,7 +259,7 @@ export class FlaImportService {
         active.stage = 'parser';
         return this.parserWindowManager.inspect(request);
       });
-      finishIssue762Profile('fla.source.parser-inspect', parserStartedAt, {
+      finishFlaProfile('fla.source.parser-inspect', parserStartedAt, {
         requestId,
         byteLength: preflight.byteLength,
       });
@@ -305,7 +305,7 @@ export class FlaImportService {
         trace ? { ...trace, parserResult: 'failure' } : undefined,
       );
     } finally {
-      finishIssue762Profile('fla.source.inspect-total', inspectionStartedAt, {
+      finishFlaProfile('fla.source.inspect-total', inspectionStartedAt, {
         requestId,
         outcome: this.sessions.has(sessionId) ? 'accepted' : 'failed-or-cancelled',
       });

@@ -11,7 +11,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const script = path.join(root, 'scripts', 'verify-r07b-fla-character-recovery.cjs');
+const script = path.join(root, 'scripts', 'verify-fla-character-recovery.cjs');
 const electron = require('electron');
 if (typeof electron !== 'string') {
   throw new Error('The R07-B runner must be started with Node, not Electron.');

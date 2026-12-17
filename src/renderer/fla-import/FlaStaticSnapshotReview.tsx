@@ -5,9 +5,9 @@ import type {
   FlaStaticSnapshotCommitResponse,
 } from '../../shared/fla-static-snapshot-api';
 import {
-  finishIssue762Profile,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { boundedUnsupportedReason, FlaStageF2UnavailableDetails } from './FlaStageF';
 import { FlaPreviewFailure } from './FlaPreviewFailure';
@@ -179,7 +179,7 @@ export function FlaStaticSnapshotReview({
   useLayoutEffect(() => {
     const pending = pendingScanProgressProfileRef.current;
     if (!pending || pending.progress !== scanProgress) return;
-    finishIssue762Profile('ui.scan.react-state-commit', pending.startedAt, {
+    finishFlaProfile('ui.scan.react-state-commit', pending.startedAt, {
       candidateIndex: pending.candidateIndex,
       targetId: pending.targetId,
       status: pending.status,
@@ -391,7 +391,7 @@ export function FlaStaticSnapshotReview({
       preview: FlaStaticSnapshotCandidatePreview,
     ): void => {
       const key = flaStaticSnapshotCandidateKey(entry);
-      const startedAt = startIssue762Profile();
+      const startedAt = startFlaProfile();
       setCandidatePreview(key, preview);
       pendingScanProgressProfileRef.current = {
         progress: index + 1,
@@ -405,12 +405,12 @@ export function FlaStaticSnapshotReview({
 
     void (async () => {
       try {
-        const catalogStartedAt = startIssue762Profile();
+        const catalogStartedAt = startFlaProfile();
         const response = presentation === 'unified-preview'
           ? await listFlaRenderableTargets(sessionId, true, () => !disposed)
           : await flaStaticSnapshotClient.catalog(sessionId, { includeAuthoredStates: true });
         if (!response) return;
-        finishIssue762Profile('ui.catalog.main-roundtrip', catalogStartedAt, {
+        finishFlaProfile('ui.catalog.main-roundtrip', catalogStartedAt, {
           outcome: response.ok ? 'success' : response.error.code,
           candidateCount: response.ok ? response.entries.length : 0,
         });
@@ -452,10 +452,10 @@ export function FlaStaticSnapshotReview({
           if (disposed) return;
           const entry = response.entries[index];
           if (!entry) continue;
-          const candidateStartedAt = startIssue762Profile();
+          const candidateStartedAt = startFlaProfile();
           if (entry.isBlank) {
             setCandidatePreviewAndProgress(index, entry, { status: 'blank' });
-            finishIssue762Profile('ui.scan.candidate-total', candidateStartedAt, {
+            finishFlaProfile('ui.scan.candidate-total', candidateStartedAt, {
               candidateIndex: index,
               targetId: entry.target.renderTargetId,
               outcome: 'blank',
@@ -467,7 +467,7 @@ export function FlaStaticSnapshotReview({
               status: 'unsupported',
               reason: entry.unsupportedReason ?? '当前无法安全生成预览。',
             });
-            finishIssue762Profile('ui.scan.candidate-total', candidateStartedAt, {
+            finishFlaProfile('ui.scan.candidate-total', candidateStartedAt, {
               candidateIndex: index,
               targetId: entry.target.renderTargetId,
               outcome: 'catalog-unsupported',
@@ -532,10 +532,10 @@ export function FlaStaticSnapshotReview({
             });
           } else {
             try {
-              const thumbnailStartedAt = startIssue762Profile();
+              const thumbnailStartedAt = startFlaProfile();
               const png = createSnapshotPng(outcome.response.bytes);
               const previewUrl = await createCandidateThumbnailUrl(png);
-              finishIssue762Profile('ui.thumbnail.candidate-create', thumbnailStartedAt, {
+              finishFlaProfile('ui.thumbnail.candidate-create', thumbnailStartedAt, {
                 candidateIndex: index,
                 targetId: entry.target.renderTargetId,
                 pngByteLength: outcome.response.bytes.byteLength,
@@ -546,7 +546,7 @@ export function FlaStaticSnapshotReview({
               }
               previewUrlsRef.current.add(previewUrl);
               thumbnailImageLoadStartedAtRef.current.set(previewUrl, {
-                startedAt: startIssue762Profile(),
+                startedAt: startFlaProfile(),
                 candidateIndex: index,
                 targetId: entry.target.renderTargetId,
               });
@@ -576,7 +576,7 @@ export function FlaStaticSnapshotReview({
               });
             }
           }
-          finishIssue762Profile('ui.scan.candidate-total', candidateStartedAt, {
+          finishFlaProfile('ui.scan.candidate-total', candidateStartedAt, {
             candidateIndex: index,
             targetId: entry.target.renderTargetId,
             outcome: outcome.operationError
@@ -1157,7 +1157,7 @@ export function FlaStaticSnapshotReview({
                               const profile = thumbnailImageLoadStartedAtRef.current.get(imageUrl);
                               if (!profile) return;
                               thumbnailImageLoadStartedAtRef.current.delete(imageUrl);
-                              finishIssue762Profile('ui.thumbnail.image-element-load', profile.startedAt, {
+                              finishFlaProfile('ui.thumbnail.image-element-load', profile.startedAt, {
                                 candidateIndex: profile.candidateIndex,
                                 targetId: profile.targetId,
                               });
@@ -1167,7 +1167,7 @@ export function FlaStaticSnapshotReview({
                               const profile = thumbnailImageLoadStartedAtRef.current.get(imageUrl);
                               if (!profile) return;
                               thumbnailImageLoadStartedAtRef.current.delete(imageUrl);
-                              finishIssue762Profile('ui.thumbnail.image-element-error', profile.startedAt, {
+                              finishFlaProfile('ui.thumbnail.image-element-error', profile.startedAt, {
                                 candidateIndex: profile.candidateIndex,
                                 targetId: profile.targetId,
                               });
@@ -1318,10 +1318,10 @@ function createSnapshotPng(bytes: Uint8Array): Blob {
 }
 
 async function createCandidateThumbnailUrl(png: Blob): Promise<string> {
-  const thumbnailStartedAt = startIssue762Profile();
-  const imageDecodeStartedAt = startIssue762Profile();
+  const thumbnailStartedAt = startFlaProfile();
+  const imageDecodeStartedAt = startFlaProfile();
   const bitmap = await createImageBitmap(png);
-  finishIssue762Profile('ui.thumbnail.image-bitmap-decode', imageDecodeStartedAt, {
+  finishFlaProfile('ui.thumbnail.image-bitmap-decode', imageDecodeStartedAt, {
     pngByteLength: png.size,
     width: bitmap.width,
     height: bitmap.height,
@@ -1336,23 +1336,23 @@ async function createCandidateThumbnailUrl(png: Blob): Promise<string> {
     canvas.height = height;
     const context = canvas.getContext('2d');
     if (!context) throw new Error('无法显示候选预览。');
-    const canvasDrawStartedAt = startIssue762Profile();
+    const canvasDrawStartedAt = startFlaProfile();
     context.drawImage(bitmap, 0, 0, width, height);
-    finishIssue762Profile('ui.thumbnail.canvas-draw', canvasDrawStartedAt, { width, height });
-    const encodeStartedAt = startIssue762Profile();
+    finishFlaProfile('ui.thumbnail.canvas-draw', canvasDrawStartedAt, { width, height });
+    const encodeStartedAt = startFlaProfile();
     const thumbnail = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob((blob) => {
         if (blob) resolve(blob);
         else reject(new Error('无法生成候选缩略图。'));
       }, 'image/png');
     });
-    finishIssue762Profile('ui.thumbnail.canvas-encode', encodeStartedAt, {
+    finishFlaProfile('ui.thumbnail.canvas-encode', encodeStartedAt, {
       width,
       height,
       outputByteLength: thumbnail.size,
     });
     const url = URL.createObjectURL(thumbnail);
-    finishIssue762Profile('ui.thumbnail.create-total', thumbnailStartedAt, {
+    finishFlaProfile('ui.thumbnail.create-total', thumbnailStartedAt, {
       pngByteLength: png.size,
       width,
       height,
@@ -1499,7 +1499,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
         }
 
         commitAttempted = true;
-        const commitStartedAt = startIssue762Profile();
+        const commitStartedAt = startFlaProfile();
         const response = await client.commit({
           format: 'fla-static-snapshot-commit',
           version: 1,
@@ -1521,7 +1521,7 @@ export async function runFlaStaticSnapshotBatchImport(options: {
           },
           confirmed: true,
         });
-        finishIssue762Profile('ui.commit.main-transaction', commitStartedAt, {
+        finishFlaProfile('ui.commit.main-transaction', commitStartedAt, {
           requestId: preview.requestId,
           candidateIndex: index,
           targetId: entry.target.renderTargetId,
@@ -1565,9 +1565,9 @@ export async function runFlaStaticSnapshotBatchImport(options: {
       };
       items.push(item);
       try {
-        const librarySyncStartedAt = startIssue762Profile();
+        const librarySyncStartedAt = startFlaProfile();
         onImported(response);
-        finishIssue762Profile('ui.commit.project-store-update', librarySyncStartedAt, {
+        finishFlaProfile('ui.commit.project-store-update', librarySyncStartedAt, {
           candidateIndex: index,
           targetId: entry.target.renderTargetId,
           savedRevision: response.savedRevision,

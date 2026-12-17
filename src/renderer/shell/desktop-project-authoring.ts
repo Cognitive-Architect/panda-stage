@@ -39,7 +39,7 @@ import {
 } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
-export type DesktopC02Command = Extract<
+export type DesktopProjectAuthoringCommand = Extract<
   DesktopAutomationRendererRequest['command'],
   {
     name:
@@ -56,9 +56,9 @@ export type DesktopC02Command = Extract<
  * R008 (Q84): Shared Animator command executor that calls the EXACT same C02
  * formal domain services used by the GUI, inside `editorProjectStore.editProjectWithResult`.
  */
-export function applyDesktopC02Command(
+export function applyDesktopProjectAuthoringCommand(
   project: Project,
-  command: DesktopC02Command,
+  command: DesktopProjectAuthoringCommand,
   assertAssetAvailable: (id: string) => void,
 ): { readonly project: Project; readonly label: string; readonly value: Record<string, unknown> } {
   if (command.name === 'c02.batch') {

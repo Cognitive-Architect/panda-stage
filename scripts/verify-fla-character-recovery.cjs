@@ -6,7 +6,7 @@
 //
 // Run through the phase runner (build once first):
 //   pnpm build
-//   node scripts/run-r07b-fla-character-recovery.cjs
+//   node scripts/run-fla-character-recovery.cjs
 // The runner creates one fresh owned acceptance directory and runs the
 // break, followup and resolve phases with a shared run id.
 //

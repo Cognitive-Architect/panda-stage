@@ -1,7 +1,7 @@
 import type { Project } from '../../domain';
 import { listUsableCharacterCandidates } from '../../domain/scene/sceneResolver';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
-import { applyDesktopC02Command } from './desktopAutomationC02';
+import { applyDesktopProjectAuthoringCommand } from './desktop-project-authoring';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { applyDesktopStagingEdit } from './desktopAutomationStaging';
 
@@ -40,7 +40,7 @@ export function applyDesktopCasting(project: Project, command: Command, assertAs
   if (placement.kind === 'replace-placeholder') {
     const usable = listUsableCharacterCandidates(ready).find(item => item.characterId === character.id)?.usable;
     if (!usable) throw new Error('选中的角色缺少可用的默认外观。');
-    const changed = applyDesktopC02Command(ready, { name: 'c02.skin', session, expectedRevision,
+    const changed = applyDesktopProjectAuthoringCommand(ready, { name: 'c02.skin', session, expectedRevision,
       operation: { kind: 'replace-character', shotId, layerId: placement.layerId, targetCharacterId: character.id,
         migrateDialogues: placement.migrateDialogues },
     }, assertAssetAvailable);

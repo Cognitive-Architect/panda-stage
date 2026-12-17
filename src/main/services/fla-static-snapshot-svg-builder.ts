@@ -58,9 +58,9 @@ import type {
 } from '../../shared/fla-static-snapshot-api';
 import { FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE, FLA_SOURCE_FRAME_SUGGESTION_PAGE_SIZE, FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
 import {
-  finishIssue762Profile,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 import type {
   FlaResolvedClipPath,
   FlaResolvedDisplayList,
@@ -262,7 +262,7 @@ async function parseArchive(
   // Standalone bytes callers fall back to `indexFlaArchive(bytes)` so they
   // still run the exact same structural and budget checks.
   let entries: readonly FlaArchiveEntry[];
-  const zipStartedAt = startIssue762Profile();
+  const zipStartedAt = startFlaProfile();
   if (prevalidatedEntries) {
     entries = prevalidatedEntries;
   } else {
@@ -284,7 +284,7 @@ async function parseArchive(
       };
     }
   }
-  finishIssue762Profile(`fla.${operation}.zip-open`, zipStartedAt, {
+  finishFlaProfile(`fla.${operation}.zip-open`, zipStartedAt, {
     sourceByteLength: bytes.byteLength,
     sourceEntryCount: entries.length,
     reusedSessionIndex: Boolean(prevalidatedEntries),
@@ -293,7 +293,7 @@ async function parseArchive(
   if (!docDocEntry) {
     return { ok: false, code: 'RENDER_FAILED', message: 'FLA has no DOMDocument.xml' };
   }
-  const xmlExtractionStartedAt = startIssue762Profile();
+  const xmlExtractionStartedAt = startFlaProfile();
   if (docDocEntry.uncompressedSize > MAX_XML_BYTES) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'DOMDocument.xml too large' };
   }
@@ -348,7 +348,7 @@ async function parseArchive(
     (total, entry) => total + Buffer.byteLength(entry.xml, 'utf8'),
     0,
   );
-  finishIssue762Profile(`fla.${operation}.xml-extract`, xmlExtractionStartedAt, {
+  finishFlaProfile(`fla.${operation}.xml-extract`, xmlExtractionStartedAt, {
     libraryXmlEntryCount: libraryXmlEntries.length,
     sourceEntryCount: entries.length,
     xmlByteLength,
@@ -2660,10 +2660,10 @@ export async function prepareFlaStaticSnapshotDisplaySource(
 ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
   const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries);
   if (!archive.ok) return archive;
-  const adaptStartedAt = startIssue762Profile();
+  const adaptStartedAt = startFlaProfile();
   const adapted = await displaySourceFromArchive(archive.archive, execution);
   if (!adapted.ok) return adapted;
-  finishIssue762Profile(`fla.${operation}.display-source-adapt`, adaptStartedAt, {
+  finishFlaProfile(`fla.${operation}.display-source-adapt`, adaptStartedAt, {
     libraryXmlEntryCount: archive.archive.libraryXmlEntries.length,
     xmlByteLength: archive.archive.xmlByteLength,
   });
@@ -2836,7 +2836,7 @@ export async function buildRenderableTargetCatalog(
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   execution?: FlaStaticSnapshotDisplaySourceExecution,
 ): Promise<BuildCatalogResult> {
-  const catalogStartedAt = startIssue762Profile();
+  const catalogStartedAt = startFlaProfile();
   if (execution && !execution.shouldContinue()) {
     return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
   }
@@ -2858,13 +2858,13 @@ export async function buildRenderableTargetCatalog(
   const entries: BuildCatalogSuccess['entries'] = [];
   let omittedCandidateCount: number;
   let candidateIndex = 0;
-  const enumerationStartedAt = startIssue762Profile();
+  const enumerationStartedAt = startFlaProfile();
 
   const evaluateCandidate = (
     target: FlaRenderTarget,
     catalogRole: FlaRenderableTargetCatalogRole,
   ): BuildCatalogSuccess['entries'][number] => {
-    const candidateStartedAt = startIssue762Profile();
+    const candidateStartedAt = startFlaProfile();
     const currentCandidateIndex = candidateIndex++;
     const candidateDetails = {
       candidateIndex: currentCandidateIndex,
@@ -2872,14 +2872,14 @@ export async function buildRenderableTargetCatalog(
       targetKind: target.kind,
       selectedFrameIndex: target.selectedFrameIndex ?? 0,
     };
-    const resolveStartedAt = startIssue762Profile();
+    const resolveStartedAt = startFlaProfile();
     const resolved = resolveTargetDisplayList(source, target);
-    finishIssue762Profile('fla.catalog.candidate.resolve', resolveStartedAt, candidateDetails);
-    const supportStartedAt = startIssue762Profile();
+    finishFlaProfile('fla.catalog.candidate.resolve', resolveStartedAt, candidateDetails);
+    const supportStartedAt = startFlaProfile();
     const check = resolved.ok
       ? catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks)
       : { unsupportedReason: resolved.message, isBlank: false };
-    finishIssue762Profile('fla.catalog.candidate.support-check', supportStartedAt, {
+    finishFlaProfile('fla.catalog.candidate.support-check', supportStartedAt, {
       ...candidateDetails,
       resolved: resolved.ok,
     });
@@ -2891,7 +2891,7 @@ export async function buildRenderableTargetCatalog(
       // check. The previous structural-only check incorrectly marked some
       // gradient-stroke targets as previewable even though this builder
       // rejected them later at Preview time.
-      const compositionStartedAt = startIssue762Profile();
+      const compositionStartedAt = startFlaProfile();
       const composed = buildSvgForResolvedDisplayList({
         displayList: resolved.displayList,
         renderTargetId: target.renderTargetId,
@@ -2902,7 +2902,7 @@ export async function buildRenderableTargetCatalog(
         resolveBitmapMedia,
         metadataOnlyBitmaps: options.metadataOnlyBitmaps,
       });
-      finishIssue762Profile('fla.catalog.candidate.svg-capability', compositionStartedAt, {
+      finishFlaProfile('fla.catalog.candidate.svg-capability', compositionStartedAt, {
         ...candidateDetails,
         composed: composed.ok,
       });
@@ -2915,7 +2915,7 @@ export async function buildRenderableTargetCatalog(
       isBlank: check.isBlank,
       ...(unsupportedReason ? { unsupportedReason } : {}),
     };
-    finishIssue762Profile('fla.catalog.candidate.total', candidateStartedAt, {
+    finishFlaProfile('fla.catalog.candidate.total', candidateStartedAt, {
       ...candidateDetails,
       previewSupported: unsupportedReason === null,
       isBlank: check.isBlank,
@@ -3120,7 +3120,7 @@ export async function buildRenderableTargetCatalog(
     omittedCandidateCount = Number(sceneEntry !== undefined) + totalGraphicCandidateCount - entries.length;
   }
 
-  finishIssue762Profile('fla.catalog.enumeration', enumerationStartedAt, {
+  finishFlaProfile('fla.catalog.enumeration', enumerationStartedAt, {
     candidateCount: entries.length,
     omittedCandidateCount,
   });
@@ -3135,7 +3135,7 @@ export async function buildRenderableTargetCatalog(
     ? '这个 FLA 没有发现可检查的图形状态。'
     : '发现 ' + entries.length + ' 个已列出的状态：' + supportedCount + ' 个可预览、' +
       unsupportedCount + ' 个暂不可预览、' + blankCount + ' 个空白状态' + omittedNote + '。';
-  finishIssue762Profile('fla.catalog.total', catalogStartedAt, {
+  finishFlaProfile('fla.catalog.total', catalogStartedAt, {
     candidateCount: entries.length,
     omittedCandidateCount,
     supportedCount,
@@ -3157,7 +3157,7 @@ export async function buildSvgForRenderTarget(
     readonly maxPathCommandsPerComposition?: number;
   },
 ): Promise<BuildComposedSvgResult> {
-  const previewStartedAt = startIssue762Profile();
+  const previewStartedAt = startFlaProfile();
   const details = {
     targetId: target.renderTargetId,
     targetKind: target.kind,
@@ -3168,15 +3168,15 @@ export async function buildSvgForRenderTarget(
     : await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
   if (!sourceResult.ok) return sourceResult;
   const source = sourceResult.source;
-  const resolveStartedAt = startIssue762Profile();
+  const resolveStartedAt = startFlaProfile();
   const resolved = resolveTargetDisplayList(source, target);
   if (!resolved.ok) return resolved;
-  finishIssue762Profile('fla.preview.display-list-resolve', resolveStartedAt, details);
+  finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
   if (target.compatibility.includes('unknown') &&
       catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks).isBlank) {
     return { ok: false, code: 'TARGET_EMPTY', message: '此源帧没有可见内容。' };
   }
-  const svgStartedAt = startIssue762Profile();
+  const svgStartedAt = startFlaProfile();
   const result = buildSvgForResolvedDisplayList({
     displayList: resolved.displayList,
     renderTargetId: target.renderTargetId,
@@ -3192,11 +3192,11 @@ export async function buildSvgForRenderTarget(
       ? { maxPathCommandsPerComposition: budgetOverrides.maxPathCommandsPerComposition }
       : {}),
   });
-  finishIssue762Profile('fla.preview.svg-compose', svgStartedAt, {
+  finishFlaProfile('fla.preview.svg-compose', svgStartedAt, {
     ...details,
     composed: result.ok,
   });
-  finishIssue762Profile('fla.preview.svg-build-total', previewStartedAt, details);
+  finishFlaProfile('fla.preview.svg-build-total', previewStartedAt, details);
   return result;
 }
 
