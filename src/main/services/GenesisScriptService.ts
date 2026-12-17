@@ -7,7 +7,7 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveProjectAssetPath } from './project-asset-path';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
-import { captureGenesisScriptSource, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
+import { captureGenesisScriptSource, genesisUsesDirectorBaseline, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
   type GenesisScriptUpdatePlan } from '../../domain/scene/genesisScriptUpdate';
 import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../../domain/services/SharedSceneService';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
@@ -142,7 +142,7 @@ export class GenesisScriptService {
           addImage(need.name, art, need.kind);
         }
       }
-      const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
+      const scriptSource = request.update ? request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId) : undefined;
       // CLI update callers can select preview row keys when asking for a
       // second, narrower token. When no UI draft identities were supplied,
       // keep those keys stable for this exact script/provenance/Project.
@@ -156,7 +156,7 @@ export class GenesisScriptService {
         previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
-        direction: request.direction ?? scriptSource?.direction,
+        direction: request.direction ?? (genesisUsesDirectorBaseline(request.project, scriptSource) ? undefined : scriptSource?.direction),
         directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,

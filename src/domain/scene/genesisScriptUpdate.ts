@@ -271,8 +271,22 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
     return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey)] : [];
   });
   if (!captured.length) return project;
-  const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace, ...(plan.direction ? { direction: plan.direction } : {}), shots: captured };
+  const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
+    ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : plan.direction ? { direction: plan.direction } : {}),
+    shots: captured };
   return { ...project, genesisScriptSources: [...project.genesisScriptSources ?? [], source] };
+}
+
+/** Reopen both explicit selections and legacy source records whose active
+ * unstyled take was saved correctly but whose source kept the proposal. */
+export function genesisUsesDirectorBaseline(project: Project, source: GenesisScriptSource | undefined): boolean {
+  if (source?.directionBaseline) return true;
+  if (!source?.direction?.keepTake || !source.shots.length) return false;
+  return source.shots.every(({ shotId }) => {
+    const shot = shotAt(project, shotId), set = project.shotTakes?.find(row => row.shotId === shotId);
+    if (!shot || shot.direction || !set || set.takes.find(take => take.id === set.activeId)?.name !== '无风格基准') return false;
+    return set.takes.some(take => take.id !== set.activeId && !!readShotTake(shot, take.overrides).direction);
+  });
 }
 
 function classify<T>(base: T, current: T, desired: T): 'noop' | 'retained' | 'update' | 'conflict' {

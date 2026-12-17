@@ -34,6 +34,7 @@ export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: re
   if (!project || !intent) return undefined;
   const warnings: { reason: string; correction: string }[] = [];
   const matchingActors = new Set<string>();
+  const affectedActors = new Set(plan.directorAffectedActorIds);
   const normalize = (value: string) => value.normalize('NFKC').toLocaleLowerCase();
   const shots = shotIds.slice(0, 16).flatMap(shotId => {
     const shot = project.shots.find(row => row.id === shotId);
@@ -44,7 +45,9 @@ export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: re
       const name = project.characters.find(row => row.id === characterId)?.name ?? layer.name;
       const role = intent.roles?.find(row => [layer.id, layer.name, characterId, name].some(value => normalize(row.actor) === normalize(value)));
       if (role) matchingActors.add(role.actor);
-      return [{ layerId: layer.id, characterId, name, mode: role?.mode ?? 'unchanged' }];
+      const mode = role?.mode === 'retain' ? 'retain'
+        : affectedActors.has(layer.id) ? role?.mode ?? 'directed' : 'unchanged';
+      return [{ layerId: layer.id, characterId, name, mode }];
     });
     if (shot.dialogues.some(line => !line.audioClipId))
       warnings.push({ reason: `「${shot.name}」有未配音对白。`, correction: '选择已有音频并用 audioByOrdinal 绑定，再试听。' });

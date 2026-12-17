@@ -262,6 +262,8 @@ export interface ScriptPerformancePlan {
   readonly extendShotForPerformance: boolean;
   readonly speechPace: number;
   readonly direction?: ScriptDirection;
+  readonly directorAffectedActorIds?: readonly string[];
+  readonly directorBaselineApplied?: true;
   readonly staleToken: ScriptPerformanceStaleCheckToken;
 }
 
@@ -1852,6 +1854,8 @@ function planScriptPerformanceStyle(
 
   const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
   const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
+  let directorAffectedActorIds: string[] | undefined;
+  let directorBaselineApplied: true | undefined;
   let comparison: { project: Project; name: string; primaryName: string } | undefined;
   if (candidate && options.direction && directionStyle) {
     const plain = candidate;
@@ -1889,6 +1893,19 @@ function planScriptPerformanceStyle(
         startMs: reaction.startMs, endMs: reaction.endMs, requiredShotDurationMs: null,
         status: 'ready', eventIds: [reaction.eventId], issueCode: null, issueMessage: null });
     }
+    // Compare the actual styled content before adding source anchors, which
+    // are metadata and must not make an unchanged actor appear directed.
+    directorAffectedActorIds = scenePlan.createdShotIds.flatMap(shotId => {
+      const before = plain.shots.find(row => row.id === shotId);
+      const after = candidate?.shots.find(row => row.id === shotId);
+      if (!before || !after) return [];
+      return after.layers.flatMap(layer => {
+        if (layer.source.kind !== 'character') return [];
+        const original = before.layers.find(row => row.id === layer.id);
+        const events = (shot: typeof before) => shot.timelineEvents.filter(row => row.layerId === layer.id);
+        return original && (layer.x !== original.x || JSON.stringify(events(before)) !== JSON.stringify(events(after))) ? [layer.id] : [];
+      });
+    });
   }
   let finalCandidate =
     candidate && scenePlan.applicableCount > 0
@@ -1900,6 +1917,8 @@ function planScriptPerformanceStyle(
     const alternate = comparison;
     const chooseBaseline = options.directorBaseline && alternate.name === '无风格基准';
     if (chooseBaseline) {
+      directorBaselineApplied = true;
+      directorAffectedActorIds = [];
       const nonDirector = plannedPerformances.filter(row => !row.directiveId.startsWith('director:'));
       plannedPerformances.splice(0, plannedPerformances.length, ...nonDirector);
       anchorCoverage.clear();
@@ -2030,6 +2049,8 @@ function planScriptPerformanceStyle(
     extendShotForPerformance,
     speechPace,
     ...(options.direction ? { direction: options.direction } : {}),
+    ...(directorAffectedActorIds ? { directorAffectedActorIds } : {}),
+    ...(directorBaselineApplied ? { directorBaselineApplied } : {}),
     staleToken,
   };
 }

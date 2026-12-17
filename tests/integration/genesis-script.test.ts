@@ -1291,6 +1291,20 @@ it.each([['restrained', '克制'], [undefined, '无风格基准']] as const)(
     expect(saved.dialogues).toEqual(original.dialogues);
     expect(saved.audioClips).toEqual(original.audioClips);
     expect(saved.timelineEvents).toEqual(original.timelineEvents);
+    if (!alternateStyleId) {
+      const source = reopened.genesisScriptSources![0]!;
+      expect(source.direction).toBeUndefined();
+      expect(source.directionBaseline).toBe(true);
+      expect(directorPreviewProject(reopened, shotId, 'alternate')?.shots.find(row => row.id === shotId)?.direction?.style.id).toBe('exaggerated');
+      const snapshot = editor.getSnapshot()!;
+      const continued = scripts.plan({ projectRoot: root, project: snapshot.project, baseRevision: snapshot.revision,
+        openInstanceId: editor.getProjectInstanceId()!, script, update: {
+          sourceId: source.id, blocks: Object.fromEntries(source.shots.map((shot, index) => [String(index + 1), shot.shotId])),
+        } });
+      if (!continued.ok) throw new Error(continued.message);
+      expect(continued.plan.performances.filter(row => row.directiveId.startsWith('director:'))).toEqual([]);
+      expect(continued.update?.rows.some(row => row.key.startsWith('performance:director:'))).toBe(false);
+    }
     expect(await run({ name: 'script.apply', script, planToken: token, expectedRevision: 0 }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
   } finally {

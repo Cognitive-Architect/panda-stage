@@ -2,6 +2,7 @@ import { DirectorStyleSchema, type DirectorStyle, type ScriptDirection } from '.
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
 import { frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import type { PlannedScriptDialogueRow } from './scriptPerformancePlanner';
 
@@ -37,6 +38,7 @@ function continuityCast(project: Project, shot: Shot, timeMs: number) {
   const cast = new Map<string, { name: string; x: number; flipX: boolean; visible: boolean }>();
   const repeated = new Set<string>();
   const frames = new Map(evaluateShotAtTime(shot, timeMs, project).layers.map(layer => [layer.id, layer]));
+  const camera = prepareShotCamera(project, shot, 'static')(timeMs);
   for (const layer of shot.layers) {
     if (layer.source.kind !== 'character') continue;
     const { characterId } = layer.source;
@@ -46,8 +48,15 @@ function continuityCast(project: Project, shot: Shot, timeMs: number) {
     const matrix = frame.parentSpace;
     const x = matrix ? matrix.a * frame.x + matrix.c * frame.y + matrix.tx : frame.x;
     const y = matrix ? matrix.b * frame.x + matrix.d * frame.y + matrix.ty : frame.y;
-    cast.set(characterId, { name: layer.name, x, flipX: frame.flipX,
-      visible: frame.visible && frame.opacity > 0 && x >= 0 && x <= project.width && y >= 0 && y <= project.height });
+    const cameraTransform = resolveLayerCameraTransform(frame, camera, project.width, project.height);
+    const angle = (cameraTransform?.rotation ?? 0) * Math.PI / 180;
+    const dx = (x - (cameraTransform?.offsetX ?? 0)) * (cameraTransform?.scaleX ?? 1);
+    const dy = (y - (cameraTransform?.offsetY ?? 0)) * (cameraTransform?.scaleY ?? 1);
+    const screenX = (cameraTransform?.x ?? 0) + Math.cos(angle) * dx - Math.sin(angle) * dy;
+    const screenY = (cameraTransform?.y ?? 0) + Math.sin(angle) * dx + Math.cos(angle) * dy;
+    cast.set(characterId, { name: layer.name, x: screenX, flipX: frame.flipX,
+      visible: !!cameraTransform && frame.visible && frame.opacity > 0 &&
+        screenX >= 0 && screenX <= project.width && screenY >= 0 && screenY <= project.height });
   }
   return cast;
 }

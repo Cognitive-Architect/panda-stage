@@ -1,3 +1,4 @@
+import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { createHash, randomUUID } from 'node:crypto';
@@ -268,8 +269,9 @@ export class SeriesProductionService {
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
       const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
       if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
-      const priorDirection = input.update && project.genesisScriptSources?.find(source => source.id === input.update?.sourceId)?.direction;
-      const direction = input.direction ?? (priorDirection || (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
+      const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
+      const direction = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
+        source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
       const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
       for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
       const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };

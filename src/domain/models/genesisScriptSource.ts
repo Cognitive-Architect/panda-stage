@@ -55,6 +55,7 @@ export const GenesisScriptSourceSchema = z.object({
   name: z.string(),
   lastOperationId: IdSchema.optional(),
   direction: ScriptDirectionSchema.optional(),
+  directionBaseline: z.literal(true).optional(),
   reworkReceipts: z.array(ScriptReworkReceiptSchema).max(24).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),

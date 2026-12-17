@@ -1400,7 +1400,20 @@ it('flags a facing discontinuity at a real adjacent cut even when actor position
   expect(directed.shots.find(row => row.id === secondId)?.direction?.continuityWarnings).toEqual([expect.stringContaining('朝向改变')]);
 });
 
-it('limits director blocking to named actors and measures actual movement at a cut', () => {
+it('reports which actors were actually affected by a whole-shot style', () => {
+  const base = buildWf04Project();
+  const script = '镜头：关系变化\n出场：师兄、小师妹\n站位：双人对话';
+  const plan = planScriptPerformance(base, script, { direction: { styleId: 'exaggerated', intent: { focus: '拉开两人' } } });
+  const [shotId] = plan.createdShotIds;
+  const report = summarizeDirectorIntent(plan, [shotId!])!;
+  expect(report.shots[0]?.actors.map(row => row.mode)).toEqual(['directed', 'directed']);
+  const retained = planScriptPerformance(base, script, { direction: { styleId: 'exaggerated',
+    intent: { focus: '只调师兄', roles: [{ actor: '师兄', mode: 'accent' }, { actor: '小师妹', mode: 'retain' }] } } });
+  expect(summarizeDirectorIntent(retained, retained.createdShotIds)?.shots[0]?.actors.map(row => row.mode))
+    .toEqual(['accent', 'retain']);
+});
+
+it.each(['movement', 'camera'] as const)('limits director blocking and measures %s at a cut', crossing => {
   const base = buildWf04Project();
   const script = ['镜头：出画', '出场：师兄、小师妹', '对白：', '师兄：前一镜。', '---',
     '镜头：入画', '出场：师兄、小师妹', '对白：', '小师妹：后一镜。'].join('\n');
@@ -1411,7 +1424,11 @@ it('limits director blocking to named actors and measures actual movement at a c
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
     const actor = cast[0]!;
     return { ...shot, layers: shot.layers.map(layer => layer.id === actor.id ? { ...layer, x: 200 }
-      : layer.id === cast[1]?.id ? { ...layer, x: 600 } : layer), timelineEvents: shot.id === firstId
+      : layer.id === cast[1]?.id ? { ...layer, x: 600 } : layer),
+      ...(shot.id === firstId && crossing === 'camera' ? { camera: { mode: 'manual', keys: [
+        { timeMs: 0, centerX: base.width - 100, centerY: base.height / 2, zoom: 2, rotationDeg: 0, interpolationToNext: 'linear' },
+      ] } } : {}),
+      timelineEvents: shot.id === firstId && crossing === 'movement'
       ? [...shot.timelineEvents, { id: crypto.randomUUID(), type: 'move', layerId: actor.id, startMs: 100, endMs: 300,
         easing: 'linear', from: { x: 200, y: actor.y }, to: { x: base.width + 200, y: actor.y } }] : shot.timelineEvents };
   }) });
