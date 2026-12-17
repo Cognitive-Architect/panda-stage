@@ -1,10 +1,5 @@
-// R06-I (#1505) focused Electron check: a genuine autosave recovery candidate
-// survives an application restart, is surfaced on reopen, and restore applies it.
-// Run after `pnpm build`:
-//   electron scripts/verify-r06-recovery-error.cjs
-// The script seeds the candidate in a child Electron process (a real restart, not a
-// renderer reload) and then verifies the recovery flow in its own process.
-/* global document */
+// Verifies autosave recovery through a fresh Electron process for each scenario.
+/* global document, window */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -15,20 +10,25 @@ const { spawnSync } = require('node:child_process');
 const { app, BrowserWindow, dialog } = require('electron');
 
 const root = path.resolve(__dirname, '..');
-const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-recovery-error');
+const scenario = process.argv.find(arg => ['restore', 'ignore', 'error'].includes(arg));
+assert(scenario, 'Pass a recovery scenario: restore, ignore, or error.');
+const isSeed = process.argv.includes('--recovery-seed');
+const parent = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/recovery');
+const acceptance = isSeed ? process.env.PANDA_RECOVERY_WORKSPACE : (() => {
+  fs.mkdirSync(parent, { recursive: true });
+  return fs.mkdtempSync(path.join(parent, scenario + '-'));
+})();
+assert(acceptance && path.isAbsolute(acceptance), 'The seed needs its parent-created workspace.');
 const projectRoot = path.join(acceptance, 'recovery.pandastage');
 const profile = path.join(acceptance, 'profile');
-const phase = process.env.PANDA_R06_RECOVERY_PHASE ?? 'run';
 process.env.VITE_DEV_SERVER_URL = '';
-fs.mkdirSync(acceptance, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 
-if (phase === 'run') {
-  fs.rmSync(projectRoot, { recursive: true, force: true });
-  fs.mkdirSync(projectRoot, { recursive: true });
+if (!isSeed) {
+  fs.mkdirSync(projectRoot);
   const demo = JSON.parse(fs.readFileSync(path.join(root, 'demo-project/project-v1.example.json'), 'utf8'));
-  demo.name = 'R06 Recovery';
+  demo.name = 'Recovery ' + scenario;
   demo.assets = demo.assets.map(asset => ({
     ...asset,
     sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
@@ -36,14 +36,17 @@ if (phase === 'run') {
   fs.writeFileSync(path.join(projectRoot, 'project.json'), JSON.stringify(demo, null, 2));
   fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
 
-  const seeded = spawnSync(process.execPath, [__filename], {
-    env: { ...process.env, PANDA_R06_RECOVERY_PHASE: 'seed' },
+  const launcherFlags = ['ozone-platform', 'no-sandbox', 'disable-gpu'].flatMap(name => {
+    if (!app.commandLine.hasSwitch(name)) return [];
+    const value = app.commandLine.getSwitchValue(name);
+    return [value ? `--${name}=${value}` : `--${name}`];
+  });
+  const seeded = spawnSync(process.execPath, [...launcherFlags, __filename, scenario, '--recovery-seed'], {
+    env: { ...process.env, PANDA_RECOVERY_WORKSPACE: acceptance },
     stdio: 'inherit',
   });
-  if (seeded.status !== 0) {
-    console.error('Recovery seed phase failed with exit code', seeded.status);
-    process.exit(1);
-  }
+  if (seeded.error) throw seeded.error;
+  assert.equal(seeded.status, 0, 'The recovery seed process must exit successfully.');
 }
 
 const originalShow = dialog.showOpenDialog;
@@ -124,7 +127,7 @@ async function seed() {
   app.exit(0);
 }
 
-async function verify() {
+async function openCandidate() {
   const seedState = JSON.parse(fs.readFileSync(path.join(acceptance, 'recovery-seed.json'), 'utf8'));
   await bootWindow();
   await openProjectFromLauncher();
@@ -142,6 +145,81 @@ async function verify() {
   assert.equal(banner.details, true, 'the banner exposes recovery details');
   fs.writeFileSync(path.join(acceptance, 'recovery-banner.png'), (await win.webContents.capturePage()).toPNG());
 
+  return { seedState, banner };
+}
+
+async function verifyRestore() {
+  const { seedState, banner } = await openCandidate();
+  win.setSize(930, 700);
+  await waitFor(() => window.innerWidth <= 930, 'narrow desktop viewport');
+  const narrow = await js(() => {
+    const banner = document.querySelector('[data-testid="recovery-candidate-banner"]');
+    const toggle = banner.querySelector('[data-testid="recovery-details-toggle"]');
+    toggle.click();
+    const panel = toggle.nextElementSibling;
+    const bounds = banner.getBoundingClientRect();
+    const detailsBounds = panel.getBoundingClientRect();
+    const restore = banner.querySelector('[data-task4-core="recovery-restore"]');
+    return {
+      background: window.getComputedStyle(banner).backgroundColor,
+      actionHeight: restore.getBoundingClientRect().height,
+      visibleDetails: detailsBounds.width > 0 && detailsBounds.left >= 0 && detailsBounds.right <= window.innerWidth,
+      visibleBanner: bounds.left >= 0 && bounds.right <= window.innerWidth,
+    };
+  });
+  assert.equal(narrow.background, 'rgb(26, 29, 34)');
+  assert(narrow.actionHeight >= 28 && narrow.actionHeight < 40, 'the recovery action uses desktop density');
+  assert(narrow.visibleBanner && narrow.visibleDetails, 'the narrow desktop shows the banner and expanded details');
+  fs.writeFileSync(path.join(acceptance, 'recovery-banner-narrow.png'), (await win.webContents.capturePage()).toPNG());
+
+  await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="recovery-candidate-banner"] button')]
+      .find(node => node.textContent.trim() === '恢复');
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => !document.querySelector('[data-testid="recovery-candidate-banner"]'), 'banner dismissed after restore');
+  try {
+    await waitFor(() => document.querySelectorAll('[aria-label="显示图层"]').length >= 1, 'recovered hidden layer');
+  } catch (error) {
+    fs.writeFileSync(path.join(acceptance, 'restore-state.json'), JSON.stringify({
+      state: await state(), seed: seedState.afterEdit,
+      text: await js(() => document.body.innerText.slice(0, 800)),
+    }, null, 2));
+    throw error;
+  }
+  const restored = await state();
+  assert(fs.existsSync(path.join(projectRoot, 'project.json')), 'restore keeps the formal project readable');
+  fs.writeFileSync(path.join(acceptance, 'recovery-restored.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('R06 recovery check:', JSON.stringify({ seed: seedState.afterEdit, banner, restored }));
+  console.log('R06-I autosave recovery candidate, restore action and recovered state passed');
+}
+
+async function verifyIgnore() {
+  const { seedState, banner } = await openCandidate();
+  const candidateFilesBefore = recoveryFiles();
+  await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="recovery-candidate-banner"] button')]
+      .find(node => node.textContent.trim() === '忽略');
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => !document.querySelector('[data-testid="recovery-candidate-banner"]'), 'banner dismissed after ignore');
+  await delay(600);
+  const ignored = await state();
+  assert.equal(ignored.hiddenLayers, 0, 'ignoring keeps the formal project without the recovered edit');
+  assert.equal(ignored.revision, '0', 'ignoring does not create a project revision');
+  assert.equal(ignored.dirty, 'saved', 'ignoring leaves the saved formal project untouched');
+  const candidateFilesAfter = recoveryFiles();
+  fs.writeFileSync(path.join(acceptance, 'recovery-ignored.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('R06 recovery ignore check:', JSON.stringify({
+    seed: seedState.afterEdit, banner, ignored, candidateFilesBefore, candidateFilesAfter,
+  }));
+  console.log('R06-I recovery ignore keeps the formal project and dismisses the candidate');
+}
+
+async function verifyError() {
+  const { seedState, banner } = await openCandidate();
   const candidateFilesBefore = recoveryFiles();
   assert.equal(candidateFilesBefore.length, 1, 'one pending recovery candidate A exists on reopen');
   const candidateAName = candidateFilesBefore[0];
@@ -371,7 +449,7 @@ async function verify() {
   console.log('R06-I recovery error classification, rotation protection, post-failure ignore/re-detect, and continued editing verified');
 }
 
-const work = phase === 'seed' ? seed() : verify();
+const work = isSeed ? seed() : ({ restore: verifyRestore, ignore: verifyIgnore, error: verifyError })[scenario]();
 work.then(() => {
   dialog.showOpenDialog = originalShow;
   setTimeout(() => app.exit(0), 200);
