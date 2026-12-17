@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   ShotService,
+  applyUniversalMotionRetarget,
   editAnimationPropertyKey,
   evaluateShotAtTime,
   exportFrameTimeMs,
@@ -16,6 +18,7 @@ import {
   layerCompositeKeyTimes,
   migrateProject,
   recognizePositionChain,
+  replaceCharacterDefinitionInPlace,
   scanAssetReferences,
   smoothAudioMotionLevels,
   type FlaGraphicDefinition,
@@ -35,6 +38,7 @@ import {
 } from '../../src/shared/export-types';
 import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 import { IDS } from '../unit/domain/testProject';
 
 describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', () => {
@@ -1463,4 +1467,62 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+it('keeps complementary bone offsets after formal save, reopen and export evaluation on a replacement rig', async () => {
+  const fixture = buildBoneFixture(2);
+  const { characterId, layerId } = fixture;
+  const shotId = fixture.project.shots[0]!.id;
+  const parentId = randomUUID(), childId = randomUUID();
+  const withRig = withBones(fixture.project, characterId, [
+    { id: parentId, name: 'Hips', semanticSlot: 'hips', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 20 },
+    { id: childId, name: 'Torso', semanticSlot: 'torso', parentBoneId: parentId, restLocal: { x: 20, y: 0, rotationDeg: 0 }, length: 20 },
+  ]);
+  const source = withRig.characters.find(row => row.id === characterId);
+  if (source?.mode !== 'adaptive-parts') throw new Error('Missing fixture rig.');
+  const [targetId, targetParent, targetChild, profileId, motionId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()] as const;
+  const profile = withRig.voiceProfiles.find(row => row.id === source.defaultVoiceProfileId)!;
+  const prepared = ProjectSchema.parse({ ...withRig, characters: [...withRig.characters, {
+    ...source, id: targetId, name: 'Rotated cast', defaultVoiceProfileId: profileId,
+    parts: source.parts.map(part => ({ ...part, partId: randomUUID() })),
+    bones: [{ ...source.bones![0], id: targetParent, restLocal: { x: 0, y: 0, rotationDeg: 45 } },
+      { ...source.bones![1], id: targetChild, parentBoneId: targetParent }],
+  }], voiceProfiles: [...withRig.voiceProfiles, { ...profile, id: profileId, characterId: targetId }],
+  universalMotions: [{ id: motionId, name: 'Carry', category: 'custom', durationMs: 1000,
+    referenceSkeleton: [
+      { slot: 'hips', parentSlot: null, length: 20, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+      { slot: 'torso', parentSlot: 'hips', length: 20, restLocal: { x: 20, y: 0, rotationDeg: 0 } },
+    ], rootMotion: { hasTranslation: true, defaultMode: 'preserve' },
+    channels: ['transform.offsetX', 'transform.offsetY'].map((property, index) => ({
+      slot: 'torso', property, keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs: 1000, value: index === 0 ? 20 : 10, interpolationToNext: 'linear' }],
+    })),
+  }] });
+  const placed = applyUniversalMotionRetarget(prepared, motionId, { shotId, layerId, startMs: 0, endMs: 1000 });
+  const project = ProjectSchema.parse({ ...placed.project, shots: placed.project.shots.map(shot => ({
+    ...shot, timelineEvents: shot.timelineEvents.flatMap(event => event.id !== placed.eventId ? [event] : [
+      { ...event, mask: { properties: ['transform.offsetX'] } },
+      { ...event, id: randomUUID(), mask: { properties: ['transform.offsetY'] }, priority: 1 },
+    ]),
+  })) });
+  const swapped = replaceCharacterDefinitionInPlace(project, { shotId, layerId, targetCharacterId: targetId }).project;
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'panda-stage-cast-motion-'));
+  const root = path.join(tempDir, 'cast.pandastage');
+  try {
+    await mkdir(root);
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(project));
+    const files = new ProjectService();
+    await files.save(root, swapped, 1);
+    const reopened = (await files.openReadOnly(root)).project;
+    const shot = reopened.shots[0]!;
+    const local = (layers: ReturnType<typeof evaluateShotAtTime>['layers']) => layers.find(row => row.id === layerId)
+      ?.characterBonePose?.find(row => row.boneId === targetChild)?.values;
+    const canvas = local(evaluateShotAtTime(shot, 500, reopened).layers);
+    const exported = local(evaluateExportShotAtTime(reopened, shot, 500).layers);
+    expect(canvas?.offsetX).toBeCloseTo(10.6066);
+    expect(canvas?.offsetY).toBeCloseTo(-3.5355);
+    expect(exported).toEqual(canvas);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
