@@ -216,6 +216,11 @@ export function resolveVectorSkinWeights(input: {
   if (override && override.length > 0) {
     const sanitized = override.filter(({ boneId, weight }) =>
       boneIds.has(boneId) && Number.isFinite(weight) && weight > 0);
+    // Explicit authored shares are already normalized. Do not apply the
+    // automatic-weight faint-share threshold to an intentional typed value.
+    if (sanitized.length === override.length && sanitized.length <= (input.limit ?? 2) &&
+      new Set(sanitized.map(weight => weight.boneId)).size === sanitized.length &&
+      Math.abs(1 - sanitized.reduce((sum, weight) => sum + weight.weight, 0)) <= 1e-6) return sanitized;
     const normalized = normalizeVectorSkinInfluences(
       sanitized.map(({ boneId, weight }) => ({ boneId, weight })), input.limit,
     );
@@ -259,6 +264,8 @@ export interface VectorSkinEditableAnchor {
   key: string;
   legacyKey: string;
   address: CharacterVectorSkinAnchorAddress;
+  closedLane?: boolean;
+  seamPeerKey?: string;
   /** Source Graphic space, before the Part and Bone transforms. */
   point: VectorSkinPoint;
 }
@@ -279,8 +286,10 @@ export function listVectorSkinEditableAnchors(visual: EvaluatedFlaGraphicVisual)
   for (const node of scanVectorVisual(visual).leaves) {
     const vector = node.vectorVisual!;
     const leafKey = vectorSkinLeafKey(node.path);
-    const enumerate = (commands: readonly FlaVectorPathCommand[], key: string, lane: string) => {
+    const enumerate = (commands: readonly FlaVectorPathCommand[], key: string, lane: string, closed: boolean) => {
       const anchors = commands.filter(command => command.type !== 'Z');
+      const first = anchors[0], last = anchors.at(-1);
+      const joined = closed && anchors.length > 1 && first && last && Math.hypot(first.x - last.x, first.y - last.y) < 1e-5;
       for (const [index, point] of anchors.entries()) {
         const transformed = applyVectorSkinPoint(node.worldTransform, {
           x: point.x - vector.baseViewBox.x, y: point.y - vector.baseViewBox.y,
@@ -288,19 +297,22 @@ export function listVectorSkinEditableAnchors(visual: EvaluatedFlaGraphicVisual)
         const legacyKey = `${key}:${index}`;
         result.push({ key: vectorScopedKey(leafKey, legacyKey), legacyKey,
           point: { x: transformed.x - visual.anchor.x, y: transformed.y - visual.anchor.y },
+          ...(closed ? { closedLane: true } : {}),
+          ...(joined && (index === 0 || index === anchors.length - 1) ?
+            { seamPeerKey: vectorScopedKey(leafKey, `${key}:${index === 0 ? anchors.length - 1 : 0}`) } : {}),
           address: { leafKey, lane, anchorIndex: index, laneCount: anchors.length, rest: { x: point.x, y: point.y } } });
       }
     };
     for (const [r, region] of vector.regions.entries()) {
-      for (const [c, contour] of region.contours.entries()) enumerate(contour.commands, `${r}:${c}`, `${region.regionRef}:fill:${c}`);
-      for (const [st, stroke] of region.strokes.entries()) enumerate(stroke.commands, `~${r}:${st}`, `${region.regionRef}:stroke:${st}`);
+      for (const [c, contour] of region.contours.entries()) enumerate(contour.commands, `${r}:${c}`, `${region.regionRef}:fill:${c}`, contour.closed);
+      for (const [st, stroke] of region.strokes.entries()) enumerate(stroke.commands, `~${r}:${st}`, `${region.regionRef}:stroke:${st}`, stroke.closed);
     }
-    for (const [st, stroke] of (vector.residueStrokes ?? []).entries()) enumerate(stroke.commands, `!${st}`, `residue:${st}`);
+    for (const [st, stroke] of (vector.residueStrokes ?? []).entries()) enumerate(stroke.commands, `!${st}`, `residue:${st}`, stroke.closed);
   }
   return result;
 }
 
-const vectorSkinLaneKey = (address: CharacterVectorSkinAnchorAddress) => `${address.leafKey}/${address.lane}`;
+export const vectorSkinLaneKey = (address: CharacterVectorSkinAnchorAddress) => `${address.leafKey}/${address.lane}`;
 
 export function indexVectorSkinAnchorLanes(anchors: readonly VectorSkinEditableAnchor[]) {
   const lanes = new Map<string, VectorSkinEditableAnchor[]>();
@@ -312,19 +324,50 @@ export function indexVectorSkinAnchorLanes(anchors: readonly VectorSkinEditableA
   return lanes;
 }
 
-export function resolveVectorSkinScopedAnchor(
+function resolveVectorSkinScopedAnchor(
   lanes: ReadonlyMap<string, readonly VectorSkinEditableAnchor[]>,
   target: CharacterVectorSkinAnchorAddress,
+  used: ReadonlySet<string>,
 ): VectorSkinEditableAnchor | undefined {
   const sameLane = lanes.get(vectorSkinLaneKey(target)) ?? [];
   if (!sameLane.length) return undefined;
-  const distance = (anchor: VectorSkinEditableAnchor) => Math.hypot(anchor.address.rest.x - target.rest.x, anchor.address.rest.y - target.rest.y);
-  const nearest = sameLane.reduce((a, b) => distance(a) <= distance(b) ? a : b);
-  if (distance(nearest) < 1e-5) return nearest;
-  // A point move keeps its identity when lane topology hasn't changed.
-  if (nearest.address.laneCount === target.laneCount) return sameLane.find(anchor => anchor.address.anchorIndex === target.anchorIndex);
-  // After insertion/remesh do not silently transfer a manual override to a remote neighbor.
-  return distance(nearest) <= 8 ? nearest : undefined;
+  // A point move or a coincident seam does not change anchor identity.
+  if (sameLane[0]!.address.laneCount === target.laneCount)
+    return sameLane.find(anchor => anchor.address.anchorIndex === target.anchorIndex && !used.has(anchor.key));
+  const phase = (index: number, count: number) => index / Math.max(1, count - 1);
+  let nearest: VectorSkinEditableAnchor | undefined, bestDistance = Infinity, bestPhase = Infinity;
+  for (const anchor of sameLane) {
+    if (used.has(anchor.key)) continue;
+    const { rest, anchorIndex, laneCount } = anchor.address;
+    const distance = Math.hypot(rest.x - target.rest.x, rest.y - target.rest.y);
+    const phaseDistance = Math.abs(phase(anchorIndex, laneCount) - phase(target.anchorIndex, target.laneCount));
+    if (distance < bestDistance - 1e-5 || Math.abs(distance - bestDistance) < 1e-5 && phaseDistance < bestPhase) {
+      nearest = anchor; bestDistance = distance; bestPhase = phaseDistance;
+    }
+  }
+  // After insertion/remesh do not transfer a manual override to a remote neighbor.
+  return bestDistance <= 8 ? nearest : undefined;
+}
+
+/** Claim exact and unchanged anchors before approximate remesh matches. Each
+ * authored override can claim only one destination, even at coincident ends. */
+export function resolveVectorSkinAnchorKeys(skin: CharacterVectorSkin, anchors: readonly VectorSkinEditableAnchor[]) {
+  const lanes = indexVectorSkinAnchorLanes(anchors), used = new Set<string>(), keys = new Map<string, string>();
+  const firstChoices = (skin.anchorWeights ?? []).slice().reverse().flatMap(entry => {
+    if (!entry.address) return [];
+    const preferred = resolveVectorSkinScopedAnchor(lanes, entry.address, used);
+    if (!preferred) return [];
+    const { rest, laneCount } = preferred.address;
+    const priority = laneCount === entry.address.laneCount ? -1 : Math.hypot(rest.x - entry.address.rest.x, rest.y - entry.address.rest.y);
+    return [{ key: entry.anchorKey, address: entry.address, priority }];
+  }).sort((a, b) => a.priority - b.priority);
+  for (const entry of firstChoices) {
+    const anchor = resolveVectorSkinScopedAnchor(lanes, entry.address, used);
+    if (!anchor) continue;
+    used.add(anchor.key);
+    keys.set(entry.key, anchor.key);
+  }
+  return keys;
 }
 
 /** Legacy raw keys still match as before. New scoped records survive local point edits. */
@@ -333,10 +376,10 @@ export function vectorSkinAnchorWeightsMap(
   visual?: EvaluatedFlaGraphicVisual,
 ): ReadonlyMap<string, readonly VectorSkinInfluence[]> {
   const map = new Map<string, readonly VectorSkinInfluence[]>();
-  const lanes = visual && skin.anchorWeights?.some(entry => entry.address)
-    ? indexVectorSkinAnchorLanes(listVectorSkinEditableAnchors(visual)) : new Map<string, VectorSkinEditableAnchor[]>();
+  const keys = visual && skin.anchorWeights?.some(entry => entry.address)
+    ? resolveVectorSkinAnchorKeys(skin, listVectorSkinEditableAnchors(visual)) : undefined;
   for (const entry of skin.anchorWeights ?? []) {
-    const key = visual && entry.address ? resolveVectorSkinScopedAnchor(lanes, entry.address)?.key : entry.anchorKey;
+    const key = visual && entry.address ? keys?.get(entry.anchorKey) : entry.anchorKey;
     if (key !== undefined) map.set(key, entry.weights.map(({ boneId, weight }) => ({ boneId, weight })));
   }
   return map;

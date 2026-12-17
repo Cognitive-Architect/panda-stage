@@ -1,5 +1,5 @@
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
-import { VectorSkinBrushStrokeSchema, type VectorSkinBrushStroke } from '../models/vectorSkinBrush';
+import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema, type VectorSkinAnchorEdit, type VectorSkinBrushStroke } from '../models/vectorSkinBrush';
 import { characterPartSkinDefinition, characterPartSkinSourceVisual } from '../character-part-instance-deformation';
 import {
   characterBoneProtectedPartIds,
@@ -11,13 +11,15 @@ import {
   autoVectorSkinInfluences,
   listVectorSkinEditableAnchors,
   indexVectorSkinAnchorLanes,
-  resolveVectorSkinScopedAnchor,
+  resolveVectorSkinAnchorKeys,
   normalizeVectorSkinInfluences,
   vectorSkinAnchorWeightsMap,
   vectorSkinBoneRestSegments,
+  vectorSkinLaneKey,
   vectorSkinSegmentDistanceSquared,
-
   type CharacterVectorSkinFallbackCode,
+  type VectorSkinEditableAnchor,
+  type VectorSkinInfluence,
 } from '../character-vector-skin';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import {
@@ -140,6 +142,34 @@ function partVectorVisual(
   });
 }
 
+function writeWeights(project: Project, character: AdaptivePartsCharacter, skin: CharacterVectorSkin, anchors: readonly VectorSkinEditableAnchor[],
+  edits: readonly { anchor: VectorSkinEditableAnchor; weights: readonly VectorSkinInfluence[] }[]) {
+  const touched = new Set(edits.map(row => row.anchor.key));
+  const remap = resolveVectorSkinAnchorKeys(skin, anchors);
+  const kept = (skin.anchorWeights ?? []).filter(previous => !previous.address ||
+    !touched.has(remap.get(previous.anchorKey) ?? previous.anchorKey));
+  const next = edits.map(({ anchor, weights }) =>
+    ({ anchorKey: anchor.key, address: anchor.address, weights: [...weights], ...(weights.length ? {} : { unbound: true as const }) }));
+  if (kept.length + next.length > CHARACTER_VECTOR_SKIN_MAX_ANCHOR_OVERRIDES)
+    throw new Error('改动覆盖了过多锚点。请缩小半径，或拆分绘图部件。');
+  const anchorWeights = [...kept, ...next];
+  return { project: replaceCharacter(project, character, { ...character, vectorSkins: character.vectorSkins!.map(row =>
+    row.id === skin.id ? { ...skin, anchorWeights } : row) }), changedAnchors: next.length };
+}
+
+function smoothNeighbors(anchor: VectorSkinEditableAnchor, lanes: ReadonlyMap<string, readonly VectorSkinEditableAnchor[]>) {
+  const lane = lanes.get(vectorSkinLaneKey(anchor.address)) ?? [];
+  // A duplicated closing point has the same two neighbors as the opening point.
+  const length = lane.length - (lane[0]?.seamPeerKey ? 1 : 0);
+  if (length <= 1) return [];
+  const index = anchor.address.anchorIndex % length;
+  const neighbors = [index - 1, index + 1].map(i => {
+    const at = anchor.closedLane ? (i + length) % length : i;
+    return lane[at];
+  }).filter(row => row !== undefined);
+  return [...new Set(neighbors)];
+}
+
 export class CharacterVectorSkinService {
   private readonly createId: () => string;
 
@@ -216,7 +246,8 @@ export class CharacterVectorSkinService {
     const stroke = VectorSkinBrushStrokeSchema.parse(raw);
     const { character, skin, anchors, overrides, automatic, limit } = this.brushSource(project, characterId, skinId);
     if (stroke.boneId && !skin.boneIds.includes(stroke.boneId)) throw new Error('该骨骼不在此蒙皮绑定中。');
-    if (stroke.strength === 0 && (stroke.mode === 'add' || stroke.mode === 'subtract')) return { project, changedAnchors: 0 };
+    if (stroke.strength === 0 && (stroke.mode === 'add' || stroke.mode === 'subtract' || stroke.mode === 'smooth'))
+      return { project, changedAnchors: 0 };
     const lines = stroke.points.slice(1).map((point, index) => [stroke.points[index]!, point] as const);
     if (!lines.length) lines.push([stroke.points[0]!, stroke.points[0]!]);
     const radiusSquared = stroke.radius * stroke.radius;
@@ -229,15 +260,25 @@ export class CharacterVectorSkinService {
       return distance < radiusSquared ? [{ anchor, influence: (1 - Math.sqrt(distance) / stroke.radius) * stroke.strength }] : [];
     });
     if (!selected.length) return { project, changedAnchors: 0 };
-    const selectedKeys = new Set(selected.map(row => row.anchor.key));
     const lanes = indexVectorSkinAnchorLanes(anchors);
-    const kept = (skin.anchorWeights ?? []).filter(previous => !previous.address ||
-      !selectedKeys.has(resolveVectorSkinScopedAnchor(lanes, previous.address)?.key ?? previous.anchorKey));
+    const effective = (anchor: VectorSkinEditableAnchor) => overrides.get(anchor.key) ?? overrides.get(anchor.legacyKey) ?? automatic(anchor.point);
     const next = selected.map(({ anchor, influence }) => {
-      const current = overrides.get(anchor.key) ?? overrides.get(anchor.legacyKey) ?? automatic(anchor.point);
+      const current = effective(anchor);
       let weights = current;
       if (stroke.mode === 'unbound') weights = [];
       else if (stroke.mode === 'local-rebind') weights = automatic(anchor.point);
+      else if (stroke.mode === 'smooth') {
+        const neighbors = smoothNeighbors(anchor, lanes);
+        if (neighbors.length) {
+          const aggregate = new Map<string, number>();
+          const add = (rows: readonly VectorSkinInfluence[], strength: number) => {
+            for (const row of rows) aggregate.set(row.boneId, (aggregate.get(row.boneId) ?? 0) + row.weight * strength);
+          };
+          add(current, 1 - influence);
+          for (const neighbor of neighbors) add(effective(neighbor), influence / neighbors.length);
+          weights = normalizeVectorSkinInfluences([...aggregate].map(([boneId, weight]) => ({ boneId, weight })), limit);
+        }
+      }
       else if (stroke.boneId) {
         const target = stroke.boneId;
         const currentShare = current.find(row => row.boneId === target)?.weight ?? 0;
@@ -248,13 +289,29 @@ export class CharacterVectorSkinService {
         else weights = normalizeVectorSkinInfluences(current.map(row =>
           row.boneId === target ? { ...row, weight: row.weight * (1 - influence) } : row), limit);
       }
-      return { anchorKey: anchor.key, address: anchor.address, weights: [...weights], ...(weights.length ? {} : { unbound: true as const }) };
+      return { anchor, weights };
     });
-    if (kept.length + next.length > CHARACTER_VECTOR_SKIN_MAX_ANCHOR_OVERRIDES)
-      throw new Error('这一笔覆盖了过多锚点。请缩小半径，或拆分绘图部件。');
-    const anchorWeights = [...kept, ...next];
-    return { project: replaceCharacter(project, character, { ...character, vectorSkins: character.vectorSkins!.map(row =>
-      row.id === skin.id ? { ...skin, anchorWeights } : row) }), changedAnchors: next.length };
+    return writeWeights(project, character, skin, anchors, next);
+  }
+
+  setAnchorWeight(project: Project, characterId: string, skinId: string, raw: VectorSkinAnchorEdit) {
+    const input = VectorSkinAnchorEditSchema.parse(raw);
+    const { character, skin, anchors, overrides, automatic, limit } = this.brushSource(project, characterId, skinId);
+    const target = anchors.find(anchor => anchor.key === input.anchorKey);
+    if (!target || !skin.boneIds.includes(input.boneId)) throw new Error('锚点或绑定骨骼已变化，请重新选择。');
+    const effective = overrides.get(target.key) ?? overrides.get(target.legacyKey) ?? automatic(target.point);
+    const otherLimit = input.weight > 0 ? limit - 1 : limit;
+    const other = (weights: readonly VectorSkinInfluence[]) => normalizeVectorSkinInfluences(
+      weights.filter(row => row.boneId !== input.boneId), otherLimit);
+    const savedOthers = other(effective);
+    const remnant = savedOthers.length ? savedOthers : other(automatic(target.point));
+    const available = !effective.length && input.weight === 0 ? [] : remnant.length ? remnant :
+      [{ boneId: skin.boneIds.find(id => id !== input.boneId)!, weight: 1 }];
+    const amount = 1 - input.weight;
+    const weights = [...(input.weight ? [{ boneId: input.boneId, weight: input.weight }] : []),
+      ...(amount ? available.map(row => ({ ...row, weight: row.weight * amount })) : [])];
+    const peer = target.seamPeerKey && anchors.find(anchor => anchor.key === target.seamPeerKey);
+    return writeWeights(project, character, skin, anchors, [{ anchor: target, weights }, ...(peer ? [{ anchor: peer, weights }] : [])]);
   }
 
   delete(project: Project, characterId: string, skinId: string): Project {

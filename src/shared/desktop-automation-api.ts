@@ -9,7 +9,7 @@ import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
-import { VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
+import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
 import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
 import { NativeGraphicDrawingSchema, NativeGraphicPaintEditsSchema } from '../domain/models/nativeGraphicDrawing';
@@ -703,6 +703,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     characterId: z.uuid(), partId: z.uuid(), boneIds: z.array(z.uuid()).min(2).max(8) }),
   z.strictObject({ name: z.literal('character.vector-skin.paint'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), skinId: z.uuid(), stroke: VectorSkinBrushStrokeSchema }),
+  z.strictObject({ name: z.literal('character.vector-skin.weight'), ...Scene, expectedRevision: TimeMsSchema,
+    characterId: z.uuid(), skinId: z.uuid(), edit: VectorSkinAnchorEditSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

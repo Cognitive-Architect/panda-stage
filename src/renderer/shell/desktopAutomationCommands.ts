@@ -746,7 +746,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(project => saveDirectorStyle(project, command.style), '保存导演规则');
       return outcome(current.revision, { styleId: command.style.id });
     }
-    if (command.name === 'character.vector-skin.create' || command.name === 'character.vector-skin.paint') {
+    if (command.name === 'character.vector-skin.create' || command.name === 'character.vector-skin.paint' || command.name === 'character.vector-skin.weight') {
       const service = new CharacterVectorSkinService();
       const changed = editorProjectStore.editProjectWithResult(project => {
         if (command.name === 'character.vector-skin.create') {
@@ -754,7 +754,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           const skin = service.list(next, command.characterId).find(row => row.partId === command.partId);
           return { project: next, value: { skinId: skin?.id, changedAnchors: 0 } };
         }
-        const result = service.paint(project, command.characterId, command.skinId, command.stroke);
+        const result = command.name === 'character.vector-skin.weight'
+          ? service.setAnchorWeight(project, command.characterId, command.skinId, command.edit)
+          : service.paint(project, command.characterId, command.skinId, command.stroke);
         return { project: result.project, value: { skinId: command.skinId, changedAnchors: result.changedAnchors } };
       }, '修改矢量蒙皮权重');
       return outcome(current.revision, { command: command.name, ...changed.value });

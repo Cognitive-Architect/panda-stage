@@ -89,3 +89,65 @@ it('keeps manual anchor correspondence after inserting a point and deforms a han
   expect(sameWrist.key).not.toBe(wrist.key);
   expect(remapped.overrides.get(sameWrist.key)).toEqual([{ boneId: THIRD, weight: 1 }]);
 });
+
+it('smooths from adjacent anchors without rewriting the wrist, and applies an exact 0.25 share', () => {
+  const { fixture, skinned } = setup();
+  const anchors = service.brushSource(skinned, fixture.characterId, SKIN).anchors;
+  const at = (index: number) => anchors.find(row => row.legacyKey === `0:0:${index}`)!;
+  const tune = (project: typeof skinned, anchorKey: string, boneId: string, weight: number) =>
+    service.setAnchorWeight(project, fixture.characterId, SKIN, { anchorKey, boneId, weight }).project;
+  let project = tune(tune(skinned, at(1).key, VECTOR_SKIN_BONE_A_ID, 1), at(3).key, VECTOR_SKIN_BONE_A_ID, 1);
+  project = tune(project, at(2).key, THIRD, 1);
+  const smoothed = service.paint(project, fixture.characterId, SKIN, {
+    points: [at(2).point], radius: 2, strength: 0.5, mode: 'smooth',
+  });
+  // Fill and stroke each carry their own nearby anchor at the elbow.
+  expect(smoothed.changedAnchors).toBeGreaterThan(0);
+  const inspect = (p: typeof skinned, index: number) => service.brushSource(p, fixture.characterId, SKIN).overrides.get(at(index).key)!;
+  expect(inspect(smoothed.project, 2)).toEqual(expect.arrayContaining([
+    { boneId: THIRD, weight: 0.5 }, { boneId: VECTOR_SKIN_BONE_A_ID, weight: 0.5 },
+  ]));
+  const exact = ProjectSchema.parse(JSON.parse(JSON.stringify(tune(smoothed.project, at(2).key, THIRD, 0.25))));
+  expect(inspect(exact, 2)).toEqual(expect.arrayContaining([
+    { boneId: THIRD, weight: 0.25 }, { boneId: VECTOR_SKIN_BONE_A_ID, weight: 0.75 },
+  ]));
+  expect(inspect(exact, 3)).toEqual(inspect(project, 3));
+});
+
+it('keeps both coincident ellipse endpoints assigned after reopening and remeshing, with no seam when the elbow bends', () => {
+  const { fixture, skinned } = setup();
+  const address = { animationId: VECTOR_SKIN_DEFINITION_ID, frameOrdinal: 0, nodePath: ['sleeve'] };
+  const ellipse = setNativeGraphicDrawing(skinned, { ...address, drawing: {
+    geometry: { kind: 'ellipse', x: 10, y: 5, width: 100, height: 60 }, fill: '#33aa66', stroke: null, opacity: 1,
+  } }).project;
+  const source = service.brushSource(ellipse, fixture.characterId, SKIN);
+  const first = source.anchors.find(row => row.legacyKey === '0:0:0')!;
+  const last = source.anchors.find(row => row.key === first.seamPeerKey)!;
+  expect(last.point).toEqual(first.point);
+  const written = service.setAnchorWeight(ellipse, fixture.characterId, SKIN, { anchorKey: first.key, boneId: THIRD, weight: 1 });
+  expect(written.changedAnchors).toBe(2);
+  const authored = written.project.animations.find(row => row.id === VECTOR_SKIN_DEFINITION_ID) as FlaGraphicDefinition;
+  const region = authored.flaGraphicSharedShapeOverrides!['0']![JSON.stringify(address.nodePath)]!.regions[0]!;
+  const contours = structuredClone(region.contours);
+  contours[0]!.commands.splice(1, 0, { type: 'L', x: 110, y: 45 });
+  const inserted = setNativeGraphicDrawing(written.project, { ...address, geometryOnly: true, drawing: {
+    geometry: { kind: 'pen', contours }, fill: '#33aa66', stroke: null, opacity: 1,
+  } }).project;
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(inserted)));
+  const remapped = service.brushSource(reopened, fixture.characterId, SKIN);
+  const start = remapped.anchors.find(anchor => anchor.address.anchorIndex === 0)!;
+  const end = remapped.anchors.find(anchor => anchor.key === start.seamPeerKey)!;
+  expect(end.key).not.toBe(last.key);
+  expect(remapped.overrides.get(start.key)).toEqual([{ boneId: THIRD, weight: 1 }]);
+  expect(remapped.overrides.get(end.key)).toEqual([{ boneId: THIRD, weight: 1 }]);
+  const posed = new CharacterBoneService().applyBonePose(withVectorSkinClip(reopened, fixture), {
+    shotId: fixture.shotId, layerId: fixture.layerId, boneId: THIRD, timeMs: 1_000,
+  }, { 'transform.rotationDeg': 32 });
+  const commands = evaluateVectorSkinVisual(posed, fixture, 1_000).sleeveRegion.contours[0]!.commands;
+  expect(commands[0]!.type).toBe('M');
+  expect(commands.at(-2)!.type).toBe('C');
+  const startPoint = commands[0]!, endPoint = commands.at(-2)!;
+  if (startPoint.type !== 'M' || endPoint.type !== 'C') throw new Error('Missing closed ellipse');
+  expect(endPoint.x).toBeCloseTo(startPoint.x);
+  expect(endPoint.y).toBeCloseTo(startPoint.y);
+});

@@ -1,11 +1,12 @@
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { afterEach, expect, it } from 'vitest';
-import { CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
+import { CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService, CharacterVectorSkinService, LayerService, ShotService, characterBoneWorldRestTransforms, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { adaptiveCharacterOf, buildBoneFixture, buildLegPairFixture, LEG_PAIR_BONE_IDS, withBones } from '../helpers/boneTreeFixtures';
 import { buildProject, IDS } from './domain/testProject';
+import { buildVectorSkinFixture, VECTOR_SKIN_BONE_A_ID, VECTOR_SKIN_BONE_B_ID } from '../helpers/vectorSkinFixtures';
 
 const sessionId = '13900000-0000-4000-8000-000000000001';
 const requestId = '13900000-0000-4000-8000-000000000002';
@@ -25,6 +26,25 @@ function open(project: Project) {
 }
 
 afterEach(() => { editorProjectStore.clear(); });
+
+it('writes an exact vector-skin anchor weight through Animator and rejects a stale revision', () => {
+  const fixture = buildVectorSkinFixture();
+  const service = new CharacterVectorSkinService();
+  const project = service.create(fixture.project, fixture.characterId, {
+    partId: fixture.sleevePartId, boneIds: [VECTOR_SKIN_BONE_A_ID, VECTOR_SKIN_BONE_B_ID],
+  });
+  const skinId = service.list(project, fixture.characterId)[0]!.id;
+  const anchor = service.brushSource(project, fixture.characterId, skinId).anchors.find(row => row.legacyKey === '0:0:2')!;
+  const session = open(project);
+  const command = { name: 'character.vector-skin.weight', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    characterId: fixture.characterId, skinId, edit: { anchorKey: anchor.key, boneId: VECTOR_SKIN_BONE_A_ID, weight: 0.25 } };
+  expect(run(command)).toMatchObject({ ok: true, data: { skinId, changedAnchors: 1 } });
+  const edited = editorProjectStore.getSnapshot()!;
+  expect(service.brushSource(edited.project, fixture.characterId, skinId).overrides.get(anchor.key))
+    .toEqual([{ boneId: VECTOR_SKIN_BONE_A_ID, weight: 0.25 }, { boneId: VECTOR_SKIN_BONE_B_ID, weight: 0.75 }]);
+  expect(run(command)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(edited);
+});
 
 it('creates an ordinary Character from current Project art in one editable History entry', () => {
   const project = buildProject();

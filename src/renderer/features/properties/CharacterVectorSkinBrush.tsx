@@ -20,6 +20,8 @@ export function CharacterVectorSkinBrush({ snapshot, character, skinId, disabled
   const [cursor, setCursor] = useState<Point>();
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+  const [exact, setExact] = useState(false);
+  const [activeAnchor, setActiveAnchor] = useState<{ key: string; revision: number; instance: number | null }>();
   const stroke = useRef<{ pointerId: number; revision: number; instance: number | null; stroke: VectorSkinBrushStroke } | undefined>(undefined);
   const data = useMemo(() => {
     if (!expanded) return null;
@@ -31,6 +33,9 @@ export function CharacterVectorSkinBrush({ snapshot, character, skinId, disabled
   if (!source) return <p role="alert">{data?.error}</p>;
   const { anchors, visual, skin, overrides, automatic } = source;
   const boneId = skin.boneIds.includes(selectedBone) ? selectedBone : skin.boneIds[0]!;
+  const anchor = activeAnchor?.revision === snapshot.revision && activeAnchor.instance === editorProjectStore.getProjectInstanceId()
+    ? anchors.find(row => row.key === activeAnchor.key) : undefined;
+  const anchorWeights = anchor && (overrides.get(anchor.key) ?? overrides.get(anchor.legacyKey) ?? automatic(anchor.point));
   const bounds = anchors.reduce((b, { point }) => ({
     minX: Math.min(b.minX, point.x), minY: Math.min(b.minY, point.y), maxX: Math.max(b.maxX, point.x), maxY: Math.max(b.maxY, point.y),
   }), { minX: 0, minY: 0, maxX: 1, maxY: 1 });
@@ -61,6 +66,7 @@ export function CharacterVectorSkinBrush({ snapshot, character, skinId, disabled
       </select></label>
       <label>笔刷<select value={mode} disabled={disabled} onChange={event => setMode(event.target.value as typeof mode)}>
         <option value="add">增加权重</option><option value="subtract">减少权重</option>
+        <option value="smooth">抹平相邻锚点权重</option>
         <option value="unbound">局部不绑定</option><option value="local-rebind">仅此处重新自动绑定</option>
       </select></label>
       <label>半径<input type="number" min={1} max={8192} value={radius} disabled={disabled}
@@ -118,6 +124,36 @@ export function CharacterVectorSkinBrush({ snapshot, character, skinId, disabled
         {cursor && <circle cx={cursor.x} cy={cursor.y} r={radius} fill="none" stroke="#bdfdec" strokeDasharray="3 2" />}
       </g>
     </svg>
+    <details open={exact} onToggle={event => setExact(event.currentTarget.open)}>
+      <summary>精确编辑锚点权重</summary>
+      {exact && <>
+        <label>锚点<select disabled={disabled} value={anchor?.key ?? ''} onChange={event => setActiveAnchor({
+          key: event.target.value, revision: snapshot.revision, instance: editorProjectStore.getProjectInstanceId(),
+        })}>
+          <option value="">选择当前原稿中的锚点</option>
+          {anchors.map((row, index) => <option key={row.key} value={row.key}>
+            {index + 1} · ({Math.round(row.point.x)}, {Math.round(row.point.y)})
+          </option>)}
+        </select></label>
+        {anchor && <form key={`${snapshot.revision}:${anchor.key}:${boneId}`} onSubmit={event => {
+          event.preventDefault(); setError('');
+          try {
+            if (disabled || !activeAnchor || editorProjectStore.getSnapshot()?.revision !== activeAnchor.revision ||
+              editorProjectStore.getProjectInstanceId() !== activeAnchor.instance)
+              throw new Error('锚点所在工程已变化，请重新选择。');
+            const weight = Number(new FormData(event.currentTarget).get('weight'));
+            editorProjectStore.editProject(project => service.setAnchorWeight(project, character.id, skinId,
+              { anchorKey: anchor.key, boneId, weight }).project, '精确设置矢量蒙皮权重');
+            setActiveAnchor({ ...activeAnchor, revision: editorProjectStore.getSnapshot()!.revision });
+            setStatus('已按输入设置权重，其余骨骼分摊剩余权重。');
+          } catch (cause) { setError(cause instanceof Error ? cause.message : '权重未提交。'); }
+        }}>
+          <label>当前骨骼权重<input name="weight" type="number" min={0} max={1} step="any" required disabled={disabled}
+            defaultValue={Number((anchorWeights?.find(row => row.boneId === boneId)?.weight ?? 0).toFixed(6))} /></label>
+          <button type="submit" disabled={disabled}>应用精确权重</button>
+        </form>}
+      </>}
+    </details>
     {status && <small role="status">{status}</small>}
     {error && <p role="alert">{error}</p>}
   </div>;

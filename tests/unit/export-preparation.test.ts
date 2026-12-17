@@ -1991,6 +1991,7 @@ describe('ExportPreparationService', () => {
       if (prepared.status !== 'PREPARATION_READY') throw new Error('Short definition could not be frozen');
       const frozen = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);
       expect(frozen.candidate.project.shots[0]?.projectedCompositionId).toBe(compositionId);
+      if (!frozen.candidate.scope) throw new Error('Short definition was frozen without an export scope');
       const scope = resolveExportScope(frozen.candidate.project, frozen.candidate.scope);
       expect(formalFrameCount(scope.durationMs, 24)).toBe([1, 2, 4][index]);
       fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
