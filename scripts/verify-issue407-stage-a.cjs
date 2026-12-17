@@ -17,6 +17,7 @@ const { createHash } = require('node:crypto');
 const { deflateSync } = require('node:zlib');
 const {
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   writeFileSync,
 } = require('node:fs');
@@ -456,11 +457,13 @@ async function main() {
   const acceptanceRoot = startupAcceptanceRoot;
   const evidenceDir = resolve(startupArgs.evidenceDir || join(acceptanceRoot, 'evidence'));
   const outPath = resolve(startupArgs.out || join(acceptanceRoot, 'issue408-stage-a-receipt.json'));
-  const rasterSource = join(acceptanceRoot, 'issue407-stage-a-raster.fla');
-  const renderSource = join(acceptanceRoot, 'issue407-stage-a-render.fla');
-  const latencySource = join(acceptanceRoot, 'issue407-stage-a-latency.fla');
-  const failureSource = join(acceptanceRoot, 'issue407-stage-a-failure.fla');
   mkdirSync(acceptanceRoot, { recursive: true });
+  // No verifier may overwrite a fixture from another run or a supplied FLA.
+  const fixtureRoot = mkdtempSync(join(acceptanceRoot, 'fla-inspection-'));
+  const rasterSource = join(fixtureRoot, 'issue407-stage-a-raster.fla');
+  const renderSource = join(fixtureRoot, 'issue407-stage-a-render.fla');
+  const latencySource = join(fixtureRoot, 'issue407-stage-a-latency.fla');
+  const failureSource = join(fixtureRoot, 'issue407-stage-a-failure.fla');
   mkdirSync(evidenceDir, { recursive: true });
   mkdirSync(startupUserData, { recursive: true });
 
@@ -485,6 +488,15 @@ async function main() {
     const project = await openEmptyFlaProject(mainWindow, acceptanceRoot, `Issue407 Stage A ${Date.now()}`, waitForSelector);
     const initialProject = readProjectState(project.projectRoot);
     assert(initialProject.assetCount === 0, 'Stage A acceptance project was not empty.');
+
+    const editState = `({
+      revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision,
+      dirty: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState,
+      undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount,
+    })`;
+    const initialEditState = await evaluate(mainWindow, editState);
+    assert(initialEditState.revision !== undefined && initialEditState.undo !== undefined &&
+      initialEditState.dirty !== undefined, 'Editor state is not observable.');
 
     const visibleFlaAlerts = `[...document.querySelectorAll(
       '[data-testid="asset-library"] [role="alert"], [data-testid="fla-review-portal"] [role="alert"]'
@@ -572,14 +584,22 @@ async function main() {
         cancelledLabelPresent: details?.textContent?.includes('USER_CANCELLED'),
         diagnosticCollapsed: details?.open === false && Boolean(details.querySelector('pre')?.textContent.trim()),
         visibleText: text,
+        onlyOneExit: f3?.querySelectorAll('button').length === 1,
+        noImportControls: !document.querySelector(
+          '[data-testid="fla-review-dialog"], [data-testid="fla-snapshot-import"], [data-testid="fla-frame-sequence-import"]'
+        ),
       };
     })()`);
+    await click(mainWindow, '[data-testid="fla-stage-f3-details"] summary');
+    genuineFailure.diagnosticExpanded = await evaluate(mainWindow,
+      `Boolean(document.querySelector('[data-testid="fla-stage-f3-details"][open] pre')?.checkVisibility())`);
     genuineFailure.screenshot = await capture(
       mainWindow,
       join(evidenceDir, 'stage-a-genuine-failure-f3.png'),
     );
     await closeBlockedReview(mainWindow);
 
+    const finalEditState = await evaluate(mainWindow, editState);
     const projectAfter = readProjectState(project.projectRoot);
     const sourceAfter = {
       raster: sha256(rasterSource),
@@ -616,7 +636,11 @@ async function main() {
         zeroRasterHandoff.rasterCount === 0 && !zeroRasterHandoff.stageAPresent &&
         !zeroRasterHandoff.f3Present && !zeroRasterHandoff.successInterstitialPresent,
       genuineFailureRoutesToF3: genuineFailure.f3Rendered && genuineFailure.route === 'blocked' &&
-        genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent && genuineFailure.diagnosticCollapsed,
+        genuineFailure.hasReturn && !genuineFailure.hasRetry && !genuineFailure.cancelledLabelPresent &&
+        genuineFailure.diagnosticCollapsed && genuineFailure.diagnosticExpanded &&
+        genuineFailure.onlyOneExit && genuineFailure.noImportControls &&
+        genuineFailure.visibleText === '无法读取素材',
+      editorUnchangedDuringInspection: JSON.stringify(initialEditState) === JSON.stringify(finalEditState),
       projectUnchangedDuringInspection: initialProject.jsonSha256 === projectAfter.jsonSha256 &&
         initialProject.assetCount === projectAfter.assetCount,
       sourceFlaUnchanged: Object.keys(sourceBefore).length === Object.keys(sourceAfter).length &&
@@ -712,7 +736,6 @@ async function main() {
         stageB: 'covered by verify:issue403-raster-containment',
         stageD: 'covered by verify:issue396-stage-d',
         stageE: 'covered by verify:issue399-stage-e',
-        stageF: 'covered by verify:issue402-stage-f',
         stageG: 'covered by verify:issue405-stage-g',
       },
       response,

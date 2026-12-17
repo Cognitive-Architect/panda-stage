@@ -51,7 +51,6 @@
     "verify:fla-compatibility": "pnpm build && electron scripts/verify-fla-compatibility.cjs",
     "verify:issue396-stage-d": "pnpm build && electron scripts/verify-issue396-stage-d.cjs",
     "verify:issue399-stage-e": "pnpm build && electron scripts/verify-issue399-stage-e.cjs",
-    "verify:issue402-stage-f": "pnpm build && electron scripts/verify-issue402-stage-f.cjs",
     "verify:issue403-raster-containment": "pnpm build && node scripts/verify-issue403-raster-containment.cjs",
     "verify:issue405-stage-g": "pnpm build && electron scripts/verify-issue405-stage-g.cjs",
     "verify:issue407-stage-a": "pnpm build && electron scripts/verify-issue407-stage-a.cjs",
