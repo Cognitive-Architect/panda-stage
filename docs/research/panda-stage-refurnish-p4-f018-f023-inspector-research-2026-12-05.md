@@ -5,6 +5,14 @@
 来源：[#1546](https://github.com/Cognitive-Architect/panda-stage/issues/1546) F018–F023、Owner Windows 实机回执、现有代码和历史产品合同。F024 仅作为跨面板推广关联，不扩大本次六项研究范围。
 状态：READ-ONLY SOURCE RESEARCH；无代码实施授权、无新工单、无独立 Electron/实际 FLA 运行证据。Owner 安装版 SHA 未核实。背景代理不可用，本次直接查阅源码。研究文档保存到已有 docs/research 目录。
 
+## 现行追踪
+
+本文保留 2026-12-05 的研究证据；当前分工以 [#1546 实机反馈与施工归属](https://github.com/Cognitive-Architect/panda-stage/issues/1546) 为准，不从本文另开任务。
+
+- F018 的独立控制层、统一选区和批量入口分别由 [#1580](https://github.com/Cognitive-Architect/panda-stage/issues/1580)、[#1581](https://github.com/Cognitive-Architect/panda-stage/issues/1581)、[#1584](https://github.com/Cognitive-Architect/panda-stage/issues/1584) 接手。确认替代路径可用再退旧入口。
+- F019/F023 分别跟随 [#1587](https://github.com/Cognitive-Architect/panda-stage/issues/1587) 的样板/可达性与 [#1582](https://github.com/Cognitive-Architect/panda-stage/issues/1582) 的删除规则；F020/F021 跟随 [#1588](https://github.com/Cognitive-Architect/panda-stage/issues/1588) 的状态与首键。
+- F022 的产品续验归 [#1605](https://github.com/Cognitive-Architect/panda-stage/issues/1605)。当前整备已退役下文所述的旧样本白名单，改由正式预览身份验证承接覆盖；这不代表原始 Adobe 样本或 Owner 安装版验收已通过。
+
 ## 1. 结论
 
 | 编号 | 根因 / 证据 | 建议优先级 | 定性 |
