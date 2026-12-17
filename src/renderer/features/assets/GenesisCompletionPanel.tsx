@@ -4,15 +4,15 @@ import { useActionWorkbench } from '../actions/actionWorkbench';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import './genesis-completion.css';
-import { inspectGenesisFiles } from './inspectGenesisFiles';
+import { inspectGenesisCompletionSources, inspectGenesisFiles, planAvailableGenesisCompletion } from './inspectGenesisFiles';
 import { useContext, useRef, useState, useSyncExternalStore } from 'react';
-import { applyGenesisCompletion, completionLegacyFaces, completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionChoice, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
+import { applyGenesisCompletion, completionLegacyFaces, completionSourceAssetIds, listGenesisCompletion, type CompletionChoice, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
 const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
-type Batch = ReturnType<typeof planGenesisCompletion>;
+type Batch = ReturnType<typeof planAvailableGenesisCompletion>;
 
 export function GenesisCompletionPanel() {
   const actions = useContext(GenesisScriptContext);
@@ -73,17 +73,13 @@ export function GenesisCompletionPanel() {
       return [{ row, choice }];
     });
     if (!selected.length) throw new Error('请选择需要完善的项目和来源。');
-    const needed = (choice: Parameters<typeof completionSourceAssetIds>[1]) => completionSourceAssetIds(current.project, choice);
-    const ids = [...new Set(selected.flatMap(({ choice }) => needed(choice)))];
-    const { ready } = await inspectGenesisFiles(current, instance, ids);
-    const legal = selected.filter(({ choice }) => needed(choice).every(id => ready.has(id)));
-    const unavailable = selected.filter(item => !legal.includes(item));
-    const batch = planGenesisCompletion(current.project, legal.map(item => item.choice));
+    const { available, unavailable } = await inspectGenesisCompletionSources(current, instance, selected.map(item => item.choice));
+    const batch = planAvailableGenesisCompletion(current.project, available);
     setAcceptActionChanges(false);
     setPreview({ base: current, instance, batch, issues: [
-      ...unavailable.map(item => `${item.row.name}：来源文件不可用`),
-      ...batch.skipped.map(item => `${legal[item.index]?.row.name}：${item.message}`),
-      ...batch.retained.map(item => `${legal[item.index]?.row.name}：${item.message}`),
+      ...unavailable.map(index => `${selected[index]?.row.name}：来源文件不可用`),
+      ...batch.skipped.map(item => `${selected[item.index]?.row.name}：${item.message}`),
+      ...batch.retained.map(item => `${selected[item.index]?.row.name}：${item.message}`),
     ] });
   }
   async function apply(instance: number) {
