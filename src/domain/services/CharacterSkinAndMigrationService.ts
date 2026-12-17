@@ -1124,10 +1124,8 @@ export function replaceCharacterDefinitionInPlace(
     const singleTranslationAxis = properties && properties.includes('transform.offsetX') !== properties.includes('transform.offsetY');
     const nativeSubset = !!sourceMotion && (!!sourceMotion.nativeChannelSubset || !!singleTranslationAxis);
     const sourceTracks = source && 'kind' in source ? source.boneTracks ?? [] : [];
-    const retainSourceBasis = !!sourceMotion && (nativeSubset ||
-      (event.directionSign === -1 && sourceTracks.some(track => offsets(track.property))) ||
-      sourceTracks.some(track => track.offsetBasis));
-    const byId = !retainSourceBasis && dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
+    let retainSourceBasis = nativeSubset;
+    const byId = !sourceMotion && dstActions.find(a => a.id === srcActionId && (!('kind' in a) || !a.instanceScope));
     if (byId) return byId.id;
     if (sourceMotion && source && 'kind' in source && sourceChar.mode === 'adaptive-parts' &&
         targetChar.mode === 'adaptive-parts' && targetChar.bones?.length) {
@@ -1148,6 +1146,9 @@ export function replaceCharacterDefinitionInPlace(
         });
         const options = { rules, rootMotionMode: sourceMotion.rootMotionMode, allowExaggeration: sourceMotion.allowExaggeration };
         plan = planUniversalMotionRetarget(project, sourceMotion.universalMotionId, targetChar.id, options);
+        // The mixer mirrors in character space. Reuse the full catalog tracks
+        // when they can express the motion directly, including quarter turns.
+        if (event.directionSign === -1 && plan.translationBakeSlots.length) retainSourceBasis = true;
         if (!retainSourceBasis && plan.translationBakeSlots.length) {
           const samples = Math.ceil(plan.durationMs * project.fps / 1000);
           const canBake = samples < 1200;
@@ -1159,7 +1160,21 @@ export function replaceCharacterDefinitionInPlace(
       } catch { return null; }
       let tracks: Readonly<NonNullable<LayeredCharacterAction['boneTracks']>>;
       const selected = (property: string) => !nativeSubset || !properties || properties.some(value => value === property);
-      if (retainSourceBasis) {
+      const plannedTracks = mixedActions.get(placementKey)?.baked ? plan.boneTracks : plan.boneTracks.filter(track =>
+        !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
+      // A one-axis motion owns one direction even without an explicit mask.
+      // Preserve it if the catalog would split it into two independent writers.
+      const splitBones = new Set<string>();
+      if (!retainSourceBasis) {
+        for (const rule of sourceMotion.rules) {
+          const targetId = plan.rules.find(row => row.sourceSlot === rule.sourceSlot)?.targetBoneId;
+          if (targetId && sourceTracks.filter(t => t.boneId === rule.targetBoneId && offsets(t.property)).length === 1 &&
+              plannedTracks.filter(t => t.boneId === targetId && offsets(t.property)).length === 2) {
+            splitBones.add(targetId);
+          }
+        }
+      }
+      if (retainSourceBasis || splitBones.size) {
         const sourceWorld = characterBoneWorldRestTransforms(sourceChar);
         const targetWorld = characterBoneWorldRestTransforms(targetChar);
         const reference = findUniversalMotion(project.universalMotions, sourceMotion.universalMotionId)?.referenceSkeleton;
@@ -1168,6 +1183,7 @@ export function replaceCharacterDefinitionInPlace(
           const sourceBone = sourceChar.bones?.find(bone => bone.id === rule.targetBoneId);
           const targetBone = targetChar.bones?.find(bone => bone.id === targetRule?.targetBoneId);
           if (!sourceBone || !targetBone || !targetRule) return [];
+          if (!retainSourceBasis && !splitBones.has(targetBone.id)) return [];
           const refLength = reference?.find(bone => bone.slot === rule.sourceSlot)?.length;
           const proportion = universalMotionTranslationScale(targetRule, refLength, targetBone.length) /
             universalMotionTranslationScale(rule, refLength, sourceBone.length);
@@ -1190,23 +1206,39 @@ export function replaceCharacterDefinitionInPlace(
           return [...translations, ...plan.boneTracks.filter(track => track.boneId === targetBone.id &&
             !offsets(track.property) && selectedTracks.some(authored => authored.property === track.property))];
         });
+        if (!retainSourceBasis) tracks = [...tracks, ...plannedTracks.filter(track => !splitBones.has(track.boneId))];
         const end = characterActionSourceExtentMs(source);
-        tracks = tracks.map(track => {
-          const last = track.keys.at(-1)!;
-          return last.timeMs >= end ? track : { ...track, keys: [...track.keys, { ...last, timeMs: end }] };
-        });
+        // Keep an extent anchor only if filtering actually removed the end.
+        if (tracks.length && tracks.every(track => track.keys.at(-1)!.timeMs < end)) {
+          const [first, ...rest] = tracks;
+          const last = first!.keys.at(-1)!;
+          tracks = [{ ...first!, keys: [...first!.keys, { ...last, timeMs: end }] }, ...rest];
+        }
       } else {
-        tracks = mixedActions.get(placementKey)?.baked ? plan.boneTracks : plan.boneTracks.filter(track =>
-          !plan.translationBakeChannels.some(channel => channel.boneId === track.boneId && channel.property === track.property));
+        tracks = plannedTracks;
       }
       if (!tracks.length) return null;
-      const serializeTracks = (rows: typeof tracks) => JSON.stringify([...rows].sort((a, b) =>
-        a.boneId.localeCompare(b.boneId) || a.property.localeCompare(b.property)));
-      const trackSignature = serializeTracks(tracks);
+      const sorted = (rows: typeof tracks) => [...rows].sort((a, b) =>
+        a.boneId.localeCompare(b.boneId) || a.property.localeCompare(b.property));
+      const expected = sorted(tracks);
+      const matchesTracks = (rows: typeof tracks) => rows.length === expected.length && sorted(rows).every((row, i) => {
+        const original = expected[i]!;
+        if (row.boneId !== original.boneId || row.property !== original.property ||
+            JSON.stringify(row.offsetBasis) !== JSON.stringify(original.offsetBasis) || row.keys.length !== original.keys.length) return false;
+        // Only the derived translation value can pick up roundoff on a scale round trip.
+        // Never quantize persisted keys or relax comparison of timing and easing.
+        return row.keys.every(({ value, ...key }, j) => {
+          const { value: other, ...otherKey } = original.keys[j]!;
+          return (value === other || (offsets(row.property) &&
+            Math.abs(value - other) <= 8 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(other)))) &&
+            JSON.stringify(key) === JSON.stringify(otherKey);
+        });
+      });
       // Selecting an action's only authored axis is not a partial action when
       // the resulting tracks are identical to the complete catalog plan.
-      const equivalentToFull = !plan.translationBakeSlots.length && trackSignature === serializeTracks(plan.boneTracks);
-      const storesSubset = nativeSubset && !equivalentToFull;
+      const equivalentToFull = !plan.translationBakeSlots.length && matchesTracks(plan.boneTracks);
+      const storesSubset = !equivalentToFull && (!!sourceMotion.nativeChannelSubset ||
+        sourceTracks.some(track => !selected(track.property)));
       // Masks are authored against this source action's output bones. Resolve
       // each through the same slot mapping as its regenerated destination.
       const maskBones = new Map<string, string[]>();
@@ -1225,7 +1257,7 @@ export function replaceCharacterDefinitionInPlace(
           item.rootMotionMode === plan.rootMotionMode && item.allowExaggeration === sourceMotion.allowExaggeration &&
           JSON.stringify(item.rules) === JSON.stringify(plan.rules) &&
           [...dstActions, ...generatedActions].some(action => action.id === item.generatedActionId &&
-            'kind' in action && !action.instanceScope && !action.tracks.length && serializeTracks(action.boneTracks ?? []) === trackSignature));
+            'kind' in action && !action.instanceScope && !action.tracks.length && matchesTracks(action.boneTracks ?? [])));
       if (matchingMapping) {
         generatedByAction.set(placementKey, matchingMapping.generatedActionId);
         return matchingMapping.generatedActionId;

@@ -1121,56 +1121,27 @@ export function CharacterMotionLane({
       // frame belongs to it, keep the viewer in that cycle instead of seeking
       // an approximate frame in another occurrence.
       timelineUiStore.seek(focus?.at ?? currentTimeMs, shot.durationMs);
-      if (!shiftKey) {
-        setSelectedKey({
+      const sourceMarkerFocus = { shotTimeMs: timelineUiStore.getSnapshot().currentTimeMs, mappingKey: markerMappingKey };
+      const instance = { shotId: shot.id, ...identity, loopIndex: instanceRef.loopIndex };
+      setSelectedKey((current) => {
+        const previous = current?.instance;
+        if (!shiftKey || current?.targetId !== targetKey || !previous ||
+            previous.layerId !== identity.layerId || previous.eventId !== identity.eventId ||
+            previous.actionId !== identity.actionId) {
+          return {
+            targetId: targetKey, timesMs: [timeMs], sourceMarkerFocus,
+            instance: { ...instance, sourceFrameTimesMs: [sourceFrameTimeMs] },
+          };
+        }
+        const nextFrames = toggleMotionKeyTime(previous.sourceFrameTimesMs, sourceFrameTimeMs);
+        if (!nextFrames.length) return null;
+        return {
           targetId: targetKey,
-          timesMs: [timeMs],
-          sourceMarkerFocus: { shotTimeMs: timelineUiStore.getSnapshot().currentTimeMs, mappingKey: markerMappingKey },
-          instance: {
-            shotId: shot.id,
-            ...identity,
-            loopIndex: instanceRef.loopIndex,
-            sourceFrameTimesMs: [sourceFrameTimeMs],
-          },
-        });
-      } else {
-        setSelectedKey((current) => {
-          const sameInstance = Boolean(
-            current?.instance &&
-            current.instance.layerId === identity.layerId &&
-            current.instance.eventId === identity.eventId &&
-            current.instance.actionId === identity.actionId,
-          );
-          if (!current || current.targetId !== targetKey || !sameInstance) {
-            return {
-              targetId: targetKey,
-              timesMs: [timeMs],
-              instance: {
-                shotId: shot.id,
-                ...identity,
-                loopIndex: instanceRef.loopIndex,
-                sourceFrameTimesMs: [sourceFrameTimeMs],
-              },
-            };
-          }
-          const currentFrames = current.instance?.sourceFrameTimesMs ?? [];
-          const nextFrames = toggleMotionKeyTime(currentFrames, sourceFrameTimeMs);
-          return nextFrames.length > 0
-            ? {
-                targetId: targetKey,
-                timesMs: nextFrames
-                  .map((frameTimeMsSource) => instanceProjectSourceFrame(frameTimeMsSource))
-                  .filter((time): time is number => time !== null),
-                instance: {
-                  shotId: shot.id,
-                  ...identity,
-                  loopIndex: instanceRef.loopIndex,
-                  sourceFrameTimesMs: nextFrames,
-                },
-              }
-            : null;
-        });
-      }
+          ...(nextFrames.length === 1 ? { sourceMarkerFocus } : {}),
+          timesMs: nextFrames.map(instanceProjectSourceFrame).filter((time): time is number => time !== null),
+          instance: { ...instance, sourceFrameTimesMs: nextFrames },
+        };
+      });
       return;
     }
     if (!baseSelected) selectionStore.selectCharacterAction(null);

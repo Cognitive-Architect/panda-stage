@@ -769,7 +769,7 @@ it.each([false, true])('drags the named half-speed source without overwriting th
     .toEqual([0, 2, 4, 20]);
 });
 
-it('keeps a skipped source key as the paste target until the user moves the playhead', async () => {
+it.each(['click', 'shift', 'toggle'])('keeps a skipped source key as the paste target until the user moves the playhead (%s)', async mode => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const r = twoCopyRig();
   const project = applyCharacterActionEventSourceMapping(r.project, { shotId: IDS.shot, layerId: r.layerId, eventId: EVENT_A },
@@ -781,11 +781,31 @@ it('keeps a skipped source key as the paste target until the user moves the play
     await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '1000')!.click());
     await act(async () => lane.draw());
     await act(async () => lane.button('[data-testid="character-motion-copy-pose"]').click());
-    await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+    if (mode !== 'click') {
+      const toggle = async (time: string) => {
+        await act(async () => {
+          lane.markers().find(row => row.dataset.sourceFrameTimeMs === time)!.dispatchEvent(
+            new MouseEvent('click', { bubbles: true, shiftKey: true }));
+        });
+        await act(async () => lane.draw());
+      };
+      if (mode === 'shift') {
+        await toggle('1000');
+        expect(lane.selectedMarkers()).toHaveLength(0);
+        await toggle('42');
+      } else {
+        await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+        await toggle('0');
+        await toggle('0');
+        expect(lane.selectedMarkers().map(row => row.dataset.sourceFrameTimeMs)).toEqual(['42']);
+      }
+    } else {
+      await act(async () => lane.markers().find(row => row.dataset.sourceFrameTimeMs === '42')!.click());
+    }
     await act(async () => lane.draw());
     await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());
     const keys = () => actionOf(editorProjectStore.getSnapshot()!.project, COPY_A).tracks[0]!.keys;
-    expect(keys().find(key => key.timeMs === 42)?.value).toBe(keys().find(key => key.timeMs === 1000)?.value);
+    expect(keys().map(key => key.value)).toEqual([0, 20, 18, 20]);
     const afterFirstPaste = keys();
     await act(async () => lane.draw());
     await act(async () => lane.button('[data-testid="character-motion-paste-pose"]').click());

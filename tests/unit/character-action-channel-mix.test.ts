@@ -113,4 +113,46 @@ describe('Expansion #1774 action channel mix', () => {
     expect(result.values).toEqual([{ target: armTarget, property: 'transform.offsetX', value: 15 }]);
   });
 
+  it.each(['override', 'additive'] as const)('mixes native %s and oblique offsets along the same axis', blendMode => {
+    const offset = (value: number, oblique: boolean) => LayeredCharacterActionSchema.parse({
+      ...action, tracks: [], boneTracks: [{
+        boneId: rightArm, property: 'transform.offsetX', keys: keys(0, 0, value),
+        offsetBasis: oblique ? { x: { x: 1, y: 0 }, y: { x: 1, y: 1 } } : undefined,
+      }],
+    });
+    const native = { ...segment, weight: 1, blendMode, action: offset(10, false) };
+    const projected = { ...segment, eventId: id(26), weight: 1, action: offset(5, true) };
+    for (const segments of [[native, projected], [projected, native]]) {
+      if (blendMode === 'override') {
+        const posed = mixCharacterActionSegments({ layerId, character, segments, baseValues: [
+          { target: armTarget, property: 'transform.offsetX', value: 10 },
+          { target: armTarget, property: 'transform.offsetY', value: 10 },
+        ] });
+        // Native X=10 and oblique X=5 (rig X=15) share the same underlying pose.
+        expect(arm(posed)).toBeCloseTo(12.5);
+        const vertical = { ...segment, eventId: id(27), weight: 1, action: LayeredCharacterActionSchema.parse({
+          ...action, tracks: [], boneTracks: [{ boneId: rightArm, property: 'transform.offsetY', keys: keys(0, 0, 10) }],
+        }) };
+        const combined = mix(...segments, vertical);
+        expect(combined.values.find(row => row.property === 'transform.offsetX')?.value).toBeCloseTo(12.5);
+      }
+      const mixed = mix(...segments);
+      expect(arm(mixed)).toBe(blendMode === 'override' ? 7.5 : 15);
+      expect(mixed.channelMix[0]?.contributors.map(row => row.weight)).toEqual(
+        blendMode === 'override' ? [0.5, 0.5] : [1, 1]);
+    }
+  });
+
+  it.each([0, 1])('keeps basis scale out of contribution weights with unused Y shear %s', shear => {
+    const offsets = LayeredCharacterActionSchema.parse({ ...action, tracks: [], boneTracks: [{
+      boneId: rightArm, property: 'transform.offsetX', keys: keys(0, 0, 5),
+      offsetBasis: { x: { x: 2, y: 0 }, y: { x: shear, y: 1 } },
+    }] });
+    for (const blendMode of ['override', 'additive'] as const) {
+      const result = mix({ ...segment, action: offsets, blendMode, weight: 1 });
+      expect(arm(result)).toBeCloseTo(10);
+      expect(result.channelMix[0]?.contributors[0]?.weight).toBeCloseTo(1);
+    }
+  });
+
 });

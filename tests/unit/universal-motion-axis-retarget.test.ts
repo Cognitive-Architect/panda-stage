@@ -41,6 +41,10 @@ function rig(parentRotation = 0) {
 
 describe('Expansion #1777 axis retargeting', () => {
   it.each([
+    { name: 'independent one-axis actions, priority 0', angle: 45, length: 20, independent: true, priority: 0,
+      observeBoth: true, masks: ['all', 'all'], first: [10.6066, -3.5355], back: [10, 5] },
+    { name: 'independent one-axis actions, priority 2', angle: 45, length: 20, independent: true, priority: 2,
+      observeBoth: true, masks: ['all', 'all'], first: [10.6066, -3.5355], back: [10, 5] },
     { name: 'complementary axes', angle: 45, length: 20, masks: ['x', 'y'], first: [10.6066, -3.5355], back: [10, 5] },
     { name: 'complementary priorities', angle: 45, length: 20, masks: ['x', 'y'], priority: 2, observeBoth: true, first: [10.6066, -3.5355], back: [10, 5] },
     { name: 'full and X-only at 90°', angle: 90, length: 20, masks: ['all', 'x'], amplifySecond: true, first: [5, -15], back: [15, 5] },
@@ -49,12 +53,21 @@ describe('Expansion #1777 axis retargeting', () => {
     { name: 'both axes mirrored', angle: 90, length: 20, masks: ['xy'], mirror: true, first: [5, 10], back: [-10, 5] },
     { name: 'mirrored source with rotated parent', sourceAngle: 90, angle: 0, length: 20, masks: ['x'], mirror: true, first: [0, 5], back: [5, 0] },
     { name: 'full library reuses equivalent original on return', angle: 0, length: 20, masks: ['y'], roundTripCapacity: true, first: [0, 5], back: [0, 5] },
+    { name: 'unequal track durations at capacity', angle: 45, length: 20, masks: ['all'], shortY: true,
+      rotation: true, roundTripCapacity: true, first: [7.0711, 7.0711], back: [0, 10] },
+    { name: 'equivalent single-axis placements', angle: 45, length: 20, masks: ['all', 'y'], single: true,
+      first: [3.5355, 3.5355], back: [0, 5] },
+    { name: 'uneven proportions at capacity', angle: 0, length: 23, masks: ['y'], roundTripCapacity: true, first: [0, 5.75], back: [0, 5] },
+    { name: 'mirrored uneven proportions at capacity', angle: 0, length: 23, masks: ['all'], mirror: true,
+      roundTripCapacity: true, first: [0, 5.75], back: [0, 5] },
     { name: 'complementary half weights', angle: 45, length: 20, masks: ['x', 'y'], weight: 0.5, first: [5.3033, -1.7678], back: [5, 2.5] },
     { name: 'explicit ratio', angle: 90, length: 40, masks: ['y'], explicit: true, first: [15, 0], back: [0, 15] },
     { name: 'automatic ratio', angle: 90, length: 40, masks: ['y'], first: [10, 0], back: [0, 5] },
     { name: 'mirrored X', angle: 90, length: 20, masks: ['x'], mirror: true, first: [0, 10], back: [-10, 0] },
     { name: 'mirrored Y', angle: 90, length: 20, masks: ['y'], mirror: true, first: [5, 0], back: [0, 5] },
     { name: 'unclamps the unedited rotation on return', angle: 0, length: 20, masks: ['y+r'], rotation: true, first: [0, 5], back: [0, 5] },
+    { name: 'reuses the rotated full action for a mirrored placement at capacity', angle: 90, length: 40,
+      masks: ['all'], mirror: true, full: true, first: [10, 0], back: [0, 5] },
     { name: 'reuses a full equivalent action at capacity', angle: 0, length: 40, masks: ['y'], full: true, first: [0, 10], back: [0, 5] },
   ])('keeps the masked placement through replacement: $name', spec => {
     const { project, characterId, layerId, shotId } = rig(spec.sourceAngle);
@@ -71,9 +84,10 @@ describe('Expansion #1777 axis retargeting', () => {
             ...(spec.rotation ? { minDeg: -5, maxDeg: 5 } : {}) }],
       }], voiceProfiles: [...project.voiceProfiles, { ...voice, id: voiceId, characterId: targetId }],
       universalMotions: [{ ...motion, channels: [
-        ...motion.channels.filter(track => !spec.full && !spec.roundTripCapacity || track.property === 'transform.offsetY').map(track =>
+        ...motion.channels.filter(track => !spec.full && !spec.roundTripCapacity && !spec.single || track.property === 'transform.offsetY').map(track =>
           track.property === 'transform.offsetX' ? { ...track, keys: track.keys.map(key =>
-            ({ ...key, interpolationToNext: 'linear', value: key.value * 2 })) } : track),
+            ({ ...key, interpolationToNext: 'linear', value: key.value * 2 })) } : spec.shortY
+            ? { ...track, keys: track.keys.map(key => ({ ...key, timeMs: key.timeMs / 2 })) } : track),
         ...(spec.rotation ? [{ slot: 'torso', property: 'transform.rotationDeg', keys: [
           { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 1000, value: 20, interpolationToNext: 'linear' },
         ] }] : []),
@@ -92,6 +106,14 @@ describe('Expansion #1777 axis retargeting', () => {
           rules: plan.rules, rootMotionMode: plan.rootMotionMode, allowExaggeration: false }],
       }) });
     }
+    const yMotionId = crypto.randomUUID();
+    if (spec.independent) {
+      const original = prepared.universalMotions![0]!;
+      prepared = ProjectSchema.parse({ ...prepared, universalMotions: [
+        { ...original, channels: [original.channels[0]] },
+        { ...original, id: yMotionId, name: 'Vertical only', channels: [original.channels[1]] },
+      ] });
+    }
     const placed = applyUniversalMotionRetarget(prepared, motionId, {
       shotId, layerId, startMs: 0, endMs: 1000, rules: [makeRule(torso)],
     }).project;
@@ -99,7 +121,12 @@ describe('Expansion #1777 axis retargeting', () => {
       row.id !== characterId ? row : { ...row, actions: [...row.actions!, ...Array.from({ length: 63 }, (_, i) =>
         ({ ...row.actions![0]!, id: crypto.randomUUID(), name: `Filler ${i}` }))] }) });
     const event = all.shots[0]!.timelineEvents.find(row => row.type === 'character-action' && row.layerId === layerId)!;
-    const masked = ProjectSchema.parse({ ...all, shots: all.shots.map(shot => shot.id !== shotId ? shot : {
+    const pair = spec.independent ? applyUniversalMotionRetarget(all, yMotionId, {
+      shotId, layerId, startMs: 0, endMs: 1000, rules: [makeRule(torso)],
+    }) : undefined;
+    const masked = pair ? ProjectSchema.parse({ ...pair.project, shots: pair.project.shots.map(shot => ({
+      ...shot, timelineEvents: shot.timelineEvents.map(row => row.id === pair.eventId ? { ...row, priority: spec.priority } : row),
+    })) }) : ProjectSchema.parse({ ...all, shots: all.shots.map(shot => shot.id !== shotId ? shot : {
       ...shot, timelineEvents: [...shot.timelineEvents.filter(row => row !== event),
         ...spec.masks.map((mask, i) => ({ ...event, ...(i ? { id: crypto.randomUUID() } : {}),
           directionSign: spec.mirror ? -1 : 1, priority: i ? spec.priority : undefined, weight: spec.weight,
@@ -114,6 +141,12 @@ describe('Expansion #1777 axis retargeting', () => {
     const sample = (p: Project, boneId: string) => evaluateShotAtTime(p.shots[0]!, 500, p)
       .layers.find(row => row.id === layerId)!.characterBonePose!.find(row => row.boneId === boneId)!.values;
     const targetValues = sample(reopened, handId);
+    if (spec.single) expect(reopened.characters.find(row => row.id === targetId)?.actions).toHaveLength(1);
+    if (spec.shortY) {
+      const action = reopened.characters.find(row => row.id === targetId)?.actions?.[0];
+      expect(action && 'kind' in action && action.boneTracks?.find(track => track.property === 'transform.offsetY')
+        ?.keys.map(key => key.timeMs)).toEqual([0, 500]);
+    }
     if (spec.mirror) {
       const original = sample(masked, torso);
       expect(original.offsetX).toBeCloseTo(spec.back[0]!);
@@ -148,13 +181,21 @@ describe('Expansion #1777 axis retargeting', () => {
       expect(evaluateAnimationTrackAtTime(captured.channels.find(row => row.property === 'transform.offsetX')!, 500)).toBeCloseTo(3.5355);
       expect(evaluateAnimationTrackAtTime(captured.channels.find(row => row.property === 'transform.offsetY')!, 500)).toBeCloseTo(3.5355);
     }
-    if (spec.full) expect(reopened.characters.find(row => row.id === targetId)?.actions).toHaveLength(64);
+    if (spec.full) {
+      const actions = reopened.characters.find(row => row.id === targetId)?.actions;
+      expect(actions).toHaveLength(64);
+      expect(reopened.shots[0]!.timelineEvents).toContainEqual(expect.objectContaining({ id: event.id, actionId: actions?.[0]?.id }));
+    }
     const back = replaceCharacterDefinitionInPlace(reopened, { shotId, layerId, targetCharacterId: characterId }).project;
     const sourceValues = sample(back, torso);
     expect(sourceValues.offsetX).toBeCloseTo(spec.back[0]!);
     expect(sourceValues.offsetY).toBeCloseTo(spec.back[1]!);
     if (spec.rotation) expect(sourceValues.rotationDeg).toBeCloseTo(10);
-    if (spec.roundTripCapacity) expect(back.characters.find(row => row.id === characterId)?.actions).toHaveLength(64);
+    if (spec.roundTripCapacity) {
+      expect(back.characters.find(row => row.id === characterId)?.actions).toHaveLength(64);
+      expect(back.shots[0]!.timelineEvents).toContainEqual(expect.objectContaining({ id: event.id, actionId: placed.characters
+        .find(row => row.id === characterId)?.actions?.[0]?.id }));
+    }
   });
 
   it('uses the built-in Walk reference skeleton when replacing a selected stride axis', () => {

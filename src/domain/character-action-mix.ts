@@ -227,40 +227,69 @@ function blendChannel(base: number, writer: ChannelWriter): number {
   return blended * scaleFactor + additive;
 }
 
+function unitAxis(axis: Point): Point {
+  const length = Math.hypot(axis.x, axis.y);
+  return { x: axis.x / length, y: axis.y / length };
+}
+
+function inOffsetBasis({ x, y }: BoneOffsetBasis, p: Point): Point {
+  const determinant = x.x * y.y - x.y * y.x;
+  return {
+    x: (y.y * p.x - y.x * p.y) / determinant,
+    y: (x.x * p.y - x.y * p.x) / determinant,
+  };
+}
+
 function mixBoneOffsets(base: Point, writers: readonly OffsetWriter[], previous: readonly OffsetContribution[]) {
-  if (!writers.some(writer => writer.basis && skewed(writer.basis))) {
-    return mixOrthogonalOffsets(base, writers.map(writer => {
-      const length = Math.hypot(writer.axis.x, writer.axis.y);
-      return { ...writer, axis: { x: writer.axis.x / length, y: writer.axis.y / length },
-        value: writer.value * length, reference: writer.reference * length };
-    }), previous);
+  // Basis length scales displacement, never the segment's blend weight.
+  const normalized = writers.map(writer => {
+    const length = Math.hypot(writer.axis.x, writer.axis.y);
+    return { ...writer, axis: unitAxis(writer.axis),
+      value: writer.value * length, reference: writer.reference * length };
+  });
+  if (!normalized.some(writer => !writer.additive && writer.basis && skewed(writer.basis))) {
+    return mixOrthogonalOffsets(base, normalized, previous);
   }
   // Rig rest spaces are rotational, but older files can contain an oblique
   // basis. Keep their affine behavior: measure each axis using the inverse
-  // basis, mix in that basis, then project back. Native channels go first.
-  const groups = new Map<string, { basis: BoneOffsetBasis; writers: OffsetWriter[] }>();
-  for (const writer of writers) {
-    const key = writer.basis ? JSON.stringify(writer.basis) : '';
-    const group = groups.get(key) ?? { basis: writer.basis ?? NATIVE_BONE_OFFSET_BASIS, writers: [] };
-    group.writers.push({ ...writer, axis: NATIVE_BONE_OFFSET_BASIS[writer.sourceAxis] });
-    groups.set(key, group);
+  // basis, mix in that basis, then project back. Parallel overrides share
+  // a channel even when one of them was authored in the native frame.
+  const additive = normalized.filter(writer => writer.additive);
+  const overrides = normalized.filter(writer => !writer.additive).map(writer => {
+    const basis = writer.basis ? { x: unitAxis(writer.basis.x), y: unitAxis(writer.basis.y) } : NATIVE_BONE_OFFSET_BASIS;
+    return { ...writer, basis, key: writer.basis ? JSON.stringify(basis) : '' };
+  });
+  const oblique = overrides.filter(writer => skewed(writer.basis)).sort((a, b) => a.key.localeCompare(b.key));
+  const groups = new Map<string, { basis: BoneOffsetBasis; writers: typeof overrides }>();
+  for (const writer of overrides) {
+    const { x, y } = writer.axis;
+    const frame = oblique.find(({ axis }) => Math.abs(x * axis.y - y * axis.x) <= 1e-9) ?? writer;
+    const group = groups.get(frame.key) ?? { basis: frame.basis, writers: [] };
+    group.writers.push({ ...writer, axis: NATIVE_BONE_OFFSET_BASIS[frame.sourceAxis] });
+    groups.set(frame.key, group);
   }
   let point = base, contributions = previous;
-  for (const [, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
-    const { x, y } = group.basis;
-    const determinant = x.x * y.y - x.y * y.x;
-    const local = (p: Point): Point => ({
-      x: (y.y * p.x - y.x * p.y) / determinant, y: (x.x * p.y - x.y * p.x) / determinant,
+  for (const [, { basis, writers: group }] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    // Parallel channels can have different origins. Compare their displacements
+    // from the same pose, including any preceding group at this priority.
+    const local = inOffsetBasis(basis, point);
+    const converted = group.map(writer => {
+      const axis = writer.axis.x ? 'x' : 'y';
+      const direction = writer.basis[writer.sourceAxis];
+      const sign = direction.x * basis[axis].x + direction.y * basis[axis].y < 0 ? -1 : 1;
+      const delta = writer.value - inOffsetBasis(writer.basis, point)[writer.sourceAxis];
+      return { ...writer, value: local[axis] + sign * delta };
     });
-    const mixed = mixOrthogonalOffsets(local(point), group.writers, contributions.map(contribution => ({
-      source: contribution.source, vector: local(contribution.vector),
+    const mixed = mixOrthogonalOffsets(local, converted, contributions.map(contribution => ({
+      source: contribution.source, vector: inOffsetBasis(basis, contribution.vector),
     })));
-    point = projectOffset(group.basis, mixed);
+    point = projectOffset(basis, mixed);
     contributions = mixed.contributions.map(contribution => ({
-      source: contribution.source, vector: projectOffset(group.basis, contribution.vector),
+      source: contribution.source, vector: projectOffset(basis, contribution.vector),
     }));
   }
-  return { ...point, contributions };
+  // Relative offsets are vectors in rig space. Add them after every override.
+  return mixOrthogonalOffsets(point, additive, contributions);
 }
 
 /**
