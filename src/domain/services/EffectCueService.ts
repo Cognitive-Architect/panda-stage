@@ -218,6 +218,14 @@ export function effectDrivers(shot: Shot): { driver: EffectDriver; label: string
   ].sort((a, b) => a.timeMs - b.timeMs);
 }
 
+export function effectCueFollowingAudioIds(shot: Shot, cue: EffectCue): ReadonlySet<string> {
+  const audioIds = new Set(cue.audioClipIds);
+  const dialogueIds = new Set(cue.dialogueIds ?? []);
+  for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
+  for (const clipId of cue.lockedAudioClipIds ?? []) audioIds.delete(clipId);
+  return audioIds;
+}
+
 /** Move the same ordinary editable tracks in the originating editor transaction. */
 export function followEffectCues(previous: Project, edited: Project): Project {
   let changed = false;
@@ -243,10 +251,8 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       };
       const keep = (value: number, oldValue?: number) =>
         shift(value, oldValue, frameTimeMs(frameIndexForTimeMs(value)) === value);
-      const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds), audioIds = new Set(cue.audioClipIds);
-      const dialogueIds = new Set(cue.dialogueIds ?? []);
-      for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
-      for (const clipId of cue.lockedAudioClipIds ?? []) audioIds.delete(clipId);
+      const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds);
+      const dialogueIds = new Set(cue.dialogueIds ?? []), audioIds = effectCueFollowingAudioIds(shot, cue);
       shot = { ...shot, layers: shot.layers.map(layer => {
         if (!layerIds.has(layer.id)) return layer;
         const oldLayer = old.layers.find(row => row.id === layer.id);

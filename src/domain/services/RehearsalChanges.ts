@@ -840,4 +840,4 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
   };
 }
 
-export { lookup as readRehearsalValue };
+export { lookup as readRehearsalValue, trackIdentity as rehearsalTrackIdentity };
