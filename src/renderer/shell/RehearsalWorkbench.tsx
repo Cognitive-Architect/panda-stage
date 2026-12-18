@@ -1,5 +1,6 @@
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { DirectorIntentControls } from './DirectorIntentControls';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -66,8 +67,8 @@ type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview }: {
-  projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview }: {
+  projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -439,6 +440,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
+    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets} revision={revision}
+      blocked={!session || pending} dispatch={task => handle(task)} />
     <div className="rehearsal-workbench-edit">
       <label>试演对象 <select value={dialogueId} onChange={e => {
         setDialogueId(e.target.value);

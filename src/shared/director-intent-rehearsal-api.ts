@@ -1,0 +1,35 @@
+import { z } from 'zod';
+
+const Id = z.uuid();
+const clock = z.int().nonnegative();
+const range = z.strictObject({ startMs: clock, endMs: clock }).refine(r => r.startMs < r.endMs);
+const intention = z.enum(['suspicion', 'shock', 'anger', 'fear', 'comedy']);
+export const DirectorIntentLabels = { suspicion: '怀疑', shock: '震惊', anger: '愤怒', fear: '害怕', comedy: '喜剧' } as const;
+const beat = z.strictObject({
+  layerId: Id, purpose: z.string().trim().min(1).max(140), concealment: z.string().trim().max(140),
+  revealMs: clock, curve: z.array(z.strictObject({ timeMs: clock, mood: intention, intensity: z.number().min(0).max(1) })).min(1).max(8),
+});
+const variant = z.strictObject({
+  intent: intention, beat, actionId: Id.optional(), delayMs: clock.max(3000).optional(),
+  micro: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('keep') }), z.strictObject({ kind: z.literal('still'), eventId: Id }),
+    z.strictObject({ kind: z.literal('slower'), eventId: Id, playbackRate: z.number().min(0.25).max(0.95) }),
+    z.strictObject({ kind: z.literal('prop'), layerId: Id, assetId: Id }),
+  ]).optional(),
+});
+export const IntentRehearsalStart = z.strictObject({
+  kind: z.literal('intent-start'), expectedRevision: clock, shotId: Id, dialogueId: Id,
+  eventId: Id, borrow: z.array(range).max(8).optional(),
+  plan: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('intent'), variants: z.array(variant).length(5)
+      .refine(rows => new Set(rows.map(row => row.intent)).size === 5, 'Provide the five different creative readings.') }),
+    z.strictObject({ kind: z.literal('wait'), beat }),
+  ]),
+});
+export const IntentRehearsalNote = z.strictObject({
+  kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
+  saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),
+});
+export const IntentRehearsalReveal = z.strictObject({ kind: z.literal('intent-reveal'), expectedRevision: clock, setId: Id });
+export type IntentInput = z.infer<typeof IntentRehearsalStart>;
+export type IntentNote = Pick<z.infer<typeof IntentRehearsalNote>, 'saw' | 'unclear'>;

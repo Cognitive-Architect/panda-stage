@@ -1,4 +1,6 @@
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
+import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import type { RepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
@@ -48,6 +50,7 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
+  intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -292,6 +295,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       sets.set(set.id, set);
       return result({ status: 'voice-audition-ready', setId: set.id, revision, candidates, readOnly: true });
     }
+    if (action.kind === 'intent-start') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
+      const base = editor.current.project;
+      const draft = planDirectorIntentTrials(base, action);
+      const set: Set = { id: crypto.randomUUID(), goal: '导演意图排练', base, revision: editor.current.revision,
+        shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
+          revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
+        } };
+      const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
+      const candidates = order.map(({ row }, index) => {
+        const item = makeCandidate(set, row.title, ProjectSchema.parse(row.project), []);
+        return { id: item.id, label: '盲看 ' + String(index + 1), version: item.version, changed: 0 };
+      });
+      sets.set(set.id, set);
+      return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length });
+    }
+
     if (action.kind === 'casting-audition') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '镜头已修改，请重新试镜。' };
       const { input } = action;
@@ -523,6 +543,49 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (!selected) return { ok: false, code: 'INVALID_REQUEST', message: '请选择已预览的试音组合。' };
       return result({ status: 'voice-audition-revealed', candidateId: action.candidateId, evidence: selected,
         level: set.voiceAudition?.level, applied: false, artisticApproval: false });
+    }
+    if (set.intent) {
+      const blind = set.intent;
+      if (set.revision !== editor.current.revision && action.kind !== 'release')
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新开始盲看。' };
+      if (!blind.revealed && !['intent-note', 'intent-reveal', 'preview', 'release'].includes(action.kind))
+        return { ok: false, code: 'INVALID_REQUEST', message: '先盲看并留下观察，再揭示意图；暂不提供名称、采纳、比较差异或留存。' };
+      if (blind.revealed && !['intent-reveal', 'preview', 'compare', 'observe', 'confirm', 'retain', 'release'].includes(action.kind))
+        return { ok: false, code: 'INVALID_REQUEST', message: '此组只能回看、对照或采纳已盲评的确切原版；另起排练处理新派生。' };
+      const reviewed = (entry: Candidate) => blind.viewed.get(entry.id) === entry.version &&
+        blind.notes.get(entry.id)?.version === entry.version;
+      if (action.kind === 'release' && action.candidateId)
+        return { ok: false, code: 'INVALID_REQUEST', message: '盲看可结束整组，不能改变候选次序。' };
+      if (action.kind === 'intent-note') {
+        const entry = set.candidates.get(action.candidateId);
+        if (blind.revealed || action.expectedRevision !== set.revision || !entry || blind.viewed.get(entry.id) !== entry.version)
+          return { ok: false, code: 'INVALID_REQUEST', message: '请先打开同一匿名候选的静音预览，再填写观察。' };
+        blind.notes.set(entry.id, { saw: action.saw, unclear: action.unclear, version: entry.version });
+        return result({ noted: true, notedCount: blind.notes.size, requiredCount: set.candidates.size });
+      }
+      if (action.kind === 'intent-reveal') {
+        if (action.expectedRevision !== set.revision || ![...set.candidates.values()].every(reviewed))
+          return { ok: false, code: 'INVALID_REQUEST', message: '每个匿名候选都须先记录看出谁在装、哪里不清楚，再揭示。' };
+        blind.revealed = true;
+        return result({ candidates: [...set.candidates.values()].map((row, index) => ({
+          ...summary(row, set.base), blindLabel: '盲看 ' + String(index + 1), observation: blind.notes.get(row.id),
+        })), unavailableWaitsMs: blind.skipped, directorChoiceRequired: true });
+      }
+      if (!blind.revealed && action.kind === 'preview') {
+        const entry = set.candidates.get(action.candidateId);
+        if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silentIntentPreview(entry.project), action.shotId))
+          return { ok: false, code: 'INVALID_REQUEST', message: '只可播放这个盲看集合内的候选。请先关闭其他预览。' };
+        blind.viewed.set(entry.id, entry.version);
+        return result({ status: 'previewed', candidateId: entry.id, version: entry.version, revision: set.revision,
+          silent: true, subtitlesHidden: true, artisticApproval: false });
+      }
+      if (action.kind === 'confirm' || action.kind === 'retain') {
+        const entry = set.candidates.get(action.candidateId);
+        if (!entry || !reviewed(entry) || (action.kind === 'confirm' && !action.directorNote))
+          return { ok: false, code: 'INVALID_REQUEST', message: '只可选用已盲看并记录的确切候选版本；采纳时请由导演写下理由。' };
+      }
+    } else if (action.kind === 'intent-note' || action.kind === 'intent-reveal') {
+      return { ok: false, code: 'INVALID_REQUEST', message: '这不是导演意图排练组。' };
     }
     if (set.castingOnly && action.kind !== 'compare' && action.kind !== 'observe' && action.kind !== 'preview' && action.kind !== 'release')
       return { ok: false, code: 'INVALID_REQUEST', message: '试镜只读；通过正式换角工作流再采用。' };
