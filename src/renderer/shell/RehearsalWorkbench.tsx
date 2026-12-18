@@ -1,3 +1,4 @@
+import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
@@ -12,7 +13,7 @@ import './rehearsal-workbench.css';
 
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
-type Candidate = { id: string; label: string; version: number; changed: number; historicalOnly?: true; alreadyPresent?: true };
+type Candidate = { id: string; label: string; version: number; changed: number; historicalOnly?: true; alreadyPresent?: true; sharedImpact?: { affectedShotIds: string[] } };
 type PickDetail = {
   path: RehearsalSelector[];
   before?: unknown; current?: unknown; after?: unknown;
@@ -287,6 +288,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       {setId && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
+    <FootContactRehearsalControls shot={shot} characters={characters} disabled={!session || pending}
+      start={operation => handle(async run => {
+        const proposal = await run({ kind: 'start', goal: '只调整这一次抬跟', shotIds: [shot.id], expectedRevision: revision,
+          allowSharedDefinitions: true, variants: [
+            { label: 'B · 只抬跟', operations: [{ ...operation, delayFrames: 0 }] },
+            ...(operation.delayFrames > 0 ? [{ label: `C · 抬跟再晚 ${operation.delayFrames} 帧`, operations: [operation] }] : []),
+          ] });
+        setSetId(String(proposal.setId));
+        setCandidates(proposal.candidates as Candidate[]);
+        if (Array.isArray(proposal.limitations)) setNotice(proposal.limitations.join(''));
+      })} />
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
@@ -298,11 +310,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
           await refresh(run);
         })}>留存</Button>
+        {candidate.sharedImpact && <span>角色动作库会变化，需确认 {candidate.sharedImpact.affectedShotIds.length} 个镜头的引用范围。</span>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
         <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
-            ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}) });
+            ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
+            ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
           if (confirmed.status === 'retention-incomplete') {
             setPartialCandidateId(candidate.id);
             reportCoverage(confirmed);
@@ -312,7 +326,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           setPartialCandidateId(undefined);
           setNotice(confirmed.changed ? '已采纳；原候选可从留存中找回。' : '这版没有需要修改的内容。');
           reportCoverage(confirmed);
-        })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : '采纳'}</Button>
+        })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button>
       </div>)}
       {candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}

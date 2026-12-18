@@ -1,4 +1,5 @@
 import { FootContactObservationSchema, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
+import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
 import { ActionReferenceSelectionSchema } from '../domain/models/actionReference';
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
@@ -780,6 +781,9 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep,
   dialogueCreateStep, dialogueEditStep,
+  z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
+    sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
+    delayFrames: z.number().int().min(0).max(92), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('subtitle.style.duplicate'), styleId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('subtitle.style.delete'), styleId: z.uuid(), confirm: z.literal(true) }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
@@ -1193,6 +1197,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('motion.bake.restore'), controllerId: z.uuid(), startMs: TimeMsSchema,
         legacyExpressionIds: z.array(z.uuid()).optional() }),
       z.strictObject({ kind: z.literal('motion.controllers'), controllers: LayerProceduralControllersSchema }),
+      z.strictObject({ kind: z.literal('contact.mark'), timeMs: TimeMsSchema, mark: z.strictObject({
+        id: z.uuid().optional(), name: NameSchema, kind: LayerContactKindSchema,
+        start: LayerContactPointSchema, end: LayerContactPointSchema.optional(),
+      }) }),
+      z.strictObject({ kind: z.literal('contact.remove'), markId: z.uuid() }),
       z.strictObject({ kind: z.literal('warp.clear') }),
     ]) }),
   layerTemporalEditStep.extend(GuardedScene),

@@ -1,3 +1,4 @@
+import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
@@ -181,9 +182,39 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
         revision: editor.current.revision, scopeOptions, candidates: new Map() };
-      const candidates = action.variants.map(variant => summary(build(set, variant), set.base));
+      const limitations: string[] = [];
+      const hasLocalSteps = action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse'));
+      const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
+      for (const variant of action.variants) {
+        try {
+          candidates.push(summary(build(set, variant), set.base));
+        } catch (error) {
+          const step = variant.operations.length === 1 ? variant.operations[0] : undefined;
+          if (!(error instanceof FootContactRehearsalLimit) || step?.name !== 'foot-contact.rehearse') throw error;
+          // A candidate that cannot be solved does not discard siblings. Keep a
+          // bounded, explicitly labelled alternative inside this read-only set.
+          const alternatives = [
+            ...(step.delayFrames > 1 ? [{ ...step, delayFrames: Math.floor(step.delayFrames / 2) }] : []),
+            { ...step, delayFrames: step.delayFrames > 0 ? 1 : 0, heelLiftDeg: step.heelLiftDeg / 2 },
+          ];
+          let replacement = false;
+          for (const alternative of alternatives) {
+            try {
+              const label = (variant.label.slice(0, 77) + ` · 改为 ${alternative.heelLiftDeg}°／晚 ${alternative.delayFrames} 帧`).slice(0, 120);
+              candidates.push(summary(build(set, { label, operations: [alternative] }), set.base));
+              limitations.push(variant.label + '不可达，已另列减量候选。');
+              replacement = true;
+              break;
+            } catch (alternativeError) {
+              if (!(alternativeError instanceof FootContactRehearsalLimit)) throw alternativeError;
+            }
+          }
+          if (!replacement) limitations.push(variant.label + '不可达，未找到可用减量候选。');
+        }
+      }
       sets.set(set.id, set);
       return result({ setId: set.id, revision: set.revision, candidates,
+        ...(limitations.length ? { limitations } : {}),
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 

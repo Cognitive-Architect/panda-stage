@@ -3,6 +3,8 @@ import { prepareShotCamera } from '../../domain/shot-camera';
 import { cameraLayerTransform } from '../../domain/camera-projection';
 import { prepareShot } from '../../domain/prepared-shot';
 import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
+
+import { rehearseFootContact } from '../../domain/services/FootContactRehearsalService';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
@@ -502,6 +504,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'foot-contact.rehearse':
+            return rehearseFootContact(project, operation);
           case 'subtitle.style.duplicate':
             return new SubtitleStyleService().duplicate(project, operation.styleId, operation.title);
           case 'subtitle.style.delete':

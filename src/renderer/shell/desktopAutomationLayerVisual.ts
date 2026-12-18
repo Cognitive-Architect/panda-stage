@@ -1,3 +1,4 @@
+import { editLayerContactMark } from '../../domain/services/LayerContactMarkService';
 import { legacyCharacterBakeExpressions } from '../../domain/services/CharacterControllerService';
 import { bakeLayerMotionRange, editLayerMotionBake } from '../../domain/services/ProceduralMotionBakeService';
 import { LayerService, evaluateShotAtTime, type Layer, type Project, type Shot } from '../../domain';
@@ -14,7 +15,7 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
   const warp = active?.pinWarp;
   return {
     shotId: shot.id, layerId: layer.id,
-    authored: { maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
+    authored: { contactMarks: layer.contactMarks ?? [], maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
       proceduralMotion: layer.proceduralMotion ?? [],
       characterBakeRanges: (layer.controllerUnboundRanges ?? []).map(range => ({ ...range,
         legacyExpressions: legacyCharacterBakeExpressions(project, shot, layer, range.controllerId, range.startMs),
@@ -77,6 +78,10 @@ export function applyDesktopLayerVisual(project: Project, { shotId, layerId, edi
     case 'motion.bake.restore':
       updated = editLayerMotionBake(project, { ...edit, shotId, layerId });
       timeMs = edit.kind === 'motion.bake.key' ? edit.key.timeMs : edit.startMs;
+      break;
+    case 'contact.mark':
+    case 'contact.remove':
+      updated = editLayerContactMark(project, shotId, layerId, edit);
       break;
     case 'motion.controllers':
       updated = service.setProceduralMotion(project, shotId, layerId, edit.controllers);

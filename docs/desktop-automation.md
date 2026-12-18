@@ -43,6 +43,12 @@
 
 有自有镜头画面轨迹时，`effects.foot-contact.observe` 的 `camera: "native-shot"` 用正式相机和图层投影反解到工程坐标；外部已测配对可用 `camera: "external-background"`，逐帧提供角色点、分散背景对应和切镜标记。都只返回提议和不确定范围。不要把动画帧、用户手标或模拟踝点测试当成特定实片的识别验收。
 
+在「视图 → 排练 → 试演单次抬跟」选择已有抬跟标记、覆盖该次动作的原动作段和脚骨骼。用鞋跟和前掌手标确定鞋底方向；可选支撑图层，把同一鞋尖锚跟到运动的踏板。不改原动作，并排预览原版、抬跟及延迟版；默认晚两帧，时间从该次自由摆腿段取得，下一落地保持原时刻和姿势。腿够不到或剩余时间不足时不采纳任何改动，可降低抬跟角度或缩短延迟。采纳新增仅供当前角色实例使用的动作，骨骼源键可继续编辑。
+
+需要沿台阶或跟随平台时，在时间轴选场景图层，打开「接触标记」，在画布点两端绘制有边界的地面或座面；轴点和握点只点一次。标记保存在图层局部坐标，跟随可动布景；选中图层会在画布显示。沿用共享布景提取/新建镜头即可复用，也可单独推送或恢复「接触标记」继承。桌面用 `layer.visual.edit` 的 `contact.mark`（`timeMs, mark: {kind,name,start,end?}`，输入是该帧舞台坐标，带既有 ID 时替换）和 `contact.remove`（`markId`），用图层视觉查询读取保存的局部值。
+
+Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，传 `shotId / markerId / sourceEventId / footBoneId / heelLiftDeg / delayFrames`，支撑面在其他图层时传 `supportLayerId`，沿已画的地面线时还传 `supportMarkId`。达不到的版本不会清空可用候选，回执列出减量方案或未找到可行版本。开始时声明 `allowSharedDefinitions: true`，用原版与候选真实预览；采纳前显式复核角色动作库影响，再传 `authorizeSharedImpact: true`。原动作、其他循环及其他镜头不写入。
+
 ## 正式画面观察
 
 `observe.frames` 支持最多 12 个样本和可选 `region:{x,y,width,height}`。区域用输出像素坐标，软件先按正式动画、镜头、遮罩和字幕合成，再从完整像素裁切；不会把孤立图层冒充场景。对照已有已完成观察时传 `compareToJobId`，保持同一工程实例、镜头、帧序列、机位模式、输出尺寸及区域；回执配对实际文件和求值状态。旧图已释放就标不可用，当前图不会冒充旧图。对照和区域是观察功能，不改变正式导出。

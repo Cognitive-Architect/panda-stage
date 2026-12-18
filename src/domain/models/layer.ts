@@ -1,3 +1,4 @@
+import { LayerContactMarksSchema } from './layerContactMark';
 import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
 import { LayerAdjustmentSchema } from './layerAdjustment';
@@ -464,6 +465,7 @@ export const LayerSchema = z
     maskTargets: LayerCoverageMaskTargetsSchema.optional(),
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
+    contactMarks: LayerContactMarksSchema.optional(),
     proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),

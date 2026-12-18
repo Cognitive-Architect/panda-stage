@@ -1,3 +1,4 @@
+import { LayerContactMarksSchema } from './layerContactMark';
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { LayerSourceSchema } from './layer';
@@ -11,6 +12,7 @@ export const SharedSceneOverrideGroupSchema = z.enum([
   'layout',
   'source',
   'hierarchy',
+  'contacts',
 ]);
 
 export type SharedSceneOverrideGroup = z.infer<typeof SharedSceneOverrideGroupSchema>;
@@ -42,6 +44,7 @@ export const SharedSceneMemberSchema = z
     depth: FiniteNumberSchema.min(LAYER_DEPTH_MIN).max(LAYER_DEPTH_MAX).optional(),
     cameraSpace: z.enum(['world', 'screen']).optional(),
     visualEffects: LayerVisualEffectsSchema.optional(),
+    contactMarks: LayerContactMarksSchema.optional(),
     parentMemberId: IdSchema.optional(),
   });
 
