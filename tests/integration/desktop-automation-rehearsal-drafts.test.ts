@@ -366,12 +366,38 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(delta).toMatchObject({ status: 'retained', fullScopedBaseline: false, missingImageIds: [] });
     const liveReplacement = { ...replacement, relativePath: 'assets/replacement.png' };
     await writeFile(path.join(root, liveReplacement.relativePath), newPng);
-    await projects.save(root, { ...large, assets: [largeAsset, liveReplacement], shots: large.shots.map(shot => ({
-      ...shot, layers: shot.layers.map(layer => ({ ...layer, source: { kind: 'asset' as const, assetId: liveReplacement.id } })),
-    })) });
+    // A live edit between preview and first retention cannot silently change
+    // the candidate. Exercise both storage modes through a real reopen.
+    const firstRetentions = [];
+    for (const markers of [[], large.shots[0]!.timelineMarkers]) {
+      const base = { ...large, shots: large.shots.map(shot => ({ ...shot, timelineMarkers: markers })) };
+      editorProjectStore.open(root, base);
+      const take = await submit({ kind: 'start', goal: '保留预览背景', shotIds: [shotId], variants: [
+        { label: '只改标题', operations: [{ name: 'shot.rename', shotId, title: '预览标题' }] },
+      ] });
+      const target = { setId: take.setId, candidateId: take.candidates[0].id };
+      editorProjectStore.editProject(current => ({ ...current, assets: [largeAsset, liveReplacement],
+        shots: current.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => ({
+          ...layer, source: { kind: 'asset' as const, assetId: liveReplacement.id },
+        })) })) }), '换正式背景');
+      await projects.save(root, editorProjectStore.getSnapshot()!.project);
+      expect(await byWorkbench({ kind: 'preview', ...target, shotId })).toMatchObject({ ok: true });
+      expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+      const first = await submit({ kind: 'retain', ...target });
+      expect(first).toMatchObject({ status: 'retained', missingImageIds: [], fullScopedBaseline: !markers.length });
+      firstRetentions.push(first.draftId);
+    }
     close();
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     run = await connect();
+    for (const id of firstRetentions) {
+      const restored = await submit({ kind: 'resume', draftId: id });
+      const target = { setId: restored.setId, candidateId: restored.candidate.id };
+      expect(await byWorkbench({ kind: 'preview', ...target, shotId })).toMatchObject({ ok: true });
+      expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+      expect(await submit({ kind: 'confirm', ...target }))
+        .toMatchObject({ status: 'conflict', revision: 0, mediaChangedIds: [assetId] });
+    }
     const fromDelta = await submit({ kind: 'resume', draftId: delta.draftId });
     expect(fromDelta).toMatchObject({ status: 'resumed', fullScopedBaseline: false, missingImageIds: [] });
     expect(await byWorkbench({ kind: 'preview', setId: fromDelta.setId, candidateId: fromDelta.candidate.id, shotId }))
@@ -398,6 +424,14 @@ it('explicitly keeps a native Project draft across a server restart without expo
       .toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
     expect(mediaSource?.imageIds).toEqual(new Set([assetId]));
+    const beforeDirect = editorProjectStore.getSnapshot();
+    const beforeDirectFile = await readFile(documentFile);
+    for (const candidateId of [fromDelta.candidate.id, pickedOldTitle.candidate.id]) {
+      expect(await submit({ kind: 'confirm', setId: fromDelta.setId, candidateId }))
+        .toMatchObject({ status: 'conflict', revision: 0, mediaChangedIds: [assetId] });
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(beforeDirect);
+    expect(await readFile(documentFile)).toEqual(beforeDirectFile);
     // Retention across generations must not depend on whether a newer live
     // Shot now fits in the full baseline budget.
     const persistChild = (setId: string, candidateId: string) =>

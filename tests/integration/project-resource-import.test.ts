@@ -371,7 +371,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.assets).toEqual(project.assets);
   });
 
-  it.each(['channel', 'pivot'] as const)('invalidates local performance approval for a contributing overlap (%s)', async (kind) => {
+  it.each(['channel', 'pivot', 'crossfade', 'neutral'] as const)('ties approval to the effective overlap (%s)', async (kind) => {
     const work = await createSourceFixture(await makeTempDir('panda-mix-scene-'));
     const actor = work.sourceProject.characters[0]!;
     if (actor.mode !== 'adaptive-parts') throw new Error('Expected a Parts character.');
@@ -386,19 +386,20 @@ describe('ProjectResourceImportService integration', () => {
     actor.parts.push({ ...actor.parts[0]!, partId: disjointPart, drawOrder: 1, displayName: '无关道具', source: { kind: 'source-instance', sourceId: 'unrelated-prop', sourcePoseFrame: 0, effectiveFrame: 0 } });
     actor.actions = [{
       id: actionA, name: '原演法', kind: 'layered',
+      partPivotOffsets: kind === 'neutral' ? [{ partId: part, offset: { x: 100, y: 0 } }] : undefined,
       tracks: [{ partId: part, property: 'transform.rotationDeg',
         keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 30, interpolationToNext: 'linear' }] }],
     }, {
       id: actionB, name: '叠加', kind: 'layered',
-      tracks: [{ partId: part, property: kind === 'pivot' ? 'transform.scaleX' : 'transform.rotationDeg',
-        keys: [0, 250].map(timeMs => ({ timeMs, value: kind === 'pivot' ? 1 : 90, interpolationToNext: 'linear' })) }],
+      tracks: [{ partId: part, property: kind === 'channel' ? 'transform.rotationDeg' : 'transform.scaleX',
+        keys: [0, 250].map(timeMs => ({ timeMs, value: kind === 'channel' ? 90 : 1, interpolationToNext: 'linear' })) }],
     }, {
       id: disjoint, name: '另一通道', kind: 'layered',
       tracks: [{ partId: part, property: 'transform.offsetX',
         keys: [{ timeMs: 0, value: 20, interpolationToNext: 'linear' }, { timeMs: 250, value: 20, interpolationToNext: 'linear' }] }],
     }, {
       id: disjointAction, name: '无关部件', kind: 'layered',
-      tracks: [{ partId: disjointPart, property: 'transform.scaleX',
+      tracks: [{ partId: kind === 'crossfade' ? part : disjointPart, property: 'transform.scaleX',
         keys: [0, 250].map(timeMs => ({ timeMs, value: 1, interpolationToNext: 'linear' })) }],
     }];
     const shotProject = new ShotService().create(work.sourceProject, { name: '落脚', durationMs: 1000 });
@@ -407,9 +408,10 @@ describe('ProjectResourceImportService integration', () => {
     const layerId = first.shots[0]!.layers[0]!.id;
     const project = new LayerService().createFromAdaptiveCharacter(first, shotId, actor.id, { x: 600, y: 300 }).project;
     const otherLayer = project.shots[0]!.layers.find(layer => layer.id !== layerId)!.id;
-    const original = upsertCharacterActionEvent(project, shotId, layerId, { actionId: actionA, startMs: 0, endMs: 500 });
+    const original = upsertCharacterActionEvent(project, shotId, layerId, { actionId: actionA, startMs: 0, endMs: 500,
+      blend: kind === 'neutral' ? { fadeInMs: 100 } : undefined });
     const event = original.shots[0]!.timelineEvents.find(item => item.type === 'character-action')!;
-    const selection = { shotId, layerId, eventId: event.id, startMs: 100, endMs: 300 };
+    const selection = { shotId, layerId, eventId: event.id, startMs: kind === 'neutral' ? 0 : 100, endMs: 300 };
     const projects = new ProjectService();
     const file = path.join(work.sourceRoot, 'project.json');
     await writeFile(file, JSON.stringify(original));
@@ -446,13 +448,55 @@ describe('ProjectResourceImportService integration', () => {
     expect((await review()).performanceHash).toBe(reviewed.performanceHash);
     expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
 
-    const visiblePose = async () => {
+    const visiblePose = async (timeMs = 250) => {
       const saved = (await projects.openReadOnly(work.sourceRoot)).project;
       const shot = saved.shots[0]!;
-      const layer = evaluateShotAtTime(shot, 250, saved).layers.find(item => item.id === layerId)!;
-      const matrix = resolveLayerVisualParts(saved, shot, layer, 250).parts[0]!.imageTransform!;
+      const layer = evaluateShotAtTime(shot, timeMs, saved).layers.find(item => item.id === layerId)!;
+      const matrix = resolveLayerVisualParts(saved, shot, layer, timeMs).parts[0]!.imageTransform!;
       return { rotation: Math.atan2(matrix.b, matrix.a) * 180 / Math.PI, position: [matrix.tx, matrix.ty] };
     };
+    const withPivot = (base: Project, x: number): Project => ({
+      ...base, characters: base.characters.map(character => character.id !== actor.id || character.mode !== 'adaptive-parts' ? character : {
+        ...character, actions: character.actions?.map(action => action.id !== actionB || !('kind' in action) ? action :
+          { ...action, partPivotOffsets: [{ partId: part, offset: { x, y: 0 } }] }),
+      }),
+    });
+
+    if (kind === 'neutral') {
+      // At the first instant of A's fade its authored pivot is inactive.
+      const before = await visiblePose(0);
+      for (const start of [125, 0]) {
+        await projects.save(work.sourceRoot, apply(original, actionB, layerId, start, start + 250));
+        expect(await visiblePose(0)).toEqual(before);
+        expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+        expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+      }
+      expect(await approval('中性缩放不改变演法')).toMatchObject({ ok: true });
+      return;
+    }
+    if (kind === 'crossfade') {
+      // The upper overrides expose the lower pivot only between the 24 fps
+      // probes at 125 and 166 ms. A 60 fps export samples 150 ms.
+      let blend = apply(original, actionB, layerId, 0, 300);
+      for (const fade of [{ fadeInMs: 300, fadeInCurve: { interpolation: 'ease-in' } },
+        { fadeOutMs: 300, fadeOutCurve: { interpolation: 'ease-in' } }] as const) {
+        blend = upsertCharacterActionEvent(blend, shotId, layerId, {
+          actionId: disjointAction, startMs: 0, endMs: 300, blend: { priority: 10, ...fade },
+        });
+      }
+      blend = upsertCharacterActionEvent(blend, shotId, layerId, {
+        actionId: disjointAction, startMs: 0, endMs: 300, weight: 0.495, blend: { priority: 10 },
+      });
+      await projects.save(work.sourceRoot, blend);
+      expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+      const before = await visiblePose(150);
+      await projects.save(work.sourceRoot, withPivot(blend, 100));
+      expect((await visiblePose(150)).position).not.toEqual(before.position);
+      expect((await review()).performanceHash).not.toBe(reviewed.performanceHash);
+      expect(await recommendations()).toMatchObject({ recommendations: [] });
+      expect(await approval('短时改变后拒绝旧凭证')).toMatchObject({ ok: false });
+      return;
+    }
     const before = await visiblePose();
     expect(before.rotation).toBeCloseTo(15);
     if (kind === 'pivot') {
@@ -463,12 +507,6 @@ describe('ProjectResourceImportService integration', () => {
       expect((await review()).performanceHash).toBe(reviewed.performanceHash);
       expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
 
-      const withPivot = (base: Project, x: number): Project => ({
-        ...base, characters: base.characters.map(character => character.id !== actor.id || character.mode !== 'adaptive-parts' ? character : {
-          ...character, actions: character.actions?.map(action => action.id !== actionB || !('kind' in action) ? action :
-            { ...action, partPivotOffsets: [{ partId: part, offset: { x, y: 0 } }] }),
-        }),
-      });
       await projects.save(work.sourceRoot, withPivot(unchanged, 100));
       expect(await visiblePose()).toEqual(before); // Another layer, outside scope, or excluded by the mask.
       expect((await review()).performanceHash).toBe(reviewed.performanceHash);
