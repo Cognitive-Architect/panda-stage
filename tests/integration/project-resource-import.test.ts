@@ -5,7 +5,12 @@ import { applyCharacterActionEventSourceMapping, duplicateCharacterActionForInst
 import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
 import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
-import { readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
+import { ExportPreparationService, readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
+import { AudioClipService } from '../../src/domain/services/AudioClipService';
+import { planCharacterSteps } from '../../src/domain/services/CharacterGaitService';
+import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
+import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { evaluateAnimationTrackAtTime } from '../../src/domain/evaluate-animation-core';
 import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -771,6 +776,213 @@ describe('ProjectResourceImportService integration', () => {
     expect(mixedId).not.toBe(nextId);
     expect(mixed.project.characters.find(item => item.id === targetActor.id)?.actions?.find(item => item.id === mixedId))
       .not.toHaveProperty('borrowedAction');
+  });
+
+  it('bridges a selected version and its reason into a separate saved editable scene and formal sound snapshot (#1842 fixture)', async () => {
+    const original = await createSourceFixture(await makeTempDir('panda-muse-original-'));
+    const sequel = await createSourceFixture(await makeTempDir('panda-muse-sequel-'));
+    const projects = new ProjectService();
+    const userData = await makeTempDir('panda-muse-series-');
+    const sourceActor = original.sourceProject.characters[0]!;
+    const targetActor = sequel.sourceProject.characters[0]!;
+    if (sourceActor.mode !== 'adaptive-parts' || targetActor.mode !== 'adaptive-parts') throw Error('Expected editable Parts');
+    const sourcePart = sourceActor.parts[0]!.partId, targetPart = targetActor.parts[0]!.partId, actionId = randomUUID();
+    sourceActor.actions = [{ id: actionId, name: '试片 · 抬跟', kind: 'layered', tracks: [{
+      partId: sourcePart, property: 'transform.rotationDeg',
+      keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 250, value: 35, interpolationToNext: 'linear' }],
+    }] }];
+    const stage = (work: typeof original, durationMs: number, name: string) => {
+      const project = new ShotService().create(work.sourceProject, { name, durationMs });
+      const shotId = project.shots[0]!.id;
+      const layers = new LayerService();
+      const art = layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: work.bgAssetId,
+        position: { x: 0, y: 0 } });
+      const stage = layers.setBackground(art.project, shotId, art.layer.id);
+      const placed = layers.createFromAdaptiveCharacter(stage, shotId, work.characterId, { x: 400, y: 300 });
+      return { project: placed.project, shotId, layerId: placed.layer.id };
+    };
+    // Small genuine textures, transformed into measured fixture limb sizes.
+    // The first mapped Part remains a separate source-action witness.
+    const bitmap = sequel.sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+    const limbs = Array.from({ length: 6 }, (_, index) => {
+      const segment = index % 3;
+      return {
+        partId: randomUUID(), source: { kind: 'manual' as const, sourceId: 'fixture leg ' + index },
+        visualSource: { kind: 'image' as const, assetId: bitmap.id,
+          imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } },
+        restTransform: { a: 24, b: 0, c: 0, d: segment === 2 ? 20 : 70,
+          tx: index < 3 ? -22 : 23, ty: [0, 59, 119][segment]! },
+        drawOrder: index + 1, visible: true,
+      };
+    });
+    targetActor.parts.push(...limbs);
+    const leg = (index: number) => ({ thigh: limbs[index]!.partId, shin: limbs[index + 1]!.partId, foot: limbs[index + 2]!.partId });
+    const source = stage(original, 3250, '八步结构试片');
+    const firstTarget = stage(sequel, 2500, '五步结构试片');
+    // Use the cross-project Action in its own witness shot; the five planned
+    // legs use borrowed timing and never claim the imported tracks as their own.
+    const withWitnessShot = new ShotService().create(firstTarget.project, { name: '原动作来源', durationMs: 1000 });
+    const witnessShotId = withWitnessShot.shots.at(-1)!.id;
+    const witnessLayer = new LayerService().createFromAdaptiveCharacter(withWitnessShot, witnessShotId, targetActor.id, { x: 400, y: 300 });
+    const target = { ...firstTarget, project: witnessLayer.project };
+    // Authored eight source beats are explicit fixture data; this is not a
+    // claim of automatically recognizing those beats in external footage.
+    const sourceSpans = [12, 6, 6, 6, 6, 8, 8, 8];
+    let currentFrame = 0;
+    let performed = source.project;
+    for (const duration of sourceSpans) {
+      const startMs = frameTimeMs(currentFrame), endMs = frameTimeMs(currentFrame + duration);
+      performed = upsertCharacterActionEvent(performed, source.shotId, source.layerId, { actionId, startMs, endMs });
+      currentFrame += duration;
+    }
+    await projects.save(original.sourceRoot, performed);
+    await projects.save(sequel.sourceRoot, target.project);
+    const originals = await readFile(path.join(original.sourceRoot, 'project.json'));
+    let series = createDesktopAutomationSeries({ userData });
+    type Command = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
+    const run = async (action: Command) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'muse-fixture', ...action });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const [index, work] of [original, sequel].entries()) {
+      await run({ action: 'link-episode', episode: { episodeId: 'episode-' + index, projectId: work.sourceProject.id,
+        projectRoot: work.sourceRoot, label: '结构试片 ' + index, productionOrder: index,
+        story: { start: index * 3000, end: (index + 1) * 3000 } } });
+    }
+    const event = (await projects.openReadOnly(original.sourceRoot)).project.shots[0]!.timelineEvents
+      .find(item => item.type === 'character-action' && item.startMs === 0)!;
+    const selection = { shotId: source.shotId, layerId: source.layerId, eventId: event.id, startMs: 0, endMs: 250 };
+    const note = '先抬跟，保留停顿';
+    await run({ action: 'save-resource', resource: { id: 'heel', episodeId: 'episode-0', resourceId: actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: 'Director', suitability: note, selection } });
+    const reviewed = await run({ action: 'review-performance', resourceRecordId: 'heel' });
+    await run({ action: 'approve-resource', resourceRecordId: 'heel', expectedDefinitionHash: String(reviewed.definitionHash),
+      expectedPerformanceHash: String(reviewed.performanceHash), approval: { director: 'Director', scope: { kind: 'series' }, note,
+        performance: { ...selection, usage: 'example', reasonAuthor: 'Director', conditions: '结构试片' } } });
+    series = createDesktopAutomationSeries({ userData });
+    const recommend = () => run({ action: 'query', episodeId: 'episode-1', recommendResources: true });
+    const recalled = await recommend();
+    expect(recalled).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+    expect(JSON.stringify(recalled.recommendations)).toContain(note);
+    const locate = () => run({ action: 'locate-resource', resourceRecordId: 'heel',
+      target: { episodeId: 'episode-1', characterId: targetActor.id } });
+    expect(await locate()).toMatchObject({ target: { status: 'not-imported' } });
+
+    const scope = { projectRoot: sequel.sourceRoot, project: target.project, baseRevision: 0, openInstanceId: 2 };
+    const importer = new ProjectResourceImportService({ projectService: projects,
+      getCurrentProjectSnapshot: () => ({ project: target.project, revision: 0, openInstanceId: 2 }) });
+    const chosen = await importer.selectSourceProject(scope, original.sourceRoot, true);
+    if (!chosen.ok || chosen.status !== 'selected') throw Error('Expected selectable source');
+    const command = { ...scope, sourceToken: chosen.sourceToken, resources: [{ kind: 'character-action' as const,
+      id: actionId, actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+    expect(importer.previewImport(command)).toMatchObject({ ok: true });
+    const imported = await importer.importResources(command);
+    const borrowed = imported.importedActions![0]!.actionId;
+    expect(await locate()).toMatchObject({ target: { status: 'imported-not-placed' } });
+
+    const originalEvents = (await projects.openReadOnly(original.sourceRoot)).project.shots[0]!.timelineEvents
+      .filter(item => item.type === 'character-action');
+    const rhythm = originalEvents.slice(0, 5).map(row =>
+      frameIndexForTimeMs(row.endMs) - frameIndexForTimeMs(row.startMs));
+    const witnessed = upsertCharacterActionEvent(imported.project, witnessShotId, witnessLayer.layer.id,
+      { actionId: borrowed, startMs: 0, endMs: 250 });
+    const borrowedEventId = witnessed.shots.find(shot => shot.id === witnessShotId)!.timelineEvents.find(item => item.type === 'character-action')!.id;
+    const planned = planCharacterSteps(witnessed, { shotId: target.shotId, layerId: target.layerId, gait: 'walk',
+      startMs: 0, endMs: 2000, firstSide: 'left', direction: 1, distance: 100,
+      steps: 5, rhythm, parts: { left: leg(0), right: leg(3) } });
+    const dancing = planned.shots[0]!;
+    const appearances = dancing.timelineEvents.filter(item => item.type === 'character-action');
+    expect(appearances.map(item => item.startMs)).toEqual([0, 667, 1000, 1333, 1667]);
+    expect(new Set(appearances.map(item => item.actionId)).size).toBe(5);
+    const landings = dancing.timelineMarkers!.filter(item => item.footContact?.phase === 'landing');
+    expect(landings.map(marker => [marker.timeMs, marker.footContact?.side, marker.footContact?.occurrence,
+      marker.footContact?.origin, marker.footContact?.source.version])).toEqual(
+      appearances.map((event, index) => [event.endMs, index % 2 ? 'right' : 'left', Math.floor(index / 2) + 1, 'inferred', event.actionId]));
+    const lastLanding = landings[4]!;
+    const cueMs = lastLanding.timeMs;
+    const use = { episodeId: 'episode-1', shotId: witnessShotId, layerId: witnessLayer.layer.id, eventId: borrowedEventId };
+    const fifthUse = { shotId: target.shotId, layerId: target.layerId, eventId: appearances[4]!.id };
+    // The generated pulse is test content, not an original reference recording.
+    const sampleRate = 8000, pcm = Buffer.alloc(44 + sampleRate * 2);
+    pcm.write('RIFF'); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write('WAVEfmt ', 8);
+    pcm.writeUInt32LE(16, 16); pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22);
+    pcm.writeUInt32LE(sampleRate, 24); pcm.writeUInt32LE(2 * sampleRate, 28);
+    pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34); pcm.write('data', 36); pcm.writeUInt32LE(pcm.length - 44, 40);
+    for (let i = 0; i < sampleRate; i++) pcm.writeInt16LE(Math.round(4000 * Math.sin(i / 4)), 44 + i * 2);
+    const soundId = randomUUID(), relativePath = 'assets/fixture-pulse.wav';
+    await writeFile(path.join(sequel.sourceRoot, relativePath), pcm);
+    const stagedSound = new AudioClipService().create({ ...planned, assets: [...planned.assets, {
+      id: soundId, kind: 'audio', relativePath, name: '试片脉冲', mimeType: 'audio/wav',
+      sha256: sha256(pcm), durationMs: 1000, metadata: { status: 'ready', warnings: [] },
+    }] }, { shotId: target.shotId, assetId: soundId, role: 'sfx', startMs: cueMs, endMs: cueMs + 250 });
+    const soundClip = stagedSound.shots[0]!.audioClips[0]!;
+    const withSound = bindEffectCue(stagedSound, target.shotId, { name: '第五次落地测试声',
+      driver: { kind: 'marker', id: lastLanding.id }, layerIds: [], eventIds: [], audioClipIds: [soundClip.id] }).project;
+    await projects.save(sequel.sourceRoot, withSound);
+    expect(await run({ action: 'record-resource-use', resourceRecordId: 'heel', use })).toMatchObject({
+      status: 'recorded', use: { sourceProjectId: original.sourceProject.id, sourceActionId: actionId, actionId: borrowed },
+    });
+
+    const reopened = (await projects.openReadOnly(sequel.sourceRoot)).project;
+    const privateAction = duplicateCharacterActionForInstance(reopened, fifthUse);
+    const address = resolveCharacterActionInstanceEdit(privateAction.project, target.shotId, target.layerId, 1792);
+    if (!address) throw Error('Expected an editable fifth placement');
+    const adjusted = writeCharacterActionInstanceValues(privateAction.project, address, leg(0).shin, { 'transform.rotationDeg': 54 });
+    await projects.save(sequel.sourceRoot, adjusted);
+    const saved = (await projects.openReadOnly(sequel.sourceRoot)).project;
+    expect(saved.shots[0]!.timelineEvents.filter(item => item.type === 'character-action').slice(0, 4)).toEqual(appearances.slice(0, 4));
+    expect(saved.shots[0]!.timelineEvents.find(event => event.id === fifthUse.eventId))
+      .toMatchObject({ actionId: privateAction.actionId });
+    const steady = (timeMs: number) => evaluateShotAtTime(saved.shots[0]!, timeMs, saved).layers.find(layer => layer.id === target.layerId)!;
+    const readFifth = readDesktopActionSource(saved, fifthUse);
+    const shin = readFifth.source?.tracks.find(track => track.partId === leg(0).shin && track.property === 'transform.rotationDeg');
+    const performedFifth = steady(1792).layeredCharacterAction;
+    if (!shin || !performedFifth) throw Error('Expected a persisted and evaluated fifth shin track');
+    expect(performedFifth.action.id).toBe(privateAction.actionId);
+    expect(shin.keys.find(key => key.timeMs === address.sourceFrameTimeMs)?.value).toBe(54);
+    expect(evaluateAnimationTrackAtTime(shin, performedFifth.localTimeMs)).toBeCloseTo(54);
+    expect(steady(2000).x).toBeCloseTo(steady(2499).x);
+    expect(steady(2000).layeredCharacterAction).toBeUndefined();
+    expect(saved.shots[0]!.audioClips).toEqual(withSound.shots[0]!.audioClips);
+    expect(saved.shots[0]!.effectCues).toEqual(withSound.shots[0]!.effectCues);
+    // Independently verify the formal audio link, without writing the
+    // alternate marker move into the deliverable.
+    const frame = frameIndexForTimeMs(cueMs) + 2, contact = lastLanding.footContact!;
+    const moved = setFootContactMarker(saved, target.shotId, { ...contact, markerId: lastLanding.id, frame,
+      range: { first: frame - 2, last: frame } }).project;
+    const followed = followEffectCues(saved, moved);
+    expect(followed.shots[0]!.audioClips).toEqual([expect.objectContaining({ id: soundClip.id,
+      startMs: frameTimeMs(frame), endMs: frameTimeMs(frame) + 250 })]);
+    expect(followEffectCues(saved, followed)).toBe(followed);
+    expect(await locate()).toMatchObject({ target: { status: 'placed', actions: [{
+      actionId: borrowed, adaptation: 'as-imported', placements: [expect.objectContaining({ shotId: witnessShotId,
+        eventId: borrowedEventId, actionId: borrowed })],
+    }] } });
+
+    const prep = new ExportPreparationService({ getCurrentProjectSnapshot: root => root === sequel.sourceRoot
+      ? { project: saved, revision: 1, dirty: false, openInstanceId: 2 } : null });
+    const output = path.join(await makeTempDir('panda-muse-delivery-'), 'structural-fixture.mp4');
+    const selected = await prep.selectOutput({ projectRoot: sequel.sourceRoot, projectId: saved.id,
+      projectName: saved.name, openInstanceId: 2, videoFormat: 'mp4' }, output);
+    if (selected.status !== 'selected') throw Error(JSON.stringify(selected));
+    const prepared = await prep.prepare({ selectionId: selected.selectionId, attemptId: randomUUID(),
+      projectRoot: sequel.sourceRoot, projectId: saved.id, openInstanceId: 2, revision: 1, dirty: false, cameraMode: 'static',
+      videoOutput: { width: 1280, fps: 24 }, scope: { kind: 'shot', shotId: target.shotId }, project: saved });
+    if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
+    try {
+      const frozen = await prep.acquireCandidateForExport(prepared.candidate.snapshotId);
+      const media = frozen.media.find(item => item.assetId === soundId);
+      expect(media).toMatchObject({ kind: 'audio', mimeType: 'audio/wav' });
+      expect(await readFrozenMediaBytes(media!)).toEqual(new Uint8Array(pcm));
+      expect(frozen.candidate.project.shots[0]!.audioClips).toEqual(saved.shots[0]!.audioClips);
+      expect(frozen.candidate.project.shots[0]!.timelineEvents).toEqual(saved.shots[0]!.timelineEvents);
+    } finally {
+      await prep.finalizeCandidateExport(prepared.candidate.snapshotId);
+    }
+    await run({ action: 'withdraw-approval', resourceRecordId: 'heel', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(await recommend()).toMatchObject({ recommendations: [] });
+    expect(await readFile(path.join(original.sourceRoot, 'project.json'))).toEqual(originals);
   });
 
   it('publishes native body poses and skins and attaches each to a corresponding part on the target rig', async () => {
