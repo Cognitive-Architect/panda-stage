@@ -17,8 +17,46 @@ export const SeriesScriptInputSchema = z.strictObject({
 export const SeriesEpisodeProductionInputSchema = z.strictObject({
   name: ProjectNameSchema, episode: SeriesEpisodeOptionsSchema, input: SeriesScriptInputSchema,
 });
+const BudgetMetric = z.strictObject({
+  limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  spent: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  estimated: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  reserve: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+});
+export const SeriesProductionBriefSchema = z.strictObject({
+  source: z.enum(['authorized-text', 'saved-episodes']),
+  goal: z.string().trim().min(1).max(2000),
+  freedom: z.enum(['faithful', 'adaptable']),
+  mustKeep: z.array(z.string().trim().min(1).max(500)).max(20),
+  deadline: z.iso.datetime({ offset: true }).optional(),
+  deliverables: z.array(z.enum(['editable-cut', 'preview', 'final-delivery'])).min(1).max(3),
+  priority: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('rough-cuts') }),
+    z.strictObject({ kind: z.literal('episode'), episodeId: z.uuid() }),
+    z.strictObject({ kind: z.literal('shot'), episodeId: z.uuid(), block: z.number().int().positive() }),
+  ]),
+  budget: z.strictObject({
+    timeMs: BudgetMetric.optional(), calls: BudgetMetric.optional(), visibleQuotaUnits: BudgetMetric.optional(),
+    cost: BudgetMetric.extend({ currency: z.string().regex(/^[A-Z]{3}$/) }).optional(),
+  }),
+});
+export type SeriesProductionBrief = z.infer<typeof SeriesProductionBriefSchema>;
+const PlanningEpisode = z.strictObject({ episodeId: z.uuid(), name: z.string(), status: z.enum(['ready', 'partial', 'blocked']),
+  shots: z.array(z.strictObject({ block: z.number().int(), label: z.string(), shotId: z.uuid().optional() })), notices: z.array(z.string()),
+  resourceNeeds: z.array(z.strictObject({ kind: z.string(), name: z.string().nullable(), status: z.string() })),
+});
+export const SeriesProductionPlanSchema = z.strictObject({
+  brief: SeriesProductionBriefSchema,
+  budgetStatus: z.enum(['limited', 'unknown', 'within-plan']),
+  refine: z.enum(['defer', 'after-rough-cuts', 'priority-first']),
+  candidateLimit: z.literal(1), external: z.literal('paused'),
+  commonSlots: z.array(z.strictObject({ id: z.uuid(), label: z.string(), kind: z.string(), resourceId: z.string() })),
+  episodes: z.array(PlanningEpisode),
+});
+export type SeriesProductionPlan = z.infer<typeof SeriesProductionPlanSchema>;
 export const SeriesBatchSubmissionSchema = z.strictObject({
   batchId: z.uuid(), parentDirectory: Location, templateRoot: Location,
+  brief: SeriesProductionBriefSchema.optional(),
   episodes: z.array(SeriesEpisodeProductionInputSchema).min(1).max(12)
     .refine(rows => new Set(rows.map(row => row.episode.episodeId)).size === rows.length &&
       new Set(rows.map(row => row.name.toLocaleLowerCase())).size === rows.length &&
@@ -29,6 +67,10 @@ export const SeriesBatchContinueSchema = z.strictObject({
   expectedProjectUpdatedAt: z.string().min(1).max(80), input: SeriesScriptInputSchema,
 });
 export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('plan'), value: SeriesBatchSubmissionSchema.extend({
+    brief: SeriesProductionBriefSchema,
+  }) }),
+  z.strictObject({ kind: z.literal('plan-existing'), batchId: z.uuid(), brief: SeriesProductionBriefSchema }),
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
@@ -52,7 +94,7 @@ export const SeriesEpisodeEditingSchema = z.strictObject({
 });
 export type SeriesEpisodeEditing = z.infer<typeof SeriesEpisodeEditingSchema>;
 export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(),
-  episodes: z.array(EpisodeResult), editing: SeriesEpisodeEditingSchema.optional() });
+  episodes: z.array(EpisodeResult), planning: SeriesProductionPlanSchema.optional(), editing: SeriesEpisodeEditingSchema.optional() });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),
   z.strictObject({ ok: z.literal(false), message: z.string() }),

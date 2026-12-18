@@ -4434,7 +4434,16 @@ export function EditorShell(): React.JSX.Element {
               </select></label>)}
           </fieldset>
           <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
-            onOpen={root => { cancelNewProject(); void switchToProject(root); }} /></> : undefined}
+            onOpen={(root, focus) => {
+              cancelNewProject();
+              if (!focus) { void switchToProject(root); return; }
+              void switchToRecentProject(root, focus.projectId).then(result => {
+                const opened = editorProjectStore.getSnapshot();
+                if (result.status !== 'opened' || opened?.projectRoot !== root || opened.project.id !== focus.projectId) return;
+                if (opened.project.shots.some(shot => shot.id === focus.shotId)) shotStore.select(focus.shotId);
+                else setStatus('优先镜头已不在该工程，请重新核对安排。');
+              }).catch(error => setStatus(projectOpenErrorMessage(error)));
+            }} /></> : undefined}
         />
       ) : null}
       {performanceNotesOpen && projectSnapshot && page === 'editor' && <PerformanceNotesDialog
