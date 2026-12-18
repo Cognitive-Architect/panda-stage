@@ -1,3 +1,4 @@
+import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
@@ -237,6 +238,46 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   try {
+    if (action.kind === 'combine-reference-phases') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新选择阶段。' };
+      const shotIds = [...new Set(action.picks.map(pick => pick.target.shotId))];
+      const set: Set = { id: crypto.randomUUID(), goal: '多段参考分阶段拼接', shotIds, base: editor.current.project,
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map() };
+      const checked = action.picks.map(pick => ({ pick, plan: spliceReferencePhase(set.base, pick) }));
+      const limitations = checked.flatMap(({ pick, plan }) => 'reason' in plan && plan.reason
+        ? [(pick.stage === 'heel' ? '抬跟：' : '收势：') + plan.reason] : []);
+      const original = makeCandidate(set, 'A · 原版', set.base, []);
+      const entries = checked.flatMap(({ pick, plan }, index) => {
+        if (!('project' in plan) || !plan.project) return [];
+        return [{ shotId: pick.target.shotId, event: plan.project.shots.find(shot => shot.id === pick.target.shotId)
+          ?.timelineEvents.find(event => event.id === plan.eventId),
+          candidate: makeCandidate(set, (pick.stage === 'heel' ? '抬跟' : '收势') + ' · 参考 ' + (index + 1), plan.project, []) }];
+      });
+      const variants = entries.map(entry => entry.candidate);
+      // The ordinary combine is first-wins on conflicts; reference phases instead
+      // keep A whenever more than one verified alternative claims the same channels.
+      const overlaps = new Set(entries.filter(entry => entries.some(other => entry !== other && entry.shotId === other.shotId &&
+        rehearsalEventsConflict(set.base, entry.shotId, entry.event, other.event))));
+      const eligible = entries.filter(entry => !overlaps.has(entry)).map(entry => entry.candidate);
+      sets.set(set.id, set);
+      const merged = eligible.length ? executeDesktopRehearsal({ session, action: { kind: 'combine', setId: set.id,
+        label: action.label, expectedRevision: set.revision, conflictPolicy: 'skip-conflicts',
+        picks: eligible.map(candidate => ({ candidateId: candidate.id, paths: candidate.changes.map(change => change.path) })),
+      } }, editor) : undefined;
+      if (merged && !merged.ok) return merged;
+      const combined = merged?.ok ? merged.data.candidate : overlaps.size
+        ? summary(makeCandidate(set, action.label, set.base, []), set.base) : undefined;
+      const skipped = merged?.ok ? merged.data.skippedConflicts : undefined;
+      const conflicts = [...Array.from(overlaps).flatMap(entry => entry.candidate.changes.map(change => change.path)),
+        ...(Array.isArray(skipped) ? skipped : [])];
+      if (overlaps.size) limitations.push('重叠阶段保留原版；可单独预览额外候选。');
+      if (Array.isArray(skipped) && skipped.length) limitations.push('组合时有冲突的修改未采用；可单独预览对应候选。');
+      return result({ setId: set.id, revision: set.revision,
+        candidates: [original, ...variants].map(candidate => summary(candidate, set.base)).concat(combined ? [combined as ReturnType<typeof summary>] : []),
+        phases: checked.flatMap(({ plan }) => 'referencePhase' in plan ? [plan.referencePhase] : []),
+        ...(conflicts.length ? { conflicts } : {}), limitations,
+      });
+    }
     if (action.kind === 'start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
       if (new Set(action.shotIds).size !== action.shotIds.length || action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {

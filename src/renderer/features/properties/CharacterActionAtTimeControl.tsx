@@ -13,6 +13,7 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { referencePhaseStillUsable } from '../../../domain/services/ReferencePhaseSpliceService';
 import { characterActionMaskBoneIds, characterActionMaskPartIds } from '../../../domain/character-action-mix';
 import { BODY_MASK_PRESETS, resolveCharacterSemanticBoneSlots, resolveCharacterSemanticPartSlots, type BodyMaskPreset } from '../../../domain/character-semantic-slots';
 import type { CharacterActionBlendEdit } from '../../../domain/models/character-performance-event';
@@ -177,6 +178,13 @@ export function CharacterActionAtTimeControl({
   const layeredDuration = 'kind' in selectedAction ? characterActionSourceExtentMs(selectedAction) : undefined;
   const blend = 'kind' in selectedAction ? blendDraft : undefined;
   const existingBlend = events.find(event => event.id === editing?.id && event.actionId === selectedAction.id);
+  const phaseEvent = events.find(event => event.id === editing?.id);
+  const referencePhase = phaseEvent?.referencePhase;
+  const phaseStillExact = phaseEvent && referencePhase && referencePhaseStillUsable(project, shot, phaseEvent);
+  const phaseFrames = referencePhase && [referencePhase.originalStart.frame, referencePhase.originalEnd.frame] as const;
+  const phaseMediaMatches = !referencePhase || [referencePhase.originalStart, referencePhase.originalEnd].every(anchor =>
+    anchor.version === media?.sourceHashes[binding?.kind === 'video' ? 0 : anchor.frame]);
+  const referenceViewerKey = selectedAction.id + ':' + (editing?.id ?? '');
   const authoredMask = blend?.mask !== undefined ? blend.mask : existingBlend?.mask;
   const patchBlend = (patch: CharacterActionBlendEdit) => {
     stopAudition();
@@ -403,15 +411,17 @@ export function CharacterActionAtTimeControl({
             {!filteredActions.length && <option value="">没有匹配动作</option>}
             {filteredActions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
           </select>
+          {referencePhase && <p>{phaseStillExact ? '参考' : '历史参考（当前动作已不匹配）'}{referencePhase.stage === 'heel' ? '抬跟' : '收势'} · 原帧 {referencePhase.originalStart.frame + 1}–{referencePhase.originalEnd.frame + 1}
+            {' · 原拼接时刻 '}{referencePhase.targetStartMs}–{referencePhase.targetEndMs} ms</p>}
           {captureSource && <details onToggle={event => setReferenceOpen(event.currentTarget.open)}>
             <summary>原帧依据</summary>
             <p>{sourceShot?.name ?? '历史镜头'} · 第 {captureSource.startFrame + 1}–{captureSource.endFrame + 1} 帧</p>
-            {referenceOpen && media && (captureVideo?.kind === 'video' && captureProjectRoot
-              ? <AssetVideoReference key={selectedAction.id} asset={captureVideo} projectRoot={captureProjectRoot}
-                range={[media.firstFrame, media.lastFrame]} region={binding?.region} />
-              : binding?.kind === 'stills' && captureStills.length === binding.assetIds.length && captureProjectRoot
-                ? <AssetSequenceReference key={selectedAction.id} assets={captureStills} projectRoot={captureProjectRoot}
-                  readback={{ fps: binding.fps, range: [media.firstFrame, media.lastFrame], region: binding.region }} />
+            {referenceOpen && media && (phaseMediaMatches && captureVideo?.kind === 'video' && captureProjectRoot
+              ? <AssetVideoReference key={referenceViewerKey} asset={captureVideo} projectRoot={captureProjectRoot}
+                range={phaseFrames ?? [media.firstFrame, media.lastFrame]} region={binding?.region} />
+              : phaseMediaMatches && binding?.kind === 'stills' && captureStills.length === binding.assetIds.length && captureProjectRoot
+                ? <AssetSequenceReference key={referenceViewerKey} assets={captureStills} projectRoot={captureProjectRoot}
+                  readback={{ fps: binding.fps, range: phaseFrames ?? [media.firstFrame, media.lastFrame], region: binding.region }} />
               : <p>已记录参考第 {media.firstFrame + 1}–{media.lastFrame + 1} 帧，当前不能定位同版源画面。</p>)}
           </details>}
           {editing || adjusting ? <>

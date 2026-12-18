@@ -133,8 +133,9 @@ export function planSeatSupport(project: Project, raw: SeatSupportInput, createI
       targetHip = seated.targetHip;
       angleOffset = seated.angleOffset;
       parent = seatLayerId;
-      parentInverse = invertAffineMatrix(evaluatedLayerWorldMatrix(seated.support));
-      if (!parentInverse) throw new Error('座面变换不可逆。');
+      const inverse = invertAffineMatrix(evaluatedLayerWorldMatrix(seated.support));
+      if (!inverse) throw new Error('座面变换不可逆。');
+      parentInverse = inverse;
       seatedTargets.set(frame, { hip: targetHip, back: seated.targetBack });
     } else {
       const t = ease(Math.max(0, (frame - releaseFrame - reactionDelayFrames) / (recoveryFrame - releaseFrame - reactionDelayFrames)));

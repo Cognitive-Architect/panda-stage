@@ -1,4 +1,5 @@
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
+import { ReferencePhaseControls } from './ReferencePhaseControls';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
@@ -430,6 +431,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           ] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations)) setNotice(proposal.limitations.join(''));
+      })} />
+    <ReferencePhaseControls shot={shot} shots={shots} characters={characters} disabled={!session || pending || !visible}
+      submit={picks => handle(async run => {
+        const proposal = await run({ kind: 'combine-reference-phases', expectedRevision: revision, label: '多段参考 · 合版', picks });
+        showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
+        if (Array.isArray(proposal.limitations) && proposal.limitations.length) setNotice(proposal.limitations.join(' '));
       })} />
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
