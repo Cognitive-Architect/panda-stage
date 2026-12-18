@@ -117,3 +117,19 @@ it('recomputes between reliable same-foot points even with an intervening opposi
   expect(estimate?.footContact?.heel?.x).toBeCloseTo(18, 1);
   expect(leftAnchor).toEqual(c.marker);
 });
+
+it.each(['heel', 'forefoot'] as const)('uses reliable %s only as that point’s boundary and preserves occlusion', point => {
+  const other = point === 'heel' ? 'forefoot' : 'heel';
+  const basis = { layerId: IDS.layerChar, occurrence: 2, side: 'right' as const,
+    origin: 'observed' as const, source: { version: 'reference-A', frame: 7, fps: 24 },
+    range: { first: 20, last: 38 } };
+  const a = setFootContactMarker(buildProject(), IDS.shot, { ...basis, phase: 'support', frame: 20, [point]: { x: 10, y: 0 } });
+  const b = setFootContactMarker(a.project, IDS.shot, { ...basis, phase: 'passing', frame: 24, origin: 'inferred', [point]: { x: 90, y: 0 } });
+  const c = setFootContactMarker(b.project, IDS.shot, { ...basis, phase: 'heel-lift', frame: 26, [other]: { x: 100, y: 0 } });
+  const d = setFootContactMarker(c.project, IDS.shot, { ...basis, phase: 'landing', frame: 30, side: 'left', [point]: { x: 30, y: 0 } });
+  const repaired = setFootContactMarker(d.project, IDS.shot, { ...basis, phase: 'landing', frame: 30, markerId: d.marker.id, origin: 'manual' });
+  const marks = repaired.project.shots[0]!.timelineMarkers!;
+  expect(repaired.refreshedEstimateCount).toBe(1);
+  expect(marks.find(row => row.id === b.marker.id)?.footContact?.[point]?.x).toBeCloseTo(18, 1);
+  expect(marks.find(row => row.id === c.marker.id)).toEqual(c.marker);
+});

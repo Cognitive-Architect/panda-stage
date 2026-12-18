@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { Shot } from '../../../domain';
 import { FootContactPhaseSchema, type FootContactEdit } from '../../../domain/models/effectCue';
 import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/services/EffectCueService';
-import { frameIndexForTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import type { StageHit } from '../actions/actionWorkbench';
@@ -30,7 +30,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   const [phase, setPhase] = useState<FootContactEdit['phase']>('landing');
   const [occurrence, setOccurrence] = useState(1);
   type Points = Pick<FootContactEdit, 'heel' | 'forefoot' | 'clearPoints'>;
-  const [draft, setDraft] = useState<{ scope: string; points: Points }>();
+  const [draft, setDraft] = useState<{ scope: string; frame: number; points: Points; move?: true }>();
   const [notice, setNotice] = useState('');
   const pickSerial = useRef(0);
   const currentScope = () => {
@@ -46,22 +46,31 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   }, [scope, side, phase, suspended]);
   const selected = markers.find(row => row.id === markerId);
   const saved = selected?.footContact;
-  const savedPoints: Points = selected && saved && frameIndexForTimeMs(selected.timeMs) === frame
-    ? { heel: saved.heel, forefoot: saved.forefoot } : {};
-  const points = draft?.scope === scope ? draft.points : savedPoints;
-  const staleDraft = Boolean(draft && draft.scope !== scope);
-  const pick = (point: keyof Points) => {
+  const selectedFrame = selected ? frameIndexForTimeMs(selected.timeMs) : undefined;
+  const savedPoints: Points = saved && selectedFrame === frame ? { heel: saved.heel, forefoot: saved.forefoot } : {};
+  const currentDraft = draft?.scope === scope ? draft : undefined;
+  const points = currentDraft?.points ?? savedPoints;
+  const staleDraft = Boolean(draft && !currentDraft);
+  const targetFrame = draft?.frame ?? selectedFrame;
+  const moveNeeded = selectedFrame !== undefined && selectedFrame !== frame && !currentDraft?.move;
+  const moveAllowed = selectedFrame !== undefined && moveNeeded &&
+    range.first <= Math.min(selectedFrame, frame) && Math.max(selectedFrame, frame) <= range.last;
+  const moveWithoutPoints = Boolean(currentDraft?.move && !points.heel && !points.forefoot && !points.clearPoints);
+  const setPoints = (next: Points) => setDraft({ scope, frame, points: next, move: currentDraft?.move });
+  const pinLabels = () => setDraft(previous => previous ?? { scope, frame, points });
+  const pick = (point: 'heel' | 'forefoot') => {
+    if (moveNeeded) return;
     const armed = ++pickSerial.current;
     onPick(layerId, hit => {
       if (armed !== pickSerial.current || currentScope() !== scope || shotStore.getCurrentShotId() !== shot.id) return;
-      setDraft({ scope, points: { ...points, [point]: hit.point } });
+      setPoints({ ...points, [point]: hit.point });
     });
   };
   const commit = () => {
     try {
       const snapshot = editorProjectStore.getEditingSnapshot();
       if (!snapshot || currentScope() !== scope || shotStore.getCurrentShotId() !== shot.id) return;
-      if (staleDraft) { setNotice('选区或工程已变化，请重新点位，或明确将点位留空。'); return; }
+      if (moveNeeded || staleDraft || moveWithoutPoints) return;
       const old = selected;
       const { value } = editorProjectStore.editProjectWithResult(project => {
         const { project: updated, ...value } = setFootContactMarker(project, shot.id, {
@@ -87,19 +96,34 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
       setSide(contact.side); setPhase(contact.phase); setOccurrence(contact.occurrence);
       timelineUiStore.seek(row.timeMs, shot.durationMs);
     }}><option value="">新落脚</option>{markers.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>
-    <select aria-label="左右脚" value={side} onChange={e => setSide(e.target.value === 'right' ? 'right' : 'left')}>
+    <select aria-label="左右脚" value={side} disabled={moveNeeded} onChange={e => {
+      pinLabels(); setSide(e.target.value === 'right' ? 'right' : 'left');
+    }}>
       <option value="left">左脚</option><option value="right">右脚</option>
     </select>
     <label>第 <input aria-label="动作次数" type="number" min={1} style={{ width: '4.5ch' }} value={occurrence} disabled={Boolean(markerId)}
       onChange={e => setOccurrence(Number(e.target.value))} /> 次</label>
-    <select aria-label="动作阶段" value={phase} onChange={e => setPhase(FootContactPhaseSchema.parse(e.target.value))}>
+    <select aria-label="动作阶段" value={phase} disabled={moveNeeded} onChange={e => {
+      pinLabels(); setPhase(FootContactPhaseSchema.parse(e.target.value));
+    }}>
       {FootContactPhaseSchema.options.map(value => <option key={value} value={value}>{footContactPhaseLabel[value]}</option>)}
     </select>
-    <button type="button" className="timeline-selection-btn" onClick={() => pick('heel')}>{points.heel ? '重选鞋跟' : '点鞋跟'}</button>
-    <button type="button" className="timeline-selection-btn" onClick={() => pick('forefoot')}>{points.forefoot ? '重选前掌' : '点前掌'}</button>
-    <button type="button" className="timeline-selection-btn" onClick={() => { pickSerial.current++; setDraft({ scope, points: { clearPoints: true } }); }}>点位留空</button>
-    <button type="button" className="timeline-selection-btn" onClick={commit}>保存标定</button>
+    {targetFrame !== undefined && targetFrame !== frame && <button type="button" className="timeline-selection-btn"
+      onClick={() => timelineUiStore.seek(frameTimeMs(targetFrame), shot.durationMs)}>回 F{targetFrame}</button>}
+    {moveAllowed && <button type="button" className="timeline-selection-btn" onClick={() => {
+      pickSerial.current++;
+      setDraft({ scope, frame, points: {}, move: true });
+      setNotice('');
+    }}>移到当前帧重标</button>}
+    <button type="button" className="timeline-selection-btn" disabled={moveNeeded} onClick={() => pick('heel')}>{points.heel ? '重选鞋跟' : '点鞋跟'}</button>
+    <button type="button" className="timeline-selection-btn" disabled={moveNeeded} onClick={() => pick('forefoot')}>{points.forefoot ? '重选前掌' : '点前掌'}</button>
+    <button type="button" className="timeline-selection-btn" disabled={moveNeeded}
+      onClick={() => { pickSerial.current++; setPoints({ clearPoints: true }); }}>点位留空</button>
+    <button type="button" className="timeline-selection-btn" disabled={moveNeeded || staleDraft || moveWithoutPoints} onClick={commit}>保存标定</button>
     <button type="button" className="timeline-selection-btn" onClick={onClose}>关闭</button>
-    {staleDraft ? <span role="status">选区或工程已变化，请重新点位，或将点位留空。</span> : notice && <span role="status">{notice}</span>}
+    {moveNeeded ? <span role="status">{moveAllowed ? '播放头已移开，可返回草稿帧或在当前帧重标。' : '移帧前，请让选区包含原标记和当前帧。'}</span>
+      : moveWithoutPoints ? <span role="status">请在新帧取点，或明确将点位留空。</span>
+      : staleDraft ? <span role="status">选区或工程已变化，请重新点位，或将点位留空。</span>
+      : notice && <span role="status">{notice}</span>}
   </div>;
 }

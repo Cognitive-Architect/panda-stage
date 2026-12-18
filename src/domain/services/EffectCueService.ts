@@ -70,11 +70,12 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   const isSameCycle = (foot: FootContact) => foot.layerId === contact.layerId &&
     foot.occurrence === contact.occurrence && foot.source.version === contact.source.version;
   const isReliable = (foot: FootContact) => foot.origin === 'manual' || foot.origin === 'observed';
-  const sideRange = (side: FootContact['side'], from: number, to: number) => {
+  const points = ['heel', 'forefoot'] as const;
+  const pointRange = (side: FootContact['side'], point: typeof points[number], from: number, to: number) => {
     let { first, last } = range;
     for (const row of markers) {
       const foot = row.footContact;
-      if (!foot || row.id === markerId || (foot.side !== side || !isSameCycle(foot)) || !isReliable(foot)) continue;
+      if (!foot?.[point] || row.id === markerId || foot.side !== side || !isSameCycle(foot) || !isReliable(foot)) continue;
       const neighbor = frameIndexForTimeMs(row.timeMs);
       if (neighbor < from) first = Math.max(first, neighbor);
       if (neighbor > to) last = Math.min(last, neighbor);
@@ -83,11 +84,16 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   };
   const prior = old?.footContact;
   const sameSide = prior?.side === contact.side;
-  const correctedRange = sideRange(contact.side, sameSide ? Math.min(frame, oldFrame) : frame,
-    sameSide ? Math.max(frame, oldFrame) : frame);
-  const formerRange = prior && !sameSide && isReliable(prior) ? sideRange(prior.side, oldFrame, oldFrame) : undefined;
-  const first = Math.min(correctedRange.first, formerRange?.first ?? correctedRange.first);
-  const last = Math.max(correctedRange.last, formerRange?.last ?? correctedRange.last);
+  const pointWindows = points.map(point => {
+    const corrected = contact[point] || (sameSide && prior?.[point])
+      ? pointRange(contact.side, point, sameSide ? Math.min(frame, oldFrame) : frame, sameSide ? Math.max(frame, oldFrame) : frame)
+      : undefined;
+    const former = prior && !sameSide && prior[point] && isReliable(prior) ? pointRange(prior.side, point, oldFrame, oldFrame) : undefined;
+    return { point, corrected, former };
+  });
+  const windows = pointWindows.flatMap(({ corrected, former }) => [corrected, former].filter(window => window !== undefined));
+  const first = windows.length ? Math.min(...windows.map(window => window.first)) : range.first;
+  const last = windows.length ? Math.max(...windows.map(window => window.last)) : range.last;
   const nextMarkers = old ? markers.map(row => row.id === old.id ? marker : row) : [...markers, marker];
   // Only an observation estimate bracketed by known points can be refreshed.
   // Unseen points stay absent; this does not solve or edit the actor's leg keys.
@@ -95,26 +101,25 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   const recomputed = !old ? nextMarkers : nextMarkers.map(row => {
     const foot = row.footContact;
     if (row.id === marker.id || !foot || foot.origin !== 'inferred' || !isSameCycle(foot)) return row;
-    const window = foot.side === contact.side ? correctedRange : formerRange;
-    if (!window) return row;
-    const start = frameTimeMs(window.first);
-    const end = frameTimeMs(window.last);
-    if (row.timeMs <= start || row.timeMs >= end) return row;
     const updates: Partial<Pick<FootContact, 'heel' | 'forefoot'>> = {};
-    for (const point of ['heel', 'forefoot'] as const) {
-      if (!foot[point]) continue;
-      let from: { timeMs: number; value: NonNullable<FootContact[typeof point]> } | undefined;
+    for (const { point, corrected, former } of pointWindows) {
+      const window = foot.side === contact.side ? corrected : former;
+      if (!foot[point] || !window) continue;
+      const start = frameTimeMs(window.first);
+      const end = frameTimeMs(window.last);
+      if (row.timeMs <= start || row.timeMs >= end) continue;
+      let from: { id: string; timeMs: number; value: NonNullable<FootContact[typeof point]> } | undefined;
       let to: typeof from;
       for (const anchor of nextMarkers) {
         const reliable = anchor.footContact;
         if (!reliable || (reliable.side !== foot.side || !isSameCycle(reliable)) || !isReliable(reliable) ||
             anchor.timeMs < start || anchor.timeMs > end || !reliable[point]) continue;
         const value = reliable[point];
-        if (anchor.timeMs < row.timeMs && (!from || anchor.timeMs > from.timeMs)) from = { timeMs: anchor.timeMs, value };
-        if (anchor.timeMs > row.timeMs && (!to || anchor.timeMs < to.timeMs)) to = { timeMs: anchor.timeMs, value };
+        if (anchor.timeMs < row.timeMs && (!from || anchor.timeMs > from.timeMs)) from = { id: anchor.id, timeMs: anchor.timeMs, value };
+        if (anchor.timeMs > row.timeMs && (!to || anchor.timeMs < to.timeMs)) to = { id: anchor.id, timeMs: anchor.timeMs, value };
       }
       if (!from || !to) continue;
-      const usesNewPoint = foot.side === contact.side && (from.timeMs === timeMs || to.timeMs === timeMs);
+      const usesNewPoint = from.id === marker.id || to.id === marker.id;
       const lostOldPoint = prior && foot.side === prior.side && isReliable(prior) && prior[point] &&
         from.timeMs < old.timeMs && old.timeMs < to.timeMs;
       if (!usesNewPoint && !lostOldPoint) continue;

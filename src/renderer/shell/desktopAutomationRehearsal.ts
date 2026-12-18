@@ -44,6 +44,27 @@ const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 let boundProject: Command['session'] | undefined;
 
+/** A delta-only draft has no full before-Shot, but the image manifest still
+ * pins the final asset binding of each surviving direct image layer. Restore
+ * the untouched bindings on both sides so they do not become editable deltas. */
+function restoreDeltaImageBindings(base: Project, projection: Project, sources: NonNullable<RehearsalDraft['imageLayerSources']>) {
+  const bindings = new Map(sources.map(({ shotId, layerId, assetId }) => [shotId + '/' + layerId, assetId]));
+  const projectedShots = new Map(projection.shots.map(shot => [shot.id, shot]));
+  const restore = (project: Project, isBase: boolean): Project => ({
+    ...project,
+    shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
+      const assetId = bindings.get(shot.id + '/' + layer.id);
+      if (!assetId || layer.source.kind !== 'asset' || layer.source.assetId === assetId) return layer;
+      if (isBase) {
+        const candidateSource = projectedShots.get(shot.id)?.layers.find(row => row.id === layer.id)?.source;
+        if (candidateSource?.kind !== 'asset' || candidateSource.assetId !== layer.source.assetId) return layer;
+      }
+      return { ...layer, source: { kind: 'asset', assetId } };
+    }) })),
+  });
+  return { base: restore(base, true), projection: restore(projection, false) };
+}
+
 const result = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 function summary(candidate: Candidate, projectForImpact?: Project) {
   const impact = projectForImpact ? analyzeRehearsalSharedImpact(projectForImpact, candidate.project) : undefined;
@@ -152,8 +173,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           reason: 'historical-context-unavailable', revision: editor.current.revision });
         presentation = projection.project;
         base = !rebased.conflicts.length && rebased.project === editor.current.project ? presentation : historical;
-      } else if (rebased.conflicts.length) {
-        return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+      } else {
+        if (rebased.conflicts.length) {
+          return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        }
+        if (draft.imageLayerSources?.length) {
+          const restored = restoreDeltaImageBindings(base, presentation, draft.imageLayerSources);
+          base = restored.base;
+          presentation = restored.projection;
+        }
       }
       // Validate the visual candidate, including versions no longer present in
       // the live catalog, without ever installing this snapshot in the Editor.
@@ -189,18 +217,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     function projectWithRetainedImages(candidate: Candidate) {
       const captured = new Map([...candidate.retained?.images ?? [], ...candidate.retained?.audio ?? []].map(asset => [asset.id, asset]));
       if (!captured.size) return candidate.project;
-      const layerAssets = new Map(candidate.retained?.imageLayerSources?.map(source => [
-        source.shotId + '/' + source.layerId, source.assetId,
-      ]));
-      return {
-        ...candidate.project,
-        assets: [...candidate.project.assets.filter(asset => !captured.has(asset.id)), ...captured.values()],
-        shots: candidate.project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
-          const retainedAssetId = layerAssets.get(shot.id + '/' + layer.id);
-          return retainedAssetId && layer.source.kind === 'asset'
-            ? { ...layer, source: { ...layer.source, assetId: retainedAssetId } } : layer;
-        }) })),
-      };
+      return { ...candidate.project,
+        assets: [...candidate.project.assets.filter(asset => !captured.has(asset.id)), ...captured.values()] };
     }
     const scopedShotIds = set.shotIds;
     const originalAudioIds = set.originalAudioIds;

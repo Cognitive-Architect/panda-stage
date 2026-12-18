@@ -86,10 +86,28 @@ async function run() {
   assert.equal(ui.timeMs, 1583);
   assert.equal(ui.footContact.side, 'left');
   assert(ui.footContact.heel.x < ui.footContact.forefoot.x);
-  process.stdout.write('Canvas points saved; testing desktop correction and reopen\n');
+  process.stdout.write('Canvas points saved; checking that a phase edit cannot move the marker\n');
+  assert(await js(() => {
+    const phase = document.querySelector('select[aria-label="动作阶段"]');
+    if (!phase) return false;
+    phase.value = 'support';
+    phase.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }));
+  await cli('navigate', { session, shotId, layerId, timeMs: 1250 });
+  await wait(() => js(() => [...document.querySelectorAll('button')].some(item => item.textContent.trim() === '回 F38')), 'return to the draft frame');
+  assert.equal(await button('保存标定'), false);
+  assert.deepEqual((await marker()).markers[0], ui);
+  assert(await button('回 F38'));
+  await wait(() => button('保存标定'), 'save the original frame');
+  const phaseEdit = (await marker()).markers[0];
+  assert.equal(phaseEdit.timeMs, ui.timeMs);
+  assert.equal(phaseEdit.footContact.phase, 'support');
+  for (const point of ['heel', 'forefoot']) assert.deepEqual(phaseEdit.footContact[point], ui.footContact[point]);
+  process.stdout.write('Frame and both points preserved; testing desktop correction and reopen\n');
   const current = await cli('state');
   await cli('effects.marker.foot-contact', { session, expectedRevision: current.project.revision, shotId,
-    edit: { ...ui.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id } });
+    edit: { ...phaseEdit.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id } });
   await cli('project.save', lifecycle(await cli('state')));
   await cli('project.close', lifecycle(await cli('state')));
   const closed = await cli('sessions');

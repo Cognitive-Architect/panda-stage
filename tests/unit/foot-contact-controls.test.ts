@@ -10,7 +10,7 @@ import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { IDS, buildProject } from './domain/testProject';
 
-it('rejects a picked point after a seek, a changed range, or a formal edit, while stable picks save', async () => {
+it('preserves the original marker across suspension and allows only an explicit, re-marked move', async () => {
   const project = buildProject();
   editorProjectStore.open('foot-contact-controls', project);
   shotStore.select(IDS.shot);
@@ -66,6 +66,14 @@ it('rejects a picked point after a seek, a changed range, or a formal edit, whil
       forefoot: { x: 230, y: 310 }, source: { version: `${project.id}/${IDS.shot}/manual`, frame: 38 } } });
     const side = host.querySelector<HTMLSelectElement>('select[aria-label="左右脚"]')!;
     await act(() => { side.value = 'right'; side.dispatchEvent(new Event('change', { bubbles: true })); });
+    const beforeSuspending = markers()[0];
+    await act(() => root.render(createElement(Editor, { suspended: true })));
+    await act(() => timelineUiStore.seek(frameTimeMs(30), duration));
+    await act(() => root.render(createElement(Editor, {})));
+    await click('保存标定');
+    expect(markers()[0]).toEqual(beforeSuspending);
+    expect(host.textContent).toContain('F38');
+    await click('回 F38');
     await click('保存标定');
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
     expect(reopened.shots[0]!.timelineMarkers![0]).toMatchObject({ footContact: { side: 'right',
@@ -76,6 +84,16 @@ it('rejects a picked point after a seek, a changed range, or a formal edit, whil
     expect(markers()[0]?.footContact?.forefoot).toBeUndefined();
     await act(() => { editorProjectStore.undo(); });
     expect(markers()[0]).toEqual(reopened.shots[0]!.timelineMarkers![0]);
+    await act(() => timelineUiStore.seek(frameTimeMs(30), duration));
+    await click('移到当前帧重标');
+    await click('保存标定');
+    expect(markers()[0]).toEqual(reopened.shots[0]!.timelineMarkers![0]);
+    await click('点鞋跟');
+    await act(() => accept?.({ point: { x: 260, y: 330 } }));
+    await click('保存标定');
+    expect(markers()[0]).toMatchObject({ id: beforeSuspending!.id, timeMs: frameTimeMs(30),
+      footContact: { side: 'right', heel: { x: 260, y: 330 }, source: beforeSuspending!.footContact!.source } });
+    expect(markers()[0]!.footContact?.forefoot).toBeUndefined();
   } finally {
     await act(() => root.unmount());
     host.remove();

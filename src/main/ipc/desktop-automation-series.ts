@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { CharacterAction, CharacterActionEvent, Project } from '../../domain/models';
 import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
 import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
+import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
 import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
@@ -331,6 +332,7 @@ function performanceEvidence(project: Project, resource: Resource,
     !actor || !action || performance.startMs < event.startMs ||
     performance.endMs > event.endMs) return undefined;
   if (!shot) return undefined;
+  const actionMix = collectPerformanceActionMix(project, actor, shot, layer, event, action, performance);
   const look = collectPerformanceAppearanceSources(project, actor, shot, layer, performance.startMs, performance.endMs);
   const { assets, animations } = collectProjectResourceClosure(project, [
     { kind: 'character-action', id: event.actionId },
@@ -344,7 +346,7 @@ function performanceEvidence(project: Project, resource: Resource,
   // Pin the selected actor's underlying rig/rest appearance and the layer that
   // evaluates it, without pulling unrelated actors or the actor's other Action definitions.
   return fingerprint({ action, event, performer, occurrence, startMs: performance.startMs, endMs: performance.endMs,
-    animations, appearanceSchedule: look.schedule, assets: [...look.assets].sort().map(id => ({ id, present: versions.has(id), sha256: versions.get(id) })) });
+    animations, appearanceSchedule: look.schedule, ...(actionMix.length > 0 ? { actionMix } : {}), assets: [...look.assets].sort().map(id => ({ id, present: versions.has(id), sha256: versions.get(id) })) });
 }
 
 function statusOf(resource: Resource): Resource['status'] {
@@ -930,9 +932,16 @@ export function createDesktopAutomationSeries(options: {
         const excludedInCurrentWork = resource.recommendationExclusions?.some(scope =>
           scope.kind === 'work' && scope.episodeId === command.episodeId);
         const excluded = resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command));
+        // A resource can have the same reviewed selection in several scopes.
+        const reviewedSelections = new Map<string, ReturnType<typeof performanceEvidence>>();
         for (const approval of approvals) {
-          if (approval.performance && (!approval.performanceHash || approval.performanceHash !==
-              performanceEvidence(verified.project, resource, approval.performance))) continue;
+          if (approval.performance) {
+            const { shotId, layerId, eventId, startMs, endMs } = approval.performance;
+            const key = JSON.stringify([shotId, layerId, eventId, startMs, endMs]);
+            if (!reviewedSelections.has(key)) reviewedSelections.set(key,
+              performanceEvidence(verified.project, resource, approval.performance));
+            if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) continue;
+          }
           const list = excluded ? excludedRecommendations :
             approval.performance?.usage === 'counterexample' ? counterexamples : recommendations;
           if (list.length < limit) list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,

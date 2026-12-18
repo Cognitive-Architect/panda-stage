@@ -343,6 +343,70 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(await byWorkbench({ kind: 'discard-draft', draftId: retained.draftId, expectedSource: stored.source }))
       .toMatchObject({ ok: true, data: { status: 'discarded' } });
     await expect(submit({ kind: 'resume', draftId: retained.draftId })).rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+
+    // A delta-only draft must restore the original binding, even though the
+    // full Shot baseline exceeds the retention budget and A is still in the library.
+    const largePng = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(123) });
+    const largeAsset = { ...asset, sha256: createHash('sha256').update(largePng).digest('hex') };
+    const large = {
+      ...project, assets: [largeAsset], shots: [{ ...project.shots[0]!, audioClips: [],
+        timelineMarkers: Array.from({ length: 250 }, (_, i) => ({
+          id: randomUUID(), timeMs: i * 4, name: '制作节拍'.repeat(30),
+        })),
+      }],
+    };
+    await writeFile(assetFile, largePng);
+    await projects.save(root, large);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const largeStart = await submit({ kind: 'start', goal: '大镜头保留旧背景', shotIds: [shotId], variants: [
+      { label: '大镜头候选', operations: [{ name: 'shot.rename', shotId, title: '留存时的标题' },
+        { name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } }] },
+    ] });
+    const delta = await submit({ kind: 'retain', setId: largeStart.setId, candidateId: largeStart.candidates[0].id });
+    expect(delta).toMatchObject({ status: 'retained', fullScopedBaseline: false, missingImageIds: [] });
+    const liveReplacement = { ...replacement, relativePath: 'assets/replacement.png' };
+    await writeFile(path.join(root, liveReplacement.relativePath), newPng);
+    await projects.save(root, { ...large, assets: [largeAsset, liveReplacement], shots: large.shots.map(shot => ({
+      ...shot, layers: shot.layers.map(layer => ({ ...layer, source: { kind: 'asset' as const, assetId: liveReplacement.id } })),
+    })) });
+    close();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const fromDelta = await submit({ kind: 'resume', draftId: delta.draftId });
+    expect(fromDelta).toMatchObject({ status: 'resumed', fullScopedBaseline: false, missingImageIds: [] });
+    expect(await byWorkbench({ kind: 'preview', setId: fromDelta.setId, candidateId: fromDelta.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed', fullScopedBaseline: false } });
+    expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+    expect(mediaSource?.imageIds).toEqual(new Set([assetId]));
+    const deltaState = await readState();
+    const archivedLargeImage = await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, {
+      session: deltaState.session, revision: deltaState.revision, draftId: delta.draftId,
+      assetId, sha256: largeAsset.sha256,
+    });
+    expect(archivedLargeImage.ok).toBe(true);
+    expect(Buffer.from(archivedLargeImage.bytes)).toEqual(Buffer.from(largePng));
+    const renamedChild = await submit({ kind: 'derive', setId: fromDelta.setId, candidateId: fromDelta.candidate.id,
+      variant: { label: '沿用旧素材修改标题', operations: [{ name: 'shot.rename', shotId, title: '后来试演的标题' }] } });
+    const pickedOldTitle = await submit({ kind: 'combine', setId: fromDelta.setId, label: '合版只取标题和运镜',
+      picks: [
+        { candidateId: renamedChild.candidate.id, paths: [renamedChild.candidate.paths.find((row: Array<{ field?: string }>) => row.at(-1)?.field === 'name')] },
+        { candidateId: fromDelta.candidate.id, paths: [fromDelta.candidate.paths.find((row: Array<{ field?: string }>) => row.some(part => part.field === 'camera'))] },
+      ],
+    });
+    expect(pickedOldTitle).toMatchObject({ appliedCount: 2, candidate: { changed: 2 } });
+    expect(await byWorkbench({ kind: 'preview', setId: fromDelta.setId, candidateId: pickedOldTitle.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+    expect(mediaSource?.imageIds).toEqual(new Set([assetId]));
+    const liveBefore = editorProjectStore.getSnapshot();
+    const diskBefore = await readFile(documentFile);
+    for (const id of [fromDelta.candidate.id, pickedOldTitle.candidate.id]) {
+      expect(await submit({ kind: 'confirm', setId: fromDelta.setId, candidateId: id }))
+        .toMatchObject({ status: 'conflict', revision: 0, mediaChangedIds: [assetId] });
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(liveBefore);
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId: liveReplacement.id });
+    expect(await readFile(documentFile)).toEqual(diskBefore);
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });

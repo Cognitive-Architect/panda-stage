@@ -371,6 +371,99 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.assets).toEqual(project.assets);
   });
 
+  it('invalidates local performance approval for a contributing overlapping action only', async () => {
+    const work = await createSourceFixture(await makeTempDir('panda-mix-scene-'));
+    const actor = work.sourceProject.characters[0]!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Expected a Parts character.');
+    const part = actor.parts[0]!.partId;
+    const body = work.sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+    actor.parts[0] = { ...actor.parts[0]!, visualSource: { kind: 'image', assetId: body.id,
+      imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } } };
+    actor.expressions = undefined;
+    actor.defaultExpressionId = undefined;
+    const actionA = randomUUID(), actionB = randomUUID(), disjoint = randomUUID();
+    actor.actions = [{
+      id: actionA, name: '原演法', kind: 'layered',
+      tracks: [{ partId: part, property: 'transform.rotationDeg',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 30, interpolationToNext: 'linear' }] }],
+    }, {
+      id: actionB, name: '叠加', kind: 'layered',
+      tracks: [{ partId: part, property: 'transform.rotationDeg',
+        keys: [{ timeMs: 0, value: 90, interpolationToNext: 'linear' }, { timeMs: 250, value: 90, interpolationToNext: 'linear' }] }],
+    }, {
+      id: disjoint, name: '另一通道', kind: 'layered',
+      tracks: [{ partId: part, property: 'transform.offsetX',
+        keys: [{ timeMs: 0, value: 20, interpolationToNext: 'linear' }, { timeMs: 250, value: 20, interpolationToNext: 'linear' }] }],
+    }];
+    const shotProject = new ShotService().create(work.sourceProject, { name: '落脚', durationMs: 1000 });
+    const shotId = shotProject.shots[0]!.id;
+    const first = new LayerService().createFromAdaptiveCharacter(shotProject, shotId, actor.id, { x: 300, y: 300 }).project;
+    const layerId = first.shots[0]!.layers[0]!.id;
+    const project = new LayerService().createFromAdaptiveCharacter(first, shotId, actor.id, { x: 600, y: 300 }).project;
+    const otherLayer = project.shots[0]!.layers.find(layer => layer.id !== layerId)!.id;
+    const original = upsertCharacterActionEvent(project, shotId, layerId, { actionId: actionA, startMs: 0, endMs: 500 });
+    const event = original.shots[0]!.timelineEvents.find(item => item.type === 'character-action')!;
+    const selection = { shotId, layerId, eventId: event.id, startMs: 100, endMs: 300 };
+    const projects = new ProjectService();
+    const file = path.join(work.sourceRoot, 'project.json');
+    await writeFile(file, JSON.stringify(original));
+    const series = createDesktopAutomationSeries({ userData: await makeTempDir('panda-mix-app-') });
+    type Command = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
+    const run = (command: Command) => series({ name: 'series.continuity', seriesId: 'muse-mix', ...command });
+    const call = async (command: Command) => {
+      const result = await run(command);
+      if (!result.ok) throw new Error(result.message);
+      return result.data;
+    };
+    await call({ action: 'link-episode', episode: { episodeId: 'e1', projectId: original.id,
+      projectRoot: work.sourceRoot, label: '一集', productionOrder: 0, story: { start: 0, end: 1000 } } });
+    const resource = { id: 'heel', episodeId: 'e1', resourceId: actionA, kind: 'character-action' as const,
+      status: 'unused-candidate' as const, recordedBy: 'Director', suitability: '先抬跟', selection };
+    await call({ action: 'save-resource', resource });
+    const review = () => call({ action: 'review-performance', resourceRecordId: 'heel' });
+    const recommendations = () => call({ action: 'query', episodeId: 'e1', recommendResources: true });
+    const reviewed = await review();
+    const approval = (note: string, token = reviewed) => run({ action: 'approve-resource', resourceRecordId: 'heel',
+      expectedDefinitionHash: token.definitionHash as string, expectedPerformanceHash: token.performanceHash as string,
+      approval: { director: 'Director', scope: { kind: 'series' }, note,
+        performance: { ...selection, usage: 'example', reasonAuthor: 'Director', conditions: '普通戏' } } });
+    expect(await approval('原认可')).toMatchObject({ ok: true });
+
+    const apply = (base: Project, actionId: string, target: string, startMs: number, endMs: number,
+      mask?: { properties: Array<'transform.offsetX'> }) =>
+      upsertCharacterActionEvent(base, shotId, target, { actionId, startMs, endMs, blend: { priority: 5, mask } });
+    let unchanged = apply(original, actionB, otherLayer, 125, 375);
+    unchanged = apply(unchanged, actionB, layerId, 500, 750);
+    unchanged = apply(unchanged, disjoint, layerId, 125, 375);
+    unchanged = apply(unchanged, actionB, layerId, 100, 400, { properties: ['transform.offsetX'] });
+    await projects.save(work.sourceRoot, unchanged);
+    expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+    expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+
+    const visibleRotation = async () => {
+      const saved = (await projects.openReadOnly(work.sourceRoot)).project;
+      const shot = saved.shots[0]!;
+      const layer = evaluateShotAtTime(shot, 250, saved).layers.find(item => item.id === layerId)!;
+      const matrix = resolveLayerVisualParts(saved, shot, layer, 250).parts[0]!.imageTransform!;
+      return Math.atan2(matrix.b, matrix.a) * 180 / Math.PI;
+    };
+    expect(await visibleRotation()).toBeCloseTo(15);
+    await projects.save(work.sourceRoot, apply(unchanged, actionB, layerId, 125, 375));
+    expect(await visibleRotation()).toBeCloseTo(90);
+    expect((await review()).performanceHash).not.toBe(reviewed.performanceHash);
+    expect(await recommendations()).toMatchObject({ recommendations: [] });
+    expect(await approval('不应被旧凭证覆盖')).toMatchObject({ ok: false });
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ scopedApprovals: [{ note: '原认可', performanceHash: reviewed.performanceHash }] }],
+    });
+    await call({ action: 'save-resource', resource });
+    expect(await approval('新演法', await review())).toMatchObject({ ok: true });
+    expect(await recommendations()).toMatchObject({ recommendations: [{ approval: { note: '新演法' } }] });
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ approvalHistory: [{ note: '原认可', outcome: 'source-replaced' }] }],
+    });
+  });
+
   it('resumes a single borrowed action by saved ID and records only a real placement', async () => {
     const source = await createSourceFixture(await makeTempDir('panda-borrow-source-'));
     const target = await createSourceFixture(await makeTempDir('panda-borrow-target-'));
