@@ -2,7 +2,8 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalDraftSchema, RehearsalObservationSourceSchema, RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+  RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { createDirectorReviewStore, directorReviewLocators } from './desktop-automation-director';
@@ -297,8 +298,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -314,6 +315,7 @@ export async function startDesktopAutomation(options: {
   readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
+  openRehearsalObservation?: (filePath: string) => Promise<string>;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
@@ -1979,7 +1981,23 @@ export async function startDesktopAutomation(options: {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async prepared => {
-            if (!prepared.ok || prepared.data.status !== 'confirmation-draft-ready') return prepared;
+            if (!prepared.ok) return prepared;
+            const addObservation = (data: Record<string, unknown>) => {
+              if (!observeAfter || typeof data.revision !== 'number') return data;
+              try {
+                const job = options.exportJobs?.has(observeAfter.jobId) ? undefined :
+                  options.frameObservation?.request({ ...observeAfter, name: 'observe.frames',
+                    session: command.session, expectedRevision: data.revision }, scope.root);
+                return { ...data, observation: job?.ok ? job.data : { status: 'unavailable', jobId: observeAfter.jobId,
+                  message: job?.message ?? 'Frame observation is unavailable or the job ID is in use.' } };
+              } catch {
+                return { ...data, observation: { status: 'unavailable', jobId: observeAfter.jobId } };
+              }
+            };
+            if (prepared.data.status !== 'confirmation-draft-ready') {
+              return prepared.data.status === 'confirmed'
+                ? { ok: true, data: addObservation(prepared.data) } : prepared;
+            }
             const draft = RehearsalDraftSchema.safeParse(prepared.data.retainedDraft);
             if (!draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
                 draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
@@ -2007,17 +2025,7 @@ export async function startDesktopAutomation(options: {
               data.retainedDraftId = draft.data.id;
               Object.assign(data, coverage);
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
-              if (observeAfter && typeof data.revision === 'number') {
-                try {
-                  const job = options.exportJobs?.has(observeAfter.jobId) ? undefined :
-                    options.frameObservation?.request({ ...observeAfter, name: 'observe.frames',
-                      session: command.session, expectedRevision: data.revision }, scope.root);
-                  data.observation = job?.ok ? job.data : { status: 'unavailable', jobId: observeAfter.jobId,
-                    message: job?.message ?? 'Frame observation is unavailable or the job ID is in use.' };
-                } catch {
-                  data.observation = { status: 'unavailable', jobId: observeAfter.jobId };
-                }
-              }
+              Object.assign(data, addObservation(data));
               if (!directorNote || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success) {
@@ -2174,7 +2182,13 @@ export async function startDesktopAutomation(options: {
         protocol: DESKTOP_AUTOMATION_PROTOCOL, credential: secret.toString('hex'), command: command.data,
       }) + '\n'));
       client.once('end', () => {
-        try { resolve(DesktopAutomationResultSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')))); }
+        try {
+          const result = DesktopAutomationResultSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          // The workbench uses a separately scoped status channel. File paths
+          // belong to Main and the authorized desktop automation client only.
+          resolve(result.ok && command.data.name === 'rehearsal' && command.data.action.kind === 'observe'
+            ? { ok: true, data: { admitted: true } } : result);
+        }
         catch { resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.')); }
       });
     });
@@ -2200,6 +2214,25 @@ export async function startDesktopAutomation(options: {
     }
     throw new Error('No active desktop asset import request.');
   });
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, async (event, value: unknown) => {
+    const window = options.getWindow();
+    if (!window || !trustedSender(event)) return failure('UNAVAILABLE', '无法核实编辑器。');
+    const request = RehearsalObservationControlSchema.safeParse(value);
+    if (!request.success) return failure('INVALID_REQUEST', '排练观察请求无效。');
+    const { jobId, expectedRevision, session: requested, operation } = request.data;
+    if (requested.sessionId !== sessionId) return failure('STALE_SESSION', '排练会话已变更。');
+    const scoped = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+      readObservationScope(window, requested, expectedRevision, resolve));
+    if (!scoped.ok) return scoped;
+    if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, operation);
+    if (!outcome) return failure('UNAVAILABLE', '排练观察当前不可用。');
+    if (operation !== 'open' || !outcome.ok) return outcome;
+    const file = outcome.data.playbackPath;
+    if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
+    const error = await options.openRehearsalObservation(file).catch(() => 'unavailable');
+    return error ? failure('UNAVAILABLE', '无法打开对照播放。') : { ok: true, data: { opened: true } };
+  });
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
     status = null;
@@ -2208,6 +2241,7 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT);
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL);
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();

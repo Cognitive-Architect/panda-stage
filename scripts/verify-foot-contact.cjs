@@ -1,4 +1,5 @@
 // Focused Electron verification of the Timeline/stage and authenticated desktop entry.
+/* global document, PointerEvent */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

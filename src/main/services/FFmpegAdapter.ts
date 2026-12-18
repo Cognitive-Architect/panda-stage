@@ -1,4 +1,5 @@
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
+import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
 import type { ReviewWork } from '../../shared/export-review';
 import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -722,8 +723,22 @@ export class FFmpegAdapter {
   ): Promise<MuxAudioMixResult> {
     const request = MuxAudioMixRequestSchema.parse(rawRequest);
     const videoPath = path.resolve(request.videoPath);
+    return { ...await this.renderAudioMix(request, videoPath, signal), videoPath };
+  }
+
+  async renderObservationSoundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+    const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
+    if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
+      throw new Error('Observation soundtrack requires a non-empty plan and a WAV output.');
+    }
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
+  }
+
+  private async renderAudioMix(request: Omit<MuxAudioMixRequest, 'videoPath' | 'overwrite'> & { overwrite: boolean }, videoPath: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
     const outputPath = path.resolve(request.outputPath);
-    await this.assertReadableInput(videoPath, 'video');
+    if (videoPath) await this.assertReadableInput(videoPath, 'video');
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, request.overwrite);
     if (signal?.aborted) {
@@ -765,7 +780,7 @@ export class FFmpegAdapter {
     }
 
     let versionLine: string | null = null;
-    if (audioInputs.length > 0) {
+    if (videoPath && audioInputs.length > 0) {
       const validation = path.extname(outputPath).toLowerCase() === '.webm'
         ? await this.validateWebmExecutable('libopus', signal) : await this.validateAudioMuxExecutable(signal);
       versionLine = validation.versionLine;
@@ -849,7 +864,6 @@ export class FFmpegAdapter {
 
     return {
       outputPath,
-      videoPath,
       audioMixPlan: request.audioMixPlan,
       elapsedMs: Math.round(performance.now() - startedAt),
       args,
@@ -1834,7 +1848,7 @@ export class FFmpegAdapter {
   }
 
   private buildMuxAudioMixArguments(request: {
-    videoPath: string;
+    videoPath?: string;
     audioInputs: Array<{
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
@@ -1851,8 +1865,7 @@ export class FFmpegAdapter {
       '-hide_banner',
       '-loglevel',
       'info',
-      '-i',
-      request.videoPath,
+      ...(request.videoPath ? ['-i', request.videoPath] : []),
     ];
     for (const input of request.audioInputs) {
       args.push('-i', input.sourcePath);
@@ -1881,7 +1894,7 @@ export class FFmpegAdapter {
         );
     const durationSamples = mixDurationMs * 48;
     const filters = request.audioInputs.map(({ clip, channels }, index) => {
-      const inputIndex = index + 1;
+      const inputIndex = index + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const channelDelays = Array.from(
         { length: channels },
@@ -1927,17 +1940,12 @@ export class FFmpegAdapter {
     args.push(
       '-filter_complex',
       filters.join(';'),
-      '-map',
-      '0:v:0',
+      ...(request.videoPath ? ['-map', '0:v:0', '-c:v', 'copy'] : []),
       '-map',
       '[mixed]',
-      '-c:v',
-      'copy',
       '-c:a',
-      webm ? 'libopus' : 'aac',
-      '-b:a',
-      '192k',
-      ...(webm ? [] : ['-movflags', '+faststart']),
+      request.videoPath ? (webm ? 'libopus' : 'aac') : 'pcm_s16le',
+      ...(request.videoPath ? ['-b:a', '192k', ...(webm ? [] : ['-movflags', '+faststart'])] : []),
       request.outputPath,
     );
     return args;

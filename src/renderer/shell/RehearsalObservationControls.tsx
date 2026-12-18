@@ -1,0 +1,155 @@
+import { useEffect, useState } from 'react';
+import { z } from 'zod';
+import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
+import { Button } from '../ui';
+import './rehearsalObservationControls.css';
+
+const ObservationReceipt = z.object({
+  status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
+  playbackAvailable: z.boolean(),
+  sheetError: z.string().optional(),
+  candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
+    error: z.string().optional(), missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
+});
+type Receipt = z.infer<typeof ObservationReceipt>;
+
+type AdjacentShot = { id: string; label: string; frameCount: number };
+export interface RehearsalObservationControlsProps {
+  setId: string;
+  shotId: string;
+  revision: number;
+  session: RehearsalObservationControl['session'];
+  candidates: readonly { id: string; label: string }[];
+  currentFrame: number;
+  frameCount: number;
+  output: { width: number; height: number };
+  followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
+  adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
+  submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
+}
+
+export function RehearsalObservationControls({
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output, followTargets, adjacentShots, submit,
+}: RehearsalObservationControlsProps) {
+  const [first, setFirst] = useState(currentFrame + 1);
+  const [last, setLast] = useState(Math.min(frameCount, currentFrame + 19));
+  const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
+  const [jobId, setJobId] = useState<string>();
+  const [receipt, setReceipt] = useState<Receipt>();
+  const [acceptedAction, setAcceptedAction] = useState<ObserveRehearsalAction>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
+  const { sessionId, projectId, instanceId } = session;
+  const running = receipt?.status === 'running';
+  const invalid = !Number.isInteger(first) || !Number.isInteger(last) || first < 1 ||
+    last > frameCount || last < first || last - first >= 24;
+
+  useEffect(() => {
+    if (!jobId || !running) return;
+    let disposed = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+          operation: 'status', jobId, session: { sessionId, projectId, instanceId }, expectedRevision: revision,
+        });
+        if (disposed) return;
+        if (!result.ok) {
+          setError(result.message);
+          setReceipt(undefined);
+          return;
+        }
+        const next = ObservationReceipt.parse(result.data);
+        setReceipt(next);
+        if (next.status === 'running') timer = window.setTimeout(poll, 300);
+      } catch {
+        if (!disposed) { setError('读取观察结果失败，可重新观察。'); setReceipt(undefined); }
+      }
+    };
+    timer = window.setTimeout(poll, 300);
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [jobId, running, sessionId, projectId, instanceId, revision]);
+
+  async function perform(action: ObserveRehearsalAction) {
+    if (busy || running) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const response = await submit(action);
+      if (!response.ok) { setError(response.message); return; }
+      setReceipt(ObservationReceipt.parse(response.data));
+      setAcceptedAction(action);
+      setJobId(action.jobId);
+    } catch { setError('无法开始观察，请重新选择画格。'); }
+    finally { setBusy(false); }
+  }
+
+  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }) {
+    if (!context && (!chosen.length || invalid)) return;
+    const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first - 1;
+    const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last - 1;
+    if (to < from) return;
+    return perform({
+      kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+      candidateIds: context ? [setId] : [setId, ...chosen.map(candidate => candidate.id)],
+      continuous: { startFrame: from, endFrame: to, ...(!context && followTargets?.length ? {
+        follow: { width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)), targets: followTargets },
+      } : {}) }, output,
+    });
+  }
+
+  function retry() {
+    if (!acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
+    return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
+      continuous: { ...acceptedAction.continuous, retryOf: acceptedAction.jobId } });
+  }
+
+  async function control(operation: 'open' | 'cancel') {
+    if (!jobId) return;
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation, jobId, session, expectedRevision: revision,
+      });
+      if (!result.ok) setError(result.message);
+      else if (operation === 'cancel') setReceipt(ObservationReceipt.parse(result.data));
+    } catch { setError('无法操作这次观察。'); }
+  }
+
+  return <section className="rehearsal-continuous" aria-label="连续对照">
+    <div className="rehearsal-continuous-controls">
+      <label>起始帧 <input type="number" min={1} max={frameCount} value={first}
+        onChange={event => setFirst(Number(event.target.value))} disabled={busy || running} /></label>
+      <label>结束帧 <input type="number" min={first} max={Math.min(frameCount, first + 23)} value={last}
+        onChange={event => setLast(Number(event.target.value))} disabled={busy || running} /></label>
+      <Button onClick={() => void start()} disabled={busy || running || !chosen.length || invalid}>连续对照</Button>
+      {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
+      {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放对照</Button>}
+      {receipt && !running && receipt.status !== 'completed' && <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
+      {adjacentShots?.previous && <Button disabled={busy || running}
+        onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
+      {adjacentShots?.next && <Button disabled={busy || running}
+        onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
+    </div>
+    <div className="rehearsal-continuous-controls" aria-label="观察的候选">
+      <span>原版</span>
+      {candidates.map(candidate => <label key={candidate.id}><input type="checkbox"
+        checked={chosen.some(row => row.id === candidate.id)}
+        disabled={busy || running || (chosen.length >= 4 && !chosen.some(row => row.id === candidate.id))}
+        onChange={event => {
+          const next = new Set(chosen.map(row => row.id));
+          if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id);
+          setChoice(next);
+        }} />{candidate.label}</label>)}
+    </div>
+    {receipt && <ul aria-live="polite">
+      {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
+        {row.error ? ' · ' + row.error : ''}
+        {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
+          range.startFrame === range.endFrame ? range.startFrame + 1 : (range.startFrame + 1) + '–' + (range.endFrame + 1)).join('、') + ' 帧'}
+      </li>)}
+    </ul>}
+    {(error ?? receipt?.sheetError) && <p role="alert">{error ?? receipt?.sheetError}</p>}
+  </section>;
+}

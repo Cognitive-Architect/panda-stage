@@ -248,8 +248,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (action.expectedRevision !== editor.current.revision || set.revision !== editor.current.revision) {
           return { ok: false, code: 'REVISION_CONFLICT', message: 'Rebase the rehearsal on the current revision before rendering candidates.' };
         }
-        if (!set.shotIds.includes(action.shotId)) return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        const index = set.base.shots.findIndex(shot => shot.id === action.shotId);
+        const adjacentOriginal = action.continuous && action.candidateIds.length === 1 && action.candidateIds[0] === set.id &&
+          index >= 0 && [set.base.shots[index - 1]?.id, set.base.shots[index + 1]?.id].some(id => id && set.shotIds.includes(id));
+        if (!set.shotIds.includes(action.shotId) && !adjacentOriginal) {
+          return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        }
         if (action.candidateIds.some(id => {
+          if (action.continuous && id === set.id) return false;
           const candidate = find(id);
           const retained = candidate.retained;
           return changedMedia(candidate).length > 0 || !!retained?.imageManifestTruncated || !!retained?.unfrozenMediaCount ||
@@ -259,6 +265,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         return result({ status: 'observation-ready', setId: set.id, shotId: action.shotId, revision: set.revision,
           variants: action.candidateIds.map(id => {
+            if (action.continuous && id === set.id) {
+              return { id, label: '原版', version: 1, changes: [] };
+            }
             const { label, version, changes } = find(id);
             return { id, label, version, changes };
           }) });

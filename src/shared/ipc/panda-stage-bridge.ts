@@ -1,7 +1,7 @@
 import type { AssetPreviewAudioReadResponse } from '../asset-preview-audio-api';
 import type { RetainedRehearsalImageRequest } from '../desktop-automation-rehearsal-api';
 import type { AssetCanvasImageReadResponse } from '../asset-canvas-image-api';
-import type { DesktopAutomationResult, DesktopRehearsalWorkbenchCommand } from '../desktop-automation-api';
+import type { DesktopRehearsalWorkbenchCommand } from '../desktop-automation-api';
 import type { ContractInvoke, ContractResponse } from './invoke-contract';
 import type { appInvoke } from './invoke/app';
 import type { projectInvoke } from './invoke/project';
@@ -27,10 +27,13 @@ import type { FlaFrameSequenceProgress } from '../fla-frame-sequence-api';
 import type { NativeCloseSyncRequest, NativeCloseSyncResponse } from '../native-close-sync';
 import type {
   DesktopAutomationImportGrant,
+  DesktopAutomationResult,
   DesktopAutomationRendererRequest,
   DesktopAutomationRendererResponse,
   DesktopAutomationStatus,
 } from '../desktop-automation-api';
+
+import type { RehearsalObservationControl } from '../desktop-automation-rehearsal-api';
 
 export type Unsubscribe = () => void;
 
@@ -52,6 +55,7 @@ export interface PandaStageBridge {
     readRehearsalImage(request: RetainedRehearsalImageRequest): Promise<AssetCanvasImageReadResponse>;
     rehearsal(command: DesktopRehearsalWorkbenchCommand): Promise<DesktopAutomationResult>;
     status(): Promise<DesktopAutomationStatus>;
+    rehearsalObservationControl(request: RehearsalObservationControl): Promise<DesktopAutomationResult>;
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
     respond(response: DesktopAutomationRendererResponse): void;
     importAssets(request: DesktopAutomationImportGrant): Promise<AssetImportResponse>;

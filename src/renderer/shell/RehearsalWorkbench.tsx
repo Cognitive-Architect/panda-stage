@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
+import { RehearsalObservationControls } from './RehearsalObservationControls';
+import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import type { Shot } from '../../domain/models/shot';
 import type { Project } from '../../domain/models/project';
 import { useTimelineUi } from '../features/timeline/timelineUiStore';
@@ -14,8 +16,8 @@ type Draft = { id: string; label: string; shotIds: string[]; retainedForConfirma
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, revision, visible, onClose }: {
-  projectId: string; shot: Shot; characters: Project['characters']; revision: number; visible: boolean; onClose: () => void;
+export function RehearsalWorkbench({ projectId, shot, characters, shots, revision, visible, onClose }: {
+  projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [discardId, setDiscardId] = useState<string>();
@@ -32,7 +34,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, revision, visi
     const source = layer.source;
     const actor = characters.find(character => character.id === source.characterId);
     return actor?.mode === 'adaptive-parts' ? actor.parts.map(part => ({
-      key: layer.id + ':' + part.id, layerId: layer.id, partId: part.id, label: layer.name + ' / ' + part.name,
+      key: layer.id + ':' + part.partId, layerId: layer.id, partId: part.partId, label: layer.name + ' / ' + (part.displayName || '部件'),
     })) : [];
   });
   const [dialogueId, setDialogueId] = useState(shot.dialogues[0]?.id ?? '');
@@ -45,6 +47,26 @@ export function RehearsalWorkbench({ projectId, shot, characters, revision, visi
   const [pending, setPending] = useState(false);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
   const validInput = Boolean(text.trim()) && (!selectedPart || Number.isFinite(Number(text)));
+  const footBones = shot.layers.flatMap(layer => {
+    if (layer.source.kind !== 'character') return [];
+    const { characterId } = layer.source;
+    const actor = characters.find(candidate => candidate.id === characterId);
+    if (actor?.mode !== 'adaptive-parts') return [];
+    return (actor.bones ?? []).flatMap(bone => {
+      const name = bone.name ?? bone.semanticSlot ?? '';
+      return /foot|toe|heel|ankle|脚|足|踝|前掌/iu.test(name + ' ' + (bone.semanticSlot ?? ''))
+        ? [{ layerId: layer.id, boneId: bone.id, key: layer.id + ':' + bone.id, label: layer.name + ' / ' + name }] : [];
+    });
+  });
+  const [followKeys, setFollowKeys] = useState<string[]>([]);
+  const followTargets = footBones.filter(bone => followKeys.includes(bone.key))
+    .map(({ layerId, boneId }) => ({ layerId, boneId }));
+  const frameCount = exportFrameIndexAtOrAfter(shot.durationMs);
+  const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
+  const shotIndex = shots.findIndex(item => item.id === shot.id);
+  const adjacentShot = (neighbor: Shot | undefined) => neighbor && ({
+    id: neighbor.id, label: neighbor.name, frameCount: exportFrameIndexAtOrAfter(neighbor.durationMs),
+  });
 
   useLayoutEffect(() => {
     const current = dialog.current!;
@@ -184,6 +206,24 @@ export function RehearsalWorkbench({ projectId, shot, characters, revision, visi
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : '采纳'}</Button>
       </div>)}
     </section>}
+    {session && setId && candidates.length > 0 && frameCount > 0 && <>
+      {footBones.length > 0 && <label>跟拍脚部
+        <select multiple size={Math.min(4, footBones.length)} value={followKeys} onChange={event =>
+          setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
+          {footBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+        </select>
+      </label>}
+      <RehearsalObservationControls key={setId} setId={setId} shotId={shot.id} revision={revision}
+        session={session} candidates={candidates} currentFrame={currentFrame} frameCount={frameCount}
+        output={{ width: 960, height: 540 }} followTargets={followTargets}
+        adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
+        submit={async action => {
+          const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
+          return admitted.ok ? window.pandaStage.desktopAutomation.rehearsalObservationControl({
+            operation: 'status', jobId: action.jobId, session, expectedRevision: action.expectedRevision,
+          }) : admitted;
+        }} />
+    </>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>
       {!drafts.length && <p>暂无留存。</p>}
       {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>

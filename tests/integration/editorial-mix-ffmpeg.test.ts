@@ -24,15 +24,20 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders ducking and recover
     }]);
     const adapter = new FFmpegAdapter({ ffmpegPath: executable, ffprobePath: probe });
     await adapter.muxAudioMix({ videoPath: picture, outputPath: output, audioMixPlan });
-    const { stdout } = await run(executable, ['-v', 'error', '-i', output, '-map', '0:a:0', '-f', 'f32le', '-ac', '1', '-ar', '48000', '-'],
-      { encoding: 'buffer', maxBuffer: 800000 });
-    const pcm = stdout as Buffer;
-    const rms = (ms: number) => {
+    const audition = path.join(directory, 'rehearsal.wav');
+    await adapter.renderObservationSoundtrack(audioMixPlan, audition, new AbortController().signal);
+    async function decode(input: string) {
+      return (await run(executable, ['-v', 'error', '-i', input, '-map', '0:a:0', '-f', 'f32le', '-ac', '1', '-ar', '48000', '-'],
+        { encoding: 'buffer', maxBuffer: 800000 })).stdout as Buffer;
+    }
+    const rms = (pcm: Buffer, ms: number) => {
       let sum = 0;
       for (let n = 0; n < 4800; n++) { const v = pcm.readFloatLE((ms * 48 + n) * 4); sum += v * v; }
       return Math.sqrt(sum / 4800);
     };
-    expect(rms(1300)).toBeLessThan(rms(350) * 0.32);
-    expect(rms(2400)).toBeGreaterThan(rms(350) * 0.9);
+    for (const pcm of await Promise.all([decode(output), decode(audition)])) {
+      expect(rms(pcm, 1300)).toBeLessThan(rms(pcm, 350) * 0.32);
+      expect(rms(pcm, 2400)).toBeGreaterThan(rms(pcm, 350) * 0.9);
+    }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30000);

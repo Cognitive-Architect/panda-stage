@@ -1,0 +1,13 @@
+.rehearsal-continuous {
+  display: grid;
+  gap: var(--space-2, 8px);
+}
+.rehearsal-continuous-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2, 8px);
+}
+.rehearsal-continuous-controls input[type="number"] {
+  width: 6ch;
+}

@@ -118,6 +118,25 @@ const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
   samples: ObservationSamplesSchema.optional(),
+  continuous: z.strictObject({
+    startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
+    // Optional explicitly calibrated shoe anchors in composed output pixels.
+    follow: z.strictObject({
+      width: z.int().min(2).max(8192), height: z.int().min(2).max(8192),
+      targets: z.array(z.strictObject({
+        layerId: z.uuid(), boneId: z.uuid().optional(),
+        offsetX: z.number().finite().optional(), offsetY: z.number().finite().optional(),
+      })).min(1).max(4).optional(),
+      tracks: z.array(z.strictObject({
+        candidateId: z.uuid(),
+        frames: z.array(z.strictObject({
+          frameIndex: z.int().nonnegative(),
+          points: z.array(z.strictObject({ x: z.number().finite(), y: z.number().finite() })).min(1).max(4),
+        })).max(24),
+      })).max(5).optional(),
+    }).optional(),
+  }).refine(({ startFrame, endFrame }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES,
+    'Continuous observation requires up to two batches of consecutive frames.').optional(),
   perCandidateSamples: z.array(z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
     beatLabels: z.array(z.string().trim().min(1).max(64)).max(MAX_OBSERVATION_SAMPLES).optional(),
@@ -126,11 +145,24 @@ const ObserveRehearsalActionSchema = z.strictObject({
   layerIds: z.array(z.uuid()).min(1).max(24).optional(), includeTrajectory: z.boolean().optional(),
   output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
-}).refine(({ candidateIds, samples, perCandidateSamples: per }) =>
-  per ? !samples && per.length === candidateIds.length && candidateIds.every(id => per.some(row => row.candidateId === id)) : !!samples,
-'Choose common samples or one sample plan for each candidate.')
+}).refine(({ candidateIds, samples, perCandidateSamples: per, continuous }) =>
+  continuous ? !samples && !per
+    : per ? !samples && per.length === candidateIds.length && candidateIds.every(id => per.some(row => row.candidateId === id)) : !!samples,
+'Choose continuous frames, common samples or one sample plan for each candidate.')
+  .refine(a => !a.continuous || (a.delivery !== 'geometry' && !a.region &&
+    new Set(a.continuous.follow?.tracks?.map(track => track.candidateId)).size === (a.continuous.follow?.tracks?.length ?? 0) &&
+    (a.continuous.follow?.tracks?.every(track => a.candidateIds.includes(track.candidateId) &&
+      new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&
+      track.frames.every(frame => frame.frameIndex >= a.continuous!.startFrame && frame.frameIndex <= a.continuous!.endFrame)) ?? true)),
+  'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
+
+export const RehearsalObservationControlSchema = z.strictObject({
+  operation: z.enum(['status', 'cancel', 'open']),
+  jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative(),
+});
+export type RehearsalObservationControl = z.infer<typeof RehearsalObservationControlSchema>;
 
 /** Renderer-to-Main only; never included in a socket job receipt. */
 export const RehearsalObservationSourceSchema = z.strictObject({

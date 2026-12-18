@@ -4238,7 +4238,7 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
-              visible={!productPreviewOpen} characters={projectSnapshot.project.characters}
+              visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
               onClose={() => setRehearsalOpen(false)} />
           )}

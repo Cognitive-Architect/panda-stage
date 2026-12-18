@@ -57,6 +57,7 @@ import { recoveryInvoke } from '../shared/ipc/invoke/recovery';
 import { recentProjectsInvoke } from '../shared/ipc/invoke/recent-projects';
 import { projectResourceImportInvoke } from '../shared/ipc/invoke/project-resource-import';
 import { autorigInvoke } from '../shared/ipc/invoke/autorig';
+import { RehearsalObservationControlSchema } from '../shared/desktop-automation-rehearsal-api';
 import type { PandaStageBridge, Unsubscribe } from '../shared/ipc/panda-stage-bridge';
 import { invokeContract, sendValidated, subscribeStrict, subscribeValidated } from './invoke';
 
@@ -89,6 +90,10 @@ const pandaStageApi = {
     selectResourceSource: async (request: unknown) => projectResourceImportInvoke.chooseSource.response.parse(
       await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
     ),
+    rehearsalObservationControl: async (request: unknown) =>
+      DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
+        IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, RehearsalObservationControlSchema.parse(request),
+      )),
     status: async () =>
       DesktopAutomationStatusSchema.parse(
         await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS),

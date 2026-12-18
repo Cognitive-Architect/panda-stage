@@ -10,6 +10,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -26,16 +27,31 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   const assetFile = path.join(root, 'assets/prop.png');
   const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
   const source = buildProject();
+  const testAudio = process.env.PANDA_STAGE_REAL_MIX === '1';
+  const sound = new FFmpegAdapter({ ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg',
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+  const sample = Buffer.alloc(44 + 48_000 * 2 * 3);
+  sample.write('RIFF', 0); sample.writeUInt32LE(sample.length - 8, 4); sample.write('WAVEfmt ', 8);
+  sample.writeUInt32LE(16, 16); sample.writeUInt16LE(1, 20); sample.writeUInt16LE(1, 22);
+  sample.writeUInt32LE(48_000, 24); sample.writeUInt32LE(96_000, 28); sample.writeUInt16LE(2, 32);
+  sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
+  for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
+  const audioId = randomUUID();
   const project = ProjectSchema.parse({
     ...source,
     characters: [{ ...source.characters[0], baseAssetId: IDS.assetBg,
       expressions: [{ ...source.characters[0]!.expressions?.[0], assetId: IDS.assetBg }] }],
     assets: [{ ...source.assets[0], relativePath: 'assets/prop.png',
-      width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') }],
-    shots: [{ ...source.shots[0], backgroundLayerId: null, layers: [{ ...source.shots[0]!.layers[2], depth: 0 }] }],
+      width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') },
+      ...(testAudio ? [{ id: audioId, kind: 'audio', name: 'SFX', relativePath: 'assets/sfx.wav',
+        mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') }] : [])],
+    shots: [{ ...source.shots[0], backgroundLayerId: null, ...(testAudio && { audioClips: [
+      { id: randomUUID(), name: 'SFX', assetId: audioId, role: 'sfx', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1 },
+    ] }), layers: [{ ...source.shots[0]!.layers[2], depth: 0 }] }],
   });
   await mkdir(path.dirname(assetFile), { recursive: true });
   await writeFile(assetFile, png);
+  if (testAudio) await writeFile(path.join(root, 'assets/sfx.wav'), sample);
   editorProjectStore.open(root, project);
   const before = editorProjectStore.getSnapshot()!;
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -50,7 +66,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
   } };
   let loaded: ExportLoadFormalRequest;
+  let stopAfterNextLoad: (() => void) | undefined;
   const loads: ExportLoadFormalRequest[] = [];
+  const renderedTimes: number[] = [];
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('The observation must use the formal renderer.'); },
     loadFormal: async request => {
@@ -59,9 +77,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(request.media).toHaveLength(1);
       expect(Buffer.from(request.media[0]!.bytes)).toEqual(Buffer.from(png));
       if (loads.length === 1) await unlink(assetFile);
+      stopAfterNextLoad?.();
       return { jobId: request.jobId, acknowledged: true };
     },
     renderFrame: async request => {
+      renderedTimes.push(request.shotLocalTimeMs!);
       // The adapter projects the formal evaluated candidate into a visible
       // pixel. The rest of the dispatch, freeze, staging and publish is real.
       const draft = ProjectSchema.parse(loaded.project);
@@ -72,7 +92,25 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     },
     cancelJob: () => true,
   };
-  const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), candidateRoot => {
+  const service = new ExportService(renderer, new FileSystemService(dir), testAudio ? sound : undefined);
+  let dropFirstChunkFrame = false;
+  let collidePlayback = false;
+  const observation = createDesktopFrameObservationJobs({
+    getActiveJobId: service.getActiveJobId.bind(service), getJob: service.getJob.bind(service), cancelJob: service.cancelJob.bind(service),
+    renderObservationSoundtrack: service.renderObservationSoundtrack.bind(service),
+    startPngSequenceExport: (...args) => {
+      const job = service.startPngSequenceExport(...args);
+      if (!dropFirstChunkFrame && !collidePlayback) return job;
+      const missing = dropFirstChunkFrame;
+      dropFirstChunkFrame = false;
+      collidePlayback = false;
+      return { ...job, completion: job.completion.then(async result => {
+        if (missing) await unlink(path.join(result.outputPath, 'frame_000003.png'));
+        else await writeFile(path.join(result.outputPath, 'continuous-comparison.html'), 'test file outside the player receipt');
+        return result;
+      }) };
+    },
+  }, candidateRoot => {
     const current = editorProjectStore.getSnapshot();
     return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
   }, dir);
@@ -145,11 +183,112 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(comparison.candidates[1].diffFromFirst).not.toHaveProperty('differingFiles');
     expect(loads).toHaveLength(count);
     expect(editorProjectStore.getSnapshot()).toBe(before);
+    const continuousId = randomUUID();
+    const continuousCandidates = [started.setId, ...candidateIds.slice(0, 4)];
+    const continuousAction = {
+      ...action, jobId: continuousId, candidateIds: continuousCandidates, samples: undefined,
+      continuous: { startFrame: 20, endFrame: 38, follow: { width: 2, height: 2,
+        tracks: [{ candidateId: started.setId, frames: [{ frameIndex: 20, points: [{ x: 1, y: 1 }] }] }],
+      } },
+    };
+    expect((await run('rehearsal', { session, action: continuousAction })).ok).toBe(true);
+    await observation.whenSettled(continuousId);
+    const continuous = (await run('job.status', { jobId: continuousId })).data;
+    expect(continuous).toMatchObject({ status: 'completed', mode: 'continuous', completedCandidates: 5,
+      reusedFrozenImageReads: testAudio ? 14 : 9 });
+    expect(loads).toHaveLength(count + 10);
+    expect(continuous.candidates[0].label).toBe('原版');
+    for (const [index, candidate] of continuous.candidates.entries()) {
+      expect(candidate.id).toBe(continuousCandidates[index]);
+      expect(candidate.frames.map((frame: { frameIndex: number }) => frame.frameIndex)).toEqual(Array.from({ length: 19 }, (_, i) => 20 + i));
+      expect(candidate.frames.map((frame: { shotTimeMs: number }) => frame.shotTimeMs)).toEqual(Array.from({ length: 19 }, (_, i) => frameTimeMs(20 + i, project.fps)));
+      expect(candidate.missing).toEqual([]);
+      if (testAudio) {
+        const result = await sound.probeAudioFile(candidate.audioPath);
+        expect(result.durationSeconds).toBeCloseTo(19 / project.fps, 2);
+      }
+    }
+    expect(continuous.candidates[0].frames[0].region).toEqual({ x: 0, y: 0, width: 2, height: 2 });
+    expect(continuous.candidates[0].frames[1].region).toBeNull();
+    expect(await readFile(continuous.playbackPath, 'utf8')).toContain('连续排练对照');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(observation.controls(continuousId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 'open')).toMatchObject({ ok: false });
+    expect(observation.controls(continuousId, root, session, revision, 'open')).toMatchObject({ ok: true, data: { playbackPath: continuous.playbackPath } });
+    const cancelledId = randomUUID();
+    stopAfterNextLoad = () => {
+      stopAfterNextLoad = undefined;
+      observation.inspect({ name: 'job.cancel', jobId: cancelledId });
+    };
+    expect((await run('rehearsal', { session, action: { ...continuousAction, jobId: cancelledId } })).ok).toBe(true);
+    await observation.whenSettled(cancelledId);
+    expect((await run('job.status', { jobId: cancelledId })).data).toMatchObject({ status: 'cancelled' });
+    const restartedId = randomUUID();
+    expect((await run('rehearsal', { session, action: { ...continuousAction, jobId: restartedId } })).ok).toBe(true);
+    await observation.whenSettled(restartedId);
+    expect((await run('job.status', { jobId: restartedId })).data).toMatchObject({ status: 'completed', completedCandidates: 5 });
+    if (!testAudio) {
+      const partialId = randomUUID();
+      dropFirstChunkFrame = true;
+      expect((await run('rehearsal', { session, action: { ...continuousAction, jobId: partialId } })).ok).toBe(true);
+      await observation.whenSettled(partialId);
+      const partial = (await run('job.status', { jobId: partialId })).data;
+      expect(partial).toMatchObject({ status: 'partial', completedCandidates: 4, playbackAvailable: true });
+      expect(partial.candidates[0]).toMatchObject({ completedFrames: 18, missing: [{ startFrame: 23, endFrame: 23 }] });
+      expect(partial.candidates[0].frames[3].path).toBeNull();
+      expect(partial.candidates[0].frames[4].path).toEqual(expect.any(String));
+      const scoped = observation.controls(partialId, root, session, revision, 'status');
+      expect(scoped).toMatchObject({ ok: true, data: { playbackAvailable: true } });
+      expect(scoped).not.toHaveProperty('data.playbackPath');
+      expect(scoped).not.toHaveProperty('data.candidates.0.frames');
+      const retry = { ...continuousAction, jobId: randomUUID(), continuous: { ...continuousAction.continuous, retryOf: partialId } };
+      const different = { ...retry, jobId: randomUUID(), continuous: { ...retry.continuous, startFrame: 21, follow: undefined } };
+      await expect(run('rehearsal', { session, action: different })).rejects.toThrow('原观察已不可重取');
+      const mismatchedMedia = { ...retry, jobId: randomUUID() };
+      await writeFile(assetFile, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(128) }));
+      expect((await run('rehearsal', { session, action: mismatchedMedia })).ok).toBe(true);
+      await observation.whenSettled(mismatchedMedia.jobId);
+      const staleMedia = (await run('job.status', { jobId: mismatchedMedia.jobId })).data;
+      expect(staleMedia).toMatchObject({ status: 'partial', completedCandidates: 4 });
+      expect(staleMedia.candidates[0].frames[3].path).toBeNull();
+      expect(staleMedia.candidates[0].frames[4].path).toBe(partial.candidates[0].frames[4].path);
+      await writeFile(assetFile, png);
+      const loadsBeforeRepair = loads.length;
+      const framesBeforeRepair = renderedTimes.length;
+      expect((await run('rehearsal', { session, action: retry })).ok).toBe(true);
+      await observation.whenSettled(retry.jobId);
+      const repaired = (await run('job.status', { jobId: retry.jobId })).data;
+      expect(repaired).toMatchObject({ status: 'completed', completedCandidates: 5 });
+      expect(loads).toHaveLength(loadsBeforeRepair + 1);
+      expect(renderedTimes.slice(framesBeforeRepair)).toEqual([frameTimeMs(23, project.fps)]);
+      expect(repaired.playbackPath).not.toBe(partial.playbackPath);
+      for (const [candidate, row] of repaired.candidates.entries()) {
+        for (const [frame, value] of row.frames.entries()) {
+          if (candidate === 0 && frame === 3) expect(value.path).toEqual(expect.any(String));
+          else expect(value.path).toBe(partial.candidates[candidate].frames[frame].path);
+        }
+      }
+      expect((await run('job.status', { jobId: partialId })).data.candidates[0].frames[3].path).toBeNull();
+      const blockedPlayback = { ...continuousAction, jobId: randomUUID(), candidateIds: [started.setId],
+        continuous: { startFrame: 20, endFrame: 20 } };
+      collidePlayback = true;
+      expect((await run('rehearsal', { session, action: blockedPlayback })).ok).toBe(true);
+      await observation.whenSettled(blockedPlayback.jobId);
+      expect(observation.controls(blockedPlayback.jobId, root, session, revision, 'status')).toMatchObject({ ok: true, data: {
+        status: 'partial', completedCandidates: 1, playbackAvailable: false, sheetError: '暂时无法生成同步播放，可以重新生成。',
+      } });
+    }
     const afterId = randomUUID();
-    const confirmation = (await run('rehearsal', { session, action: { kind: 'confirm', setId: started.setId,
+    const confirmAction = { kind: 'confirm' as const, setId: started.setId,
       candidateId: candidateIds[1], expectedRevision: revision, directorNote: '落地',
-      observeAfter: { jobId: afterId, shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [18] }, delivery: 'geometry' },
-    } })).data;
+      observeAfter: { jobId: afterId, shotId: IDS.shot, samples: { kind: 'frames' as const, frameIndexes: [18] }, delivery: 'geometry' as const },
+    };
+    let confirmation = (await run('rehearsal', { session, action: confirmAction })).data;
+    if (confirmation.status === 'retention-incomplete') {
+      // This observation fixture may simulate source reads instead of
+      // supplying all native retained media. The explicit choice is required.
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      confirmation = (await run('rehearsal', { session, action: { ...confirmAction, acceptPartialMedia: true } })).data;
+    }
     expect(confirmation).toMatchObject({ status: 'confirmed', changed: true, directorReviewStatus: 'recorded',
       observation: { jobId: afterId, status: 'completed', revision: revision + 1 } });
     const other = (await run('rehearsal', { session, action: { kind: 'confirm', setId: started.setId,
@@ -165,4 +304,4 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, process.env.PANDA_STAGE_REAL_MIX === '1' ? 30_000 : 15_000);

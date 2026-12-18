@@ -1196,6 +1196,7 @@ async function initialize(): Promise<void> {
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: frameObservationJobs ?? undefined,
+      openRehearsalObservation: file => shell.openPath(file),
       idleRenderer: idleRendering,
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: desktopExportJobs,

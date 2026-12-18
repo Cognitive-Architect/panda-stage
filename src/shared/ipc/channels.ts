@@ -130,6 +130,7 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_REHEARSAL: 'desktop-automation:rehearsal',
   DESKTOP_AUTOMATION_STATUS: 'desktop-automation:status',
   DESKTOP_AUTOMATION_REQUEST: 'desktop-automation:request',
+  DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL: 'desktop-automation:rehearsal-observation-control',
   DESKTOP_AUTOMATION_RESPONSE: 'desktop-automation:response',
   DESKTOP_AUTOMATION_IMPORT: 'desktop-automation:import',
   AUTORIG_RUNTIME_STATUS: 'autorig:runtime-status',
