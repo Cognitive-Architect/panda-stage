@@ -21,6 +21,9 @@ export const EditorialOccurrenceSchema = z.strictObject({
   transitionIn: EditorialTransitionSchema.optional(),
   exchange: z.strictObject({ gap: z.boolean().optional(), targetUrl: z.string().max(4096).optional() }).optional(),
   dialogueOffsetMs: z.number().int().min(-20_000).max(20_000).optional(),
+  selectionReason: z.string().trim().min(1).max(240).optional(),
+  selectionReasonTakeId: IdSchema.optional(),
+  rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,
   occurrenceId: IdSchema.optional(),

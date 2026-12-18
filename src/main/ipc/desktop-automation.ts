@@ -306,7 +306,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
-  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
@@ -1211,6 +1211,10 @@ export async function startDesktopAutomation(options: {
           const { jobId, sourceJobId, target, outputPath } = command;
           void options.exportQueue.worker.derive({ jobId, sourceJobId, target, outputPath }).then(data => reply({ ok: true, data }),
             error => reply(queueFailure(error)));
+        } else if (command.action.kind === 'provenance') {
+          const queue = options.exportQueue.worker;
+          if (!queue.provenance) reply(failure('UNAVAILABLE', 'Frozen delivery provenance is unavailable.'));
+          else void queue.provenance(command.action).then(data => reply({ ok: true, data }), error => reply(queueFailure(error)));
         } else void options.exportQueue.worker.command(command.action).then(data => reply({ ok: true, data }),
           error => reply(queueFailure(error)));
         return;

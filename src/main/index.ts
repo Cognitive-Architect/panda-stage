@@ -1,3 +1,4 @@
+import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
 import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
 import { SeriesDeliveryService } from './services/SeriesDeliveryService';
@@ -621,7 +622,7 @@ async function initialize(): Promise<void> {
   try {
     const profile = app.getPath('userData');
     releaseQueueProfile = await claimQueueProfile(profile);
-    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions);
+    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
       output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),

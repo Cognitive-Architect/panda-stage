@@ -22,7 +22,7 @@ interface ExportPreparationIpcDependencies {
     idle: Pick<IdleRenderService, 'command'>;
     exporter: Pick<ExportService, 'manageExportCache'>;
   };
-  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'>;
+  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
   chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
   reveal?: (output: string) => void;
   probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
@@ -77,6 +77,10 @@ export function registerExportPreparationIpcHandlers(
     const action = contract.request.parse(raw);
     if (!queue) return contract.response.parse({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
     try {
+      if (action.kind === 'provenance') {
+        if (!queue.provenance) throw new QueueCommandError('QUEUE_UNAVAILABLE');
+        return contract.response.parse({ ok: true, data: await queue.provenance(action) });
+      }
       if (action.kind === 'derive') {
         const { sourceJobId, target } = action;
         const source = await queue.command({ kind: 'status', jobId: sourceJobId });

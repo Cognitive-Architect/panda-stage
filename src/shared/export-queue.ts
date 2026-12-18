@@ -1,4 +1,5 @@
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
+import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from './delivery-provenance';
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
@@ -55,14 +56,14 @@ export const QueuePageSchema = z.strictObject({
   offset: z.number().int().nonnegative(), items: z.array(QueueReceiptSchema),
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
-export const QueueControlSchema = z.union([QueueActionSchema,
+export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenanceActionSchema,
   z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
     copies: z.array(DeliveryCopySchema).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema]) }),
+  z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema, DeliveryProvenanceResultSchema]) }),
   z.strictObject({ ok: z.literal(false), problem: z.string().max(120) }),
 ]);
 export const QueueIndexSchema = z.strictObject({

@@ -59,8 +59,8 @@ type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, shots, revision, visible, onClose, receiptChecks }: {
-  projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks;
+export function RehearsalWorkbench({ projectId, shot, characters, shots, revision, visible, onClose, receiptChecks, deliveryDraftId }: {
+  projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const discardOpener = useRef<HTMLButtonElement | null>(null);
@@ -245,6 +245,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       setPending(false);
     });
   }
+
+  const resumeDraft = (draftId: string) => handle(async run => {
+    const data = await run({ kind: 'resume', draftId, expectedRevision: revision });
+    if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
+    showCandidates(String(data.setId), [data.candidate as Candidate]);
+    if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
+    reportCoverage(data);
+  });
 
   async function refresh(run: Run) {
     const data = await run({ kind: 'list-drafts', expectedRevision: revision, offset, limit: PAGE_SIZE });
@@ -482,16 +490,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         }} />
     </>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>
+      {deliveryDraftId && <Button variant="secondary" disabled={pending || !session || !visible}
+        onClick={() => resumeDraft(deliveryDraftId)}>找回成片关联的排练</Button>}
       {!drafts.length && <p>暂无留存。</p>}
       {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>
         <span>{draft.label}{draft.retainedForConfirmation ? ' · 采纳前留存' : ''}</span>
-        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => handle(async run => {
-          const data = await run({ kind: 'resume', draftId: draft.id, expectedRevision: revision });
-          if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
-          showCandidates(String(data.setId), [data.candidate as Candidate]);
-          if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
-          reportCoverage(data);
-        })}>找回</Button>
+        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => resumeDraft(draft.id)}>找回</Button>
+        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
+          onClick={() => void navigator.clipboard.writeText(draft.id).then(() => setNotice('已复制留档编号。'),
+            () => setError('无法复制留档编号。'))}>复制编号</Button>
         <Button variant="secondary" disabled={pending} onClick={event => {
           const opener = event.currentTarget;
           handle(run => discard(run, draft, opener));

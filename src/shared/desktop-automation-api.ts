@@ -35,6 +35,7 @@ import { DirectorUnitRevisionSchema } from './desktop-automation-revision-api';
 import { ExportCacheActionSchema } from './export-cache';
 import { DerivativeSchema } from './export-review';
 import { QueueActionSchema, QueueSubmissionSchema } from './export-queue';
+import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
@@ -1411,7 +1412,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.derive'), sessionId: z.uuid(), ...DerivativeSchema.shape }),
   z.strictObject({ name: z.literal('export.deliver'), ...Scene, expectedRevision: TimeMsSchema, items: z.array(QueueSubmissionSchema).min(1) }),
   z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...QueueSubmissionSchema.shape }),
-  z.strictObject({ name: z.literal('export.queue'), sessionId: z.uuid(), action: QueueActionSchema }),
+  z.strictObject({ name: z.literal('export.queue'), sessionId: z.uuid(), action: z.union([QueueActionSchema, DeliveryProvenanceActionSchema]) }),
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,

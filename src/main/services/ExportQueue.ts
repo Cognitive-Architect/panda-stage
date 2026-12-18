@@ -1,3 +1,5 @@
+import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
+import { freezeDeliveryProvenance, locateDeliveryProvenance } from './delivery-provenance';
 import type { SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -9,12 +11,12 @@ import { type DeliveryProcessor, derivativeExtension } from './delivery-processo
 import { DeliveryError } from './delivery-review';
 import type { Derivative, Master } from '../../shared/export-review';
 import { deliveryMedia } from './delivery-media';
-import { readDeliveryIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
+import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
-  & Partial<Pick<ExportQueueStore, 'retarget' | 'candidate'>>;
+  & Partial<Pick<ExportQueueStore, 'retarget' | 'candidate' | 'saveDeliveryProvenance' | 'readDeliveryProvenance' | 'removeDeliveryProvenance' | 'locateDeliveryRehearsal'>>;
 type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
   'interruptIdle' | 'cancelJob'>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
@@ -362,6 +364,32 @@ export class ExportQueue {
     }
   }
 
+  async provenance({ jobId, timeMs }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+    await this.pending;
+    const item = find(this.index, jobId);
+    if (!item) throw new QueueCommandError('UNKNOWN_JOB');
+    if (item.state !== 'completed' || !item.sourceIdentity || !this.store.readDeliveryProvenance) {
+      return { status: 'unknown', jobId, reason: 'NO_FROZEN_TRACE' };
+    }
+    const archive = await this.store.readDeliveryProvenance(jobId).catch(() => undefined);
+    if (!archive || archive.projectId !== item.projectId || archive.revision !== item.revision || archive.capturedAt !== item.capturedAt) {
+      return { status: 'unknown', jobId, reason: 'NO_FROZEN_TRACE' };
+    }
+    const result = locateDeliveryProvenance(archive, timeMs);
+    if (result.status === 'frozen') result.picture = await Promise.all(result.picture.map(async ({ rehearsalDraftId, ...source }) => ({
+      ...source,
+      ...(rehearsalDraftId && await this.store.locateDeliveryRehearsal?.(archive, source.shotId, rehearsalDraftId)
+        ? { rehearsalDraftId } : {}),
+    })));
+    // Verify the current published file last; a slow local draft lookup must
+    // not let the UI present old evidence for a replacement written meanwhile.
+    const current = await readDeliveryIdentity(item.outputPath).catch(() => null);
+    if (!sameTargetIdentity(item.sourceIdentity, current) || !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null)) {
+      return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
+    }
+    return result;
+  }
+
   async command(action: QueueAction) {
     await this.pending;
     const view = () => {
@@ -419,6 +447,7 @@ export class ExportQueue {
         delete item.reason;
       } else if (!finished(item)) throw new QueueCommandError('INVALID_STATE');
     });
+    if (action.kind === 'dismiss') await this.store.removeDeliveryProvenance?.(action.jobId).catch(() => undefined);
     if (action.kind === 'cancel' && this.current?.id !== action.jobId) await this.release(action.jobId);
     this.wake();
     return view();
@@ -515,6 +544,12 @@ export class ExportQueue {
       const identity = result.probe ? await readDeliveryIdentity(outputPath).catch(() => null) : null;
       const media = result.probe && deliveryMedia(result.probe);
       const record = this.exporter.getJob(handle.jobId);
+      if (identity && media && this.store.saveDeliveryProvenance) {
+        try {
+          const archive = freezeDeliveryProvenance(id, input.candidate, result.probe?.hasAudio);
+          if (archive) await this.store.saveDeliveryProvenance(archive);
+        } catch { /* Do not fail a finished export when optional evidence is unavailable. */ }
+      }
       await this.change(index => {
         const entry = find(index, id)!;
         entry.state = 'completed';

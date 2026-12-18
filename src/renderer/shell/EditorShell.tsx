@@ -125,7 +125,7 @@ import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDi
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
 import type { EditorDelivery } from '../../shared/export-delivery';
-import { ExportQueueDialog } from './ExportQueueDialog';
+import { ExportQueueDialog, type DeliveryDraftLocator } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
   ExportTaskSurface,
@@ -1092,6 +1092,7 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [deliveryDraft, setDeliveryDraft] = useState<(DeliveryDraftLocator & { instanceId: number })>();
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
@@ -4270,7 +4271,8 @@ export function EditorShell(): React.JSX.Element {
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
               receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
-              onClose={() => setRehearsalOpen(false)} />
+              deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
+              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); }} />
           )}
           {productPreviewOpen ? (
             <ProductPreviewOverlay
@@ -4439,7 +4441,17 @@ export function EditorShell(): React.JSX.Element {
         key={projectSnapshot.projectRoot} snapshot={projectSnapshot} shotId={currentShotId}
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
-      {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}
+      {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
+        currentProjectId={projectSnapshot?.project.id} openDraft={locator => {
+          const current = editorProjectStore.getEditingSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== locator.projectId ||
+            !current.project.shots.some(shot => shot.id === locator.shotId)) return;
+          shotStore.select(locator.shotId);
+          setDeliveryDraft({ ...locator, instanceId });
+          setExportQueueOpen(false);
+          setRehearsalOpen(true);
+        }} />}
     </main>
   );
   return (
