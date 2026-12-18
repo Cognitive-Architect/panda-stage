@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-automation-director-api';
 import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
 import { DirectorSelectionHistory } from '../../src/renderer/shell/DirectorSelectionHistory';
 
 type Command = z.infer<typeof DesktopDirectorCommandSchema>;
@@ -32,9 +33,10 @@ it('drops a previous confirmation on failed record switch, page change and a lat
   });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const host = document.createElement('div');
   const root = createRoot(host);
-  const render = (active = shotId) => root.render(createElement(DirectorSelectionHistory, { session, revision: 4, shotId: active, blocked: false }));
+  const render = (active = shotId) => root.render(createElement(DirectorSelectionHistory, { session, receiptChecks, revision: 4, shotId: active, blocked: false }));
   const buttons = (text: string) => [...host.querySelectorAll('button')].filter(button => button.textContent === text);
   const click = async (label: string, index = 0) => { await act(async () => buttons(label)[index]!.click()); };
   try {
@@ -83,9 +85,10 @@ it.each([
   });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const host = document.createElement('div');
   const root = createRoot(host);
-  const render = (revision: number) => root.render(createElement(DirectorSelectionHistory, { session, revision, shotId, blocked: false }));
+  const render = (revision: number) => root.render(createElement(DirectorSelectionHistory, { session, receiptChecks, revision, shotId, blocked: false }));
   const click = async (label: string) => {
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === label)!.click());
   };

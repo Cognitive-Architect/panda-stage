@@ -12,6 +12,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -73,6 +74,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     ? { shotId: observationShotId, shotTimeMs, before: beforeBytes, after: afterBytes } : undefined);
   const senderFrame = { routingId: 3 };
   let droppedClient: Socket | undefined;
+  let blockRestoreSave: { operationId: string; file: string } | undefined;
   const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
@@ -83,6 +85,11 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       };
       if (request.command.name === 'director.review' && request.command.action.kind === 'reverse' &&
           !request.command.action.preview && result.ok && result.data.changed) droppedClient?.destroy();
+      if (request.command.name === 'director.review' && request.command.action.kind === 'restore' &&
+        request.command.action.operationId === blockRestoreSave?.operationId && blockRestoreSave && result.ok && result.data.changed) {
+        // Block receipt persistence after the renderer edit, not Main's entry check.
+        mkdirSync(blockRestoreSave.file);
+      }
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
@@ -244,9 +251,21 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     await projects.save(root, editorProjectStore.getSnapshot()!.project);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     const reopened = await getState();
-    expect((await run('director.review', { session: reopened.session, expectedRevision: reopened.revision,
-      action: { kind: 'restore', reviewId: operationId, operationId: randomUUID() } })).data)
-      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'recorded' });
+    const restoreId = randomUUID();
+    const blockedFile = path.join(path.dirname(unreadable), restoreId + '.json');
+    blockRestoreSave = { operationId: restoreId, file: blockedFile };
+    const restore = { session: reopened.session, expectedRevision: reopened.revision,
+      action: { kind: 'restore', reviewId: operationId, operationId: restoreId } };
+    expect((await run('director.review', restore)).data)
+      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId });
+    const restoredRevision = editorProjectStore.getSnapshot()!.revision;
+    expect(restoredRevision).toBe(reopened.revision + 1);
+    expect(trackValue()).toBe(400);
+    await rm(blockedFile, { recursive: true });
+    blockRestoreSave = undefined;
+    expect((await run('director.review', { ...restore, action: { ...restore.action, receiptOnly: true } })).data)
+      .toMatchObject({ status: 'restored', changed: false, recovered: true, directorReviewStatus: 'recorded', directorReviewId: restoreId });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(restoredRevision);
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.getSnapshot()!.project.name).toBe('回执补查前的独立手修');
   } finally {

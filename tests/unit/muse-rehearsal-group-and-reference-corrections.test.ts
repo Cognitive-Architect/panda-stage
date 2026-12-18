@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MAX_REFERENCE_FOOT_ANCHORS } from '../../src/domain/models/footContactObservation';
 import { FootContactReference } from '../../src/renderer/features/timeline/FootContactReference';
+import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
 import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -60,8 +61,9 @@ it('drops old merge picks when a new heel-rehearsal group replaces their candida
     return { ok: true, data: { setId, candidates, currentRevision: 7 } };
   });
   vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const render = (visible: boolean) => act(async () => root.render(createElement(RehearsalWorkbench, {
-    projectId: project.id, characters: project.characters, shots: project.shots, shot: project.shots[0]!,
+    receiptChecks, projectId: project.id, characters: project.characters, shots: project.shots, shot: project.shots[0]!,
     revision: 7, visible, onClose: vi.fn(),
   })));
   await render(true);

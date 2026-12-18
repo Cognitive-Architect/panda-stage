@@ -1,6 +1,7 @@
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalWorkbench } from './RehearsalWorkbench';
+import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
@@ -909,6 +910,7 @@ export function EditorShell(): React.JSX.Element {
     editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();
+  const directorReceiptChecks = useMemo(() => createDirectorReceiptChecks(openInstanceId), [openInstanceId]);
   const { dialogueSilence, captureForExport: captureDialogueSilence } =
     useDialogueSilence(
       projectSnapshot?.project,
@@ -4266,7 +4268,7 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
-              visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
+              receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
               onClose={() => setRehearsalOpen(false)} />
           )}

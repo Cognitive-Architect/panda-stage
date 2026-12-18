@@ -1,23 +1,23 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { z } from 'zod';
 import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 import { Button } from '../ui';
+import { directorReceiptEditKey, directorReceiptScope, type DirectorReceiptChecks, type DirectorReviewEdit } from './directorReceiptChecks';
 
 type Command = z.infer<typeof DesktopDirectorCommandSchema>;
 type Selection = DirectorSelection & { label?: string };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[] };
-type Edit = Extract<Command['action'], { kind: 'reverse' | 'restore' }>;
+type Edit = DirectorReviewEdit;
 
-type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean };
+type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks };
 type ReviewedPreview = { review: Review; scope: string; result: Preview; action: Edit };
 
 export function DirectorSelectionHistory(props: Props) {
-  const { sessionId, projectId, instanceId } = props.session;
-  return <ProjectSelectionHistory key={JSON.stringify([sessionId, projectId, instanceId])} {...props} />;
+  return <ShotSelectionHistory key={directorReceiptScope(props.session, props.shotId)} {...props} />;
 }
 
-function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) {
+function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const running = useRef(false);
@@ -25,9 +25,15 @@ function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) 
   const [page, setPage] = useState<{ scope: string; reviews: Review[]; nextReviewId?: string }>();
   const [cursor, setCursor] = useState<string>();
   const [savedPreview, setPreview] = useState<ReviewedPreview>();
-  const [unsettled, setUnsettled] = useState<{ action: Edit; revision: number }>();
+  const receiptScope = directorReceiptScope(session, shotId);
+  const unsettled = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.get(receiptScope));
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [notice, setNotice] = useState('');
-  const [refresh, setRefresh] = useState(0);
+  const refresh = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.recordedVersion(receiptScope));
   const scope = JSON.stringify([shotId, revision, cursor, refresh]);
   const reviews = page?.scope === scope ? page.reviews : [];
   const nextReviewId = page?.scope === scope ? page.nextReviewId : undefined;
@@ -65,29 +71,42 @@ function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) 
   }
 
   function run(review: Review | undefined, action: Edit, expectedRevision = revision) {
-    if (blocked || running.current) return;
+    if (blocked || running.current || receiptChecks.instanceId !== session.instanceId) return;
+    const existing = receiptChecks.get(receiptScope);
+    if (action.receiptOnly ? (!existing || existing.inFlight || existing.action.operationId !== action.operationId) : existing) return;
+    const operation = action.preview ? undefined : {
+      action: existing?.action ?? action,
+      revision: existing?.revision ?? expectedRevision,
+      inFlight: true,
+      editKey: directorReceiptEditKey(session, action),
+      historyScopes: existing?.historyScopes ?? [...new Set(review?.shotIds ?? [shotId])].map(id => directorReceiptScope(session, id)),
+    };
+    if (operation && (!operation.action.operationId || !receiptChecks.replace(receiptScope, existing, operation))) {
+      setNotice('此项操作尚未核实，请回原镜头补查回执。');
+      return;
+    }
     running.current = true;
     invalidatePreview();
     const epoch = previewEpoch.current;
     setPending(true);
     setNotice('');
-    const rememberOperation = () => {
-      if (!action.preview && action.operationId && !action.receiptOnly) setUnsettled({ action, revision: expectedRevision });
+    const settleOperation = (keep: boolean, recorded = false) => {
+      if (operation) receiptChecks.replace(receiptScope, operation, keep ? { ...operation, inFlight: false } : undefined, recorded);
     };
-    void window.pandaStage.desktopAutomation.rehearsal({ name: 'director.review', session, expectedRevision, action }).then(result => {
-      if (action.preview && previewEpoch.current !== epoch) return;
+    void Promise.resolve().then(() => window.pandaStage.desktopAutomation.rehearsal({
+      name: 'director.review', session, expectedRevision, action,
+    })).then(result => {
       if (!result.ok) {
-        if (action.receiptOnly && !result.outcomeUnknown &&
-          (result.code === 'NOT_FOUND' || result.code === 'REVISION_CONFLICT')) {
-          setUnsettled(undefined);
-          setNotice('没有找到本次操作的回执。若仍需处理，请重新预览。');
-          return;
-        }
-        if (result.outcomeUnknown || result.code === 'TIMEOUT' || result.code === 'UNAVAILABLE') rememberOperation();
-        setNotice(result.message);
+        const noReceipt = action.receiptOnly && !result.outcomeUnknown && result.code === 'NOT_FOUND';
+        settleOperation(!noReceipt && (Boolean(action.receiptOnly || result.outcomeUnknown) ||
+          result.code === 'TIMEOUT' || result.code === 'UNAVAILABLE'));
+        if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
+        setNotice(noReceipt ? '没有找到本次操作的回执。若仍需处理，请重新预览。' : result.message);
         return;
       }
       const data = result.data;
+      settleOperation(data.directorReviewStatus === 'pending', data.directorReviewStatus === 'recorded');
+      if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
       if (action.preview) {
         const requestedSelection = action.kind === 'reverse' ? action.selection : undefined;
         const returnedSelection = data.selection as DirectorSelection | undefined;
@@ -97,16 +116,13 @@ function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) 
         } else setNotice('预览已过期，请重试。');
       } else {
         if (data.directorReviewStatus === 'pending') {
-          rememberOperation();
           setNotice('工程已改。可补记回执，不会重复编辑。');
           return;
         }
-        setUnsettled(undefined);
         if (data.status === 'conflict') {
           setNotice('正式工程已变动，请重新预览冲突。');
         } else {
           setCursor(undefined);
-          setRefresh(value => value + 1);
           setNotice(data.directorReviewStatus === 'unavailable' ? '已编辑，但无法保留恢复记录。'
             : action.receiptOnly ? (data.directorReviewStatus === 'recorded' ? '已找到本次操作的回执。'
               : '本次操作未改动工程，没有生成回执。')
@@ -114,10 +130,13 @@ function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) 
         }
       }
     }, () => {
-      if (action.preview && previewEpoch.current !== epoch) return;
-      rememberOperation();
+      settleOperation(true);
+      if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
       setNotice(action.preview ? '暂时无法预览。' : '结果待核实，请先补查本次记录。');
-    }).finally(() => { running.current = false; setPending(false); });
+    }).finally(() => {
+      running.current = false;
+      if (mounted.current) setPending(false);
+    });
   }
 
   return <section aria-label="采纳历史">
@@ -159,7 +178,7 @@ function ProjectSelectionHistory({ session, revision, shotId, blocked }: Props) 
             {preview.action.kind === 'restore' ? '确认恢复' : '确认撤回'}
           </Button>}
       </div>}
-      {unsettled && <Button variant="secondary" disabled={blocked || pending}
+      {unsettled && <Button variant="secondary" disabled={blocked || pending || unsettled.inFlight}
         onClick={() => run(undefined, { ...unsettled.action, receiptOnly: true }, unsettled.revision)}>补查本次回执</Button>}
       {notice && <p role="status">{notice}</p>}
     </>}
