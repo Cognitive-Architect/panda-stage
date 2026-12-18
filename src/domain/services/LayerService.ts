@@ -4063,9 +4063,10 @@ export class LayerService {
     const sourceEvents = shot.timelineEvents.filter((event) =>
       event.layerId === layer.id && (event.type !== 'mouth-pose' || !event.dialogueId ||
         (sameShot && destination.dialogues.some(({ id }) => id === event.dialogueId))));
-    const { parentKeys: _parentKeys, animationTimeLink: _timeLink, ...layerBase } = layer;
+    const { parentKeys: _parentKeys, animationTimeLink: _timeLink, doorGrip: _doorGrip, ...layerBase } = layer;
     void _parentKeys;
     void _timeLink;
+    void _doorGrip;
     const copySource: Layer = {
       ...layerBase,
       parentLayerId: keepParent ? layer.parentLayerId : undefined,

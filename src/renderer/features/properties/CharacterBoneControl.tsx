@@ -1,3 +1,4 @@
+import { CHARACTER_SEMANTIC_SLOTS, semanticSlotLabel, type CharacterSemanticSlot } from '../../../domain/character-semantic-slots';
 import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
@@ -46,6 +47,7 @@ interface BoneSettingsDraft {
   boneId: string;
   name: string;
   partId: string;
+  semanticSlot: CharacterSemanticSlot | '';
   restX: string;
   restY: string;
   rotation: string;
@@ -92,6 +94,7 @@ function draftFromBone(revision: number, bone: CharacterBone): BoneSettingsDraft
     boneId: bone.id,
     name: bone.name ?? '',
     partId: bone.partId ?? '',
+    semanticSlot: bone.semanticSlot ?? '',
     restX: formatNumber(bone.restLocal.x),
     restY: formatNumber(bone.restLocal.y),
     rotation: formatNumber(bone.restLocal.rotationDeg),
@@ -500,6 +503,7 @@ function CharacterBoneForm(props: CharacterBoneTarget & {
       if (!state || (!placed && state !== snapshot)) return;
       let project = boneService.updateBone(state.project, character.id, selected.id, {
         name: activeSettings.name.trim() || null,
+        semanticSlot: activeSettings.semanticSlot || null,
         restLocal: { x: restX, y: restY, rotationDeg: rotation },
         length,
         minDeg,
@@ -671,6 +675,11 @@ function CharacterBoneForm(props: CharacterBoneTarget & {
           {bindableParts.map((part) => <option key={part.partId} value={part.partId}>
             {part.displayName ?? part.partId}
           </option>)}
+        </select></label>
+        <label>骨骼用途<select value={activeSettings.semanticSlot} disabled={!editable}
+          onChange={event => setSettings({ ...activeSettings, semanticSlot: event.target.value as BoneSettingsDraft['semanticSlot'] })}>
+          <option value="">不指定</option>
+          {CHARACTER_SEMANTIC_SLOTS.map(slot => <option key={slot} value={slot}>{semanticSlotLabel(slot)}</option>)}
         </select></label>
         {field(activeSettings.restX, (restX) => setSettings({ ...activeSettings, restX }), '静止位置 X', {
           scrubLabel: 'X',

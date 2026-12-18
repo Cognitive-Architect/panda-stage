@@ -1,4 +1,5 @@
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
+import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
@@ -626,6 +627,7 @@ const characterBoneEditStep = z.strictObject({ name: z.literal('character.bone.e
         minDeg: CharacterBoneSchema.shape.minDeg.nullable(),
         maxDeg: CharacterBoneSchema.shape.maxDeg.nullable(),
         inheritRotation: CharacterBoneSchema.shape.inheritRotation.nullable(),
+        semanticSlot: CharacterBoneSchema.shape.semanticSlot.nullable(),
       }).refine(changes => Object.values(changes).some(value => value !== undefined), 'Provide a Bone change.') }),
       z.strictObject({ kind: z.literal('reparent'), parentBoneId: CharacterBoneSchema.shape.parentBoneId }),
       z.strictObject({ kind: z.literal('bind-part'), partId: z.uuid().nullable() }),
@@ -827,6 +829,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     input: PropReboundInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: PropReboundInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('prop.door-grip.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
+    input: DoorGripInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('prop.door-grip.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: DoorGripInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('character.seat-support.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
     input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('character.seat-support.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),

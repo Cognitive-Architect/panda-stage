@@ -1,3 +1,4 @@
+import { DoorGripReceiptSchema } from './doorGrip';
 import { LayerContactMarksSchema } from './layerContactMark';
 import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
@@ -466,6 +467,7 @@ export const LayerSchema = z
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
     contactMarks: LayerContactMarksSchema.optional(),
+    doorGrip: DoorGripReceiptSchema.optional(),
     proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),

@@ -15,7 +15,12 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
   const warp = active?.pinWarp;
   return {
     shotId: shot.id, layerId: layer.id,
-    authored: { contactMarks: layer.contactMarks ?? [], maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
+    authored: { contactMarks: layer.contactMarks ?? [],
+      ...(layer.doorGrip && { doorGrip: { actorLayerId: layer.doorGrip.actorLayerId, sourceEventId: layer.doorGrip.sourceEventId,
+        hingeMarkId: layer.doorGrip.hingeMarkId, gripMarkId: layer.doorGrip.gripMarkId, handBoneId: layer.doorGrip.handBoneId,
+        gripFrame: layer.doorGrip.gripFrame, handoffFrame: layer.doorGrip.handoffFrame, releaseFrame: layer.doorGrip.releaseFrame,
+        recoveryFrame: layer.doorGrip.recoveryFrame, eventId: layer.doorGrip.eventId, releaseMarkerId: layer.doorGrip.releaseMarkerId } }),
+ maskTargets: layer.maskTargets ?? null, effects: layer.visualEffects ?? null,
       proceduralMotion: layer.proceduralMotion ?? [],
       characterBakeRanges: (layer.controllerUnboundRanges ?? []).map(range => ({ ...range,
         legacyExpressions: legacyCharacterBakeExpressions(project, shot, layer, range.controllerId, range.startMs),

@@ -1,4 +1,5 @@
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
+import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -610,6 +611,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { project, ...receipt } = plan;
       if (command.name === 'prop.rebound.plan') return { ok: true, data: { ...receipt, revision: current.revision } };
       editorProjectStore.updateProject(project, '编排道具单次接触');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
+    if (command.name === 'prop.door-grip.plan' || command.name === 'prop.door-grip.apply') {
+      const result = planDoorGrip(current.project, { shotId: command.shotId, ...command.input });
+      if (result.status === 'constraint') return { ok: true, data: { ...result, revision: current.revision } };
+      const { project, ...receipt } = result;
+      if (command.name === 'prop.door-grip.plan') {
+        const previewed = command.previewInEditor ? previewDraft(project, command.shotId) : false;
+        return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '编排门手交接');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'character.seat-support.plan' || command.name === 'character.seat-support.apply') {

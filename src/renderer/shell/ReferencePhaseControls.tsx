@@ -12,8 +12,9 @@ function occurrences(shots: readonly Shot[], characters: Project['characters'], 
     if (layer?.source.kind !== 'character' || !source && layer.locked || event.referencePhase) return [];
     const characterId = layer.source.characterId;
     const actor = characters.find(row => row.id === characterId);
-    const action = actor?.actions?.find(row => row.id === event.actionId);
-    if (actor?.mode !== 'adaptive-parts' || !action || !('kind' in action) || source && !action.captureSource?.media) return [];
+    if (actor?.mode !== 'adaptive-parts') return [];
+    const action = actor.actions?.find(row => row.id === event.actionId);
+    if (!action || !('kind' in action) || source && !action.captureSource?.media) return [];
     return [{ shot, event, layerName: layer.name, label: action.name, characterId }];
   }));
 }

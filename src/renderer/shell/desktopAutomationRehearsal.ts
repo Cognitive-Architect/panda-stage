@@ -260,7 +260,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         rehearsalEventsConflict(set.base, entry.shotId, entry.event, other.event))));
       const eligible = entries.filter(entry => !overlaps.has(entry)).map(entry => entry.candidate);
       sets.set(set.id, set);
-      const merged = eligible.length ? executeDesktopRehearsal({ session, action: { kind: 'combine', setId: set.id,
+      const merged = eligible.length ? executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'combine', setId: set.id,
         label: action.label, expectedRevision: set.revision, conflictPolicy: 'skip-conflicts',
         picks: eligible.map(candidate => ({ candidateId: candidate.id, paths: candidate.changes.map(change => change.path) })),
       } }, editor) : undefined;
