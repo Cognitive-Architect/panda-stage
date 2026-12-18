@@ -13,12 +13,19 @@ type AnimationInterpolation = z.infer<typeof AnimationInterpolationSchema>;
 import type { RehearsalSelector, ShotTake } from '../models/shotTake';
 import type { Shot } from '../models/shot';
 export type { RehearsalSelector } from '../models/shotTake';
+export interface RehearsalChangeSource {
+  candidateId: string;
+  candidateVersion: number;
+  label?: string;
+  path: RehearsalSelector[];
+}
 export interface RehearsalChange {
   path: RehearsalSelector[];
   before: unknown;
   after: unknown;
   semantics?: { before: string | null; after: string | null };
-  /** Transient combine-only coupling; never part of a saved native diff. */
+  sources?: RehearsalChangeSource[];
+  /** Coupling key of a combined move; persists only for actual selected changes. */
   retimeBundle?: string;
 }
 
@@ -510,7 +517,7 @@ export function retimeRehearsalChanges(
       if (byOwner.has(key) && !handled.has(key)) { handled.add(key); conflicts.push(from); }
     }
   }
-  const placements: Array<{ source: RehearsalSelector[]; path: RehearsalSelector[]; value: Record<string, unknown>; baseRecord: unknown; move?: Move }> = [];
+  const placements: Array<{ source: RehearsalSelector[]; path: RehearsalSelector[]; value: Record<string, unknown>; baseRecord: unknown; move?: Move; sources?: RehearsalChangeSource[] }> = [];
   for (const { path, changes: group } of byOwner.values()) {
     const key = JSON.stringify(path);
     if (handled.has(key)) continue;
@@ -556,7 +563,8 @@ export function retimeRehearsalChanges(
         if (updated.startMs !== value.startMs || updated.endMs !== value.endMs) throw new Error('Bound timing was clamped.');
         const projected = writeAt(moved, path, { ...value, audioClipId: updated.audioClipId }) as Project;
         const bundle = rehearsalChanges(sides.base, projected, [shot.id], { allowSharedScenes: true });
-        passthrough.push(...bundle.map(change => ({ ...change, retimeBundle: key })));
+        const sources = group.flatMap(change => change.sources ?? []).slice(0, 32);
+        passthrough.push(...bundle.map(change => ({ ...change, retimeBundle: key, ...(sources.length ? { sources } : {}) })));
       } catch { conflicts.push(path); }
       continue;
     }
@@ -575,7 +583,8 @@ export function retimeRehearsalChanges(
     }
     const destination = 'timeMs' in last && typeof value.timeMs === 'number'
       ? [...path.slice(0, -1), { timeMs: value.timeMs }] : path;
-    placements.push({ source: path, path: destination, value, baseRecord, ...(move ? { move } : {}) });
+    placements.push({ source: path, path: destination, value, baseRecord, ...(move ? { move } : {}),
+      sources: group.flatMap(change => change.sources ?? []).slice(0, 32) });
   }
 
   // An explicit transition alters only the authored boundary key curves.
@@ -621,7 +630,7 @@ export function retimeRehearsalChanges(
     count.set(key, (count.get(key) ?? 0) + 1);
   }
   const remapped: RehearsalChange[] = [];
-  for (const { path, source, value, baseRecord, move } of placements) {
+  for (const { path, source, value, baseRecord, move, sources } of placements) {
     if (move && JSON.stringify(move.from) === JSON.stringify(path) && equal(move.before, value)) continue;
     const shifted = JSON.stringify(path) !== JSON.stringify(source);
     const actual = lookup(sides.base, path);
@@ -634,13 +643,14 @@ export function retimeRehearsalChanges(
     const guarded = rehearsalSemanticContext(sides.base, path);
     const projected = writeAt(sides.base, path, value) as Project;
     const context = rehearsalSemanticContext(projected, path);
-    remapped.push({ path, before, after: value, ...(move ? { retimeBundle: move.bundle } : {}), ...(guarded === undefined && context === undefined
+    const provenance = sources?.length ? { sources } : {};
+    remapped.push({ path, before, after: value, ...provenance, ...(move ? { retimeBundle: move.bundle } : {}), ...(guarded === undefined && context === undefined
       ? {} : { semantics: { before: guarded ?? null, after: context ?? null } }) });
     if (move) {
       const fromContext = rehearsalSemanticContext(sides.base, move.from);
       const withoutOrigin = writeAt(sides.base, move.from, undefined) as Project;
       const removedContext = rehearsalSemanticContext(withoutOrigin, move.from);
-      remapped.push({ path: move.from, before: move.before, after: undefined, retimeBundle: move.bundle,
+      remapped.push({ path: move.from, before: move.before, after: undefined, ...provenance, retimeBundle: move.bundle,
         ...(fromContext === undefined && removedContext === undefined ? {} :
           { semantics: { before: fromContext ?? null, after: removedContext ?? null } }) });
     }
@@ -713,7 +723,7 @@ export function readShotTake(shot: Shot, overrides: ShotTake['overrides']): Shot
 
 /** A whole-list recording can safely rebase membership changes by real ID.
  * Do not merge simultaneous authored reorders or two changes on one member. */
-function rebaseSharedCollection(change: RehearsalChange, actual: unknown): { value: unknown } | undefined {
+export function rebaseSharedCollection(change: { before?: unknown; after?: unknown }, actual: unknown): { value: unknown } | undefined {
   const input = (value: unknown) => value === undefined ? [] : Array.isArray(value) ? value : undefined;
   const before = input(change.before), after = input(change.after), current = input(actual);
   if (!before || !after || !current) return undefined;
@@ -829,3 +839,5 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
     ...(options.skipConflicts ? { appliedPaths: hasFatalConflict ? [] : applied.map(item => item.path) } : {}),
   };
 }
+
+export { lookup as readRehearsalValue };

@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import type { Shot } from '../../domain/models/shot';
+import type { RehearsalSelector } from '../../domain/models/shotTake';
 import type { Project } from '../../domain/models/project';
 import { useTimelineUi } from '../features/timeline/timelineUiStore';
 import type { DesktopRehearsalSchema, DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
@@ -11,7 +12,35 @@ import './rehearsal-workbench.css';
 
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
-type Candidate = { id: string; label: string; version: number; changed: number };
+type Candidate = { id: string; label: string; version: number; changed: number; historicalOnly?: true; alreadyPresent?: true };
+type PickDetail = {
+  path: RehearsalSelector[];
+  before?: unknown; current?: unknown; after?: unknown;
+  beforePresent: boolean; currentPresent: boolean; afterPresent: boolean; targetPresent: boolean;
+};
+type PickRow = { key: string; candidate: Candidate; change: PickDetail };
+const scopeLabels: Record<string, string> = {
+  name: '名称', layers: '画面', camera: '运镜', timelineEvents: '动作事件', audioClips: '音轨',
+  dialogues: '对白', dialogueAnchors: '对白锚点', text: '文本', tracks: '轨道',
+  startMs: '起点', endMs: '终点', rotationDeg: '转角', x: '横向位置', y: '纵向位置',
+};
+function pickValue(value: unknown, present: boolean, missing = '空') {
+  if (!present) return missing;
+  if (typeof value === 'string') return value.slice(0, 60);
+  if (typeof value === 'number') return String(value);
+  if (typeof value === 'boolean') return value ? '开启' : '关闭';
+  if (value && typeof value === 'object') {
+    if ('name' in value && typeof value.name === 'string') return value.name.slice(0, 60);
+    if ('text' in value && typeof value.text === 'string') return value.text.slice(0, 60);
+    if ('timeMs' in value && typeof value.timeMs === 'number') return 'F' + frameIndexForTimeMs(value.timeMs);
+  }
+  return '有内容 · 可预览';
+}
+function pickLabel(path: RehearsalSelector[]) {
+  const fields = path.flatMap(selector => 'timeMs' in selector ? ['F' + frameIndexForTimeMs(selector.timeMs)] :
+    'field' in selector && scopeLabels[selector.field] ? [scopeLabels[selector.field]] : []);
+  return fields.join(' · ') || '局部改动';
+}
 type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
@@ -46,6 +75,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
+  const [combineRows, setCombineRows] = useState<PickRow[]>();
+  const [selectedPicks, setSelectedPicks] = useState<string[]>([]);
+  const [compareRevision, setCompareRevision] = useState(revision);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
   const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
   useLayoutEffect(() => {
@@ -117,7 +149,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     return () => { active = false; };
   }, [revision, session, offset]);
 
-  function handle(task: (run: Run) => Promise<void>) {
+  function handle(task: (run: Run) => Promise<void>, showConflicts = false) {
     if (!session || pending) return;
     setPending(true);
     setError('');
@@ -125,7 +157,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     const run: Run = async action => {
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
       if (!result.ok) throw Error(result.message);
-      if (result.data.status === 'conflict') throw Error(Array.isArray(result.data.mediaChangedIds)
+      if (!showConflicts && result.data.status === 'conflict') throw Error(Array.isArray(result.data.mediaChangedIds)
         ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。');
       if (result.data.status === 'authorization-required') throw Error('候选会影响共享内容，需另行审阅。');
       return result.data;
@@ -153,7 +185,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     ].filter(Boolean);
     if (warnings.length) setNotice(warnings.join(''));
   }
-  function derive(run: Run, parent?: Candidate) {
+  function derive(run: Run, parent?: Candidate, sameBase = false) {
     return (async () => {
       const operation: z.infer<typeof DesktopRehearsalOperationSchema> = selectedPart
         ? { name: 'character.part.keyframe', shotId: shot.id, layerId: selectedPart.layerId, partId: selectedPart.partId,
@@ -162,19 +194,55 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           ? { name: 'dialogue.update', shotId: shot.id, dialogueId: selectedDialogue.id, text }
           : { name: 'shot.rename', shotId: shot.id, title: text };
       const variant = { label: label.trim() || '临时试演', operations: [operation] };
-      const data = parent && setId
-        ? await run({ kind: 'derive', setId, candidateId: parent.id, variant })
+      const data = (parent || sameBase) && setId
+        ? await run({ kind: 'derive', setId, variant, ...(parent ? { candidateId: parent.id } : {}) })
         : await run({ kind: 'start', expectedRevision: revision, shotIds: [shot.id], goal: '排练 ' + shot.name.slice(0, 120), variants: [variant] });
       const created = (data.candidate ?? (data.candidates as Candidate[] | undefined)?.[0]) as Candidate | undefined;
       if (!created) throw Error('未取得排练候选。');
       const newSetId = String(data.setId);
       setSetId(newSetId);
-      setCandidates(parent ? previous => [...previous, created] : [created]);
+      setCombineRows(undefined);
+      setSelectedPicks([]);
+      setCandidates(parent || sameBase ? previous => [...previous, created] : [created]);
       if (label.trim() && created.changed) {
         reportCoverage(await run({ kind: 'retain', setId: newSetId, candidateId: created.id, expectedRevision: revision }));
         await refresh(run);
       }
     })();
+  }
+
+  async function comparePicks(run: Run) {
+    const data = await run({ kind: 'compare', setId: setId!, candidateIds: candidates.map(candidate => candidate.id), includeValues: true });
+    const compared = data.candidates as Array<Candidate & { details: PickDetail[]; omittedDetailCount: number }>;
+    const rows = compared.flatMap(candidate => candidate.details.map(change => ({
+      key: candidate.id + ':' + JSON.stringify(change.path), candidate, change,
+    })));
+    setCompareRevision(Number(data.currentRevision));
+    setCombineRows(rows);
+    setSelectedPicks(previous => previous.filter(key => rows.some(row => row.key === key)));
+    if (compared.some(candidate => candidate.omittedDetailCount)) setNotice('差异很多，这里只显示可核对的部分。未显示的改动不会被选进合版。');
+  }
+
+  async function combinePicks(run: Run, conflictPolicy: 'report' | 'skip-conflicts') {
+    const byCandidate = new Map<string, RehearsalSelector[][]>();
+    for (const row of combineRows ?? []) if (selectedPicks.includes(row.key)) {
+      const paths = byCandidate.get(row.candidate.id) ?? [];
+      paths.push(row.change.path);
+      byCandidate.set(row.candidate.id, paths);
+    }
+    const data = await run({ kind: 'combine', setId: setId!, label: '合版候选', conflictPolicy, expectedRevision: compareRevision,
+      picks: [...byCandidate].map(([candidateId, paths]) => ({ candidateId, paths })) });
+    if (data.status === 'conflict') {
+      setNotice('有重叠、锁定或失效的改动。可先预览对应原候选，也可只合成互不冲突的部分。');
+      return;
+    }
+    const candidate = data.candidate as Candidate | undefined;
+    if (!candidate?.changed) { setNotice('选中的改动已在正式版，或没有可独立合并的内容。'); return; }
+    setCandidates(previous => [...previous, candidate]);
+    setCombineRows(undefined);
+    setSelectedPicks([]);
+    setNotice(data.historicalOnly === true ? '合版使用历史内容，可预览和留存；当前工程已变更，不能直接采纳。' : data.alreadyPresent === true ? '选中差异已在正式版，可以继续预览，不需再次采纳。' : Array.isArray(data.skippedConflicts)
+      ? '仅合成无冲突部分，冲突留在原候选。正式工程尚未改动。' : '合版候选已准备好，正式工程尚未改动。');
   }
 
   function discard(run: Run, draft: Draft, opener: HTMLButtonElement) {
@@ -216,10 +284,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
       <Button disabled={!session || pending || !validInput} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+      {setId && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32}
+        onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
-        <span>{candidate.label} · v{candidate.version}</span>
+        <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
         <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
           await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
         })}>预览</Button>
@@ -230,7 +300,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         })}>留存</Button>
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
-        <Button disabled={pending || !candidate.changed} onClick={() => handle(async run => {
+        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}) });
           if (confirmed.status === 'retention-incomplete') {
@@ -244,6 +314,29 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           reportCoverage(confirmed);
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : '采纳'}</Button>
       </div>)}
+      {candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
+        onClick={() => handle(comparePicks)}>比较并合版</Button>}
+      {combineRows && <section aria-label="合版选择">
+        {compareRevision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}
+        {combineRows.map(({ key, candidate, change }) => <label className="rehearsal-workbench-pick" key={key}>
+          <input type="checkbox" checked={selectedPicks.includes(key)} disabled={pending || compareRevision !== revision}
+            onChange={event => {
+              const checked = event.target.checked;
+              setSelectedPicks(previous => checked ? [...previous, key] : previous.filter(item => item !== key));
+            }} />
+          <span>{candidate.label} · v{candidate.version} · {pickLabel(change.path)}</span>
+          <small>起点：{pickValue(change.before, change.beforePresent)} ·
+            正式：{pickValue(change.current, change.currentPresent, change.targetPresent ? '空' : '目标缺失')} ·
+            候选：{pickValue(change.after, change.afterPresent)}</small>
+        </label>)}
+        <div className="rehearsal-workbench-row">
+          <Button disabled={pending || compareRevision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
+            onClick={() => handle(run => combinePicks(run, 'report'), true)}>合成候选</Button>
+          <Button variant="secondary" disabled={pending || compareRevision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
+            onClick={() => handle(run => combinePicks(run, 'skip-conflicts'), true)}>只合无冲突项</Button>
+          <Button variant="secondary" disabled={pending} onClick={() => setCombineRows(undefined)}>收起</Button>
+        </div>
+      </section>}
     </section>}
     {session && setId && candidates.length > 0 && frameCount > 0 && <>
       {footBones.length > 0 && <label>跟拍脚部
@@ -270,6 +363,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => handle(async run => {
           const data = await run({ kind: 'resume', draftId: draft.id, expectedRevision: revision });
           if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
+          setCombineRows(undefined);
+          setSelectedPicks([]);
           setCandidates([data.candidate as Candidate]);
           setSetId(String(data.setId));
           if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');

@@ -419,7 +419,8 @@ it('explicitly keeps a native Project draft across a server restart without expo
         { candidateId: fromDelta.candidate.id, paths: [fromDelta.candidate.paths.find((row: Array<{ field?: string }>) => row.some(part => part.field === 'camera'))] },
       ],
     });
-    expect(pickedOldTitle).toMatchObject({ appliedCount: 2, candidate: { changed: 2 } });
+    expect(pickedOldTitle).toMatchObject({ appliedCount: 2, historicalOnly: true, mediaChangedIds: [assetId],
+      candidate: { changed: 2, historicalOnly: true } });
     expect(await byWorkbench({ kind: 'preview', setId: fromDelta.setId, candidateId: pickedOldTitle.candidate.id, shotId }))
       .toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
@@ -502,6 +503,31 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(mediaSource?.imageIds).toEqual(new Set([liveReplacement.id]));
     expect(await submit({ kind: 'confirm', setId: reopenedFresh.setId, candidateId: reopenedFresh.candidate.id }))
       .toMatchObject({ status: 'confirmed', changed: true, revision: 1 });
+
+    const composed = await submit({ kind: 'start', goal: '跨重开核对选择来源', shotIds: [shotId],
+      variants: [
+        { label: '片段 A', operations: [{ name: 'shot.rename', shotId, title: '预演第六版' }] },
+        { label: '片段 B', operations: [{ name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } },
+          { name: 'camera.edit', shotId, edit: { kind: 'key.set', timeMs: 200, changes: { zoom: 1.5 } } }] },
+      ] });
+    const selection = composed.candidates.map((source: { id: string; paths: unknown[][] }) =>
+      ({ candidateId: source.id, paths: source.paths }));
+    const merge = await submit({ kind: 'combine', setId: composed.setId, label: '第六版', picks: selection });
+    expect(await byWorkbench({ kind: 'preview', setId: merge.setId, candidateId: merge.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed' } });
+    const archived = await submit({ kind: 'retain', setId: merge.setId, candidateId: merge.candidate.id });
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    close();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const resumedMerge = await submit({ kind: 'resume', draftId: archived.draftId });
+    const confirmedMerge = await submit({ kind: 'confirm', setId: resumedMerge.setId, candidateId: resumedMerge.candidate.id });
+    expect(confirmedMerge).toMatchObject({ status: 'confirmed', changed: true, revision: 1, directorReviewStatus: 'recorded' });
+    const status = await readState();
+    const detail = (await run('director.review', { session: status.session, expectedRevision: status.revision,
+      action: { kind: 'detail', reviewId: confirmedMerge.directorReviewId } })).data;
+    expect(JSON.stringify(detail)).toContain('片段 A');
+    expect(JSON.stringify(detail)).toContain('片段 B');
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });

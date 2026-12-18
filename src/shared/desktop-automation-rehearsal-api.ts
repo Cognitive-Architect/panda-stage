@@ -14,6 +14,9 @@ export const RehearsalChangeSchema = z.strictObject({
   before: z.json().optional(),
   after: z.json().optional(),
   semantics: z.strictObject({ before: z.string().nullable(), after: z.string().nullable() }).optional(),
+  retimeBundle: z.uuid().optional(),
+  sources: z.array(z.strictObject({ label: z.string().trim().min(1).max(120).optional(), candidateId: z.uuid(), candidateVersion: z.number().int().positive(),
+    path: z.array(RehearsalSelectorSchema).min(1).max(32) })).min(1).max(32).optional(),
 }).refine(change => {
   const [root, target] = change.path;
   if (!root || !('field' in root) || !ALLOWED_ROOT_FIELDS.has(root.field)) return false;
@@ -182,10 +185,11 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
-    z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid(), variant }),
+    z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid().optional(), variant }),
     z.strictObject({ kind: z.literal('compare'), setId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32), includeValues: z.boolean().optional() }),
     ObserveRehearsalActionSchema,
     z.strictObject({ kind: z.literal('combine'), setId: z.uuid(), label: z.string().trim().min(1).max(120),
+      expectedRevision: z.number().int().nonnegative().optional(),
       picks: z.array(pick).min(1).max(32),
       conflictPolicy: z.enum(['report', 'prefer-first', 'prefer-last', 'skip-conflicts']).optional(),
       resolutions: z.array(conflictResolution).max(256).optional() }),

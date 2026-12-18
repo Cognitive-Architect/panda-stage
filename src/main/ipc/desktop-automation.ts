@@ -1973,7 +1973,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { directorNote, observeAfter, candidateId, acceptPartialMedia } = command.action;
+        const { observeAfter, candidateId, acceptPartialMedia } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -2028,7 +2028,7 @@ export async function startDesktopAutomation(options: {
               Object.assign(data, coverage);
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
-              if (!directorNote || !data.changed) return { ok: true, data };
+              if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success) {
                 try {

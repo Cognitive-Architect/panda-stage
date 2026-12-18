@@ -229,7 +229,17 @@ it.each([false, true])('keeps a native 500→750 move atomic under +250 retime (
   if (occupied) expect(merged.skippedConflicts).toEqual(expect.arrayContaining([
     expect.arrayContaining([{ timeMs: 500 }]), expect.arrayContaining([{ timeMs: 1000 }]),
   ]));
-  const candidate = merged.candidate as { id: string };
+  const candidate = merged.candidate as { id: string; paths: Array<Array<{ timeMs?: number }>> };
+  if (!occupied) {
+    const destination = candidate.paths.find(path => path.some(step => step.timeMs === 1000));
+    expect(destination).toBeDefined();
+    const partial = run({ kind: 'combine', setId: start.setId, label: '只选合版的新位置',
+      picks: [{ candidateId: candidate.id, paths: [destination] }] });
+    expect(partial).toMatchObject({ status: 'conflict', conflicts: expect.arrayContaining([
+      expect.arrayContaining([{ timeMs: 500 }]), expect.arrayContaining([{ timeMs: 1000 }]),
+    ]) });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+  }
   expect(run({ kind: 'confirm', setId: start.setId, candidateId: candidate.id, expectedRevision: initial.revision })).toMatchObject({ changed: true });
   const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
   expect(shot.name).toBe('保留改名');
@@ -322,4 +332,92 @@ it('previews face, bone and dialogue in one of five native variants without touc
   expect(preview!.shots[0]!.dialogues).toEqual([]);
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('combines on the live edit without claiming already-adopted choices and identifies a later hand edit', () => {
+  const project = buildProject();
+  project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  editorProjectStore.open('fit-live-rehearsal.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const run = (action: unknown, prepareRehearsalConfirmation?: true) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action },
+      ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}) });
+    const answer = executeDesktopAutomation(request, projection => { preview = projection; return true; });
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const title = (value: string) => ({ name: 'shot.rename', shotId: IDS.shot, title: value });
+  const key = (timeMs: number, value: number) => ({ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
+    edit: { kind: 'upsert', timeMs, values: { 'transform.offsetX': value } } });
+  const state = run({ kind: 'start', expectedRevision: initial.revision, goal: '留下已有镜头工作', shotIds: [IDS.shot],
+    variants: [
+      { label: 'A', operations: [title('同一标题')] }, { label: 'B', operations: [key(500, 400)] },
+      { label: 'C', operations: [title('冲突标题')] }, { label: 'D', operations: [key(750, 30)] },
+      { label: 'E', operations: [{ name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } }] },
+    ] });
+  const setId = state.setId;
+  type Candidate = { id: string; version: number; paths: unknown[][] };
+  const [a, b, c, , e] = state.candidates as Candidate[];
+  const author = new ShotService();
+  editorProjectStore.editProject(current => ({
+    ...author.rename(current, IDS.shot, '同一标题'),
+    name: '保留后来手修',
+  }), 'later');
+  const current = editorProjectStore.getSnapshot()!;
+  const candidateId = c!.id;
+  const compared = run({ kind: 'compare', setId, candidateIds: [candidateId], includeValues: true });
+  expect(compared.candidates).toMatchObject([{ details: [{ before: project.shots[0]!.name,
+    current: '同一标题', after: '冲突标题', targetPresent: true }] }]);
+  const pick = (row: Candidate) => ({ candidateId: row.id, paths: row.paths });
+  expect(run({ kind: 'combine', setId, label: '冲突组', picks: [pick(c!), pick(b!)] }))
+    .toMatchObject({ status: 'conflict', currentConflicts: [{ before: project.shots[0]!.name, current: '同一标题', after: '冲突标题' }] });
+  const merge = run({ kind: 'combine', setId, label: '第六版', conflictPolicy: 'skip-conflicts', picks: [pick(a!), pick(b!), pick(e!)] });
+  const combined = merge.candidate as Candidate;
+  const expected = [b!.id, e!.id];
+  expect(run({ kind: 'preview', setId, candidateId: combined.id, shotId: IDS.shot })).toMatchObject({ status: 'previewed' });
+  expect(preview).toMatchObject({ name: '保留后来手修', shots: [{ name: '同一标题', camera: { mode: 'manual' } }] });
+  expect(editorProjectStore.getSnapshot()).toBe(current);
+  const confirm = { kind: 'confirm', setId, candidateId: combined.id, expectedRevision: current.revision };
+  const prepared = run(confirm, true);
+  const changes = (prepared.retainedDraft as { changes: Array<{ sources?: Array<{ candidateId: string }> }> }).changes;
+  expect(new Set(changes.flatMap(change => (change.sources ?? []).map(source => source.candidateId)))).toEqual(new Set(expected));
+  expect(editorProjectStore.getSnapshot()).toBe(current);
+  expect(run(confirm)).toMatchObject({ changed: true, directorReceipt: { title: '第六版',
+    changes: expect.arrayContaining(expected.map(id => expect.objectContaining({
+      sources: expect.arrayContaining([expect.objectContaining({ candidateId: id, candidateVersion: 1 })]),
+    }))) } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('同一标题');
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(current.project);
+});
+
+it('attributes only the picked members of a shared collection rebased across unrelated live additions', () => {
+  const project = buildProject();
+  editorProjectStore.open('shared-picks.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    const reply = executeDesktopAutomation(request, () => true);
+    if (!reply.ok) throw new Error(reply.message);
+    return reply.data;
+  };
+  const start = run({ kind: 'start', expectedRevision: 0, goal: '沿用两个独立字幕样式', shotIds: [IDS.shot],
+    allowSharedDefinitions: true, variants: [{ label: '候选 A',
+      operations: [{ name: 'subtitle.style.duplicate', styleId: IDS.subtitle, title: '样式 A' }] }] });
+  const [a] = start.candidates as Array<{ id: string; paths: unknown[][] }>;
+  const styleB = { ...project.subtitleStyles[0]!, id: randomUUID(), name: '样式 B' };
+  editorProjectStore.editProject(current => ({ ...current, subtitleStyles: [...current.subtitleStyles, styleB] }));
+  const merged = run({ kind: 'combine', setId: start.setId, label: '拼合新增样式',
+    picks: [{ candidateId: a!.id, paths: a!.paths }] });
+  const confirmed = run({ kind: 'confirm', setId: start.setId, candidateId: (merged.candidate as { id: string }).id,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, authorizeSharedImpact: true });
+  expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, directorReceipt: { changes: [
+    { before: expect.arrayContaining([styleB]), after: expect.arrayContaining([styleB, expect.objectContaining({ name: '样式 A' })]),
+      sources: [{ candidateId: a!.id, candidateVersion: 1, label: '候选 A', path: [{ field: 'subtitleStyles' }] }] },
+  ] } });
+  expect(editorProjectStore.getSnapshot()!.project.subtitleStyles).toEqual(expect.arrayContaining([styleB]));
 });

@@ -2,6 +2,7 @@ import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
+import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { Project } from '../../domain/models/project';
@@ -12,6 +13,8 @@ import {
   rehearsalEventsConflict,
   rehearsalChanges,
   rehearsalSharedSceneDependencyConflicts,
+  readRehearsalValue,
+  rebaseSharedCollection,
   retimeRehearsalChanges,
   restoreRehearsalProjection,
   type RehearsalChange,
@@ -23,7 +26,7 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
-type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number; retained?: RehearsalDraft };
+type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number; retained?: RehearsalDraft; combined?: true };
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -80,20 +83,54 @@ function summary(candidate: Candidate, projectForImpact?: Project) {
   };
 }
 
+type AttributedChange = { path: RehearsalSelector[]; before?: unknown; after?: unknown; sources?: RehearsalChange['sources']; retimeBundle?: string };
+
+/** A retime/linked operation can own an entire member while the final native
+ * diff names its individual fields. Attribute only values the pick supplied. */
+function withSources<T extends AttributedChange>(changes: readonly T[], origin: readonly AttributedChange[]): T[] {
+  const byPath = new Map(origin.filter(change => change.sources?.length)
+    .map(change => [JSON.stringify(change.path), change]));
+  return changes.map(change => {
+    for (let length = change.path.length; length > 0; length--) {
+      const source = byPath.get(JSON.stringify(change.path.slice(0, length)));
+      if (!source) continue;
+      // A shared collection may contain live additions outside this pick.
+      // Reapply the official ID-based merge to the actual before value and
+      // compare the whole resulting value, rather than claiming those live additions.
+      const merged = length === 1 && change.path.length === 1
+        ? rebaseSharedCollection(source, change.before) : undefined;
+      const value = merged ? { found: true, value: merged.value }
+        : readRehearsalValue(source.after, change.path.slice(length));
+      if (value.found && JSON.stringify(value.value) === JSON.stringify(change.after)) {
+        return { ...change, sources: source.sources, ...(source.retimeBundle ? { retimeBundle: source.retimeBundle } : {}) };
+      }
+    }
+    return change;
+  });
+}
+
+function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'before' | 'after'>) {
+  const actual = readRehearsalValue(current, change.path);
+  return { path: change.path, before: change.before, current: actual.value, after: change.after,
+    beforePresent: change.before !== undefined, currentPresent: actual.found && actual.value !== undefined,
+    targetPresent: actual.found, afterPresent: change.after !== undefined };
+}
+
 export function executeDesktopRehearsal({ session, action }: Command, editor: Editor): DesktopAutomationResult {
   if (boundProject?.projectId !== session.projectId || boundProject?.instanceId !== session.instanceId || boundProject?.sessionId !== session.sessionId) {
     sets.clear();
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[]) {
-    const changes = rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions);
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [],
+    combined = false) {
+    const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
     const cost = JSON.stringify(changes).length * 2 + 256;
     const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
     const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
       parentIds: parents.map(parent => parent.id), project, changes, cost,
-      retained: scopedRetainedMedia(set, project) };
+      retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
     set.candidates.set(candidate.id, candidate);
     return candidate;
   }
@@ -129,7 +166,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function build(set: Set, variant: Variant, parent?: Candidate) {
     const project = variant.operations.reduce((next, operation) => editor.edit(next, operation), parent?.project ?? set.base);
-    return makeCandidate(set, variant.label, project, parent ? [parent] : []);
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined);
   }
 
   try {
@@ -206,7 +243,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ...(draft.unfrozenMedia ?? []).filter(asset => asset.kind === 'audio').map(asset => asset.id),
         ]),
         candidates: new Map() };
-      const candidate = makeCandidate(set, draft.label, verifiedProject, []);
+      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources));
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
       sets.set(set.id, set);
@@ -297,15 +334,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     };
     switch (action.kind) {
       case 'derive':
-        return result({ setId: set.id, candidate: summary(build(set, action.variant, find(action.candidateId)), set.base) });
+        return result({ setId: set.id, candidate: summary(build(set, action.variant, action.candidateId ? find(action.candidateId) : undefined), set.base) });
       case 'compare': {
         let remaining = 64 * 1024;
-        return result({ setId: set.id, goal: set.goal, shotIds: set.shotIds, baseRevision: set.revision,
+        return result({ setId: set.id, goal: set.goal, shotIds: set.shotIds, baseRevision: set.revision, currentRevision: editor.current.revision,
           candidates: action.candidateIds.map(id => {
             const candidate = find(id);
             const details = [];
             if (action.includeValues) for (const change of candidate.changes) {
-              const receipt = { ...change, beforePresent: change.before !== undefined, afterPresent: change.after !== undefined };
+              const receipt = { ...change, ...threeWay(editor.current.project, change) };
               const cost = JSON.stringify(receipt).length * 2;
               if (cost > remaining) continue;
               remaining -= cost;
@@ -343,6 +380,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }) });
       }
       case 'combine': {
+        if (action.expectedRevision !== undefined && action.expectedRevision !== editor.current.revision) {
+          return { ok: false, code: 'REVISION_CONFLICT', message: 'The Project changed. Compare the selections again.' };
+        }
         const parents = action.picks.map(pick => find(pick.candidateId));
         const retimeConflicts: RehearsalSelector[][] = [];
         const selectedByPick: Array<{ candidateId: string; changes: RehearsalChange[] }> = action.picks.map((pick, i) => {
@@ -360,9 +400,31 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           } else {
             throw new Error('Each pick requires paths or a scope selector.');
           }
+          const selected = new Set(matched);
+          const partialBundles = new Set<string>();
+          for (const change of matched) {
+            const bundle = change.retimeBundle;
+            if (bundle && parent.changes.some(member => member.retimeBundle === bundle && !selected.has(member))) {
+              partialBundles.add(bundle);
+            }
+          }
+          if (partialBundles.size) {
+            for (const member of parent.changes) {
+              if (member.retimeBundle && partialBundles.has(member.retimeBundle)) retimeConflicts.push(member.path);
+            }
+            matched = matched.filter(change => !change.retimeBundle || !partialBundles.has(change.retimeBundle));
+          }
+          matched = matched.map(change => ({ ...change, sources: change.sources ?? [{
+            candidateId: parent.id, candidateVersion: parent.version, label: parent.label, path: change.path,
+          }] }));
           const retimed = retimeRehearsalChanges(matched, pick.retime ?? {}, { base: set.base, candidate: parent.project });
-          matched = retimed.changes.map(change => change.retimeBundle ?
-            { ...change, retimeBundle: JSON.stringify([i, change.retimeBundle]) } : change);
+          const bundles = new Map<string, string>();
+          matched = retimed.changes.map(change => {
+            if (!change.retimeBundle) return change;
+            const id = bundles.get(change.retimeBundle) ?? crypto.randomUUID();
+            bundles.set(change.retimeBundle, id);
+            return { ...change, retimeBundle: id };
+          });
           retimeConflicts.push(...retimed.conflicts);
           return { candidateId: parent.id, changes: matched };
         });
@@ -519,11 +581,74 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (combined.conflicts.length && policy !== 'skip-conflicts') {
           return result({ status: 'conflict', conflicts: combined.conflicts });
         }
+        // Keep an archival projection for replaying the pick. Check independently
+        // against the current Project before admitting any candidate for adoption.
+        // A historical candidate with mismatched media continues to use its
+        // frozen image/audio; normal confirm will reject that mismatch.
+        const live = editor.current.project;
+        if (!set.retainedOrigin && live !== set.base) {
+          const onLive = () => applyRehearsalChanges(live, resolvedChanges, set.scopeOptions);
+          let planned = onLive();
+          if (policy === 'skip-conflicts') {
+            while (planned.conflicts.length && resolvedChanges.length) {
+              const conflicts = new Set(planned.conflicts.map(path => JSON.stringify(path)));
+              const removed = resolvedChanges.filter(change => conflicts.has(JSON.stringify(change.path)));
+              if (!removed.length) break;
+              const removedBundles = new Set(removed.flatMap(change => change.retimeBundle ? [change.retimeBundle] : []));
+              resolvedChanges = resolvedChanges.filter(change => {
+                if (!removed.includes(change) && !(change.retimeBundle && removedBundles.has(change.retimeBundle))) return true;
+                skippedConflicts.push(change.path);
+                return false;
+              });
+              planned = onLive();
+            }
+            combined = apply();
+          }
+          if (planned.conflicts.length || combined.conflicts.length) {
+            const conflicts = planned.conflicts.length ? planned.conflicts : combined.conflicts;
+            const paths = new Set(conflicts.map(path => JSON.stringify(path)));
+            return result({ status: 'conflict', conflicts,
+              currentConflicts: resolvedChanges.filter(change => paths.has(JSON.stringify(change.path))).map(change => threeWay(live, change)) });
+          }
+          // 'Already present' is not an adoption. Keep its old variant but do
+          // not include that path in the new candidate's authored selection.
+          const actual = rehearsalChanges(live, planned.project, set.shotIds, set.scopeOptions);
+          const adoptedPaths = new Set(actual.map(change => JSON.stringify(change.path)));
+          // A moved owner can express a finer-grained result; keep the whole
+          // authorized owner/bundle where any of its effective edits remains.
+          const meaningful = (change: RehearsalChange) => {
+            if (adoptedPaths.has(JSON.stringify(change.path))) return true;
+            return actual.some(row => JSON.stringify(row.path.slice(0, change.path.length)) === JSON.stringify(change.path));
+          };
+          const activeBundles = new Set(resolvedChanges.flatMap(change => change.retimeBundle && meaningful(change) ? [change.retimeBundle] : []));
+          resolvedChanges = resolvedChanges.filter(change => meaningful(change) || (change.retimeBundle && activeBundles.has(change.retimeBundle)));
+          combined = apply();
+        }
+        if (combined.conflicts.length) return result({ status: 'conflict', conflicts: combined.conflicts });
         const validated = ProjectSchema.parse(combined.project);
-        const created = makeCandidate(set, action.label, validated, parents);
+        const attributed = resolvedChanges.map(change => {
+          const peers = byPath.get(JSON.stringify(change.path)) ?? [];
+          const sources = peers.filter(peer => JSON.stringify(peer.change.after) === JSON.stringify(change.after))
+            .flatMap(peer => peer.change.sources ?? []);
+          return { ...change, sources: [...new Map(sources.map(source => [JSON.stringify(source), source])).values()].slice(0, 32) };
+        });
+        const created = makeCandidate(set, action.label, validated, parents, attributed, true);
+        // A resumed set can still combine and retain a historical performance.
+        // Keep that view unmodified, but tell clients when it cannot be adopted.
+        const active = set.retainedOrigin && applyRehearsalChanges(live, created.changes, set.scopeOptions);
+        const divergence = active ? [...active.conflicts, ...(!active.conflicts.length
+          ? rehearsalSharedSceneDependencyConflicts(set.base, live, active.project) : [])] : [];
+        const divergedPaths = new Set(divergence.map(path => JSON.stringify(path)));
+        const mediaChangedIds = set.retainedOrigin ? changedMedia(created) : [];
+        const historicalOnly = divergence.length > 0 || mediaChangedIds.length > 0;
+        const alreadyPresent = active && !historicalOnly && active.project === live;
         return result({
           setId: set.id,
-          candidate: summary(created, set.base),
+          candidate: { ...summary(created, set.base), ...(historicalOnly ? { historicalOnly: true } : alreadyPresent ? { alreadyPresent: true } : {}) },
+          ...(active ? { historicalOnly, ...(historicalOnly ? { conflicts: divergence, mediaChangedIds,
+            currentConflicts: created.changes.filter(change => divergedPaths.has(JSON.stringify(change.path)))
+              .map(change => threeWay(live, change)) } :
+            alreadyPresent ? { alreadyPresent: true } : {}) } : {}),
           appliedCount: combined.appliedPaths?.length ?? resolvedChanges.length,
           ...(resolvedConflicts.length ? { resolvedConflicts } : {}),
           ...(skippedConflicts.length || combined.conflicts.length ? {
@@ -536,7 +661,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const candidate = find(action.candidateId);
         const retained = candidate.retained;
         const imageIds = new Set(retained?.images?.map(image => image.id));
-        const view = projectWithRetainedImages(candidate);
+        const rebased = candidate.combined && !retained
+          ? applyRehearsalChanges(editor.current.project, candidate.changes, set.scopeOptions) : undefined;
+        const shown = rebased && !rebased.conflicts.length ? { ...candidate, project: ProjectSchema.parse(rebased.project) } : candidate;
+        const view = projectWithRetainedImages(shown);
         const unavailable = new Set(retained?.unfrozenMedia?.map(asset => asset.id));
         const mediaListIncomplete = (retained?.unfrozenMediaCount ?? 0) > unavailable.size;
         const historicalVideoUnavailable = mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'video') === true;
@@ -573,7 +701,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const anchored = historical ? { project: candidate.project, conflicts: [] } :
           applyRehearsalChanges(baseline, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
         if (anchored.conflicts.length) return result({ status: 'conflict', conflicts: anchored.conflicts, revision: editor.current.revision });
-        const changes = rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions);
+        const changes = withSources(rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions), candidate.changes);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
         const draft = retainedDraft(candidate, changes, action.draftId ?? crypto.randomUUID(), false, baseline);
         if (historical && !draft.baselineShots) return result({ status: 'conflict', reason: 'historical-context-unavailable',
@@ -616,13 +744,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
             revision: editor.current.revision, changed: false });
-          const changes = rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions);
+          const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision,
             retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const directorReceipt = action.directorNote && rebased.project !== editor.current.project
-          ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote, set.scopeOptions)
-          : undefined;
+        const title = action.directorNote ?? (candidate.combined ? candidate.label : undefined);
+        const preparedReceipt = title && rebased.project !== current
+          ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
+        const directorReceipt = preparedReceipt && { ...preparedReceipt,
+          changes: withSources(preparedReceipt.changes, candidate.changes) };
+        if (directorReceipt && new TextEncoder().encode(JSON.stringify(directorReceipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
+          throw new Error('Split the combined review into smaller selections before confirming.');
+        }
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
