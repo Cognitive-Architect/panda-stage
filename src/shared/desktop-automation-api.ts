@@ -1,5 +1,6 @@
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
+import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { PropHandoffSchema } from '../domain/models/propHandoff';
@@ -1276,6 +1277,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   layerTemporalEditStep.extend(GuardedScene),
   layerKeyframeStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
+  z.strictObject({ name: z.literal('recipe.ensemble.exchange.capture'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).min(2).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
     startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional() }),

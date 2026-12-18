@@ -1,3 +1,4 @@
+import { planEnsembleExchangeRun } from './ensemble-exchange';
 import { applyEnsemblePartnerTargets } from './ensemble-reference';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
 import { applyCharacterActionEventSourceMapping } from '../services/CharacterActionCopyService';
@@ -8,7 +9,7 @@ import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
 import { ACTION_PRESET_BY_ID } from './ActionPreset';
 import { applyPresetEvents } from './applyPresetEvents';
 import { createPresetEvents } from './createPresetEvents';
-import { EnsembleRecipeRunSchema, type EnsembleRecipe, type EnsembleRecipeRun, type EnsembleRecipeStep } from '../models/actionRecipe';
+import { EnsembleRecipeRunSchema, type EnsembleRecipe, type EnsembleRecipeRun, type EnsembleRecipeRunInput, type EnsembleRecipeStep } from '../models/actionRecipe';
 import type { EffectDriver } from '../models/effectCue';
 import type { Project } from '../models/project';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -73,7 +74,29 @@ export function ensembleRecipeTimeRange(ensemble: EnsembleRecipe, startMs: numbe
   };
 }
 
-export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
+export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRunInput) {
+  const run = EnsembleRecipeRunSchema.parse(raw);
+  const recipe = project.actionRecipes?.find(row => row.id === run.recipeId);
+  if (recipe?.ensemble?.exchange) {
+    const ensemble = recipe.ensemble;
+    if (!run.exchange) throw new Error('此配方需选择完整争抢或只借停顿与切镜。');
+    const result = planEnsembleExchangeRun(project, run, ensemble, () => {
+      const { exchange: ignored, ...generic } = ensemble;
+      void ignored;
+      return applyNativeEnsembleRecipe({
+        ...project, actionRecipes: project.actionRecipes?.map(row => row.id === recipe.id ? { ...row, ensemble: generic } : row),
+      }, run);
+    });
+    return { project: { ...result.project, actionRecipes: project.actionRecipes }, applied: 1,
+      slots: ensemble.roles.map(role => ({ ...role, layerId: run.slotBindings[role.id] ?? undefined,
+        layerName: project.shots.find(row => row.id === run.shotId)?.layers.find(layer => layer.id === run.slotBindings[role.id])?.name })),
+      steps: [], warnings: [], referenceTargets: undefined, exchangeReceipt: result.receipt };
+  }
+  if (run.exchange) throw new Error('此配方没有争抢节拍，不能把一般素材当成接触演法。');
+  return { ...applyNativeEnsembleRecipe(project, run), exchangeReceipt: undefined };
+}
+
+function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const options = EnsembleRecipeRunSchema.parse(raw);
   const { shotId, startMs, tempo, strength, spacing } = options;
   const shot = shots(project, shotId);

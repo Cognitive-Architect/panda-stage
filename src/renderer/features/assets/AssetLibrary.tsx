@@ -178,7 +178,7 @@ export interface AssetLibraryProps {
   localResourceLibraryRequestToken?: number;
   browserRequestToken?: number;
   closeRequestToken?: number;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number, fullProject?: boolean) => void;
   hideHeading?: boolean;
   showFlaAction?: boolean;
   compactImport?: boolean;
@@ -2072,9 +2072,9 @@ export function AssetLibrary({
                 </button>
               ))}
             </nav> : null}
-            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft, startMs) => {
+            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft, startMs, fullProject) => {
               closeAudioPreview();
-              onPreviewDraft(draft, startMs);
+              onPreviewDraft(draft, startMs, fullProject);
             } : undefined}
               nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
                 onKeyDown={compactImport ? event => {

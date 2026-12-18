@@ -1,5 +1,6 @@
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
+import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -1585,6 +1586,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }), '设置角色与资源库的关联');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
+    if (command.name === 'recipe.ensemble.exchange.capture') {
+      const { project, ...receipt } = captureEnsembleExchange(current.project, command.shotId, command.title, command.input);
+      editorProjectStore.updateProject(project, '保存已校准的争抢配方');
+      return outcome(current.revision, receipt);
+    }
     if (command.name === 'recipe.ensemble.extract.plan' || command.name === 'recipe.ensemble.extract.apply') {
       const input = { ...command, name: command.title };
       if (command.name === 'recipe.ensemble.extract.plan') {
@@ -1607,7 +1613,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const draft = applyEnsembleRecipe(current.project, command.run);
       const { project: next, ...report } = draft;
       if (command.name === 'recipe.ensemble.preview') {
-        const previewed = report.applied > 0 && previewDraft(next, command.run.shotId);
+        const previewed = report.applied > 0 && previewDraft(next, command.run.shotId,
+          report.exchangeReceipt?.kind === 'timing' && report.exchangeReceipt.cutShotId ? 'project' : 'shot');
         return outcome(current.revision, { command: command.name, ...report, previewed });
       }
       if (report.applied > 0) editorProjectStore.editProject(() => next, '应用多人表演配方');

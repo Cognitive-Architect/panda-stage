@@ -1,3 +1,5 @@
+import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
+import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
 import { EnsembleReferenceEvidence, EnsembleReferencePanel, prepareEnsembleReferenceDraft, type EnsembleReferenceDraft } from './EnsembleReferencePanel';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../../domain/actions/extract-ensemble-recipe';
 import { useState } from 'react';
@@ -96,7 +98,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
 }
 
 export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipeId }: {
-  project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number) => void; initialRecipeId?: string;
+  project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number, fullProject?: boolean) => void; initialRecipeId?: string;
 }) {
   const { currentTimeMs } = useTimelineUi();
   const recipes = (project.actionRecipes ?? []).filter(recipe => recipe.ensemble);
@@ -109,6 +111,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   const [tempo, setTempo] = useState(1);
   const [strength, setStrength] = useState(1);
   const [spacing, setSpacing] = useState(1);
+  const [exchange, setExchange] = useState<EnsembleExchangeRun>();
   const [report, setReport] = useState<Omit<ReturnType<typeof applyEnsembleRecipe>, 'project'>>();
   const [error, setError] = useState('');
   const run = (apply: boolean) => {
@@ -117,24 +120,26 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
       const live = editorProjectStore.getEditingSnapshot();
       if (!live || live.project !== project) throw new Error('工程已变化，请刷新配方预演。');
       const { project: next, ...result } = applyEnsembleRecipe(project, { shotId: shot.id, recipeId: current.id,
-        startMs: Math.round(currentTimeMs), slotBindings: slots, stepBindings: actions, strength, tempo, spacing });
+        startMs: Math.round(currentTimeMs), slotBindings: slots, stepBindings: actions, strength, tempo, spacing, ...(exchange && { exchange }) });
       setReport(result); setError('');
       if (!result.applied) return;
       if (apply) editorProjectStore.editProject(() => next, '应用多人表演配方');
-      else onPreview?.(next, currentTimeMs);
+      else onPreview?.(next, currentTimeMs, result.exchangeReceipt?.kind === 'timing' && !!result.exchangeReceipt.cutShotId);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '多人表演预演失败。'); }
   };
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
     <EnsembleExtractPanel project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
+    <EnsembleExchangeCaptureControl project={project} shot={shot}
+      onSaved={id => { setChoice(id); setSlots({}); setActions({}); setExchange(undefined); setReport(undefined); }} />
     <div className="animation-curve-fields">
       <label>多人配方<select value={choice} onChange={event => {
-        setChoice(event.target.value); setSlots({}); setActions({}); setReport(undefined); setDraft('');
+        setChoice(event.target.value); setSlots({}); setActions({}); setReport(undefined); setExchange(undefined); setDraft('');
       }}><option value="">选择配方</option>
         {recipes.map(recipe => <option value={recipe.id} key={recipe.id}>{recipe.name}</option>)}
       </select></label>
       <Button type="button" variant="secondary" onClick={() => {
-        setChoice(''); setName('递包裹'); setDraft(JSON.stringify(parcelTemplate(), null, 2)); setReport(undefined); setSlots({}); setActions({});
+        setChoice(''); setExchange(undefined); setName('递包裹'); setDraft(JSON.stringify(parcelTemplate(), null, 2)); setReport(undefined); setSlots({}); setActions({});
       }}>以递包裹样例新建</Button>
       {current?.ensemble && <Button type="button" variant="secondary" onClick={() => {
         setName(current.name); setDraft(JSON.stringify(current.ensemble, null, 2));
@@ -168,6 +173,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
           ? <span key={role.id}>{role.label} · 只保留参考目标</span> : <label key={role.id}>{role.label}
           <select value={slots[role.id] ?? ''} onChange={event => {
             setSlots({ ...slots, [role.id]: event.target.value || null });
+            setExchange(undefined);
             const changedSteps = new Set(current.ensemble?.steps.filter(step => step.slot === role.id).map(step => step.id));
             setActions(Object.fromEntries(Object.entries(actions).filter(([step]) => !changedSteps.has(step))));
             setReport(undefined);
@@ -199,9 +205,15 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
           </label>;
         })}
       </details>
+      {current.ensemble.exchange && <EnsembleExchangeDestination key={current.id + ':' + JSON.stringify(slots)}
+        project={project} shot={shot} slots={slots} value={exchange} set={setExchange} />}
       <Button type="button" variant="secondary" onClick={() => run(false)}>预演多人表演</Button>
       <Button type="button" onClick={() => run(true)}>一次应用到镜头</Button>
     </>}
+    {report?.exchangeReceipt?.kind === 'full' && <output>脱手 {report.exchangeReceipt.releaseFrame} 帧 ·
+      碰桌 {report.exchangeReceipt.contactFrame} 帧 · 落盘 {report.exchangeReceipt.landingFrame} 帧 · 一个声画联动</output>}
+    {report?.exchangeReceipt?.kind === 'timing' && <output>停顿 {report.exchangeReceipt.pauseFrames} 帧
+      {report.exchangeReceipt.cutShotId && ' · 已建立原生切镜'}</output>}
     {report && <details open><summary>{report.applied} 步可用，其他步骤见下方</summary>
       {report.referenceTargets?.length ? <p>保留 {report.referenceTargets.length} 段可编辑参考目标。</p> : null}
       <ul>{report.steps.map(step => <li key={step.stepId}>{step.slot} · {step.timeMs} ms · {step.kind}：{step.reason ?? '可用'}</li>)}</ul>
