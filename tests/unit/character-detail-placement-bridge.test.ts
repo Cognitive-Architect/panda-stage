@@ -804,7 +804,7 @@ describe('Adaptive Parts assembly header', () => {
     expect(markup.match(/data-testid="adaptive-parts-join-current-shot"/gu)).toHaveLength(1);
     expect(markup).not.toContain('返回角色列表</button>');
     const styles = readFileSync(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
       'utf8',
     );
     expect(styles).toMatch(/\.adaptive-parts-assembly-title > strong\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/u);

@@ -112,7 +112,7 @@ describe('Issue #613 compact landscape Create Character polish', () => {
       'src/renderer/features/characters/ImageAssetPicker.tsx',
     );
     const workbenchStyles = source(
-      'src/renderer/styles/features/characters/assembly/s17-01--character-assembly-workbench.css',
+      'src/renderer/styles/features/characters/assembly/character-assembly-workbench.css',
     );
 
     expect(characterList).toContain("compactLandscapeCreate ? '身体' : '身体图片'");

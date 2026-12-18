@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
 import type { AudioClip, Project } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -50,12 +50,15 @@ export function StandaloneAudioClip({
   const root = useRef<HTMLDivElement>(null);
   const groupSelected = useSyncExternalStore(selectionStore.subscribe, () => (clip.role === 'sfx' || clip.role === 'bgm') && selectionStore.isTimeItemSelected({ kind: 'clip', clipKind: clip.role, clipId: clip.id }));
   const [preview, setPreview] = useState<AudioClip | null>(null);
+  // A preview redraw is not the end of the gesture. The session's cleanup
+  // listens to this callback, so keep it stable across draft updates.
+  const clearPreview = useCallback(() => {
+    setPreview(null);
+    timelineUiStore.setSnapGuideTimeMs(null);
+  }, []);
   const gesture = useClipPointerSession<Drag>(
-    JSON.stringify([shotId, clip.id]),
-    (next) => {
-      setPreview(next);
-      if (next === null) timelineUiStore.setSnapGuideTimeMs(null);
-    },
+    JSON.stringify([shotId, clip.id, pixelsPerMs]),
+    clearPreview,
     suspended,
   );
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +101,7 @@ export function StandaloneAudioClip({
       const item = { kind: 'clip' as const, clipKind: clip.role, clipId: clip.id };
       if (!selectionStore.isTimeItemSelected(item)) selectionStore.selectTimeItems([item]);
     }
-    root.current?.focus();
+    root.current?.focus({ preventScroll: true });
     gesture.start(event, root.current, {
       kind,
       project: snapshot.project,

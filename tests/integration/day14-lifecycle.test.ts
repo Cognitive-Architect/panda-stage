@@ -14,6 +14,7 @@ import {
   AutosaveService,
   type AutosaveClock,
 } from '../../src/main/services/AutosaveService';
+import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecentProjectsService } from '../../src/main/services/RecentProjectsService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
@@ -63,8 +64,9 @@ describe('Day 14 complete moved-project lifecycle', () => {
       configurationFilePath: configPath,
       now: () => new Date('2026-07-24T05:00:00.000Z'),
     });
+    let recoveryTime = 4_102_444_800_000;
     const recoveryService = new RecoveryService({
-      nowMs: () => 4_102_444_800_000,
+      nowMs: () => recoveryTime,
     });
     const created = await projectService.create(oldRoot, {
       name: '移动测试项目',
@@ -93,6 +95,12 @@ describe('Day 14 complete moved-project lifecycle', () => {
     };
     const saved = await projectService.save(oldRoot, savedProject);
     await recentProjects.record(saved);
+    const unrelated = await recoveryService.writeRecovery(oldRoot, {
+      ...savedProject,
+      name: '独立的历史恢复',
+    });
+    recoveryTime += 10_000;
+    const formalBytes = await readFile(path.join(oldRoot, 'project.json'));
     const autosave = new AutosaveService({
       recoveryService,
       clock: inertClock,
@@ -132,16 +140,62 @@ describe('Day 14 complete moved-project lifecycle', () => {
     expect(
       await readFile(path.join(movedRoot, relativeAssetPath), 'utf8'),
     ).toBe('portable-asset');
-    expect(
-      (
-        await recoveryService.detectLatest(
-          movedRoot,
-          reopened.project,
-        )
-      )?.project.name,
-    ).toBe('移动前未保存恢复');
+    const restartedRecovery = new RecoveryService();
+    const candidate = await restartedRecovery.detectLatest(movedRoot, reopened.project);
+    if (!candidate) throw new Error('The moved project lost its recovery candidate.');
+    expect(candidate.project.name).toBe('移动前未保存恢复');
+    const restored = await restartedRecovery.restore(
+      movedRoot, candidate.recoveryFilePath, reopened.project.id,
+    );
+    expect(restored.project).toEqual(recoveredProject);
+    await restartedRecovery.ignore(movedRoot, candidate.recoveryFilePath, reopened.project.id);
+    expect(await readFile(candidate.recoveryFilePath)).not.toHaveLength(0);
+    expect(await readFile(path.join(movedRoot, 'project.json'))).toEqual(formalBytes);
 
-    const entries = await recentProjects.relocate(oldRoot, reopened);
+    // A new session again detects the same moved candidate, adopts it and
+    // explicitly saves. Only the adopted recovery is eligible for settlement.
+    const saveRecovery = new RecoveryService();
+    const retry = await saveRecovery.detectLatest(movedRoot, reopened.project);
+    expect(retry?.recoveryFilePath).toBe(candidate.recoveryFilePath);
+    const adopted = await saveRecovery.restore(movedRoot, candidate.recoveryFilePath, reopened.project.id);
+    const unrelatedMovedPath = path.join(path.dirname(candidate.recoveryFilePath),
+      path.basename(unrelated.recoveryFilePath));
+    const unrelatedBytes = await readFile(unrelatedMovedPath);
+    const coordinator = new ProjectOperationCoordinator();
+    const saveAutosave = new AutosaveService({ recoveryService: saveRecovery, clock: inertClock, coordinator });
+    const saveService = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: root => saveAutosave.getProjectSnapshot(root),
+      onProjectSaved: async (root, project, revision, context) => {
+        const settled = saveAutosave.getSettledRecoveryFileNames(root, context?.source ?? 'explicit-save');
+        if (settled?.size) {
+          await saveRecovery.cleanupAfterFormalSave(root, project.id, { onlyFileNames: settled });
+          saveAutosave.markRecoverySettled(root, settled);
+        }
+        if (revision !== undefined) saveAutosave.markFormalSaved(root, project, revision);
+      },
+    });
+    saveAutosave.track({ projectRoot: movedRoot, project: reopened.project, dirty: false, revision: 0 });
+    const token = saveAutosave.issueRestoreAdoptionToken(movedRoot, adopted);
+    if (!token) throw new Error('Could not issue an adoption token for the moved file.');
+    saveAutosave.update({
+      projectRoot: movedRoot,
+      project: adopted.project,
+      dirty: true,
+      revision: 1,
+      adoptedRecoveryFilePath: candidate.recoveryFilePath,
+      adoptedRecoveryToken: token,
+    });
+    await saveService.save(movedRoot, adopted.project, 1);
+    await saveAutosave.stop(movedRoot);
+    const reopenedAfterSave = await projectService.open(movedRoot);
+    expect(reopenedAfterSave.project).toEqual(recoveredProject);
+    expect(await readFile(path.join(movedRoot, relativeAssetPath), 'utf8')).toBe('portable-asset');
+    await expect(access(candidate.recoveryFilePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(unrelatedMovedPath)).toEqual(unrelatedBytes);
+    await expect(access(oldRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const entries = await recentProjects.relocate(oldRoot, reopenedAfterSave);
 
     expect(entries).toEqual([
       expect.objectContaining({

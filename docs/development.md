@@ -135,21 +135,16 @@ Run the focused integration test with `pnpm exec vitest run --config vitest.inte
 
 ## Project lifecycle diagnostic
 
-The Windows filesystem diagnostic can be run independently of Core CI:
+Run the focused filesystem integration checks independently of Core CI:
 
 ```powershell
-pnpm verify:m1
+pnpm verify:project:filesystem
 ```
 
-`verify:m1` uses real Unicode/space/emoji directories and exercises
-create/save/reopen, an injected atomic-save failure, crash recovery without
-formal-file replacement, directory movement, recent-project relocation,
-relative asset portability, and save/cancel/discard close outcomes. It writes
-machine-readable evidence and an operation log under `dist/verification/m1/`.
-
-GitHub Actions runs both unit and integration suites for code PRs and `main`
-pushes. `verify:m1` is a manual filesystem diagnostic; it is not run by CI.
-
+The checks use disposable Unicode, space, and emoji paths. They cover atomic
+save and reopen, moved recovery snapshots and relative assets, recent-project
+relocation, close cancellation, and selective recovery cleanup. Renderer
+filesystem boundaries are checked by the editor surface ownership contract.
 
 `pnpm verify:workbench` writes a fresh verification project, profile and screenshots under
 `dist/verification/workbench/` (or the parent set by `PANDA_R01_ACCEPTANCE_ROOT`).
@@ -163,6 +158,7 @@ The follow-up copies the previous run's saved layout storage and leaves that run
   the project lifecycle integration suite independently covers relocation, identity and recovery.
 - `pnpm verify:docked-shots` exercises the real resource panel, normal/narrow pane, Shot
   commands and saved project. Both verifiers create disposable run folders.
+- `pnpm verify:audio:preview` checks that Preview keeps showing pictures and surfaces a warning if a source is missing.
 - `pnpm verify:preview-long-audio` checks two long WAV assets, bounded native decode,
   pause and cross-shot timing in formal Preview. It does not certify speaker quality or
   pressure limits on the Owner's machine. Gate A, FLA original-sample acceptance and
@@ -220,29 +216,75 @@ pnpm exec vitest run --config vitest.integration.config.ts tests/integration/ass
 
 ## Media metadata and thumbnail verification
 
-Run the real metadata and cache verifier on Windows:
+Run the focused integration test with the configured FFmpeg and FFprobe:
 
 ```powershell
-pnpm verify:day17
+pnpm exec vitest run --config vitest.integration.config.ts tests/integration/asset-metadata.test.ts
 ```
 
-The command builds the app, reruns integration tests, imports real PNG, JPG,
-MP3, and WAV fixtures, deletes their external source copies, then extracts
-metadata only from the project `assets/` copies. It generates real thumbnails,
-checks their dimensions, compares real FFprobe durations, deletes and rebuilds
-cache, injects an unwritable cache, exercises corrupt image/audio files, and
-checks the oversized-image preflight.
+This checks project copies after external-source deletion, real audio metadata,
+thumbnail bounds and rebuilds, unwritable caches, corrupted media, and oversized
+images. The 512×300 PNG remains readable after cache rebuild fails and the
+project is reopened. Cache paths are not persisted in `project.json`.
 
-Machine evidence is written to `dist/verification/day-17/results.json`; the
-generated PNG/JPG samples are copied to the same directory for visual
-inspection. The verifier records per-asset elapsed time and Main-process RSS.
-Thumbnail decode memory belongs primarily to the FFmpeg child process; the
-40,000,000-pixel header preflight prevents oversized inputs from starting that
-decode.
+### SVG thumbnail boundaries
+
+Raster image cards use the project thumbnail cache. Character pickers route
+verified Panda-generated Graphic SVG assets through the existing Canvas Image
+reader and browser image decoder instead of the raster thumbnail generator.
+Main checks that the file belongs to the current project and matches its
+recorded hash, size, and allowed SVG content. An arbitrary SVG is not admitted
+just because its filename or MIME type says SVG.
+
+The Canvas Image session owns Blob URLs and releases them when the asset or
+project changes. Keep missing/read failures separate from browser decode
+failures. Use `tests/integration/graphic-svg-thumbnail.test.ts` to verify the
+production path. See the [historical investigation](research/thumbnail-pipeline-v2-svg-routing.md)
+for the original failure evidence, not current runtime behavior.
 
 ## Product Preview pixel comparison
 
 For an explicit installed or development comparison, set `PANDA_STAGE_PREVIEW_DIRTY_RECTS=1` before launching Panda Stage. This selects retained local redraw only in the active, read-only formal Product Preview; the interactive Editor canvas, drafts, isolated/embedded previews and export keep their existing settings. Complex blend effects, masks, pin warp, subtitle text, pending assets and unknown paint inputs use the full draw. Remove the environment variable to return to default Preview drawing. Compare the same Project, Shot and time with the same viewport; a partial repaint is not a playback-speed claim.
+
+## Formal export diagnostics
+
+### Windows 硬件 H.264（按需启用）
+
+MP4 设定明确的视频码率且使用 RGBA 流时，可在启动前设置
+`PANDA_STAGE_EXPORT_H264_ENCODER=auto`（依次尝试 NVENC、QSV、AMF），也可指定
+`h264_nvenc`、`h264_qsv` 或 `h264_amf`。未设置时沿用软件编码，包括原有质量预设。
+只有随包 FFmpeg 能在当前设备和输出规格上实际编码并通过解码探测时才采用；
+设备或编码失败时从同一冻结输入重新走软件路径，不混用失败产物。
+支持性和速度取决于随包媒体工具、驱动和设备，不能从编码器名称推断。
+
+### 目标尺寸直接绘制的实机对照
+
+设置 `PANDA_STAGE_EXPORT_DIRECT_TARGET=1` 可让支持的静态相机纯位图镜头在正式导出时直接绘制到目标画布。作者坐标、fit/crop 和画幅边界保持；字幕、遮罩、复杂 Graphic、隔离图层及不确定裁剪继续走原作者画布。这个开关默认关闭，现行重采样和缓存策略不变。对照模式不复用历史栅格，避免把旧采样路径混入结果；开启 `PANDA_STAGE_EXPORT_FRAME_TIMING=1` 时记录实际画布尺寸和 raster mode。先在同机同规格比较画面、透明边缘和耗时，再决定默认启用范围。
+
+## Focused desktop verification
+
+Single checks can build and run independently: `pnpm verify:fla:stroke`,
+`pnpm verify:fla:inspection-lifecycle`, `pnpm verify:fla:workbench`,
+`pnpm verify:preview:controls`, or `pnpm verify:recovery:restore`.
+
+When running a batch against the same checkout and build settings, build once.
+For example, these recovery checks start separate Electron sessions and use
+separate disposable projects and profiles. Set `PANDA_R06_ACCEPTANCE_ROOT` to
+a scratch directory if not using the default Windows acceptance root.
+
+```powershell
+pnpm build
+pnpm exec electron scripts/verify-recovery.cjs restore
+pnpm exec electron scripts/verify-recovery.cjs ignore
+pnpm exec electron scripts/verify-recovery.cjs error
+```
+
+For a synthetic FLA import check against that same build, run
+`pnpm exec electron scripts/verify-fla-unified-import.cjs --acceptance-root <scratch-directory>`.
+It opens the production import menu and covers bitmaps, single snapshots and
+frame sequences, including reuse and stale-preview rejection. It also checks
+that both generated sources are unchanged. This is not the external
+compatibility corpus or the installed Windows creator acceptance.
 
 ## FLA parser compatibility
 
@@ -255,4 +297,4 @@ pnpm verify:fla-compatibility
 
 The verifier uses real Electron and the built parser/import APIs. It cancels an isolated inspection without writing, verifies all decoded bitmap identities, checks JPEG-origin and transparent data, imports all 158 in one saved revision, then ends the session and reopens the Project to check assets and thumbnails. The FLA is read-only. Each run writes its receipt and disposable Project under a fresh directory in ignored `dist/verification/fla-compatibility`; set `PANDA_STAGE_FLA_ACCEPTANCE_ROOT` to an authorized external directory if needed.
 
-Run the current `pnpm verify:issue396-stage-d` and `pnpm verify:r06-fla` checks for the unified workbench and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. Only for a generated test fixture, append `--synthetic-smoke` to the command; that receipt is marked separately and does not satisfy original-sample or Owner UAT verification.
+Run the current `pnpm verify:fla:snapshot-workbench`, `pnpm verify:fla:sequence-range`, and `pnpm verify:fla:workbench` checks for the unified workbench, sequence range, and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. The snapshot and sequence verifiers use generated fixtures by default and identify them in their receipts. For a generated Creator fixture, append `--synthetic-smoke` to `pnpm verify:fla:workbench`. These receipts do not satisfy original-sample or Owner UAT verification.

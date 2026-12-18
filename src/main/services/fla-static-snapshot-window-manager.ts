@@ -22,10 +22,10 @@ import { pathToFileURL } from 'node:url';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import { FLA_STATIC_SNAPSHOT_LIMITS } from '../../shared/fla-static-snapshot-api';
 import {
-  finishIssue762Profile,
-  recordIssue762ProfileDuration,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  recordFlaProfileDuration,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 import {
   FlaStaticSnapshotRasterizerError,
   type FlaStaticSnapshotRasterizeInput,
@@ -92,19 +92,19 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     }
     const requestId = input.requestId;
     const wasWarm = Boolean(this.getWindow() && this.ready);
-    const windowReadyStartedAt = startIssue762Profile();
+    const windowReadyStartedAt = startFlaProfile();
     let window: BrowserWindow;
     try {
       window = await this.ensureWindow(requestId);
     } catch (error) {
-      finishIssue762Profile('fla.preview.sandbox-window-ready', windowReadyStartedAt, {
+      finishFlaProfile('fla.preview.sandbox-window-ready', windowReadyStartedAt, {
         requestId,
         coldStart: !wasWarm,
         outcome: 'error',
       });
       throw error;
     }
-    finishIssue762Profile('fla.preview.sandbox-window-ready', windowReadyStartedAt, {
+    finishFlaProfile('fla.preview.sandbox-window-ready', windowReadyStartedAt, {
       requestId,
       coldStart: !wasWarm,
       outcome: 'ready',
@@ -119,14 +119,14 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
       ...(input.graphicFraming ? { graphicFraming: input.graphicFraming } : {}),
       ...(input.returnResolvedSvg ? { returnResolvedSvg: true } : {}),
     };
-    const sentAt = startIssue762Profile();
+    const sentAt = startFlaProfile();
     const promise = new Promise<FlaStaticSnapshotRasterizeOutput>((resolve, reject) => {
       this.pending.set(requestId, {
         resolve,
         reject,
         sentAt,
         wallTimer: setTimeout(() => {
-          finishIssue762Profile('fla.preview.sandbox-render-timeout', sentAt, { requestId });
+          finishFlaProfile('fla.preview.sandbox-render-timeout', sentAt, { requestId });
           this.pending.delete(requestId);
           reject(new FlaStaticSnapshotRasterizerError('RENDER_TIMEOUT', 'Snapshot rasterization timed out'));
         }, this.timing.rasterizeWallTimeMs),
@@ -197,7 +197,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
       ? payload.profile
       : undefined;
     const deliveredAt = performance.now();
-    finishIssue762Profile('fla.preview.png-ipc-return', pending.sentAt, {
+    finishFlaProfile('fla.preview.png-ipc-return', pending.sentAt, {
       requestId,
       pngByteLength: payload.png.length,
       sandboxRasterizeMs: sandboxProfile?.totalMs ?? null,
@@ -205,29 +205,29 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
         ? null
         : Math.max(0, deliveredAt - pending.sentAt - (sandboxProfile?.totalMs ?? 0)),
     });
-    const pngCopyStartedAt = startIssue762Profile();
+    const pngCopyStartedAt = startFlaProfile();
     const pngBytes = Uint8Array.from(payload.png);
-    finishIssue762Profile('fla.preview.png-main-buffer-copy', pngCopyStartedAt, {
+    finishFlaProfile('fla.preview.png-main-buffer-copy', pngCopyStartedAt, {
       requestId,
       pngByteLength: pngBytes.byteLength,
     });
     if (sandboxProfile) {
-      recordIssue762ProfileDuration('fla.preview.sandbox-svg-image-load', sandboxProfile.imageLoadMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-svg-image-load', sandboxProfile.imageLoadMs ?? 0, {
         requestId,
       });
-      recordIssue762ProfileDuration('fla.preview.sandbox-canvas-draw', sandboxProfile.canvasDrawMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-canvas-draw', sandboxProfile.canvasDrawMs ?? 0, {
         requestId,
       });
-      recordIssue762ProfileDuration('fla.preview.sandbox-png-encode', sandboxProfile.pngEncodeMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-png-encode', sandboxProfile.pngEncodeMs ?? 0, {
         requestId,
       });
-      recordIssue762ProfileDuration('fla.preview.sandbox-png-array-buffer', sandboxProfile.pngArrayBufferMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-png-array-buffer', sandboxProfile.pngArrayBufferMs ?? 0, {
         requestId,
       });
-      recordIssue762ProfileDuration('fla.preview.sandbox-png-array-serialize', sandboxProfile.pngArraySerializeMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-png-array-serialize', sandboxProfile.pngArraySerializeMs ?? 0, {
         requestId,
       });
-      recordIssue762ProfileDuration('fla.preview.sandbox-rasterize-total', sandboxProfile.totalMs ?? 0, {
+      recordFlaProfileDuration('fla.preview.sandbox-rasterize-total', sandboxProfile.totalMs ?? 0, {
         requestId,
       });
     }
@@ -268,7 +268,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     if (this.activeRequestId === requestId) this.activeRequestId = null;
     if (this.owner && this.owner.requestId === requestId) this.owner = null;
     clearTimeout(pending.wallTimer);
-    finishIssue762Profile('fla.preview.sandbox-renderer-error', pending.sentAt, {
+    finishFlaProfile('fla.preview.sandbox-renderer-error', pending.sentAt, {
       requestId,
       outcome: 'error',
     });

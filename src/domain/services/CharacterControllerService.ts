@@ -1,3 +1,4 @@
+import { sameAnimationTarget } from '../models/animationCore';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
@@ -29,14 +30,6 @@ import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 
 function quantizeFrame(timeMs: number): number {
   return frameTimeMs(frameIndexForTimeMs(timeMs));
-}
-
-function sameTargetRef(a: AnimationTargetRef, b: AnimationTargetRef): boolean {
-  if (a.kind !== b.kind || a.layerId !== b.layerId) return false;
-  if (a.kind === 'character-part' && b.kind === 'character-part') return a.partId === b.partId;
-  if (a.kind === 'character-bone' && b.kind === 'character-bone') return a.boneId === b.boneId;
-  if (a.kind === 'character-node' && b.kind === 'character-node') return a.nodeId === b.nodeId;
-  return true;
 }
 
 /**
@@ -670,7 +663,7 @@ export function bakeControllerRangeToKeyframes(
         : simplifyLinearKeys(bucket.keys);
     const existingIdx = existingTracks.findIndex(
       (track) =>
-        track.property === bucket.property && sameTargetRef(track.target, bucket.target),
+        track.property === bucket.property && sameAnimationTarget(track.target, bucket.target),
     );
 
     // Global hand-authored channels already win the composition. Baking them
@@ -696,7 +689,7 @@ export function bakeControllerRangeToKeyframes(
         layer.id,
         evaluateControllerValueAtTime(controller, layer, 0),
       ).values.find(
-        (v) => v.property === bucket.property && sameTargetRef(v.target, bucket.target),
+        (v) => v.property === bucket.property && sameAnimationTarget(v.target, bucket.target),
       );
       byTime.set(0, {
         timeMs: 0,

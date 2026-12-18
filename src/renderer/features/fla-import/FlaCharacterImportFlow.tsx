@@ -65,7 +65,7 @@ import {
 import type { EditableFlaGraphicInstancePreview } from './fla-graphic-instance-import';
 import { FlaCharacterImportPartsControl } from './FlaCharacterImportPartsControl';
 import { VisibleBoundsThumbnail } from '../characters/VisibleBoundsThumbnail';
-import '../../styles/features/fla-import/f1-04--character-import.css';
+import '../../styles/features/fla-import/fla-character-import.css';
 
 export interface FlaCharacterImportAttempt {
   lifecycle: FlaInspectionLifecycle;

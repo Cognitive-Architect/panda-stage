@@ -1,3 +1,4 @@
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
 import type { FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
 import { projectFlaInstance, type FlaInstanceProjection } from '../../shared/fla-instance-projection';
@@ -388,21 +389,6 @@ function isValidMatrix(matrix: FlaDisplayListMatrix): boolean {
     .every(Number.isFinite);
 }
 
-/** Affine composition in the frozen parent × local order. */
-function composeTransforms(
-  parent: FlaDisplayListMatrix,
-  local: FlaDisplayListMatrix,
-): FlaDisplayListMatrix {
-  return {
-    a: parent.a * local.a + parent.c * local.b,
-    b: parent.b * local.a + parent.d * local.b,
-    c: parent.a * local.c + parent.c * local.d,
-    d: parent.b * local.c + parent.d * local.d,
-    tx: parent.a * local.tx + parent.c * local.ty + parent.tx,
-    ty: parent.b * local.tx + parent.d * local.ty + parent.ty,
-  };
-}
-
 /**
  * Cross-layer mask/content stage projection alignment.
  *
@@ -428,7 +414,7 @@ export function computeCrossLayerMaskAlignment(
   if (!maskInverse || !invertAffineMatrix(contentProjection)) {
     return null;
   }
-  const relative = composeTransforms(maskInverse, contentProjection);
+  const relative = multiplyAffineMatrices(maskInverse, contentProjection);
   return isValidMatrix(relative) ? relative : null;
 }
 
@@ -561,7 +547,7 @@ function resolveLayers(
     }
     if (layer.elements.length === 0) return enclosing;
     const maskTransform = layer.stageProjection
-      ? composeTransforms(parentTransform, layer.stageProjection)
+      ? multiplyAffineMatrices(parentTransform, layer.stageProjection)
       : parentTransform;
     if (!isValidMatrix(maskTransform)) {
       return failure('UNSUPPORTED_DISPLAY_CONTENT', 'Mask stage projection is not finite', maskPath);
@@ -639,7 +625,7 @@ function resolveLayers(
       : inheritedClipPaths;
 
     const layerTransform = layer.stageProjection
-      ? composeTransforms(parentTransform, layer.stageProjection)
+      ? multiplyAffineMatrices(parentTransform, layer.stageProjection)
       : parentTransform;
     if (!isValidMatrix(layerTransform)) {
       return failure('INVALID_MATRIX', 'Layer stage projection is not finite', layerPath);
@@ -670,7 +656,7 @@ function opaqueStandIn(
 ): FlaResolvedGroupNode {
   const authored = element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
   const localTransform = isValidMatrix(authored) ? authored : FLA_DISPLAY_LIST_IDENTITY_MATRIX;
-  const composed = composeTransforms(parentTransform, localTransform);
+  const composed = multiplyAffineMatrices(parentTransform, localTransform);
   const sourceRef = element.kind === 'symbol' || element.kind === 'bitmap'
     ? element.libraryItemName
     : element.kind === 'shape'
@@ -752,7 +738,7 @@ function resolveElements(
       nodes.push(opaqueStandIn(element, parentTransform, 'Display element matrix contains a non-finite value'));
       continue;
     }
-    const worldTransform = composeTransforms(parentTransform, localTransform);
+    const worldTransform = multiplyAffineMatrices(parentTransform, localTransform);
     if (!isValidMatrix(worldTransform)) {
       if (!context.limits.tolerant) {
         return failure('INVALID_MATRIX', 'Accumulated display element matrix is not finite', elementPath);

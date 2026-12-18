@@ -131,3 +131,32 @@ it('requires explicit action changes in both automation apply commands while pla
     expect.objectContaining({ id: IDS.layerChar, creativeActionBindings: [expect.objectContaining({ id: intentId })] }),
   ]) } } });
 });
+
+it('preserves original choice indices when a missing file precedes a legal item', async () => {
+  const { intentId, snapshot } = fixture();
+  const session = { sessionId, projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const genesisHealth = vi.fn(async () => ({ ok: true, health: { [IDS.assetChar2]: 'missing' } }));
+  vi.stubGlobal('pandaStage', { assets: { genesisHealth } });
+  const motion = { kind: 'arrangement', shotId: IDS.shot, intentId, source };
+  const choices = [
+    { kind: 'visual', shotId: IDS.shot, layerId: IDS.layerAsset, assetId: IDS.assetChar2 },
+    motion,
+    motion, // The planner, not the file check, rejects this second request for the already-qualified intent.
+  ];
+  const complete = (command: unknown) => executeGenesisCompletionCommand(DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command,
+  }), () => true);
+  const base = { session, choices };
+  expect(await complete({ name: 'completion.plan', ...base })).toMatchObject({
+    ok: true,
+    data: { included: [1], skipped: [{ index: 0, message: '来源文件不可用。' }, { index: 2 }],
+      actionBindings: [{ index: 1 }], changed: false },
+  });
+  expect(genesisHealth).toHaveBeenCalledWith(expect.objectContaining({ assetIds: [IDS.assetChar2] }));
+  const apply = { name: 'completion.apply', ...base, expectedRevision: snapshot.revision, acceptActionChanges: true };
+  expect(await complete(apply)).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(await complete({ ...apply, allowPartial: true })).toMatchObject({ ok: true, data: { included: [1], changed: true } });
+  expect(receipt()?.id).toBe(intentId);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});

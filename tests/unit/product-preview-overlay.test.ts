@@ -694,10 +694,10 @@ describe('product preview overlay contract', () => {
   it('places a flat, persistently selected range control above the Stage', () => {
     const overlay = readSource(OVERLAY_PATH);
     const styles = readSource(
-      'src/renderer/styles/shell/product-preview/s17-01--whole-project-preview.css',
+      'src/renderer/styles/shell/product-preview/whole-project-preview.css',
     );
     const baseStyles = readSource(
-      'src/renderer/styles/shell/product-preview/s06-09--product-preview.css',
+      'src/renderer/styles/shell/product-preview/product-preview.css',
     );
 
     expect(overlay.indexOf('data-testid="product-preview-range"')).toBeLessThan(
@@ -727,10 +727,10 @@ describe('product preview overlay contract', () => {
     const overlay = readSource(OVERLAY_PATH);
     const stageRenderer = readSource('src/renderer/stage/StageRenderer.tsx');
     const styles = readSource(
-      'src/renderer/styles/shell/product-preview/s06-09--product-preview.css',
+      'src/renderer/styles/shell/product-preview/product-preview.css',
     );
     const surfaceStyles = readSource(
-      'src/renderer/styles/shell/product-preview/s17-01--whole-project-preview.css',
+      'src/renderer/styles/shell/product-preview/whole-project-preview.css',
     );
 
     expect(overlay).toContain(

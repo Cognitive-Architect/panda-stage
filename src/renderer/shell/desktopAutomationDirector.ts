@@ -1,6 +1,9 @@
 import type { Project } from '../../domain/models/project';
 import { ShotService } from '../../domain/services/ShotService';
-import { analyzeRehearsalSharedImpact, rehearsalSharedSceneDependencyConflicts, applyRehearsalChanges, rehearsalChanges, type RehearsalScopeOptions } from '../../domain/services/RehearsalChanges';
+import {
+  analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges,
+  rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
+} from '../../domain/services/RehearsalChanges';
 import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup } from '../../shared/desktop-automation-director-api';
 
 export function prepareDirectorReview(
@@ -62,10 +65,9 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   // in one Shot stays together, including anchors, linked clips, and transforms.
   const selected = groups && new Set(groups.map(groupKey));
   const changes = selected ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt)))) : receipt.changes;
-  const result = applyRehearsalChanges(current, [...changes].reverse().map(change => ({
-    path: change.path, before: change.after, after: change.before,
-    ...(change.semantics ? { semantics: { before: change.semantics.after, after: change.semantics.before } } : {}),
-  })), { requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope });
+  const result = applyRehearsalChanges(current, invertRehearsalChanges(changes), {
+    requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,
+  });
   if (result.conflicts.length || result.project === current) return result;
   if (receipt.sharedShotIds && changes.some(change => groupFor(change, receipt).kind === 'shared')) {
     const expanded = analyzeRehearsalSharedImpact(current, result.project).affectedShotIds.filter(id => !receipt.sharedShotIds!.includes(id));

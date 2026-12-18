@@ -13,7 +13,7 @@ describe('Desktop EditorShell contract', () => {
     const bar = readSource('src/renderer/shell/WorkbenchCommandBar.tsx');
     const inspector = readSource('src/renderer/shell/RightInspector.tsx');
     const assemblySurface = readSource(
-      'src/renderer/styles/shell/layout/s17-02--character-assembly-surface.css',
+      'src/renderer/styles/shell/layout/character-assembly-surface.css',
     );
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);

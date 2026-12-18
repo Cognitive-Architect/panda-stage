@@ -64,9 +64,9 @@ import {
   type FlaStaticSnapshotPreviewResponse,
 } from '../../shared/fla-static-snapshot-api';
 import {
-  finishIssue762Profile,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 
 export interface FlaStaticSnapshotRasterizeInput {
   /** End-to-end request identity: RenderSession preview requestId. */
@@ -269,11 +269,11 @@ export class FlaStaticSnapshotRenderSession {
     allowCache: boolean,
     execution?: FlaStaticSnapshotDisplaySourceExecution,
   ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
-    const cacheStartedAt = startIssue762Profile();
+    const cacheStartedAt = startFlaProfile();
     const cached = this.preparedDisplaySource;
     if (allowCache && cached && cached.sessionId === sessionId &&
         cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes) {
-      finishIssue762Profile('fla.snapshot.prepared-source.cache-hit', cacheStartedAt, {
+      finishFlaProfile('fla.snapshot.prepared-source.cache-hit', cacheStartedAt, {
         sourceSha256: source.sha256,
         sourceByteLength: source.bytes.byteLength,
         xmlByteLength: cached.xmlByteLength,
@@ -289,7 +289,7 @@ export class FlaStaticSnapshotRenderSession {
       source.archiveEntries,
     );
     if (!prepared.ok) {
-      finishIssue762Profile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
+      finishFlaProfile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
         sourceSha256: source.sha256,
         outcome: prepared.code,
         cached: false,
@@ -311,7 +311,7 @@ export class FlaStaticSnapshotRenderSession {
         xmlByteLength: prepared.xmlByteLength,
       };
     }
-    finishIssue762Profile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
+    finishFlaProfile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
       sourceSha256: source.sha256,
       sourceByteLength: source.bytes.byteLength,
       xmlByteLength: prepared.xmlByteLength,
@@ -389,7 +389,7 @@ export class FlaStaticSnapshotRenderSession {
       shouldContinue: () => this.isCatalogOperationCurrent(catalogOperation),
       yieldToEventLoop: () => new Promise<void>((resolve) => setImmediate(resolve)),
     };
-    const catalogStartedAt = startIssue762Profile();
+    const catalogStartedAt = startFlaProfile();
     try {
       if (!execution.shouldContinue()) {
         return {
@@ -440,7 +440,7 @@ export class FlaStaticSnapshotRenderSession {
             code: 'SESSION_NOT_FOUND' as const,
             message: 'The FLA inspection session has expired. Inspect the source again.',
           };
-      finishIssue762Profile('fla.catalog.main-service', catalogStartedAt, {
+      finishFlaProfile('fla.catalog.main-service', catalogStartedAt, {
         sessionId,
         outcome: finalResult.ok ? 'success' : finalResult.code,
         candidateCount: finalResult.ok ? finalResult.entries.length : 0,
@@ -573,7 +573,7 @@ export class FlaStaticSnapshotRenderSession {
     // `settledPromise` (NOT a direct await). This way a wall-clock timeout or
     // an explicit cancel can settle the caller even while the rasterizer is
     // still pending (a stalling rasterizer must not hang the session).
-    const rasterizeStartedAt = startIssue762Profile();
+    const rasterizeStartedAt = startFlaProfile();
     void this.rasterizer
       .rasterize({
         requestId,
@@ -586,7 +586,7 @@ export class FlaStaticSnapshotRenderSession {
       })
       .then(
         (raster) => {
-          finishIssue762Profile('fla.preview.rasterizer-roundtrip', rasterizeStartedAt, {
+          finishFlaProfile('fla.preview.rasterizer-roundtrip', rasterizeStartedAt, {
             requestId,
             targetId: target.renderTargetId,
             width: raster.width,
@@ -659,7 +659,7 @@ export class FlaStaticSnapshotRenderSession {
           this.settleActive(active, response);
         },
         (error) => {
-          finishIssue762Profile('fla.preview.rasterizer-roundtrip', rasterizeStartedAt, {
+          finishFlaProfile('fla.preview.rasterizer-roundtrip', rasterizeStartedAt, {
             requestId,
             targetId: target.renderTargetId,
             outcome: 'error',

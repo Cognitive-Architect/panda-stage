@@ -16,7 +16,7 @@ describe('Issue #448 timed Inspector comfort and audio duration editing', () => 
         '\n  return (\n    <>\n      <div className="right-inspector-heading">',
       ),
     );
-    const issue448 = source('src/renderer/styles/features/dialogue/properties/s14-07--properties-spacing-448a.css');
+    const issue448 = source('src/renderer/styles/features/dialogue/properties/inspector-property-spacing.css');
 
     expect(compactPresentations).toContain('dialogue-properties-identity-editor');
     expect(compactPresentations).toContain('dialogue-compact-timing-grid');
@@ -71,7 +71,7 @@ describe('Issue #448 timed Inspector comfort and audio duration editing', () => 
   });
 
   it('raises the selected AudioClip end cap above the subtitle resize quality floor', () => {
-    const issue448 = source('src/renderer/styles/features/timeline/s14-09--audio-trim-448b.css');
+    const issue448 = source('src/renderer/styles/features/timeline/audio-trim-selected-handles.css');
 
     expect(issue448).toMatch(
       /\.timeline-audio-trim-handle\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?width:\s*32px;/u,

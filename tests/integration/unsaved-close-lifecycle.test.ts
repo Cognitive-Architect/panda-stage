@@ -43,7 +43,7 @@ async function projectRoot(): Promise<string> {
   const base = process.env.RUNNER_TEMP ?? os.tmpdir();
   const parent = await mkdtemp(path.join(base, 'panda-close-'));
   temporaryDirectories.push(parent);
-  return path.join(parent, '关闭测试 中文.pandastage');
+  return path.join(parent, '关闭测试 中文 🐼.pandastage');
 }
 
 describe('unsaved close integration lifecycle', () => {
@@ -82,6 +82,10 @@ describe('unsaved close integration lifecycle', () => {
       dirty: true,
       revision: 1,
     });
+    await autosave.tick(root);
+    const recoveryDirectory = path.join(root, 'recovery');
+    const beforeCancel = await readdir(recoveryDirectory);
+    expect(beforeCancel.some(name => name.endsWith('.recovery.json'))).toBe(true);
     const choices = ['cancel', 'save'] as const;
     let choiceIndex = 0;
     const closeWindow = vi.fn();
@@ -112,6 +116,7 @@ describe('unsaved close integration lifecycle', () => {
     await guard.waitForIdle();
     expect(closeWindow).not.toHaveBeenCalled();
     expect(autosave.getDirtyProjectSnapshot()).not.toBeNull();
+    expect(await readdir(recoveryDirectory)).toEqual(beforeCancel);
 
     guard.handleWindowClose({ preventDefault: vi.fn() });
     await guard.waitForIdle();
@@ -123,6 +128,8 @@ describe('unsaved close integration lifecycle', () => {
         await readFile(path.join(root, 'project.json'), 'utf8'),
       ),
     ).toMatchObject({ name: '保存后退出' });
+    expect((await readdir(root)).some(name => name.endsWith('.tmp'))).toBe(false);
+    expect((await readdir(recoveryDirectory)).some(name => name.endsWith('.tmp'))).toBe(false);
     await autosave.stopAll();
   });
 

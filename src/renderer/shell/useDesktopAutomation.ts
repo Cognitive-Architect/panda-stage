@@ -17,7 +17,7 @@ import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand, reconcileGenesisProduction } from './desktopAutomationGenesis';
-import { runDesktopAutoRigCommand } from './desktopAutomationAutoRig';
+import { isAutoRigDesktopCommand, runDesktopAutoRigCommand } from './desktopAutomationAutoRig';
 import { executeDesktopFlaRaster, executeDesktopFlaSound, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from './desktopAutomationFlaRaster';
 import { executeDesktopResourceCommand } from './desktopAutomationResources';
 import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
@@ -137,19 +137,7 @@ export function useDesktopAutomation(state: EditorState): void {
               ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)
               : name === 'completion.plan' || name === 'completion.apply'
                 ? executeGenesisCompletionCommand(request, canCommit)
-              : (
-                  request.command.name === 'character.autorig.prepare' ||
-                  request.command.name === 'character.autorig.inspect' ||
-                  request.command.name === 'character.autorig.edit' ||
-                  request.command.name === 'character.autorig.apply' ||
-                  request.command.name === 'character.skin.mesh.generate' ||
-                  request.command.name === 'motion.universal.list' ||
-                  request.command.name === 'motion.universal.capture' ||
-                  request.command.name === 'motion.universal.retarget.plan' ||
-                  request.command.name === 'motion.universal.retarget.apply' ||
-                  request.command.name === 'motion.universal.batch' ||
-                  request.command.name === 'motion.universal.delete'
-                )
+              : isAutoRigDesktopCommand(request.command)
                 ? runDesktopAutoRigCommand(request.command) : undefined;
         if (asynchronous) {
           dispatching = true;

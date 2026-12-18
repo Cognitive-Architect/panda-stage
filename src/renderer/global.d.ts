@@ -37,7 +37,7 @@ declare global {
       lastMainResponse: ExportPreparationResponse | null;
       inspect: () => Promise<unknown> | unknown;
       saveCurrentProject: () => Promise<unknown>;
-      editUnsavedFixture: () => Promise<unknown> | unknown;
+      editUnsavedFixture: (subtitleText?: string) => Promise<unknown> | unknown;
       setExportScenario: (
         scenario: 'baseline' | 'audio' | 'multi-shot' | 'no-background',
       ) => Promise<unknown>;

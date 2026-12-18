@@ -60,7 +60,9 @@ jobs:
         run: pnpm test:unit
       - name: Integration tests
         if: steps.scope.outputs.docs_only != 'true'
-        run: pnpm test:integration
+        # Real file writes and render fixtures compete for the hosted Windows runner.
+        # Limit contention without relaxing per-test deadlines or dropping suites.
+        run: pnpm test:integration --maxWorkers=2
       - name: Build
         if: steps.scope.outputs.docs_only != 'true'
         run: pnpm build:renderer && pnpm build:electron

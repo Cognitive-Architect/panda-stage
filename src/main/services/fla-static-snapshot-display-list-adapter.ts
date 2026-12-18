@@ -1,3 +1,4 @@
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 /**
  * P0-C03 narrow Main-side adapter from the existing bounded XFL archive
  * reader's DOMTimeline/DOMLayer/DOMFrame display elements to the Panda-owned
@@ -506,17 +507,6 @@ function readDirectTransformationPoint(
   const x = Number(point.attributes.x ?? 0);
   const y = Number(point.attributes.y ?? 0);
   return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
-}
-
-function compose(parent: FlaDisplayListMatrix, local: FlaDisplayListMatrix): FlaDisplayListMatrix {
-  return {
-    a: parent.a * local.a + parent.c * local.b,
-    b: parent.b * local.a + parent.d * local.b,
-    c: parent.a * local.c + parent.c * local.d,
-    d: parent.b * local.c + parent.d * local.d,
-    tx: parent.a * local.tx + parent.c * local.ty + parent.tx,
-    ty: parent.b * local.tx + parent.d * local.ty + parent.ty,
-  };
 }
 
 function inverse(matrix: FlaDisplayListMatrix): FlaDisplayListMatrix | null {
@@ -2544,8 +2534,8 @@ function computeRigLayerObjectMatrix(
       if (!parentStartInverse || !parentEndInverse) {
         return { ok: false, message: 'Rig parent endpoint matrix is singular' };
       }
-      from = compose(parentStartInverse, from);
-      to = compose(parentEndInverse, to);
+      from = multiplyAffineMatrices(parentStartInverse, from);
+      to = multiplyAffineMatrices(parentEndInverse, to);
     }
     const interpolated = interpolateFlaClassicMotionInstanceTransform(
       from,
@@ -2563,7 +2553,7 @@ function computeRigLayerObjectMatrix(
       ok: true,
       value: {
         matrix: parentPoses.value
-          ? compose(parentPoses.value.current.matrix, interpolated.matrix)
+          ? multiplyAffineMatrices(parentPoses.value.current.matrix, interpolated.matrix)
           : interpolated.matrix,
         dependencies,
         maxParentDepth: parentPoses.value ? 1 + parentPoses.value.maxParentDepth : 0,
@@ -2598,7 +2588,7 @@ function computeRigLayerObjectMatrix(
   return {
     ok: true,
     value: {
-      matrix: compose(compose(parentAtFrame.value.matrix, startInverse), authoredMatrix.value),
+      matrix: multiplyAffineMatrices(multiplyAffineMatrices(parentAtFrame.value.matrix, startInverse), authoredMatrix.value),
       dependencies: [...new Set([
         layerIndex,
         ...parentAtStart.value.dependencies,
@@ -2630,7 +2620,7 @@ function transformProjectionPivot(
 
 function applyDisplayElementPose(element: FlaDisplayListElement, correction: FlaDisplayListMatrix) {
   const original = element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
-  const localTransform = compose(correction, original);
+  const localTransform = multiplyAffineMatrices(correction, original);
   if (element.kind !== 'symbol' || !element.projection3D) return { ...element, localTransform };
   return { ...element, localTransform, projection3D: transformProjectionPivot(element.projection3D, original, correction) };
 }
@@ -2656,7 +2646,7 @@ function applyRigCorrectionToElements(
   if (!parentAtFrame.ok) return parentAtFrame;
   const startInverse = inverse(parentAtStart.value.matrix);
   if (!startInverse) return { ok: false, message: 'Rig parent keyframe matrix is singular' };
-  const correction = compose(parentAtFrame.value.matrix, startInverse);
+  const correction = multiplyAffineMatrices(parentAtFrame.value.matrix, startInverse);
   return {
     ok: true,
     value: elements.map((element) => applyDisplayElementPose(element, correction)),
@@ -2884,7 +2874,7 @@ function buildObjectMotionFrameElements(
       const baseProj = projection3D ?? context.state.perspective;
       const baseInverse = projection3D ? invertAffineMatrix(baseMatrix) : null;
       const relocated = projection3D && baseInverse
-        ? transformProjectionPivot(projection3D, baseMatrix, compose(pose.matrix, baseInverse))
+        ? transformProjectionPivot(projection3D, baseMatrix, multiplyAffineMatrices(pose.matrix, baseInverse))
         : undefined;
       projection3D = {
         focalLength: baseProj.focalLength,
@@ -3082,7 +3072,7 @@ function sceneStageViews(
       }
       const inverted = inverse(matrix);
       if (!inverted) return invalid('Native camera transform is singular');
-      view = compose(center, inverted);
+      view = multiplyAffineMatrices(center, inverted);
       if (!Object.values(view).every(Number.isFinite)) return invalid('Native camera transform is not finite');
       cameraDepth = sampleDepth(spans, span);
       if (!Number.isFinite(cameraDepth)) return invalid('Invalid native camera depth');
@@ -3119,7 +3109,7 @@ function sceneStageViews(
     }
     const scale = focalLength / (focalLength + relative);
     const projection = { a: scale, d: scale, b: 0, c: 0, tx: (1 - scale) * center.tx, ty: (1 - scale) * center.ty };
-    const matrix = attached ? projection : compose(projection, view);
+    const matrix = attached ? projection : multiplyAffineMatrices(projection, view);
     result.push(scale > 32 || !withinStageProjectionBudget(matrix) || !inverse(matrix)
       ? { matrix: null, depth: stackDepth, warning: '图层超出相机投影范围' }
       : { matrix, depth: stackDepth });
@@ -3443,8 +3433,8 @@ function buildGraphicFrameContext(
         // Explicit endpoint matrices have already passed structural validation.
         const startMatrix = startTarget.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
         const endMatrix = endTarget.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
-        const localStart = rigStartInverse ? compose(rigStartInverse, startMatrix) : startMatrix;
-        const localEnd = rigEndInverse ? compose(rigEndInverse, endMatrix) : endMatrix;
+        const localStart = rigStartInverse ? multiplyAffineMatrices(rigStartInverse, startMatrix) : startMatrix;
+        const localEnd = rigEndInverse ? multiplyAffineMatrices(rigEndInverse, endMatrix) : endMatrix;
         const interpolated = interpolateFlaClassicMotionInstanceTransform(
           localStart,
           localEnd,
@@ -3455,7 +3445,7 @@ function buildGraphicFrameContext(
         );
         if (!interpolated.ok) return rejectTween(interpolated.message);
         const worldTransform = rigParentPoses.value
-          ? compose(rigParentPoses.value.current.matrix, interpolated.matrix)
+          ? multiplyAffineMatrices(rigParentPoses.value.current.matrix, interpolated.matrix)
           : interpolated.matrix;
         const startAlpha = startTarget.alphaMultiplier ?? 1;
         const endAlpha = endTarget.alphaMultiplier ?? 1;

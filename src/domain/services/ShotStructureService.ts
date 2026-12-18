@@ -1,3 +1,4 @@
+import { stableReceiptJson as stable } from '../scene/stable-receipt-json';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { SHOT_MIN_DURATION_MS } from '../constants';
@@ -14,10 +15,6 @@ import { evaluateManualCamera } from '../shot-camera';
 import { ShotService } from './ShotService';
 import { sequencesReferencingShot } from './EditorialSequenceService';
 
-const stable = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
-  entry !== null && typeof entry === 'object' && !Array.isArray(entry)
-    ? Object.fromEntries(Object.entries(entry).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
-    : entry);
 const signature = (shot: Shot) => bytesToHex(sha256(stable(shot)));
 const persistent = new Set<TimelineEvent['type']>(['move', 'scale', 'opacity', 'expression', 'flip', 'visibility',
   'graphic-frame', 'character-part-attachment', 'character-part-order', 'character-skin']);

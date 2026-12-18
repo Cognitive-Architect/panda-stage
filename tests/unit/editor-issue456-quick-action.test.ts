@@ -10,7 +10,7 @@ function source(path: string): string {
 describe('Workbench command bar geometry contract', () => {
   const shell = source('src/renderer/shell/EditorShell.tsx');
   const styles = source('src/renderer/styles/shell/layout/editor-workbench.css');
-  const gate = source('scripts/verify-reshell-r01.cjs');
+  const gate = source('scripts/verify-workbench.cjs');
 
   it('keeps the project bar above the workbench panels and recovery in its own surface', () => {
     expect(shell).toContain('data-testid="editor-top-region"');

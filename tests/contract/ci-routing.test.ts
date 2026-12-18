@@ -23,7 +23,11 @@ describe('CI-LEAN-03 Core Integration lean', () => {
   it('keeps the standalone Electron workbench verifier outside automated Core CI', () => {
     const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
     const integrationConfig = readFileSync('vitest.integration.config.ts', 'utf8');
-    expect(packageJson.scripts['verify:workbench']).toContain('verify-reshell-r01.cjs');
+    for (const name of ['verify:workbench', 'verify:docked-shots']) {
+      const entryPoint = /^pnpm build && electron (scripts\/[^ ]+\.cjs)$/u.exec(packageJson.scripts[name])?.[1];
+      expect(entryPoint, name).toBeDefined();
+      expect(existsSync(entryPoint!), name).toBe(true);
+    }
     expect(integrationConfig).toContain("include: ['tests/integration/**/*.test.ts']");
   });
   it('cancels superseded PR runs', () => {

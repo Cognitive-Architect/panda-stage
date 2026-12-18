@@ -57,7 +57,7 @@ import { applyDesktopBoneKey, applyDesktopMotionPreset, applyDesktopTimelineGap,
   planDesktopShift, applyDesktopShift, planDesktopMotionPreset,
   applyDesktopTimelineClipGroup, planDesktopTimelineClipGroup, prepareDesktopKeyRetime } from './desktopAutomationTimeline';
 import { applyDesktopCameraEdit } from './desktopAutomationCamera';
-import { applyDesktopC02Command } from './desktopAutomationC02';
+import { applyDesktopProjectAuthoringCommand } from './desktop-project-authoring';
 import { applyDesktopGraphicEdit } from './desktopAutomationGraphic';
 import { applyDesktopSoundEdit, prepareDesktopAudioBatch } from './desktopAutomationAudio';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
@@ -160,16 +160,29 @@ type ShotEdit = Extract<DesktopAutomationRendererRequest['command'], { name: 'sh
 type PureEdit = ProductionEdit | DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
   | Omit<Extract<ShotEdit, {name: 'shot.rename'}>, 'session' | 'expectedRevision'>;
 
+const SHARED_AUTHORING_EDIT_NAMES = [
+  'asset.edit', 'layer.keyframe', 'character.create', 'character.composite.create',
+  'character.parts.create', 'character.definition.edit', 'character.part.instance.edit',
+  'character.bone.create', 'character.bone.edit',
+] as const;
+type SharedAuthoringEditName = typeof SHARED_AUTHORING_EDIT_NAMES[number];
+type SharedAuthoringEdit = Extract<PureEdit, { name: SharedAuthoringEditName }>;
+const sharedAuthoringEditNames: ReadonlySet<string> = new Set(SHARED_AUTHORING_EDIT_NAMES);
+
+function isSharedAuthoringEdit(operation: { name: string }): operation is SharedAuthoringEdit {
+  return sharedAuthoringEditNames.has(operation.name);
+}
+
+function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEdit): { project: Project; label: string; value: Record<string, unknown> } {
+  const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
+  if (operation.name === 'asset.edit') return applyDesktopAssetEdit(project, operation.edit, checkAsset);
+  if (operation.name === 'layer.keyframe') return applyDesktopLayerKeyframe(project, operation);
+  return applyDesktopCharacterEdit(project, operation, checkAsset);
+}
+
 function editProject(project: Project, operation: PureEdit): { project: Project; label: string; target: Record<string, unknown> } {
-  if (operation.name === 'asset.edit' || operation.name === 'layer.keyframe' ||
-      operation.name === 'character.create' || operation.name === 'character.composite.create' ||
-      operation.name === 'character.parts.create' || operation.name === 'character.definition.edit' ||
-      operation.name === 'character.part.instance.edit' || operation.name === 'character.bone.create' ||
-      operation.name === 'character.bone.edit') {
-    const check = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
-    const change = operation.name === 'asset.edit' ? applyDesktopAssetEdit(project, operation.edit, check)
-      : operation.name === 'layer.keyframe' ? applyDesktopLayerKeyframe(project, operation)
-        : applyDesktopCharacterEdit(project, operation, check);
+  if (isSharedAuthoringEdit(operation)) {
+    const change = applySharedAuthoringEdit(project, operation);
     return { project: change.project, label: change.label, target: change.value };
   }
   if (operation.name === 'shot.create') {
@@ -523,7 +536,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'c02.controller':
           case 'c02.skin':
           case 'c02.shared-scene':
-            return applyDesktopC02Command(project, { ...scope, ...operation }, checkAsset).project;
+            return applyDesktopProjectAuthoringCommand(project, { ...scope, ...operation }, checkAsset).project;
           default:
             return editProject(project, operation).project;
         }
@@ -587,10 +600,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(() => prepared.project, '替换工程素材引用');
       return outcome(current.revision, { command: command.name, ...prepared.receipt });
     }
-    if (command.name === 'asset.edit') {
-      const change = editorProjectStore.editProjectWithResult<ReturnType<typeof applyDesktopAssetEdit>['value']>(project => applyDesktopAssetEdit(
-        project, command.edit, assetId => editorProjectStore.assertAssetNotDeleting(assetId),
-      ));
+    if (isSharedAuthoringEdit(command)) {
+      const change = editorProjectStore.editProjectWithResult<Record<string, unknown>>(
+        project => applySharedAuthoringEdit(project, command),
+      );
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'project.settings') {
@@ -604,11 +617,6 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '修改工程设置');
       return outcome(current.revision, { command: command.name, projectId: updated.id,
         title: updated.name, exportPreferences: updated.exportPreferences ?? null });
-    }
-    if (command.name === 'character.create' || command.name === 'character.composite.create' || command.name === 'character.parts.create' || command.name === 'character.definition.edit' || command.name === 'character.part.instance.edit' || command.name === 'character.bone.create' || command.name === 'character.bone.edit') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopCharacterEdit(project, command,
-        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
-      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'audio.batch.plan' || command.name === 'audio.batch.apply') {
       const prepared = prepareDesktopAudioBatch(current.project, command,
@@ -934,10 +942,6 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerTemporal(project, command), '编辑时点与播放');
       return outcome(current.revision, { command: command.name, ...change.value });
     }
-    if (command.name === 'layer.keyframe') {
-      const change = editorProjectStore.editProjectWithResult(project => applyDesktopLayerKeyframe(project, command));
-      return outcome(current.revision, { command: command.name, ...change.value });
-    }
     if (command.name === 'camera.edit') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
@@ -956,7 +960,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       });
     }
     if (command.name === 'c02.batch.plan') {
-      const preview = applyDesktopC02Command(current.project, { ...command, name: 'c02.batch' },
+      const preview = applyDesktopProjectAuthoringCommand(current.project, { ...command, name: 'c02.batch' },
         id => editorProjectStore.assertAssetNotDeleting(id));
       const data = { ...preview.value };
       delete data.eventIds;
@@ -975,7 +979,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       let appliedLabel = '';
       const change = editorProjectStore.editProjectWithResult(project => {
-        const res = applyDesktopC02Command(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+        const res = applyDesktopProjectAuthoringCommand(project, command, id => editorProjectStore.assertAssetNotDeleting(id));
         appliedLabel = res.label;
         return { project: res.project, label: res.label, value: res.value };
       });
@@ -1037,10 +1041,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'shot.create' || command.name === 'shot.rename') {
-      if (isAutoRigDesktopCommand(command)) {
-      return fail('COMMAND_FAILED', 'AutoRig commands must execute through the async automation pipeline.');
-    }
-    return commitOne(command);
+      return commitOne(command);
     }
     if (command.name === 'arrangement.edit') {
       if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');

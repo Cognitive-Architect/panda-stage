@@ -2,17 +2,23 @@
 /**
  * One-source real Windows/Electron C4 routing probe.
  *
- * The probe uses the production inspection preload API and, only for a
- * successful zero-raster inspection, the production V2-R catalog API. It
- * records bounded metadata, then backs out without calling any commit API.
+ * The probe observes production inspection and catalog calls from the unified
+ * workbench, then backs out without calling any commit API.
  */
 
 'use strict';
 
 const { app, BrowserWindow } = require('electron');
-const { createHash, randomUUID } = require('node:crypto');
-const { existsSync, mkdirSync, readFileSync } = require('node:fs');
-const { resolve } = require('node:path');
+const { createHash } = require('node:crypto');
+const { mkdirSync, mkdtempSync, readFileSync } = require('node:fs');
+const { join, resolve } = require('node:path');
+const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
+const { tmpdir } = require('node:os');
+const { openFlaImport } = require('./lib/verification-menus.cjs');
+const { unifiedReview, candidate, readUnifiedFlaHandoff, sourceHashStatus } = require('./lib/verification-fla-handoff.cjs');
+const { FlaImportService } = require('../dist-electron/main/services/FlaImportService.js');
+const { HiddenWindowManager } = require('../dist-electron/main/windows/hidden-window-manager.js');
+const { FlaStaticSnapshotRenderSession } = require('../dist-electron/main/services/fla-static-snapshot-render-session.js');
 
 function parseArgs(argv) {
   const args = {};
@@ -24,6 +30,10 @@ function parseArgs(argv) {
     } else if (value === '--original-sha256') {
       args.originalSha256 = argv[index + 1];
       index += 1;
+    } else if (value === '--expect-raster') {
+      args.expectedRaster = true;
+    } else if (value === '--expect-graphical') {
+      args.expectedGraphical = true;
     } else if (value === '--user-data') {
       args.userData = argv[index + 1];
       index += 1;
@@ -61,89 +71,147 @@ async function waitForMainWindow() {
   throw new Error('Panda Stage main window did not expose the C4 product APIs');
 }
 
-async function inspectAndRoute() {
-  const mainWindow = await waitForMainWindow();
-  return mainWindow.webContents.executeJavaScript(`
-    (async () => {
-      const response = await window.pandaStage.fla.chooseAndInspect(${JSON.stringify(randomUUID())});
-      if (!response.ok) {
-        return {
-          ok: false,
-          route: 'blocked',
-          error: response.error,
-          diagnostics: response.diagnostics,
-          trace: response.trace,
-          projectMutation: 'NONE',
-        };
+async function waitForExpression(window, expression, timeout = 60_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await window.webContents.executeJavaScript(expression)) return;
+    await delay(50);
+  }
+  throw new Error('Unified FLA workbench did not reach: ' + expression);
+}
+
+const waitForSelector = (window, selector, timeout) =>
+  waitForExpression(window, `Boolean(document.querySelector(${JSON.stringify(selector)}))`, timeout);
+
+function observeProductionCalls() {
+  const observation = { inspection: null, catalogs: [], releases: [], hiddenReady: false };
+  const markReady = HiddenWindowManager.prototype.markReady;
+  HiddenWindowManager.prototype.markReady = function (...args) {
+    const result = markReady.apply(this, args);
+    observation.hiddenReady = true;
+    return result;
+  };
+  const inspect = FlaImportService.prototype.inspectSource;
+  FlaImportService.prototype.inspectSource = async function (...args) {
+    observation.inspection = await inspect.apply(this, args);
+    return observation.inspection;
+  };
+  const catalog = FlaStaticSnapshotRenderSession.prototype.catalog;
+  FlaStaticSnapshotRenderSession.prototype.catalog = async function (id, options) {
+    const result = await catalog.call(this, id, options);
+    if (options?.directoryFor?.search === '' && options.directoryFor.offset === 0) {
+      observation.catalogs.push({ id, ok: result.ok, targetCount: result.directory?.total ?? null });
+    }
+    return result;
+  };
+  const cancel = FlaImportService.prototype.cancel;
+  FlaImportService.prototype.cancel = function (request) {
+    const result = cancel.call(this, request);
+    observation.releases.push({ id: request.sessionId, accepted: result.accepted });
+    return result;
+  };
+  return observation;
+}
+
+async function inspectAndRoute(userData, observation, expectations) {
+  const window = await waitForMainWindow();
+  const { projectRoot } = await openEmptyFlaProject(window, userData, 'C4 inspection ' + Date.now(), waitForSelector);
+  const projectPath = join(projectRoot, 'project.json');
+  const readEditor = () => window.webContents.executeJavaScript(`(() => {
+    const stage = document.querySelector('[data-testid="project-canvas-stage"]');
+    const history = document.querySelector('[data-testid="history-controls"]');
+    const save = document.querySelector('[data-testid="quick-action-save"]');
+    return stage && history && save ? { revision: stage.dataset.projectRevision, undo: history.dataset.undoCount, save: save.dataset.saveState } : null;
+  })()`);
+  const before = sha256(projectPath);
+  const editorBefore = await readEditor();
+  await openFlaImport(window);
+  let workbench = await readUnifiedFlaHandoff(window, waitForSelector);
+  const inspection = observation.inspection;
+  if (!inspection?.ok) throw new Error('Unified workbench did not record a successful production inspection.');
+  const catalog = observation.catalogs.find(item => item.id === inspection.sessionId && item.ok);
+  const requiredRows = [];
+  if (expectations.expectedRaster && workbench.rasterCount === 0) requiredRows.push(candidate('raster'));
+  if ((expectations.expectedGraphical || catalog?.targetCount > 0) &&
+      workbench.snapshotCount + workbench.sequenceCount === 0) {
+    requiredRows.push([candidate('snapshot'), candidate('sequence')].join(', '));
+  }
+  if (requiredRows.length > 0) {
+    const more = `${unifiedReview} [data-testid="fla-c03-candidate-grid"] > .fla-c03-more-candidates button`;
+    await window.webContents.executeJavaScript(`(async () => {
+      const deadline = Date.now() + 20_000;
+      const requiredRows = ${JSON.stringify(requiredRows)};
+      while (Date.now() < deadline && requiredRows.some(selector => !document.querySelector(selector))) {
+        const button = document.querySelector(${JSON.stringify(more)});
+        if (!button || button.disabled) return;
+        button.click();
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
       }
-      const route = response.ir.media.length > 0
-        ? 'v1-raster-review'
-        : 'v2r-target-discovery';
-      let catalog = null;
-      if (route === 'v2r-target-discovery') {
-        const catalogResponse = await window.pandaStage.fla.staticSnapshotCatalog({
-          format: 'fla-static-snapshot-catalog',
-          version: 1,
-          sessionId: response.sessionId,
-        });
-        catalog = catalogResponse.ok
-          ? {
-              ok: true,
-              targetCount: catalogResponse.entries.length,
-              targets: catalogResponse.entries.map((entry) => ({
-                kind: entry.target.kind,
-                frameCount: entry.target.frameCount,
-                previewSupported: entry.previewSupported,
-                compatibility: entry.target.compatibility,
-                unsupportedReason: entry.unsupportedReason,
-              })),
-            }
-          : { ok: false, error: catalogResponse.error };
-        await window.pandaStage.fla.staticSnapshotCancel({
-          format: 'fla-static-snapshot-cancel',
-          version: 1,
-          sessionId: response.sessionId,
-        });
-      }
-      const release = await window.pandaStage.fla.cancel(response.sessionId);
-      return {
-        ok: true,
-        sessionId: response.sessionId,
-        route,
-        source: response.ir.source,
-        mediaCount: response.ir.media.length,
-        structuralFrameCount: response.ir.structure?.documentFrameCount ?? null,
-        trace: response.trace,
-        catalog,
-        releaseAccepted: release.accepted,
-        projectMutation: 'NONE: inspection/catalog/back-out only; no commit API called',
-      };
-    })()
-  `);
+    })()`);
+    workbench = await readUnifiedFlaHandoff(window, waitForSelector);
+  }
+  await window.webContents.executeJavaScript(`document.querySelector(${JSON.stringify(unifiedReview + ' [data-testid="fla-review-cancel"]')}).click()`);
+  await waitForExpression(window, `!document.querySelector('[data-testid="fla-review-session"]')`);
+  await waitForSelector(window, '[data-testid="asset-browser-view"]');
+  const editorAfter = await readEditor();
+  return {
+    ok: true,
+    route: workbench.integratedReviewVisible ? 'unified' : 'blocked',
+    workbench,
+    trace: inspection.trace,
+    mediaCount: inspection.ir.media.length,
+    catalog: catalog ?? null,
+    releaseAccepted: observation.releases.some(item => item.id === inspection.sessionId && item.accepted),
+    projectMutation: before !== sha256(projectPath) ? 'CHANGED' :
+      !editorBefore || !editorAfter ? 'UNKNOWN' :
+        JSON.stringify(editorBefore) === JSON.stringify(editorAfter) ? 'NONE' : 'CHANGED',
+  };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(1));
   if (!args.source) throw new Error('--source is required');
   const sourcePath = resolve(args.source);
-  if (!existsSync(sourcePath)) throw new Error(`FLA source is missing: ${sourcePath}`);
-  const userData = resolve(args.userData || `${sourcePath}.c4-electron-user-data`);
-  mkdirSync(userData, { recursive: true });
-  app.setPath('userData', userData);
-  process.env.VITE_DEV_SERVER_URL = '';
-  process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
-  require('../dist-electron/main/index.js');
-
-  const sourceSha256Before = sha256(sourcePath);
-  const response = await inspectAndRoute();
-  const sourceSha256After = sha256(sourcePath);
+  let originalSha256 = args.originalSha256?.toLowerCase() ?? null;
+  let sourceSha256Before = null;
+  let sourceSha256After = null;
+  let observation;
+  let response;
+  try {
+    sourceSha256Before = sha256(sourcePath);
+    originalSha256 ??= sourceSha256Before;
+    if (sourceSha256Before !== originalSha256) throw new Error('C4 source does not match the expected SHA-256.');
+    const userData = args.userData ? resolve(args.userData) : mkdtempSync(join(tmpdir(), 'panda-c4-profile-'));
+    mkdirSync(userData, { recursive: true });
+    app.setPath('userData', userData);
+    process.env.VITE_DEV_SERVER_URL = '';
+    process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
+    observation = observeProductionCalls();
+    require('../dist-electron/main/index.js');
+    response = await inspectAndRoute(userData, observation, args);
+    // Do not tear down Main while it still awaits the normal hidden-window handshake.
+    const readyDeadline = Date.now() + 30_000;
+    while (!observation.hiddenReady && Date.now() < readyDeadline) await delay(50);
+    if (!observation.hiddenReady) throw new Error('Export renderer startup handshake did not finish.');
+  } catch (error) {
+    response = { ...response, ok: false,
+      trace: response?.trace ?? { originalSourceSha256: observation?.inspection?.trace?.originalSourceSha256 ?? null },
+      error: sourceSha256Before === null ? 'C4 source could not be read.' :
+      sourceSha256Before !== originalSha256 ? 'C4 source hash drift.' : 'C4 product probe failed.' };
+    process.stderr.write(`${error.stack || error.message}\n`);
+  }
+  try {
+    sourceSha256After = sha256(sourcePath);
+  } catch (error) {
+    process.stderr.write(`Could not hash the C4 source after the probe: ${error.message}\n`);
+  }
   const result = {
-    originalSha256: String(args.originalSha256 || sourceSha256Before).toLowerCase(),
+    originalSha256,
     sourceSha256Before,
     sourceSha256After,
-    sourceHashInvariance: sourceSha256Before === sourceSha256After ? 'PASS' : 'FAIL',
+    sourceHashInvariance: sourceHashStatus(originalSha256, sourceSha256Before, response.trace?.originalSourceSha256, sourceSha256After),
     sourceBasename: sourcePath.split(/[\\/]/u).pop(),
-    parserPath: 'real Electron Main -> C3 strict/recovery -> isolated parser -> C4 content route -> existing V1 or V2-R catalog',
+    parserPath: 'real Electron Main -> C3 strict/recovery -> isolated parser -> C4 unified workbench and target directory',
     response,
   };
   process.stdout.write(`${JSON.stringify(result)}\n`);

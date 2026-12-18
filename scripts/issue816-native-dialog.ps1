@@ -5,7 +5,7 @@ param(
   [string]$CreateTargetContent = '',
   [string]$OverwritePromptScreenshotPath = '',
   [string]$SelectedFileName = '',
-  [int]$TargetProcessId = 0
+  [Parameter(Mandatory = $true)][ValidateRange(1, 2147483647)][int]$TargetProcessId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,16 +34,18 @@ function Find-NativeSaveDialog {
   for ($windowIndex = 0; $windowIndex -lt $windows.Count; $windowIndex++) {
     $owner = $windows.Item($windowIndex)
     if ($owner.Current.ClassName -ne 'Chrome_WidgetWin_1' -or $owner.Current.IsEnabled) { continue }
-    if ($TargetProcessId -gt 0 -and $owner.Current.ProcessId -ne $TargetProcessId) { continue }
+    if ($owner.Current.ProcessId -ne $TargetProcessId) { continue }
     $descendants = $owner.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
       $element = $descendants.Item($elementIndex)
+      if ($element.Current.ProcessId -ne $TargetProcessId) { continue }
       if ($element.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { continue }
       $dialogDescendants = $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       $hasSaveButton = $false
       $hasCancelButton = $false
       for ($buttonIndex = 0; $buttonIndex -lt $dialogDescendants.Count; $buttonIndex++) {
         $candidateButton = $dialogDescendants.Item($buttonIndex)
+        if ($candidateButton.Current.ProcessId -ne $TargetProcessId) { continue }
         if ($candidateButton.Current.ClassName -ne 'Button') { continue }
         if ($candidateButton.Current.AutomationId -eq '1') { $hasSaveButton = $true }
         if ($candidateButton.Current.AutomationId -eq '2') { $hasCancelButton = $true }
@@ -59,18 +61,19 @@ function Find-NativeSaveDialog {
 }
 
 function Find-NativeOverwriteDialog {
-  $confirmName = -join ([char[]]@(0x786E, 0x8BA4, 0x5141, 0x8BB8, 0x8986, 0x76D6))
-  $cancelName = -join ([char[]]@(0x53D6, 0x6D88))
+  $confirmName = -join ([char[]]@(0x66FF, 0x6362, 0x6B64, 0x6587, 0x4EF6))
+  $cancelName = -join ([char[]]@(0x53E6, 0x9009, 0x8F93, 0x51FA, 0x4F4D, 0x7F6E))
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   $topWindows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
   for ($topIndex = 0; $topIndex -lt $topWindows.Count; $topIndex++) {
     $topWindow = $topWindows.Item($topIndex)
-    if ($TargetProcessId -gt 0 -and $topWindow.Current.ProcessId -ne $TargetProcessId) { continue }
+    if ($topWindow.Current.ProcessId -ne $TargetProcessId) { continue }
     $candidates = New-Object System.Collections.ArrayList
     [void]$candidates.Add($topWindow)
     $descendants = $topWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
       $candidate = $descendants.Item($elementIndex)
+      if ($candidate.Current.ProcessId -ne $TargetProcessId) { continue }
       if ($candidate.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) {
         [void]$candidates.Add($candidate)
       }
@@ -82,9 +85,10 @@ function Find-NativeOverwriteDialog {
       $cancelButton = $null
       for ($buttonIndex = 0; $buttonIndex -lt $children.Count; $buttonIndex++) {
         $button = $children.Item($buttonIndex)
+        if ($button.Current.ProcessId -ne $TargetProcessId) { continue }
         if ($button.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { continue }
-        if ($button.Current.Name.Contains($confirmName)) { $confirmButton = $button }
-        if ($button.Current.Name.Contains($cancelName)) { $cancelButton = $button }
+        if ($button.Current.Name -eq $confirmName) { $confirmButton = $button }
+        if ($button.Current.Name -eq $cancelName) { $cancelButton = $button }
       }
       if ($null -ne $confirmButton -and $null -ne $cancelButton) {
         return [pscustomobject]@{
@@ -115,12 +119,13 @@ function Find-NativeSystemOverwriteDialog {
   $topWindows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
   for ($topIndex = 0; $topIndex -lt $topWindows.Count; $topIndex++) {
     $topWindow = $topWindows.Item($topIndex)
-    if ($TargetProcessId -gt 0 -and $topWindow.Current.ProcessId -ne $TargetProcessId) { continue }
+    if ($topWindow.Current.ProcessId -ne $TargetProcessId) { continue }
     $candidates = New-Object System.Collections.ArrayList
     [void]$candidates.Add($topWindow)
     $descendants = $topWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
       $candidate = $descendants.Item($elementIndex)
+      if ($candidate.Current.ProcessId -ne $TargetProcessId) { continue }
       if ($candidate.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) {
         [void]$candidates.Add($candidate)
       }
@@ -132,6 +137,7 @@ function Find-NativeSystemOverwriteDialog {
       $negativeButton = $null
       for ($buttonIndex = 0; $buttonIndex -lt $children.Count; $buttonIndex++) {
         $button = $children.Item($buttonIndex)
+        if ($button.Current.ProcessId -ne $TargetProcessId) { continue }
         if ($button.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { continue }
         $name = [string]$button.Current.Name
         if ($affirmativeNames | Where-Object { $name.Contains($_) }) { $affirmativeButton = $button }
@@ -167,6 +173,7 @@ function Ensure-NativeDialogForeground {
   $dialogInfo = $Dialog.Current
   $dialogHandle = [IntPtr]$dialogInfo.NativeWindowHandle
   $dialogProcessId = [int]$dialogInfo.ProcessId
+  if ($dialogProcessId -ne $TargetProcessId) { throw "$Context is not owned by the requested target PID." }
   if ($dialogHandle -eq [IntPtr]::Zero) {
     throw "$Context has no native window handle; target PID=$TargetProcessId dialog PID=$dialogProcessId."
   }
@@ -296,12 +303,14 @@ function Get-NativeSaveDialogWindowSnapshot {
   for ($windowIndex = 0; $windowIndex -lt $windows.Count; $windowIndex++) {
     $owner = $windows.Item($windowIndex)
     try { $ownerInfo = $owner.Current } catch { continue }
+    if ($ownerInfo.ProcessId -ne $TargetProcessId) { continue }
     if ($ownerInfo.ClassName -notin @('Chrome_WidgetWin_1', '#32770')) { continue }
     $dialogs = [System.Collections.Generic.List[object]]::new()
     try {
       $descendants = $owner.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
         $element = $descendants.Item($elementIndex)
+        if ($element.Current.ProcessId -ne $TargetProcessId) { continue }
         if ($element.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { continue }
         $buttonIds = [System.Collections.Generic.List[string]]::new()
         $controls = $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -347,14 +356,11 @@ if ($Action -like 'overwrite-*') {
     Save-NativeDialogScreenshot -Path $ScreenshotPath -Dialog $dialog -Bounds $dialogBounds -Context 'Native overwrite confirmation'
   }
 
-  $bounds = $button.Current.BoundingRectangle
-  $x = [int]($bounds.X + $bounds.Width / 2)
-  $y = [int]($bounds.Y + $bounds.Height / 2)
-  if (-not [Issue816NativeClick]::SetCursorPos($x, $y)) { throw "Could not focus the native overwrite button at $x,$y." }
-  Start-Sleep -Milliseconds 100
-  [Issue816NativeClick]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 50
-  [Issue816NativeClick]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+  if ($dialog.Current.ProcessId -ne $TargetProcessId -or $button.Current.ProcessId -ne $TargetProcessId) {
+    throw 'The application overwrite dialog/button is not owned by the requested target PID.'
+  }
+  $invokePattern = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  $invokePattern.Invoke()
 
   $closeDeadline = [DateTime]::UtcNow.AddSeconds(10)
   do {
@@ -387,6 +393,7 @@ if ($Action -eq 'save' -and $SelectedFileName) {
   $fallbackNameField = $null
   for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
     $element = $descendants.Item($elementIndex)
+    if ($element.Current.ProcessId -ne $TargetProcessId) { continue }
     if ($element.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { continue }
     try {
       $valuePattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
@@ -405,6 +412,7 @@ if ($Action -eq 'save' -and $SelectedFileName) {
 $button = $null
 for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
   $element = $descendants.Item($elementIndex)
+  if ($element.Current.ProcessId -ne $TargetProcessId) { continue }
   if ($element.Current.ClassName -eq 'Button' -and $element.Current.AutomationId -eq $buttonId) {
     $button = $element
     break
@@ -416,11 +424,15 @@ if ($null -eq $button -or -not $button.Current.IsEnabled -or $button.Current.IsO
 }
 
 if ($Action -eq 'save' -and $CreateTargetPath) {
-  if ([System.IO.File]::Exists($CreateTargetPath)) {
-    throw "The controlled output target already exists before Save As selection: $CreateTargetPath"
-  }
   $encoding = [System.Text.UTF8Encoding]::new($false)
-  [System.IO.File]::WriteAllText($CreateTargetPath, $CreateTargetContent, $encoding)
+  $stream = [System.IO.File]::Open($CreateTargetPath, [System.IO.FileMode]::CreateNew,
+    [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  try {
+    $bytes = $encoding.GetBytes($CreateTargetContent)
+    $stream.Write($bytes, 0, $bytes.Length)
+  } finally {
+    $stream.Dispose()
+  }
 }
 
 $dialogBounds = $dialog.Current.BoundingRectangle

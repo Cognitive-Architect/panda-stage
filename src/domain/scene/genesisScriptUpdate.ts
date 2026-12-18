@@ -1,3 +1,4 @@
+import { stableReceiptJson as snapshot } from './stable-receipt-json';
 import { readShotTake, rehearsalChanges } from '../services/RehearsalChanges';
 import { ScriptReworkReceiptSchema, type ScriptReworkReceipt, type ScriptReworkScope } from '../models/scriptRework';
 import { applyActionRecipe } from '../actions/action-recipe';
@@ -108,13 +109,6 @@ export function retainGenesisActionDependencies(project: Project, authored: Proj
 
 const dialogues = new DialogueService();
 const shots = new ShotService();
-
-function snapshot(value: unknown): string {
-  return JSON.stringify(value, (_key, entry: unknown) => {
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry;
-    return Object.fromEntries(Object.entries(entry).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
-  });
-}
 
 function shotAt(project: Project, shotId: string): Shot | undefined {
   return project.shots.find(shot => shot.id === shotId);

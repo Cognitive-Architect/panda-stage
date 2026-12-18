@@ -1,0 +1,40 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
+
+function source(path: string): string {
+  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
+  return readFileSync(path, 'utf8');
+}
+
+describe('Issue #326 portrait Canvas cleanup', () => {
+  it('keeps one Canvas and one resource owner in the desktop workbench', () => {
+    const shell = source('src/renderer/shell/EditorShell.tsx');
+    const canvasWorkspace = source('src/renderer/shell/CanvasWorkspace.tsx');
+    const resourceDock = source('src/renderer/shell/ResourceActivityDock.tsx');
+
+    expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
+    expect(shell.match(/<ResourceActivityDock/gu)).toHaveLength(1);
+    expect(shell).toContain(
+      'assets: (',
+    );
+    expect(shell).not.toContain('portrait-canvas-context-actions');
+    expect(shell).not.toContain('portrait-open-properties');
+    expect(canvasWorkspace.match(/<CanvasStage\b/gu)).toHaveLength(1);
+    expect(canvasWorkspace).toContain('showHeading={showHeading}');
+    expect(canvasWorkspace).toContain('showToolbar={showToolbar}');
+    expect(canvasWorkspace).not.toContain('flaGroupEditTarget');
+    expect(canvasWorkspace).not.toContain('onClearFlaGroupEditTarget');
+    expect(resourceDock).toContain('<ShotManager');
+    expect(resourceDock).not.toContain('<p className="eyebrow">编辑资源</p>');
+  });
+
+  it('removes portrait-only Canvas headings without changing the landscape heading path', () => {
+    const canvas = source('src/renderer/features/canvas/CanvasStage.tsx');
+
+    expect(canvas).toContain('showHeading?: boolean');
+    expect(canvas).toContain("aria-label={showHeading ? undefined : '画布'}");
+    expect(canvas).toContain('镜头画布');
+    expect(canvas).toContain('shot ? shot.name : \'未选择镜头\'');
+  });
+});

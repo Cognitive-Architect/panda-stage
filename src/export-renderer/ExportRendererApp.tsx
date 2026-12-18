@@ -93,14 +93,14 @@ function canvasToPngBytes(
 
 export function ExportRendererApp(): React.JSX.Element {
   const evidenceParameters = new URLSearchParams(window.location.search);
-  const issue47FlipEvidence =
+  const collectHorizontalFlipEvidence =
     evidenceParameters.get('issue47FlipEvidence') === 'true';
-  const issue47FlipX =
+  const flipProbeHorizontally =
     evidenceParameters.get('issue47FlipX') === 'true';
-  const issue573ExactFrameProbe =
+  const collectExactFrameEvidence =
     evidenceParameters.get('issue573ExactFrameProbe') === 'true';
   const probeProject = useMemo(() => {
-    if (!issue47FlipEvidence) return PROBE_PROJECT;
+    if (!collectHorizontalFlipEvidence) return PROBE_PROJECT;
     const characterLayer = PROBE_SHOT.layers.find(
       (layer) => layer.id === PROBE_CHARACTER_LAYER_ID,
     );
@@ -119,14 +119,14 @@ export function ExportRendererApp(): React.JSX.Element {
               ...characterLayer,
               x: PROBE_PROJECT.width / 2,
               y: PROBE_PROJECT.height / 2,
-              flipX: issue47FlipX,
+              flipX: flipProbeHorizontally,
             },
           ],
           timelineEvents: [],
         },
       ],
     };
-  }, [issue47FlipEvidence, issue47FlipX]);
+  }, [collectHorizontalFlipEvidence, flipProbeHorizontally]);
   const [formalLoad, setFormalLoad] = useState<{
     request: ExportLoadFormalRequest;
     assetUrls: Readonly<Record<string, string>>;
@@ -210,7 +210,7 @@ export function ExportRendererApp(): React.JSX.Element {
         ? { ...formalLoad.assetUrls, ...videoFrameUrls }
         : formalLoad.assetUrls;
     }
-    if (!issue573ExactFrameProbe) return PROBE_ASSET_URLS;
+    if (!collectExactFrameEvidence) return PROBE_ASSET_URLS;
     const characterUrl = PROBE_ASSET_URLS[PROBE_CHARACTER_ASSET_ID];
     if (!characterUrl) return PROBE_ASSET_URLS;
     const frame = requestedTimeMs >= 500 ? 'b' : 'a';
@@ -218,7 +218,7 @@ export function ExportRendererApp(): React.JSX.Element {
       ...PROBE_ASSET_URLS,
       [PROBE_CHARACTER_ASSET_ID]: `${characterUrl}?issue573-frame=${frame}`,
     };
-  }, [formalLoad, issue573ExactFrameProbe, requestedTimeMs, videoFrameUrls]);
+  }, [formalLoad, collectExactFrameEvidence, requestedTimeMs, videoFrameUrls]);
   const captionShot = useMemo(() => ({ ...shot, dialogues: resolveCompositionDialogues(project, shot) }), [project, shot]);
   const subtitleCues = useMemo(
     () => formalRequest ? buildDialogueSubtitleCues(captionShot.dialogues) : PROBE_SUBTITLE_CUES,

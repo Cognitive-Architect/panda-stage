@@ -3,9 +3,9 @@ import type {
   FlaStaticSnapshotPreviewResponse,
 } from '../../shared/fla-static-snapshot-api';
 import {
-  finishIssue762Profile,
-  startIssue762Profile,
-} from '../../shared/issue762-performance-profile';
+  finishFlaProfile,
+  startFlaProfile,
+} from '../../shared/fla-performance-profile';
 import type { FlaStaticSnapshotCatalogClient } from './fla-static-snapshot-render';
 
 export type FlaStaticSnapshotPreviewTransactionClient = Pick<
@@ -68,7 +68,7 @@ export function runFlaStaticSnapshotPreviewTransaction<T = FlaStaticSnapshotPrev
   consume?: (response: FlaStaticSnapshotPreviewResponse) => T | Promise<T>,
   options: FlaStaticSnapshotPreviewTransactionOptions = {},
 ): Promise<FlaStaticSnapshotPreviewTransactionResult<T>> {
-  const queuedAt = startIssue762Profile();
+  const queuedAt = startFlaProfile();
   const profileDetails = {
     requestId: request.requestId,
     targetId: request.target.renderTargetId,
@@ -77,10 +77,10 @@ export function runFlaStaticSnapshotPreviewTransaction<T = FlaStaticSnapshotPrev
     ...(Number.isInteger(options.candidateIndex) ? { candidateIndex: options.candidateIndex } : {}),
   };
   return queue.run(async () => {
-    finishIssue762Profile('ui.preview.queue-wait', queuedAt, profileDetails);
-    const transactionStartedAt = startIssue762Profile();
+    finishFlaProfile('ui.preview.queue-wait', queuedAt, profileDetails);
+    const transactionStartedAt = startFlaProfile();
     if (options.shouldRun && !options.shouldRun()) {
-      finishIssue762Profile('ui.preview.transaction-total', transactionStartedAt, {
+      finishFlaProfile('ui.preview.transaction-total', transactionStartedAt, {
         ...profileDetails,
         outcome: 'skipped',
       });
@@ -93,7 +93,7 @@ export function runFlaStaticSnapshotPreviewTransaction<T = FlaStaticSnapshotPrev
     let value: T | undefined;
     let operationError: Error | undefined;
     let cleanupError: Error | undefined;
-    const previewStartedAt = startIssue762Profile();
+    const previewStartedAt = startFlaProfile();
     let previewSettled = false;
 
     try {
@@ -110,37 +110,37 @@ export function runFlaStaticSnapshotPreviewTransaction<T = FlaStaticSnapshotPrev
         }
       }
       previewSettled = true;
-      finishIssue762Profile('ui.preview.main-roundtrip', previewStartedAt, {
+      finishFlaProfile('ui.preview.main-roundtrip', previewStartedAt, {
         ...profileDetails,
         outcome: response.ok ? 'success' : response.error.code,
       });
-      const consumeStartedAt = startIssue762Profile();
+      const consumeStartedAt = startFlaProfile();
       value = consume ? await consume(response) : response as T;
-      finishIssue762Profile('ui.preview.consume', consumeStartedAt, profileDetails);
+      finishFlaProfile('ui.preview.consume', consumeStartedAt, profileDetails);
     } catch (error) {
       if (!previewSettled) {
-        finishIssue762Profile('ui.preview.main-roundtrip', previewStartedAt, {
+        finishFlaProfile('ui.preview.main-roundtrip', previewStartedAt, {
           ...profileDetails,
           outcome: 'error',
         });
       }
-      finishIssue762Profile('ui.preview.operation-error', transactionStartedAt, {
+      finishFlaProfile('ui.preview.operation-error', transactionStartedAt, {
         ...profileDetails,
         outcome: 'error',
       });
       operationError = toError(error);
     }
 
-    const cancelStartedAt = startIssue762Profile();
+    const cancelStartedAt = startFlaProfile();
     try {
       await client.cancel({
         format: 'fla-static-snapshot-cancel',
         version: 1,
         requestId: activeRequest.requestId,
       });
-      finishIssue762Profile('ui.preview.cancel-cleanup', cancelStartedAt, profileDetails);
+      finishFlaProfile('ui.preview.cancel-cleanup', cancelStartedAt, profileDetails);
     } catch (error) {
-      finishIssue762Profile('ui.preview.cancel-cleanup-error', cancelStartedAt, {
+      finishFlaProfile('ui.preview.cancel-cleanup-error', cancelStartedAt, {
         ...profileDetails,
         outcome: 'error',
       });
@@ -149,7 +149,7 @@ export function runFlaStaticSnapshotPreviewTransaction<T = FlaStaticSnapshotPrev
       options.onRequestSettled?.(activeRequest.requestId);
     }
 
-    finishIssue762Profile('ui.preview.transaction-total', transactionStartedAt, {
+    finishFlaProfile('ui.preview.transaction-total', transactionStartedAt, {
       ...profileDetails,
       outcome: operationError ? 'operation-error' : cleanupError ? 'cleanup-error' : 'settled',
     });

@@ -63,7 +63,7 @@ describe('Issue #376 Cloud Touch landscape Layer hierarchy', () => {
       'src/renderer/features/properties/LayerOrderControls.tsx',
     );
     const styles = source(
-      'src/renderer/styles/features/properties/s11-05--landscape-layer-controls.css',
+      'src/renderer/styles/features/properties/landscape-layer-controls.css',
     );
     const issue376 = styles.slice(styles.indexOf('/* Issue #376:'));
 

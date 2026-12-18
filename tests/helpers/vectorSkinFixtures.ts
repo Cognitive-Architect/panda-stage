@@ -9,10 +9,8 @@ import {
   evaluateAnimationClipAtTime,
   evaluateCharacterBonePose,
   evaluateShotAtTime,
-  resolveCharacterBoneTree,
   resolveLayerVisualParts,
   vectorSkinBoneRestSegments,
-  vectorSkinClipDeltas,
   type AdaptivePartsCharacter,
   type CharacterBone,
   type CharacterPartTransform,
@@ -377,20 +375,6 @@ export function boneSegments(project: Project, fixture: VectorSkinFixture) {
   return vectorSkinBoneRestSegments(character, poses);
 }
 
-/** Clip-space delta of both fixture Bones at one Shot time. */
-export function boneClipDeltas(
-  project: Project,
-  fixture: VectorSkinFixture,
-  timeMs: number,
-) {
-  const { poses } = evaluateVectorSkinVisual(project, fixture, timeMs);
-  const clip = project.shots
-    .find((candidate) => candidate.id === fixture.shotId)!
-    .layers.find((candidate) => candidate.id === fixture.layerId)!.shotMotion;
-  if (!clip || !clip.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
-  return vectorSkinClipDeltas(poses, clip.adaptiveBasis!.fixedCharacterCenter);
-}
-
 /**
  * The exact region -> Clip mapping the renderer uses for a Part:
  * `part.imageTransform * translate(-anchor) * node.worldTransform * translate(-baseViewBox)`.
@@ -424,15 +408,4 @@ export function clipPointOfRegionPoint(
 export function firstContourAnchors(region: FlaEditableShapeRegion): { x: number; y: number }[] {
   return region.contours[0]!.commands.flatMap((command) =>
     command.type === 'Z' ? [] : [{ x: command.x, y: command.y }]);
-}
-
-export function rotationOfBoneRest(
-  project: Project,
-  fixture: VectorSkinFixture,
-  boneId: string,
-): number {
-  const character = adaptiveCharacterOfProject(project, fixture.characterId);
-  const tree = resolveCharacterBoneTree(character);
-  if (!tree.ok) throw new Error('Expected a valid Bone tree.');
-  return tree.byId.get(boneId)!.restLocal.rotationDeg;
 }

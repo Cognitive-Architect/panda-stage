@@ -36,7 +36,7 @@ describe('R2-H.2 shares the C03 unified candidate workbench', () => {
   );
   const review = readFileSync('src/renderer/fla-import/FlaFrameSequenceReview.tsx', 'utf8');
   const unifiedStyles = readFileSync(
-    'src/renderer/styles/features/fla-import/c03-unified-workbench.css',
+    'src/renderer/styles/features/fla-import/unified-import-workbench.css',
     'utf8',
   );
   const assetLibrary = readFileSync(

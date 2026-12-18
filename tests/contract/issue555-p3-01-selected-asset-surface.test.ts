@@ -5,11 +5,11 @@ import { describe, expect, it } from 'vitest';
 const root = resolve(process.cwd());
 const basePath = resolve(
   root,
-  'src/renderer/styles/features/characters/image-picker/s14-14--image-picker-base-492.css',
+  'src/renderer/styles/features/characters/image-picker/image-picker-base.css',
 );
 const inlinePath = resolve(
   root,
-  'src/renderer/styles/features/characters/image-picker/s16-07--image-picker-inline-and-host.css',
+  'src/renderer/styles/features/characters/image-picker/image-picker-inline-and-host.css',
 );
 
 const contract = {

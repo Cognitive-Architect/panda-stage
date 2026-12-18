@@ -167,6 +167,8 @@ function addExpressionsForUniqueImages(projectInput, count, pngBytes, label, act
       id: assetId,
       kind: 'image',
       name: `${label}表情${index}`,
+      usage: 'character',
+      keywords: [],
       relativePath: `assets/${assetId}.png`,
       mimeType: 'image/png',
       width: pngBytes.readUInt32BE(16),
@@ -330,7 +332,7 @@ async function generateIssue816Fixtures(baseDirectory) {
     projectId: missingAudioProject.id,
     assetId: missingAudioAsset.id,
     expectedLocation: missingAudioUsage,
-    expectedIssueCodes: ['UNSUPPORTED_IN_CURRENT_EXPORT_SLICE', 'REQUIRED_MEDIA_UNAVAILABLE'],
+    expectedIssueCodes: ['REQUIRED_MEDIA_UNAVAILABLE'],
   };
 
   const invalidReferenceRoot = path.join(root, 'F05', 'invalid-reference', 'project.pandastage');
@@ -443,18 +445,69 @@ async function generateIssue816Fixtures(baseDirectory) {
   return { root, f01Root, f01Project, f05Cases, f06 };
 }
 
-async function loadIssue816Fixtures(root) {
-  const f01Root = path.join(root, 'F01', 'project.pandastage');
+async function loadIssue816Fixtures(sourceRoot, runRoot) {
+  const source = await fsp.realpath(sourceRoot);
+  async function fixtureEntry(relativePath) {
+    const expected = path.join(source, relativePath);
+    // Reject links in the fixed input paths (including intermediary directories).
+    if (path.relative(expected, await fsp.realpath(expected)) !== '') {
+      throw new Error(`Unexpected link in native-save fixture: ${relativePath}`);
+    }
+    return expected;
+  }
+
+  async function copyProject(relativePath) {
+    const projectRoot = path.join(runRoot, relativePath);
+    await fsp.mkdir(projectRoot, { recursive: true });
+    await fsp.copyFile(
+      await fixtureEntry(path.join(relativePath, 'project.json')),
+      path.join(projectRoot, 'project.json'),
+      fs.constants.COPYFILE_EXCL,
+    );
+    await fsp.cp(
+      await fixtureEntry(path.join(relativePath, 'assets')),
+      path.join(projectRoot, 'assets'),
+      {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        filter: async (entry) => {
+          const stat = await fsp.lstat(entry);
+          if (!stat.isDirectory() && !stat.isFile()) throw new Error('Unexpected linked or special fixture asset.');
+          return true;
+        },
+      },
+    );
+    return projectRoot;
+  }
+
+  const f05 = JSON.parse(
+    await fsp.readFile(await fixtureEntry(path.join('F05', 'fixtures.json')), 'utf8'),
+  );
+  const f01Root = await copyProject(path.join('F01', 'project.pandastage'));
   const f01Project = ProjectSchema.parse(
     JSON.parse(await fsp.readFile(path.join(f01Root, 'project.json'), 'utf8')),
   );
-  const f05 = JSON.parse(
-    await fsp.readFile(path.join(root, 'F05', 'fixtures.json'), 'utf8'),
-  );
-  const f06 = JSON.parse(
-    await fsp.readFile(path.join(root, 'F06', 'budget-results.json'), 'utf8'),
-  );
-  return { root, f01Root, f01Project, f05Cases: f05.cases, f06 };
+  const f05Cases = {};
+  for (const name of ['missing', 'missingExpression', 'missingAudio', 'corrupt', 'replaced', 'invalidReference']) {
+    const directory = name === 'invalidReference' ? 'invalid-reference' : name;
+    f05Cases[name] = {
+      ...f05.cases[name],
+      projectRoot: await copyProject(path.join('F05', directory, 'project.pandastage')),
+    };
+  }
+  f05Cases.sessionMismatch = { ...f05.cases.sessionMismatch, projectRoot: f01Root };
+  f05Cases.outputConflict = {
+    initialContent: f05.cases.outputConflict.initialContent,
+    initialSha256: f05.cases.outputConflict.initialSha256,
+    projectRoot: f01Root,
+  };
+
+  const budgetPath = path.join('F06', 'budget-results.json');
+  await fsp.mkdir(path.join(runRoot, 'F06'));
+  await fsp.copyFile(await fixtureEntry(budgetPath), path.join(runRoot, budgetPath), fs.constants.COPYFILE_EXCL);
+  const f06 = JSON.parse(await fsp.readFile(path.join(runRoot, budgetPath), 'utf8'));
+  return { root: runRoot, f01Root, f01Project, f05Cases, f06 };
 }
 
 module.exports = { generateIssue816Fixtures, loadIssue816Fixtures };

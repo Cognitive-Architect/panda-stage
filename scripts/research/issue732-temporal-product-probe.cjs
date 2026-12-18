@@ -104,7 +104,7 @@ function temporalFactsForTarget(source, target) {
   if (!owner?.frameSpanIndex) {
     return { frameSpanIndexAvailable: false, authoredStartIndexes: [], tweenSpans: [], heldSpanCount: 0 };
   }
-  const { enumerateVisibleAuthoredStarts } = require('./issue706-cross-corpus-core.cjs');
+  const { enumerateVisibleAuthoredStarts } = require('./fla-cross-corpus-core.cjs');
   const authoredStarts = enumerateVisibleAuthoredStarts(owner.frameSpanIndex);
   const spans = owner.frameSpanIndex.layers
     .filter((layer) => layer.visible)

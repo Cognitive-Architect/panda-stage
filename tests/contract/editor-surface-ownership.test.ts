@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -8,8 +8,8 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 describe('Active editor surface ownership', () => {
   it('keeps selected audio trim handles visible and draggable', () => {
     const timelineStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    const audioCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-04--audio-trim-447.css'), 'utf8');
-    const audioPolishCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-09--audio-trim-448b.css'), 'utf8');
+    const audioCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/audio-trim-grips.css'), 'utf8');
+    const audioPolishCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/audio-trim-selected-handles.css'), 'utf8');
 
     expect(timelineStore).toContain('setExpanded(');
     expect(timelineStore).not.toContain('setHeightMax');
@@ -21,7 +21,7 @@ describe('Active editor surface ownership', () => {
 
   it('keeps the current Inspector host', () => {
     const rightWorkspace = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
+      resolve(root, 'src/renderer/styles/shell/right-workspace/right-workspace.css'),
       'utf8',
     );
     expect(rightWorkspace).toContain('.right-workspace');
@@ -89,4 +89,15 @@ describe('Active editor surface ownership', () => {
     expect(editorShell).toContain('data-testid="editor-body"');
     expect(timelineDock).not.toContain('timeline-task-tray');
   });
+});
+
+
+it('keeps filesystem and child-process access out of the Renderer', () => {
+  const root = resolve('src/renderer');
+  const forbidden = /(?:from\s+|require\(\s*|import\s*\(\s*)['"](?:node:)?(?:fs(?:\/promises)?|path|child_process)['"]/u;
+  const violations = readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name))
+    .map(entry => resolve(entry.parentPath, entry.name))
+    .filter(file => forbidden.test(readFileSync(file, 'utf8')));
+  expect(violations).toEqual([]);
 });

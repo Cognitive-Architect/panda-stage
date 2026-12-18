@@ -1721,6 +1721,43 @@ describe('DL-01 export preparation domain rules', () => {
   });
 
 
+  it('classifies unsupported audio independently from missing supported WAV bytes', () => {
+    const base = projectWithMedia();
+    const assetId = '10000000-0000-4000-8000-000000000020';
+    const audioAsset = {
+      id: assetId,
+      kind: 'audio',
+      name: 'unsupported AAC',
+      relativePath: 'assets/source.aac',
+      mimeType: 'audio/aac',
+      sha256: 'a'.repeat(64),
+      durationMs: 3_000,
+    };
+    const project = ProjectSchema.parse({
+      ...base,
+      assets: [...base.assets, audioAsset],
+      shots: [{
+        ...base.shots[0]!,
+        audioClips: [{
+          id: '70000000-0000-4000-8000-000000000022',
+          role: 'bgm',
+          name: 'unsupported cue',
+          assetId,
+          startMs: 0,
+          endMs: 1_200,
+          offsetMs: 0,
+          volume: 1,
+        }],
+      }],
+    });
+    expect(evaluateExportPreparationSupport(project, 'static')).toEqual([
+      expect.objectContaining({
+        code: 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE',
+        location: expect.stringContaining('unsupported cue'),
+      }),
+    ]);
+  });
+
   it('allows legal BGM at volume 0 without changing it', () => {
     const base = projectWithMedia();
     const clipAsset = {

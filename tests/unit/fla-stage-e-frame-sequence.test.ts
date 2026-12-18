@@ -7,7 +7,7 @@ const sequence = readFileSync(
   'utf8',
 );
 const styles = readOrderedStylesheetSource();
-const verifier = readFileSync('scripts/verify-issue399-stage-e.cjs', 'utf8');
+const verifier = readFileSync('scripts/verify-fla-sequence-range.cjs', 'utf8');
 
 describe('Issue #399 Stage E frame-sequence workbench contract', () => {
   it('keeps sequence review in one three-zone task surface', () => {

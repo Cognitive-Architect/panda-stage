@@ -1,3 +1,4 @@
+import { sameAnimationTarget } from '../models/animationCore';
 import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
   CHARACTER_ACTION_SOURCE_MIN_RATE,
@@ -7,7 +8,6 @@ import {
   ProjectSchema,
   RecurringPerformanceRuleSchema,
   type AnimationKey,
-  type AnimationTargetRef,
   type AudioClip,
   type CharacterActionEvent,
   type Project,
@@ -21,14 +21,6 @@ import { followDialogueAnchors } from './DialogueAnchorService';
 
 function quantizeFrame(timeMs: number): number {
   return frameTimeMs(frameIndexForTimeMs(timeMs));
-}
-
-function sameTargetRef(a: AnimationTargetRef, b: AnimationTargetRef): boolean {
-  if (a.kind !== b.kind || a.layerId !== b.layerId) return false;
-  if (a.kind === 'character-part' && b.kind === 'character-part') return a.partId === b.partId;
-  if (a.kind === 'character-bone' && b.kind === 'character-bone') return a.boneId === b.boneId;
-  if (a.kind === 'character-node' && b.kind === 'character-node') return a.nodeId === b.nodeId;
-  return true;
 }
 
 export type RippleScope =
@@ -1417,7 +1409,7 @@ export function resizeShotDurationNonDestructive(
           if (
             entry.layerId === layer.id &&
             entry.property === track.property &&
-            sameTargetRef(entry.target, track.target) &&
+            sameAnimationTarget(entry.target, track.target) &&
             entry.key.timeMs <= newDurationMs
           ) {
             if (kept.some((k) => k.timeMs === entry.key.timeMs)) {

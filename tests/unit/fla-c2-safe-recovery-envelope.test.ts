@@ -9,7 +9,7 @@ const {
   findEocdCandidates,
   normalizeRecoveryCandidate,
   sha256,
-} = require('../../scripts/fla-c2-recovery-classifier.cjs') as {
+} = require('../../src/main/services/fla-recovery-classifier.js') as {
   STATES: Record<string, string>;
   classifyForFlaRecovery: (bytes: Uint8Array) => {
     state: string;

@@ -369,13 +369,15 @@ describe('nested Graphic authored-frame selection', () => {
   });
 
   it.each([
-    { name: 'invalid lastFrame', attrs: 'loop="loop" firstFrame="1" lastFrame="xyz"', child: 4 },
-    { name: 'bounds outside the child range', attrs: 'loop="loop" firstFrame="3" lastFrame="9"', child: 4 },
-  ])('fails closed for a malformed explicit-Loop range ($name)', ({ attrs, child }) => {
+    { name: 'invalid lastFrame with explicit firstFrame', attrs: 'firstFrame="1" lastFrame="xyz"' },
+    { name: 'bounds out of range with explicit firstFrame', attrs: 'firstFrame="3" lastFrame="9"' },
+    { name: 'invalid lastFrame with omitted firstFrame', attrs: 'lastFrame="xyz"' },
+    { name: 'lastFrame out of range with omitted firstFrame', attrs: 'lastFrame="9"' },
+  ])('rejects a malformed Graphic Loop range: $name', ({ attrs }) => {
     const parent = frame(0,
-      `<DOMSymbolInstance libraryItemName="child" symbolType="graphic" ${attrs}>${matrix()}</DOMSymbolInstance>`,
+      `<DOMSymbolInstance libraryItemName="child" symbolType="graphic" loop="loop" ${attrs}>${matrix()}</DOMSymbolInstance>`,
       4);
-    const source = adapt(parent, emptyFrames(child));
+    const source = adapt(parent, emptyFrames(4));
     const result = prepareFlaNestedGraphicFrameSelections(source, graphicRoot(source, 'parent', 0));
     expect(result).toMatchObject({ ok: false, code: 'UNSUPPORTED_TIMING' });
   });
@@ -845,15 +847,4 @@ describe('nested Graphic authored-frame selection', () => {
     if (result.ok) expect(result.selections[0]?.selectedChildFrameIndex).toBe(0);
   });
 
-  it.each([
-    { name: 'invalid lastFrame', attrs: 'loop="loop" lastFrame="xyz"', child: 4 },
-    { name: 'lastFrame outside the child range', attrs: 'loop="loop" lastFrame="9"', child: 4 },
-  ])('fails closed for a malformed missing-firstFrame Loop range ($name)', ({ attrs, child }) => {
-    const parent = frame(0,
-      `<DOMSymbolInstance libraryItemName="child" symbolType="graphic" ${attrs}>${matrix()}</DOMSymbolInstance>`,
-      4);
-    const source = adapt(parent, emptyFrames(child));
-    const result = prepareFlaNestedGraphicFrameSelections(source, graphicRoot(source, 'parent', 0));
-    expect(result).toMatchObject({ ok: false, code: 'UNSUPPORTED_TIMING' });
-  });
 });

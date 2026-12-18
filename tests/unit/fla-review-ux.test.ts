@@ -23,7 +23,7 @@ const stageA = readFileSync(
   'utf8',
 );
 const stageAStyles = readFileSync(
-  'src/renderer/styles/features/fla-import/review/fla-stage-a-compact-preparation.css',
+  'src/renderer/styles/features/fla-import/review/fla-compact-preparation.css',
   'utf8',
 );
 const styles = readOrderedStylesheetSource();

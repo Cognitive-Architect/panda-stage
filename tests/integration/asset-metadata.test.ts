@@ -26,10 +26,10 @@ import {
 } from '../../src/main/services/ThumbnailService';
 
 const fixtures = path.resolve('tests/fixtures/assets');
-const ffmpegPath = path.resolve(
+const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? path.resolve(
   'node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe',
 );
-const ffprobePath = path.resolve(
+const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? path.resolve(
   'node_modules/@ffprobe-installer/win32-x64/ffprobe.exe',
 );
 const temporaryDirectories: string[] = [];
@@ -362,7 +362,7 @@ describe('asset metadata integration', () => {
     expect(generatorCalls).toBe(0);
   });
 
-  it('generates a real thumbnail whose longest edge is capped at 256 pixels', async () => {
+  it('reopens the imported 512×300 asset after deleting its source and failing cache rebuild', async () => {
     const input = await harness();
     const externalDirectory = path.join(input.parent, '大图 源文件');
     await mkdir(externalDirectory, { recursive: true });
@@ -387,6 +387,10 @@ describe('asset metadata integration', () => {
     });
     const asset = imported.project.assets[0]!;
 
+    const importedCopy = path.join(input.projectRoot, asset.relativePath);
+    const importedHash = await sha256(importedCopy);
+    await rm(sourcePath);
+
     const operation = await refresh(metadataService(input), input, asset.id);
 
     expect(operation.result).toMatchObject({
@@ -394,31 +398,26 @@ describe('asset metadata integration', () => {
       asset: { width: 512, height: 300 },
       thumbnail: { width: 256, height: 150 },
     });
-  });
-
-  it('degrades cache write failure while keeping metadata and project readable', async () => {
-    const input = await harness();
-    const imported = await importFixtures(input, ['熊猫 图片.png']);
-    const asset = imported.project.assets[0]!;
-    const cache = new CacheService({
-      beforeDirectoryCreate: () => {
-        throw new Error('Injected read-only cache.');
-      },
+    if (operation.result.status !== 'ready' || !operation.result.thumbnail) {
+      throw new Error('Expected a generated thumbnail.');
+    }
+    await rm(path.join(input.projectRoot, operation.result.thumbnail.relativePath));
+    const unavailable = new CacheService({
+      beforeDirectoryCreate: () => { throw new Error('Injected read-only cache.'); },
     });
-
-    const operation = await refresh(
-      metadataService(input, cache),
-      input,
-      asset.id,
-    );
-
-    expect(operation.result).toMatchObject({
-      status: 'ready',
-      thumbnail: null,
-      warnings: [
-        { code: 'ASSET_THUMBNAIL_CACHE_UNAVAILABLE' },
-      ],
+    const failed = await refresh(metadataService(input, unavailable), input, asset.id);
+    expect(failed.result).toMatchObject({
+      status: 'ready', thumbnail: null,
+      warnings: [{ code: 'ASSET_THUMBNAIL_CACHE_UNAVAILABLE' }],
     });
-    await expect(input.projectService.open(input.projectRoot)).resolves.toBeTruthy();
-  });
+    const reopened = await input.projectService.open(input.projectRoot);
+    expect(reopened.project.assets).toContainEqual(expect.objectContaining({
+      id: asset.id, relativePath: asset.relativePath, sha256: importedHash,
+      width: 512, height: 300, metadata: expect.objectContaining({ status: 'ready' }),
+    }));
+    expect(await sha256(importedCopy)).toBe(importedHash);
+    const serialized = await readFile(path.join(input.projectRoot, 'project.json'), 'utf8');
+    expect(serialized).not.toContain('asset-thumbnails');
+    expect(serialized).not.toContain('"thumbnail"');
+  }, 15_000);
 });

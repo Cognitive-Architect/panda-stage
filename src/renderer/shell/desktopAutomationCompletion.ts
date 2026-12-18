@@ -1,7 +1,7 @@
 import { summarizeCreativeActionBinding } from '../../domain/services/CreativeIntentService';
-import { applyGenesisCompletion, completionSourceAssetIds, planGenesisCompletion } from '../../domain/services/GenesisCompletionService';
+import { applyGenesisCompletion } from '../../domain/services/GenesisCompletionService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
+import { inspectGenesisCompletionSources, planAvailableGenesisCompletion } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 
 export async function executeGenesisCompletionCommand(
@@ -19,19 +19,17 @@ export async function executeGenesisCompletionCommand(
   if (command.name === 'completion.apply' && command.expectedRevision !== snapshot.revision) return fail('工程已变更，请重新检查。');
   try {
     editorProjectStore.assertProjectOperationIdle();
-    const sources = command.choices.map(choice => completionSourceAssetIds(snapshot.project, choice));
-    const { ready } = await inspectGenesisFiles(snapshot, instance, [...new Set(sources.flat())]);
+    const { available, unavailable } = await inspectGenesisCompletionSources(snapshot, instance, command.choices);
     if (Date.now() >= request.deadlineMs) return { ok: false, code: 'TIMEOUT', message: '检查已超时。' };
-    const legal = command.choices.flatMap((choice, index) => sources[index]!.every(id => ready.has(id)) ? [{ choice, index }] : []);
-    const plan = planGenesisCompletion(snapshot.project, legal.map(item => item.choice));
+    const plan = planAvailableGenesisCompletion(snapshot.project, available);
     const skipped = [
-      ...command.choices.flatMap((_, index) => sources[index]!.some(id => !ready.has(id)) ? [{ index, message: '来源文件不可用。' }] : []),
-      ...plan.skipped.map(item => ({ ...item, index: legal[item.index]!.index })),
+      ...unavailable.map(index => ({ index, message: '来源文件不可用。' })),
+      ...plan.skipped,
     ];
-    const included = plan.included.map(item => legal[item.index]!.index);
-    const retained = plan.retained.map(item => ({ ...item, index: legal[item.index]!.index }));
+    const included = plan.included.map(item => item.index);
+    const retained = plan.retained;
     const actionBindings = plan.included.flatMap(item => item.actionBinding
-      ? [{ index: legal[item.index]!.index, binding: item.actionBinding, outcome: summarizeCreativeActionBinding(item.actionBinding) }] : []);
+      ? [{ index: item.index, binding: item.actionBinding, outcome: summarizeCreativeActionBinding(item.actionBinding) }] : []);
     const actionDetails = actionBindings.length ? { actionBindings } : {};
     if (command.name === 'completion.plan') return { ok: true, data: { included, skipped, retained, ...actionDetails,
       changed: false, revision: snapshot.revision } };

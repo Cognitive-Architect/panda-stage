@@ -168,7 +168,7 @@ describe('F1-04 import transaction UI safeguards', () => {
   it('keeps the assembled preview, unsupported whole-image fallback, and part collapse in one viewport', () => {
     const flow = source('src/renderer/features/fla-import/FlaCharacterImportFlow.tsx');
     const partsControl = source('src/renderer/features/fla-import/FlaCharacterImportPartsControl.tsx');
-    const styles = source('src/renderer/styles/features/fla-import/f1-04--character-import.css');
+    const styles = source('src/renderer/styles/features/fla-import/fla-character-import.css');
 
     expect(flow).not.toContain('data-testid="fla-character-import-mode-assembled"');
     expect(flow).not.toContain('data-testid="fla-character-import-mode-source"');

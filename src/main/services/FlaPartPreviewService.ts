@@ -198,17 +198,6 @@ function isVisibleFrameZeroSceneGraphicReference(
   return scene.frameContext.layers.some((layer) => layer.visible && containsReference(layer.elements));
 }
 
-function multiply(parent: FlaDisplayListMatrix, local: FlaDisplayListMatrix): FlaDisplayListMatrix {
-  return {
-    a: parent.a * local.a + parent.c * local.b,
-    b: parent.b * local.a + parent.d * local.b,
-    c: parent.a * local.c + parent.c * local.d,
-    d: parent.b * local.c + parent.d * local.d,
-    tx: parent.a * local.tx + parent.c * local.ty + parent.tx,
-    ty: parent.b * local.tx + parent.d * local.ty + parent.ty,
-  };
-}
-
 function applyRootTransformToFrameContext(
   frameContext: FlaDisplayListFrameContext,
   rootTransform: FlaDisplayListMatrix,
@@ -219,7 +208,7 @@ function applyRootTransformToFrameContext(
       ...layer,
       elements: layer.elements.map((element) => ({
         ...element,
-        localTransform: multiply(rootTransform, element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX),
+        localTransform: multiplyAffineMatrices(rootTransform, element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX),
       })),
     })),
   };
@@ -469,7 +458,7 @@ function makeCandidateCollection(
         const element = layer.elements[elementIndex];
         if (!element || element.visible === false) continue;
         const localTransform = element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
-        const worldTransform = multiply(parentWorld, localTransform);
+        const worldTransform = multiplyAffineMatrices(parentWorld, localTransform);
         const entry: SourcePathEntry = {
           contextPath,
           layerIndex,

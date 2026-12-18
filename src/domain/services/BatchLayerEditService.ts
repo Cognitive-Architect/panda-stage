@@ -1,3 +1,4 @@
+import { sameAnimationTarget } from '../models/animationCore';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -748,20 +749,6 @@ export type KeyframeValueEditTarget =
   | ShotKeyframeValueEditTarget
   | SourceKeyframeValueEditTarget;
 
-function sameTargetRef(left: AnimationTargetRef, right: AnimationTargetRef): boolean {
-  if (left.kind !== right.kind || left.layerId !== right.layerId) return false;
-  if (left.kind === 'character-part' && right.kind === 'character-part') {
-    return left.partId === right.partId;
-  }
-  if (left.kind === 'character-bone' && right.kind === 'character-bone') {
-    return left.boneId === right.boneId;
-  }
-  if (left.kind === 'character-node' && right.kind === 'character-node') {
-    return left.nodeId === right.nodeId;
-  }
-  return true;
-}
-
 function clampKeyframePropertyValue(
   property: AnimationProperty,
   value: number,
@@ -829,7 +816,7 @@ export function applyBatchKeyframeValueEdit(
                 layerSelections
                   .filter(
                     (item) =>
-                      item.property === track.property && sameTargetRef(item.target, track.target),
+                      item.property === track.property && sameAnimationTarget(item.target, track.target),
                   )
                   .map((item) => item.timeMs),
               );
