@@ -408,11 +408,15 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const batch = { batchId: deliveryBatchId, directory: parent, pattern: '{order}-{episode}-{preset}', startPaused: true,
         sources: await Promise.all(completed.episodes.map(async row => {
           const open = (await projects.openReadOnly(row.projectRoot!)).project;
+          const inspected = await delivery.command({ kind: 'list-source', root: row.projectRoot! });
+          if (!('sourceSignature' in inspected)) throw new Error('Missing exact source fingerprint');
           return { projectRoot: row.projectRoot!, projectId: open.id, expectedUpdatedAt: open.updatedAt,
+            expectedSourceSignature: inspected.sourceSignature,
             sequenceId: open.editorialSequences![0]!.id, presets: [
-              { id: randomUUID(), label: '横版', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
-                width: 64, height: 36 } },
-              { id: randomUUID(), label: '竖版', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+              { id: randomUUID(), label: '横版', format: 'mp4' as const, approval: { kind: 'rough-cut' as const }, output: {
+                ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 64, height: 36 } },
+              { id: randomUUID(), label: '竖版', format: 'mp4' as const,
+                approval: { kind: 'master' as const, approved: true as const }, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
                 width: 36, height: 64, fit: 'crop' as const } },
             ] };
         })),
@@ -423,9 +427,18 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const copied = (await projects.openReadOnly(copiedRoot)).project;
       expect(copied.id).toBe(originalDelivery.projectId);
       const savedCopy = (await projects.save(copiedRoot, ProjectSchema.parse({ ...copied, name: '分集副本' }))).project;
+      const copyVersion = await delivery.command({ kind: 'list-source', root: copiedRoot });
+      if (!('sourceSignature' in copyVersion)) throw new Error('Missing exact copy fingerprint');
       const copyBatch = { ...batch, batchId: randomUUID(), sources: [
-        originalDelivery, { ...originalDelivery, projectRoot: copiedRoot, expectedUpdatedAt: savedCopy.updatedAt },
+        originalDelivery, { ...originalDelivery, projectRoot: copiedRoot, expectedUpdatedAt: savedCopy.updatedAt,
+          expectedSourceSignature: copyVersion.sourceSignature },
       ] };
+      const missingProof = await delivery.command({ kind: 'preview', batch: {
+        ...batch, sources: [{ ...originalDelivery, expectedSourceSignature: undefined }],
+      } });
+      expect(missingProof).toMatchObject({ results: [
+        { series: { approval: { kind: 'rough-cut' } } }, { error: expect.stringContaining('必须读取这份已保存内容的指纹') },
+      ] });
       const copyPreview = await delivery.command({ kind: 'preview', batch: copyBatch });
       expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: copyPreview }).success).toBe(true);
       // Delivery uses the canonical disk path. Windows can supply an 8.3
@@ -452,6 +465,22 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const preview = await delivery.command({ kind: 'preview', batch });
       expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: preview }).success).toBe(true);
       expect(preview).toMatchObject({ results: Array.from({ length: 10 }, () => expect.objectContaining({ conflict: false, durationMs: 3000 })) });
+      expect(preview).toMatchObject({ results: [
+        { series: { approval: { kind: 'rough-cut' }, review: { audition: 'unverified' } } },
+        { series: { approval: { kind: 'master', approved: true }, review: { audition: 'unverified' } } },
+        ...Array.from({ length: 8 }, () => expect.any(Object)),
+      ] });
+      const originalVersion = await delivery.command({ kind: 'list-source', root: originalDelivery.projectRoot });
+      if (!('sourceSignature' in originalVersion)) throw new Error('Missing exact saved version.');
+      const firstFile = path.join(originalDelivery.projectRoot, 'project.json');
+      const firstBytes = await readFile(firstFile);
+      const rewritten = { ...JSON.parse(firstBytes.toString()), name: '同一时间戳的另一个版本' };
+      await writeFile(firstFile, JSON.stringify(rewritten));
+      const fenced = await delivery.command({ kind: 'preview', batch: { ...batch, sources: [{
+        ...originalDelivery, expectedSourceSignature: originalVersion.sourceSignature,
+      }] } });
+      expect(fenced).toMatchObject({ results: Array.from({ length: 2 }, () => ({ error: '已保存工程版本已变化，请重新预览。' })) });
+      await writeFile(firstFile, firstBytes);
       const submitted = await delivery.command({ kind: 'submit', batch });
       expect(SeriesDeliveryResponseSchema.safeParse({ ok: true, value: submitted }).success).toBe(true);
       const get = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId: deliveryBatchId }));
@@ -543,6 +572,17 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           expect(started).toHaveLength(9);
           const originalDone = (await view()).items.filter(row => row.state === 'completed').map(row => ({ id: row.jobId, path: row.outputPath, media: row.media }));
           expect(originalDone.every(row => row.media && row.media.width > 0)).toBe(true);
+          const validLandscape = (await view()).items.find(row => row.state === 'completed' && row.series?.presetName === '横版')!;
+          const proven = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
+          expect(proven).toMatchObject({ verification: 'verified', media: {
+            width: 64, height: 36, fps: 24, frames: 72, durationMs: 3000,
+          } });
+          await expect(worker.command({ kind: 'retry-item', batchId: deliveryBatchId, jobId: validLandscape.jobId }))
+            .rejects.toThrow('只允许重试失败或待处理的交付项。');
+          await expect(worker.command({ kind: 'retarget', request: { jobId: target.jobId, operationId: randomUUID(),
+            mode: 'reprepare', expectedSavedAt: modified.updatedAt, outputPath: path.join(parent, '不能混入母版.mp4') } }))
+            .rejects.toThrow('新保存版需另行确认母版');
+
           activeQueue.close();
           activeQueue = new ExportQueue(preparedQueue, exporter);
           await activeQueue.open();
@@ -559,6 +599,14 @@ it('creates five real projects, durably retains an incomplete third, and resumes
             series: { sourceUpdatedAt: target.series!.sourceUpdatedAt } });
           expect((await view()).items.filter(row => row.jobId !== target.jobId).map(row => ({ id: row.jobId, path: row.outputPath, media: row.media })))
             .toEqual(originalDone);
+          expect(await worker.command({ kind: 'inspect-artifact', jobId: repaired.jobId })).toMatchObject({
+            verification: 'verified', media: { width: 36, height: 64, fps: 24, frames: 72 },
+          });
+          await writeFile(validLandscape.outputPath, 'not the published artifact');
+          const changed = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
+          expect(changed).toMatchObject({ verification: 'changed-or-unavailable' });
+          expect(changed).not.toHaveProperty('media');
+
         } finally { activeQueue.close(); }
       }
 
@@ -568,3 +616,51 @@ it('creates five real projects, durably retains an incomplete third, and resumes
 
   } finally { await rm(parent, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); }
 }, 100000);
+
+it('reports a missing line in the first frozen take even when the repeated source Shot later has sound', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'series-take-review-'));
+  try {
+    const { DialogueService } = await import('../../src/domain/services/DialogueService');
+    const { shotTakeOverrides } = await import('../../src/domain/services/RehearsalChanges');
+    const projects = new ProjectService();
+    const created = await projects.createAt(parent, '两版', { name: '两版' });
+    let project = new ShotService().create(created.project, { name: '两次出镜', durationMs: 2000 });
+    const shotId = project.shots.at(-1)!.id, assetId = randomUUID();
+    project = ProjectSchema.parse({ ...project, assets: [...project.assets, { id: assetId, kind: 'audio',
+      name: '原录音', durationMs: 1500, relativePath: 'assets/voice.wav', mimeType: 'audio/wav' }] });
+    const dialogue = new DialogueService();
+    project = dialogue.create(project, { shotId, speakerType: 'narrator', text: '原句', pointTimeMs: 500 });
+    const dialogueId = project.shots.find(shot => shot.id === shotId)!.dialogues[0]!.id;
+    project = dialogue.setTiming(project, { shotId, dialogueId, startMs: 500, endMs: 1400 });
+    project = dialogue.bindAudio(project, { shotId, dialogueId, assetId, sourceStartMs: 0, sourceEndMs: 900 });
+    const heard = project.shots.find(shot => shot.id === shotId)!;
+    const muted = { ...heard, audioClips: heard.audioClips.map(clip => ({ ...clip, muted: true as const })) };
+    const [sequenceId, silentTake, heardTake] = [randomUUID(), randomUUID(), randomUUID()];
+    const sequence = { id: sequenceId, name: '连续两次', occurrences: [
+      { id: randomUUID(), shotId, takeId: silentTake, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: randomUUID(), shotId, takeId: heardTake, sourceInMs: 0, sourceOutMs: 2000 },
+    ], range: { startMs: 2000, endMs: 4000 } };
+    const saved = await projects.save(created.projectRoot, ProjectSchema.parse({ ...project,
+      shotTakes: [{ shotId, activeId: heardTake, takes: [
+        { id: heardTake, name: '正式有声', overrides: [] },
+        { id: silentTake, name: '首版待定', overrides: shotTakeOverrides(heard, muted) },
+      ] }], editorialSequences: [sequence],
+    }));
+    const service = new SeriesDeliveryService(projects, {
+      submitMany: vi.fn(), retarget: vi.fn(),
+      command: vi.fn(async () => ({ items: [], counts: {}, paused: false, resumeOnStartup: false, storageError: false, total: 0, offset: 0 })),
+    });
+    const source = { projectRoot: saved.projectRoot, projectId: saved.project.id, expectedUpdatedAt: saved.project.updatedAt,
+      sequenceId, presets: [{ id: randomUUID(), label: '粗剪', format: 'mp4' as const, approval: { kind: 'rough-cut' as const },
+        output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION }] };
+    const preview = (selectedRange?: boolean) => service.command({ kind: 'preview', batch: {
+      batchId: randomUUID(), directory: parent, pattern: '{episode}-{preset}', sources: [{ ...source, selectedRange }],
+    } });
+    expect(await preview()).toMatchObject({ results: [{ durationMs: 4000, series: { review: {
+      status: 'known-gaps', silentDialogues: 1,
+    } } }] });
+    expect(await preview(true)).toMatchObject({ results: [{ durationMs: 2000, series: { review: {
+      status: 'unverified', silentDialogues: 0,
+    } } }] });
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});

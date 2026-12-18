@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DeliveryMediaSchema } from './export-review';
 import { EditorialPresentationSchema } from '../domain/models/editorialPresentation';
 import { EditorialRangeSchema } from '../domain/models/editorialSequence';
 import { QueuePageSchema, QueueReceiptSchema } from './export-queue';
@@ -7,7 +8,7 @@ import { SeriesDeliveryTagSchema } from './series-delivery-api';
 const Id = z.uuid();
 const QueueFailure = z.strictObject({ ok: z.literal(false), jobId: Id, reason: z.string() });
 const Source = z.strictObject({
-  root: z.string(), projectId: Id, name: z.string(), updatedAt: z.string(),
+  root: z.string(), projectId: Id, name: z.string(), updatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   productionOrder: z.number().int().optional(),
   sequences: z.array(z.strictObject({
     id: Id, name: z.string(), selectedRange: EditorialRangeSchema.optional(),
@@ -30,8 +31,14 @@ const Bake = z.strictObject({
   jobId: Id, originalOccurrenceId: Id,
   results: z.array(z.strictObject({ ok: z.literal(true), jobId: Id, data: QueueReceiptSchema })).length(1),
 });
+export const SeriesArtifactInspectionSchema = z.strictObject({
+  jobId: Id, state: QueueReceiptSchema.shape.state, outputPath: z.string(),
+  verification: z.enum(['verified', 'not-completed', 'changed-or-unavailable', 'no-media-evidence']),
+  series: SeriesDeliveryTagSchema, media: DeliveryMediaSchema.optional(),
+});
+export type SeriesArtifactInspection = z.infer<typeof SeriesArtifactInspectionSchema>;
 export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), value: z.union([Source, QueuePageSchema, QueueReceiptSchema,
+  z.strictObject({ ok: z.literal(true), value: z.union([Source, SeriesArtifactInspectionSchema, QueuePageSchema, QueueReceiptSchema,
     z.strictObject({ batchId: Id, results: z.array(BatchRow) }), Bake]) }),
   z.strictObject({ ok: z.literal(false), message: z.string() }),
 ]);

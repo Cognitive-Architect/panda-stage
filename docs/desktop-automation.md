@@ -511,3 +511,9 @@ For a multi-person video reference, both extraction commands accept optional `re
 `series.production` 的 `review-cuts` 按原批次读取最新已保存的可编辑粗剪，不把临时版本标成母版。清单用原镜头／对白／图层身份区分缺项、无声占位、替代物、待决与未核对；较早未记录缺项证据的分集仍可打开，但不把空清单当作已核对。可附 `operations: [{ episodeId, operationId }]` 核对同一路径和 Project 身份的原持久制作操作，未知不重发；只有原 `production.resume` 在有效会话下能实际续跑这些单元。批次本身从不调用付费或外部服务，其他开销仍未知。
 
 对白用 `preview-continue` 检查同一份 `continue` 的局部快照与冲突，确认后才提交；保留原有单句或单镜范围检查和重放保护。已导入的原名道具可用 `preview-prop`（批次、分集、保存版本、原镜头、脚本 `block`／道具 `item`、资产 ID）预览，带回凭证交给 `fill-prop`。原替代层只换来源，不改手调变换或轨道。失去身份、存在冲突或版本变化时重新核对，不自动覆盖手改，也不把原片标成定稿。
+
+交付规格可分别带 `approval: {kind: "rough-cut"}` 或 `{kind: "master", approved: true}`。旧未标记的交付仍可查询，不倒推成母版。母版确认只限本次冻结的规格与保存内容，新保存版需另行确认。粗剪会逐个读取涉及的出镜版本，包括同一镜头的不同演法，并按该版整镜统计已知演员占位及没有有效对白音轨的台词；这不是对选区实际画面和声音的核验。无已知缺项不等于已试听或已验成片。母版请求必须携带 `list-source` 返回的 `sourceSignature` 作为 `expectedSourceSignature`（普通本机导出不能写系列交付证明）。GUI 读取保存版的内容指纹并随规格提交，编辑即使复用时间戳也不能混入已确认输入。
+
+`series.delivery / inspect-artifact` 按 `jobId` 核对实际本机文件的原发布身份，才返回编码、宽高、帧率、帧数、时长和实际探测的音轨；文件被换掉、遗失或旧回执未探测时为未知。规格与已核对结果分开；媒体探测不代表人工听看。批次 `status` 可分页（`offset`, `limit`）；`retry-item` 和 `cancel-item` 给出原 `batchId` 和具体 `jobId`，复用同一个队列，不重做其他项。已开始冻结的剪法不会从后来工程补造遗漏的同批规格；已分配失败项沿原回执重试，新规格需另行确认。
+
+可编辑工程使用正式「另存工程副本」独立授权，不从视频回推工程。现有 `export.derive / audio` 只从已经交付的原文件提取混音，不是对白、音乐、音效独立分轨。本机交付不涉及上传或外部发布。

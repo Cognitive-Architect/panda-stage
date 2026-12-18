@@ -1,3 +1,4 @@
+import type { SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { freezeDeliveryProvenance, locateDeliveryProvenance } from './delivery-provenance';
 import type { SeriesRetarget } from '../../shared/series-delivery-api';
@@ -132,6 +133,19 @@ export class ExportQueue {
     void signature;
     return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
+  }
+
+  async inspectSeriesArtifact(jobId: string): Promise<SeriesArtifactInspection> {
+    await this.pending;
+    const item = find(this.index, jobId);
+    if (!item?.series) throw new QueueCommandError('UNKNOWN_JOB');
+    const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series };
+    if (item.state !== 'completed') return { ...common, verification: 'not-completed' };
+    if (!item.sourceIdentity || !item.media) return { ...common, verification: 'no-media-evidence' };
+    const observed = await readDeliveryIdentity(item.outputPath).catch(() => null);
+    return sameTargetIdentity(item.sourceIdentity, observed)
+      ? { ...common, verification: 'verified', media: item.media }
+      : { ...common, verification: 'changed-or-unavailable' };
   }
 
   async derive(request: Derivative) {

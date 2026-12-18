@@ -1430,6 +1430,8 @@ export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.literal('effects.foot-contact.reference'), ...GuardedScene,
     layerId: z.uuid(), assetId: z.uuid(), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
     shoeAnchors: ReferenceShoeAnchorsSchema.optional(), anchors: z.array(ReferenceFootAnchorSchema).max(MAX_REFERENCE_FOOT_ANCHORS).optional() });
+// Series evidence is issued only by the saved-source service, never by generic live exports.
+const DesktopQueueSubmission = QueueSubmissionSchema.omit({ series: true });
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
@@ -1446,8 +1448,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
   z.strictObject({ name: z.literal('export.derive'), sessionId: z.uuid(), ...DerivativeSchema.shape }),
-  z.strictObject({ name: z.literal('export.deliver'), ...Scene, expectedRevision: TimeMsSchema, items: z.array(QueueSubmissionSchema).min(1) }),
-  z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...QueueSubmissionSchema.shape }),
+  z.strictObject({ name: z.literal('export.deliver'), ...Scene, expectedRevision: TimeMsSchema, items: z.array(DesktopQueueSubmission).min(1) }),
+  z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...DesktopQueueSubmission.shape }),
   z.strictObject({ name: z.literal('export.queue'), sessionId: z.uuid(), action: z.union([QueueActionSchema, DeliveryProvenanceActionSchema]) }),
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),

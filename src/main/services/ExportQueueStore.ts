@@ -134,12 +134,17 @@ export class ExportQueueStore {
     const source = frozen ? verifiedReader(frozen) : this.preparation.mediaReader ?? new MainProjectAssetReader();
     const cache = new Map<string, Awaited<ReturnType<ExportPreparationMediaReader['read']>>>();
     let bytes = 0;
+    const digests = new Map<string, string>();
     return {
       getByteLength: async (root, asset) => cache.get(asset.id)?.bytes.byteLength ?? source.getByteLength(root, asset),
       read: async (root, project, asset) => {
         const prior = cache.get(asset.id);
         if (prior) return prior;
         const data = await source.read(root, project, asset);
+        const identity = createHash('sha256').update(data.bytes).digest('hex');
+        const seen = digests.get(asset.id);
+        if (seen !== undefined && seen !== identity) throw new QueuePreparationError('FROZEN_MEDIA_CHANGED');
+        digests.set(asset.id, identity);
         if (bytes + data.bytes.byteLength <= EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES) {
           cache.set(asset.id, data);
           bytes += data.bytes.byteLength;

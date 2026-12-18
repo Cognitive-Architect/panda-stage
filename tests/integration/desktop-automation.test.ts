@@ -274,6 +274,13 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(await run('export.deliver', { session, expectedRevision: 7, items }))
       .toMatchObject({ ok: true, data: { deliveries: [{ ok: true, jobId }] } });
     expect(worker.submitMany).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), items);
+    const series = { batchId: randomUUID(), approval: { kind: 'master', approved: true } };
+    await expect(run('export.deliver', { session, expectedRevision: 7, items: [{ ...items[0], series }] }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    await expect(run('export.enqueue', { ...params, series }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(worker.submitMany).toHaveBeenCalledTimes(1);
+    expect(worker.submit).toHaveBeenCalledTimes(1);
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
