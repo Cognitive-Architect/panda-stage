@@ -4,7 +4,7 @@ import {
   analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges,
   rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
 } from '../../domain/services/RehearsalChanges';
-import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import { DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
 export function prepareDirectorReview(
   before: Project,
@@ -55,13 +55,129 @@ function groupFor(change: Change, receipt: DirectorReceipt): DirectorReverseGrou
 
 const groupKey = (group: DirectorReverseGroup) => `${group.shotId}:${group.kind}`;
 
-type AttributedChange = Change & { sources?: (DirectorSelection & { path: Change['path']; label?: string })[]; retimeBundle?: string };
-const selectionKey = (source: DirectorSelection) => `${source.candidateId}:${source.candidateVersion}`;
+type Selector = Change['path'][number];
+const fieldOf = (part?: Selector) => part && 'field' in part ? part.field : undefined;
+const idOf = (part?: Selector) => part && 'id' in part ? part.id : undefined;
+const ownerKey = (shotId: string, field: string, id?: string) => JSON.stringify([shotId, field, id]);
+const changeOwner = ({ path }: Change) => {
+  const shot = idOf(path[1]), field = fieldOf(path[2]);
+  return shot && field ? ownerKey(shot, field, idOf(path[3])) : JSON.stringify(path.slice(0, 2));
+};
 
-export function directorSelections(receipt: DirectorReceipt): (DirectorSelection & { label?: string })[] {
-  return [...new Map((receipt.changes as AttributedChange[]).flatMap(change => (change.sources ?? []).map(source =>
-    [selectionKey(source), { candidateId: source.candidateId, candidateVersion: source.candidateVersion,
-      ...(source.label && { label: source.label }) }] as const))).values()];
+/** Assign IDs to actual edits, not to all paths that happened to exist in
+ * the source candidate. Connected owners share an ID, so their dependent
+ * keys and linked audio cannot be partly reversed. Existing receipts without
+ * these IDs keep their historical candidate/version selection. */
+export function recordDirectorSourceSelections(receipt: DirectorReceipt, before: Project, after: Project, followingPaths: readonly Change['path'][] = []): DirectorReceipt {
+  if (!receipt.changes.some(change => change.sources?.length)) return receipt;
+  const parents = new Map<string, string>();
+  const find = (key: string): string => {
+    const parent = parents.get(key);
+    if (!parent) return key;
+    const root = find(parent);
+    parents.set(key, root);
+    return root;
+  };
+  const connect = (keys: string[]) => {
+    const [first, ...rest] = keys;
+    if (!first) return;
+    for (const key of rest) {
+      const root = find(first), other = find(key);
+      if (root !== other) parents.set(other, root);
+    }
+  };
+  for (const change of receipt.changes) {
+    const key = changeOwner(change);
+    if (change.retimeBundle) connect([key, `retime:${change.retimeBundle}`]);
+    if (groupFor(change, receipt).kind === 'shared') connect([key, 'shared']);
+    const shot = idOf(change.path[1]), field = fieldOf(change.path[2]);
+    if (!shot || !field || idOf(change.path[3])) continue;
+    // Optional collections can appear/disappear as one diff. Connect their
+    // members even when there are no finer-grained changes in the receipt.
+    for (const value of [change.before, change.after]) {
+      if (!Array.isArray(value)) continue;
+      for (const member of value) {
+        if (member && typeof member === 'object' && 'id' in member && typeof member.id === 'string') {
+          connect([key, ownerKey(shot, field, member.id)]);
+        }
+      }
+    }
+  }
+  const drivers = { event: 'timelineEvents', marker: 'timelineMarkers', dialogue: 'dialogues',
+    'dialogue-anchor': 'dialogueAnchors', audio: 'audioClips' } as const;
+  for (const project of [before, after]) for (const shot of project.shots) {
+    if (!receipt.shotIds.includes(shot.id)) continue;
+    const owner = (field: string, id?: string) => ownerKey(shot.id, field, id);
+    for (const line of shot.dialogues) {
+      if (line.audioClipId) connect([owner('dialogues', line.id), owner('audioClips', line.audioClipId)]);
+    }
+    for (const event of shot.timelineEvents) {
+      if (event.type === 'mouth-pose' && event.dialogueId) {
+        connect([owner('dialogues', event.dialogueId), owner('timelineEvents', event.id)]);
+      }
+    }
+    for (const anchor of shot.dialogueAnchors ?? []) {
+      const linked = [owner('dialogueAnchors', anchor.id), owner('dialogues', anchor.dialogueId)];
+      // Anchor targets may be changed along with the binding. Keep all owner
+      // identities (both before and after) in the same component.
+      const target = anchor.target;
+      linked.push(target.kind === 'event' ? owner('timelineEvents', target.eventId)
+        : target.kind === 'motion' ? owner('layers', target.layerId) : owner('camera'));
+      connect(linked);
+    }
+    for (const cue of shot.effectCues ?? []) {
+      connect([owner('effectCues', cue.id), owner(drivers[cue.driver.kind], cue.driver.id),
+        ...cue.audioClipIds.map(id => owner('audioClips', id)),
+        ...(cue.dialogueIds?.map(id => owner('dialogues', id)) ?? []),
+        ...cue.eventIds.map(id => owner('timelineEvents', id)),
+        ...cue.layerIds.map(id => owner('layers', id)),
+        ...[cue.sourceLayerId, cue.anchorLayerId].flatMap(id => id ? [owner('layers', id)] : []),
+        ...(cue.parentKeys?.map(key => owner('layers', key.layerId)) ?? []),
+        ...(cue.cameraKeyTimes?.length ? [owner('camera')] : [])]);
+    }
+  }
+  const ids = new Map<string, string>();
+  const sourceSelectionIds = receipt.changes.map(change => {
+    const owner = find(changeOwner(change));
+    const id = ids.get(owner) ?? crypto.randomUUID();
+    ids.set(owner, id);
+    return id;
+  });
+  const groupSources = new Map<string, Map<string, NonNullable<Change['sources']>[number]>>();
+  for (const [index, change] of receipt.changes.entries()) {
+    if (!change.sources?.length) continue;
+    const id = sourceSelectionIds[index]!;
+    const sources = groupSources.get(id) ?? new Map();
+    for (const source of change.sources) sources.set(directorSelectionKey(source), source);
+    groupSources.set(id, sources);
+  }
+  const followers = new Set(followingPaths.map(path => JSON.stringify(path)));
+  const changes = receipt.changes.map((change, index) => {
+    if (change.sources?.length || !followers.has(JSON.stringify(change.path))) return change;
+    const sources = groupSources.get(sourceSelectionIds[index]!);
+    // An actual generated follower of one unambiguous candidate is part of
+    // the same selection. Never infer attribution for other unpicked paths.
+    if (sources?.size !== 1) return change;
+    return { ...change, sources: [...sources.values()] };
+  });
+  return DirectorReceiptSchema.parse({ ...receipt, changes, sourceSelectionIds });
+}
+
+export type DirectorSelectionOption = DirectorSelection & { label?: string };
+export function directorSelections(receipt: DirectorReceipt, project?: Project): DirectorSelectionOption[] {
+  const options = receipt.changes.flatMap((change, index) => (change.sources ?? []).map(source => {
+    const selectionId = receipt.sourceSelectionIds?.[index];
+    const selection = { candidateId: source.candidateId, candidateVersion: source.candidateVersion,
+      ...(selectionId && { selectionId }) };
+    const [,, collection, member] = change.path;
+    const shot = project?.shots.find(item => item.id === idOf(change.path[1]));
+    const id = idOf(member);
+    const name = id && (fieldOf(collection) === 'audioClips' ? shot?.audioClips.find(item => item.id === id)?.name
+      : fieldOf(collection) === 'dialogues' ? shot?.dialogues.find(item => item.id === id)?.text : undefined);
+    const label = selectionId && name ? [source.label, name.slice(0, 36)].filter(Boolean).join(' · ') : source.label;
+    return [directorSelectionKey(selection), { ...selection, ...(label && { label }) }] as const;
+  }));
+  return [...new Map(options).values()];
 }
 
 export function directorReverseGroups(receipt: DirectorReceipt): DirectorReverseGroup[] {
@@ -73,17 +189,21 @@ export function directorReverseGroups(receipt: DirectorReceipt): DirectorReverse
 
 export function reverseDirectorReview(current: Project, receipt: DirectorReceipt,
   groups?: readonly DirectorReverseGroup[], selection?: DirectorSelection, preserveConflicts?: true) {
-  // Do not let a caller construct arbitrary inverse paths. Every non-title edit
-  // in one Shot stays together, including anchors, linked clips, and transforms.
+  // Callers choose a recorded scope, never arbitrary inverse paths. The
+  // legacy Shot-level content group stays whole; newer source selections use
+  // the stored dependency groups (including linked clips and retimed keys).
   const selected = groups && new Set(groups.map(groupKey));
-  const target = selection && selectionKey(selection);
-  const changeFrom = (change: AttributedChange) => Boolean(target && change.sources?.some(source => selectionKey(source) === target));
-  const requested = selection ? (receipt.changes as AttributedChange[]).filter(changeFrom) : [];
-  const isExclusive = (change: AttributedChange) => change.sources?.every(source => selectionKey(source) === target);
-  const coupling = (change: AttributedChange) => groupFor(change, receipt).kind === 'shared'
-    ? 'shared' : change.retimeBundle;
+  const target = selection && directorSelectionKey(selection);
+  const scopedIds = new Map(receipt.changes.map((change, index) => [change, receipt.sourceSelectionIds?.[index] ?? undefined]));
+  const keyFor = (source: DirectorSelection, change: Change) =>
+    directorSelectionKey({ ...source, selectionId: scopedIds.get(change) });
+  const changeFrom = (change: Change) => Boolean(target && change.sources?.some(source => keyFor(source, change) === target));
+  const requested = selection ? receipt.changes.filter(changeFrom) : [];
+  const isExclusive = (change: Change) => Boolean(change.sources?.length && change.sources.every(source => keyFor(source, change) === target));
+  const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
+    ? 'shared' : change.retimeBundle);
   const blocked = requested.filter(change => !isExclusive(change) || (coupling(change) !== undefined &&
-    (receipt.changes as AttributedChange[]).some(other => coupling(other) === coupling(change) && (!changeFrom(other) || !isExclusive(other)))));
+    receipt.changes.some(other => coupling(other) === coupling(change) && (!changeFrom(other) || !isExclusive(other)))));
   if (blocked.length && !preserveConflicts) return { project: current, conflicts: blocked.map(change => change.path), keptConflicts: [] };
   let changes = selection ? requested.filter(change => !blocked.includes(change)) : selected
     ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt)))) : receipt.changes;

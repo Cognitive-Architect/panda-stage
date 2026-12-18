@@ -7,7 +7,7 @@ import { LayerService, ShotService } from '../../src/domain';
 import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { prepareDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { prepareDirectorReview, recordDirectorSourceSelections } from '../../src/renderer/shell/desktopAutomationDirector';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -145,6 +145,81 @@ it('restores just the actual selected reversal, never a later manual correction'
     expect(editor.getSnapshot()!.project.shots[0]).toMatchObject({
       name: adopted.shots[0]!.name, audioClips: [{ volume: 0.6 }], dialogues: [{ text: later.shots[0]!.dialogues[0]!.text }],
     });
+  } finally {
+    editor.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('lists and reverses two independently adopted overdubs from the same version by durable selection ID', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-two-selections-'));
+  const root = path.join(directory, '两段配音.pandastage');
+  const sessionId = randomUUID();
+  const source = { candidateId: randomUUID(), candidateVersion: 1, label: '配音 B' };
+  try {
+    const projects = new ProjectService();
+    const { project: opened } = await projects.create(root, { name: '两段配音' });
+    const initial = { ...buildProject(), id: opened.id };
+    const audioId = randomUUID();
+    initial.assets.push({ id: audioId, kind: 'audio', name: '配音', relativePath: 'assets/voice.wav',
+      sha256: 'a'.repeat(64), mimeType: 'audio/wav', durationMs: 1000, usage: 'uncategorized', keywords: [] });
+    const first = initial.shots[0]!;
+    for (const [index, name] of ['片头', '片尾'].entries()) {
+      const clipId = randomUUID();
+      const startMs = 500 * index;
+      first.audioClips.push({ id: clipId, assetId: audioId, name, role: 'dialogue',
+        startMs, endMs: startMs + 400, offsetMs: 0, volume: 1 });
+      first.dialogues.push({ id: randomUUID(), speakerType: 'narrator', audioClipId: clipId,
+        subtitleStyleId: IDS.subtitle, startMs, endMs: startMs + 400, text: name });
+    }
+    const adopted = { ...initial, shots: initial.shots.map(shot => ({ ...shot,
+      audioClips: shot.audioClips.map(clip => ({ ...clip, volume: clip.name === '片头' ? 0.8 : 0.6 })),
+      dialogues: shot.dialogues.map(line => ({ ...line, text: line.text + '采用' })),
+    })) };
+    const review = prepareDirectorReview(initial, adopted, [IDS.shot], '两处同版本采纳');
+    const recorded = recordDirectorSourceSelections({ ...review, changes: review.changes.map(change => ({
+      ...change, sources: [{ ...source, path: change.path }],
+    })) }, initial, adopted);
+    const store = createDirectorReviewStore(directory);
+    await store.save(initial.id, root, recorded);
+    await projects.save(root, adopted);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const reopenedReader = createDirectorReviewStore(directory);
+    const reopened = await reopenedReader.get(initial.id, root, review.id);
+    expect(reopened.sourceSelectionIds).toEqual(recorded.sourceSelectionIds);
+    const run = (receipt: typeof review, action: Record<string, unknown>) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt: receipt,
+        command: { name: 'director.review', session: {
+          sessionId, projectId: initial.id, instanceId: editor.getProjectInstanceId(),
+        }, expectedRevision: editor.getSnapshot()!.revision, action: { reviewId: receipt.id, ...action } },
+      }), () => false);
+    const preview = run(reopened, { kind: 'reverse', preview: true });
+    if (!preview.ok) throw Error(preview.message);
+    const selections = preview.data.selections as Array<typeof source & { selectionId: string }>;
+    expect(selections).toHaveLength(2);
+    expect(selections.every(item => item.candidateId === source.candidateId && item.candidateVersion === 1)).toBe(true);
+    const outro = selections.find(item => item.label.includes('片尾'))!;
+    const selection = { candidateId: source.candidateId, candidateVersion: source.candidateVersion, selectionId: outro.selectionId };
+    expect(run(reopened, { kind: 'reverse', preview: true, selection: { ...selection, selectionId: randomUUID() } }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const operationId = randomUUID();
+    const reverted = run(reopened, { kind: 'reverse', selection, operationId });
+    if (!reverted.ok) throw Error(reverted.message);
+    expect(reverted.data).toMatchObject({ status: 'reversed', changed: true });
+    const reversal = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(reverted.data.directorRevisionReceipt)!;
+    await store.save(initial.id, root, reversal);
+    const assertShot = (outroVolume: number, outroText: string) => {
+      const shot = editor.getSnapshot()!.project.shots[0]!;
+      expect(shot.audioClips.map(clip => clip.volume)).toEqual([0.8, outroVolume]);
+      expect(shot.dialogues.map(line => line.text)).toEqual(['片头采用', outroText]);
+    };
+    assertShot(1, '片尾');
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    expect(run(await reopenedReader.get(initial.id, root, operationId), { kind: 'restore', operationId: randomUUID() }))
+      .toMatchObject({ ok: true, data: { status: 'restored', changed: true } });
+    assertShot(0.6, '片尾采用');
   } finally {
     editor.clear();
     await rm(directory, { recursive: true, force: true });

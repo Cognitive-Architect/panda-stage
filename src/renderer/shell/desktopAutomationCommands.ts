@@ -479,11 +479,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         (action.kind === 'restore' && saved.revisionOf?.kind !== 'reverse')) {
         return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
       }
+      if (action.receiptOnly) return fail('INVALID_REQUEST', 'A receipt lookup cannot dispatch an editor operation.');
       const groups = action.kind === 'reverse' ? action.groups : undefined;
       const selection = action.kind === 'reverse' ? action.selection : undefined;
       const preserveConflicts = action.kind === 'reverse' ? action.preserveConflicts : undefined;
       if (selection && !directorSelections(saved).some(source =>
-        source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion)) {
+        source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion &&
+        source.selectionId === selection.selectionId)) {
         return fail('INVALID_REQUEST', 'A requested source selection does not belong to this Director review.');
       }
       const known = directorReverseGroups(saved);
@@ -498,7 +500,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             conflicts: result.conflicts };
         });
         return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
-          ...(selection && { selection }), selections: directorSelections(saved),
+          ...(selection && { selection }), selections: directorSelections(saved, current.project),
           ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
           wouldChange: reversed.project !== current.project });
       }

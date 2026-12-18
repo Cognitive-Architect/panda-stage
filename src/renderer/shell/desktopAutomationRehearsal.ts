@@ -2,7 +2,7 @@ import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehe
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
-import { prepareDirectorReview } from './desktopAutomationDirector';
+import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -903,8 +903,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const title = action.directorNote ?? (candidate.combined ? candidate.label : undefined);
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
-        const directorReceipt = preparedReceipt && { ...preparedReceipt,
-          changes: withSources(preparedReceipt.changes, candidate.changes) };
+        const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
+          changes: withSources(preparedReceipt.changes, candidate.changes) }, current, rebased.project, candidate.followingPaths);
         if (directorReceipt && new TextEncoder().encode(JSON.stringify(directorReceipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
           throw new Error('Split the combined review into smaller selections before confirming.');
         }

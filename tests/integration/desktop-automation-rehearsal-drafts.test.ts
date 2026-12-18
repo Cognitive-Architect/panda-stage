@@ -528,6 +528,12 @@ it('explicitly keeps a native Project draft across a server restart without expo
       action: { kind: 'detail', reviewId: confirmedMerge.directorReviewId } })).data;
     expect(JSON.stringify(detail)).toContain('片段 A');
     expect(JSON.stringify(detail)).toContain('片段 B');
+    const reversalPreview = (await run('director.review', { session: status.session, expectedRevision: status.revision,
+      action: { kind: 'reverse', preview: true, reviewId: confirmedMerge.directorReviewId } })).data;
+    expect(reversalPreview.selections).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: '片段 A', selectionId: expect.any(String) }),
+      expect.objectContaining({ label: '片段 B', selectionId: expect.any(String) }),
+    ]));
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });

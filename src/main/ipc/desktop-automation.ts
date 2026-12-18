@@ -1908,10 +1908,12 @@ export async function startDesktopAutomation(options: {
             const prior = directorRevisions.get(key);
             if (prior) {
               if (prior.signature !== signature) reply(failure('INVALID_REQUEST', 'This operation ID belongs to another selection.'));
-              else void prior.result.then(settle).then(reply);
+              else void prior.result.then(settle).then(result => reply(
+                edit.receiptOnly && result.ok && result.data.directorReviewStatus === 'recorded'
+                  ? { ok: true, data: { ...result.data, recovered: true, changed: false } } : result));
               return;
             }
-            if (directorRevisions.size >= 128) {
+            if (!edit.receiptOnly && directorRevisions.size >= 128) {
               reply(failure('UNAVAILABLE', 'The current desktop session has too many pending review operations.'));
               return;
             }
@@ -1953,6 +1955,7 @@ export async function startDesktopAutomation(options: {
                 return { ok: true, data: { status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
                   directorReviewId: operationId, directorReviewStatus: 'recorded', recovered: true, changed: false } };
               }
+              if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
               if (!saved) return failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.');
               if (socket.destroyed) return failure('UNAVAILABLE', 'No live requester remains.');
@@ -1967,6 +1970,9 @@ export async function startDesktopAutomation(options: {
               }));
             })();
             const entry: DirectorRevisionEntry = { signature, result };
+            // A read-only lookup for an unknown ID must not reserve the ID
+            // or race with a real, explicitly confirmed command.
+            if (edit.receiptOnly) { void result.then(reply); return; }
             directorRevisions.set(key, entry);
             void result.then(finish).then(reply);
             return;

@@ -1,6 +1,7 @@
 import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
+import { createConnection, type Socket } from 'node:net';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -71,6 +72,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
   const readReviewStill = vi.fn(async (jobId: string, _scope: unknown, shotTimeMs: number) => jobId === comparisonJobId && shotTimeMs === 500
     ? { shotId: observationShotId, shotTimeMs, before: beforeBytes, after: afterBytes } : undefined);
   const senderFrame = { routingId: 3 };
+  let droppedClient: Socket | undefined;
   const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
@@ -79,6 +81,8 @@ it('uses an authenticated receipt to reverse one of three units after a native P
         hasProject: true, dirty: false, paused: false, busy: false,
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
       };
+      if (request.command.name === 'director.review' && request.command.action.kind === 'reverse' &&
+          !request.command.action.preview && result.ok && result.data.changed) droppedClient?.destroy();
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
@@ -198,13 +202,39 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.getSnapshot()!.revision).toBe(state.revision);
     await unlink(unreadable);
-    const reversed = (await run('director.review', reversal)).data;
-    expect(reversed).toMatchObject({ status: 'reversed', changed: true, directorReviewId: operationId, directorReviewStatus: 'recorded' });
-    const arrivedAgain = (await run('director.review', reversal)).data;
-    expect(arrivedAgain).toMatchObject({ status: 'reversed', changed: false, directorReviewId: operationId, recovered: true });
+    const lookup = { ...reversal, action: { ...reversal.action, receiptOnly: true } };
+    // The first request may never have reached Main. Even at the new revision
+    // a receipt-only lookup must not perform the previously previewed edit.
+    editorProjectStore.editProject(value => ({ ...value, name: '回执补查前的独立手修' }), 'Owner 再改');
+    const currentRevision = (await getState()).revision;
+    expect(currentRevision).toBe(state.revision + 1);
+    await expect(run('director.review', { ...lookup, expectedRevision: currentRevision })).rejects
+      .toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision);
+    expect(trackValue()).toBe(400);
+    const wire = JSON.parse(await readFile(file, 'utf8'));
+    let received = '';
+    await new Promise<void>((resolve, reject) => {
+      droppedClient = createConnection({ host: '127.0.0.1', port: wire.port });
+      droppedClient.setTimeout(3000, () => droppedClient?.destroy(new Error('Desktop test request timed out')));
+      droppedClient.on('data', data => { received += data; });
+      droppedClient.once('error', reject);
+      droppedClient.once('close', () => resolve());
+      droppedClient.once('connect', () => droppedClient?.write(JSON.stringify({
+        protocol: wire.protocol, credential: wire.credential, command: {
+          name: 'director.review', ...reversal, expectedRevision: currentRevision,
+        },
+      }) + '\n'));
+    });
+    expect(received).toBe('');
+    droppedClient = undefined;
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
+    const arrivedAgain = (await run('director.review', lookup)).data;
+    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded' });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
-    expect(current.name).toBe('保留后续手修');
+    expect(current.name).toBe('回执补查前的独立手修');
     expect(trackValue()).toBe(120);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots[2]!.name).toBe('修改 2');
@@ -218,7 +248,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       action: { kind: 'restore', reviewId: operationId, operationId: randomUUID() } })).data)
       .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'recorded' });
     expect(trackValue()).toBe(400);
-    expect(editorProjectStore.getSnapshot()!.project.name).toBe('保留后续手修');
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('回执补查前的独立手修');
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });
