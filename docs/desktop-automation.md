@@ -297,6 +297,8 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 使用 `production.status` 查单元结果、提交 revision 和 `directorReviewId`；带 `unit:{id}` 读取候选和前后求值、规划/提交用时。审阅凭证未保留时，已生效的编辑仍按实际结算，不可重放。预算超限标为 `BUDGET_EXHAUSTED`，不清除已完成单元，也不阻止无依赖的合法单元。未知写入可用原 operationId、会话及适用 generation 调 `production.reconcile`；只认同一被授权 Renderer 的原始迟到回执，不重放写入、不自动启动被阻塞单元。没有原始回执时仍标未知。现阶段不把此路径当成跨共享定义的修改、历史画格对照或重启后自动恢复。
 
+**对照两次返工（M51）**：先由剪辑师选两条同类任务的实际回执。在同一桌面会话和工程实例中传 `production.status` 的 `view:"feedback"`，当前任务用外层 `operationId`，早期任务传在 `compare:{operationId}`。报告列出实际单元、从提交到第一次收到已核实的副本／有音轨交付回执的时间（晚补查也会计入，不是产物实际生成时刻），以及仍可读的正式导出统计。单元 ID 只比较两次命名工作流的覆盖差异，不会推断质量或因果。没有相关结果时返回空值，不等于耗时为零；没有步骤记录、未完成或结果不明的任务不比较步骤差异。可选 `earlierNotes`、`currentNotes` 补人工时长、从提出要求算起的首看片时间和等待区间、外部往返及导演意见。并行等待按区间并集，费用明确估算或有记录，人工值不冒充应用实测。原速观感、外部成本、编码实质和安装版交付仍由真实使用核对。
+
 ## 角色兼容换源
 
 `character.appearance.plan` / `character.appearance.apply` 使用角色库「兼容换源」的同一正式计划。以 `state.data.characters[].appearanceSlots` 的 `slot` 及 `state.data.imageAssets` 的图片 ID 组成 `choices: [{ slot, assetId }]`，传入 `session` 和 `characterId`。可附整图 `wholeAdjustment: { scale, offsetX, offsetY }`、明确的 `promote: true`。计划返回 `legacyFaces`（受影响的内置旧表情／口型）：应用时按每项 `sourceAssetId` 在 `legacyFaceChoices` 中指定项目图片 ID 或 `"default"`（暂用新默认外观），不影响表情／口型的轨道身份。计划还返回受影响的镜头、保留的私有外观和冻结来源数量，以及基线 `revision`；应用时以 `expectedRevision` 提交这个版本。应用核对项目内的图片原件，失败不写工程，成功换源进入一次撤销记录。不能将外部路径作为换源候选。可选 `scope`：`{ kind: "project" }`（默认）、`{ kind: "shot", shotId }` 或 `{ kind: "instance", shotId, layerId }`。整图可在 `wholeAdjustment.fit` 指定 `contain`、`native`、`height` 或 `width`。跨项目时先在运行中的桌面调用 `character.appearance.source` 并在原生文件夹窗口选择来源，再把返回的 `sourceToken` 与对应候选图片 ID 交给 plan/apply；预览不复制文件，正式确认才导入实际引用的素材。

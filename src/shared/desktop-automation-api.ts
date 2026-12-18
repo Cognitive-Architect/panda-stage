@@ -1,3 +1,4 @@
+import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { MAX_GAIT_STEPS } from '../domain/models/gaitRhythm';
 import { FootContactObservationSchema, MAX_REFERENCE_FOOT_ANCHORS, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
 import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
@@ -1446,6 +1447,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional() }),
   z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
     view: z.literal('feedback').optional(),
+    compare: ProductionFeedbackComparisonSchema.optional(),
     unit: z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
       offset: TimeMsSchema.max(10_000).optional(), limit: z.number().int().min(1).max(50).optional() }).optional() }),
   z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional() }),

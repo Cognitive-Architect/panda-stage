@@ -368,6 +368,31 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
     const lost = await run('production.reconcile', uncertain);
     expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    const comparisonRequest = { ...uncertain, view: 'feedback', compare: {
+      operationId: args.operationId,
+      earlierNotes: { manualMs: 5000, waiting: [{ startMs: 100, endMs: 800 }, { startMs: 300, endMs: 1200 }] },
+      currentNotes: { manualMs: 4000, waiting: [], directorNotes: '先别把候选当出片。' },
+    } };
+    expect(await run('production.status', comparisonRequest)).toMatchObject({ ok: true, data: {
+      operationId: uncertain.operationId, earlierOperationId: args.operationId, draftOnly: true, comparison: {
+        timeOrigins: { formal: 'application-submit', reported: 'operator-request' },
+        earlier: { status: 'completed', formal: { audioExportReceiptObservedMs: expect.any(Number),
+          copyReceiptObservedMs: null, verifiedMediaCount: 1 }, reported: { waitElapsedMs: 1100 } },
+        current: { status: 'unknown', formal: { audioExportReceiptObservedMs: null, verifiedMediaCount: 0 },
+          reported: { waitElapsedMs: 0, directorNotes: '先别把候选当出片。' } },
+        currentMinusEarlier: { audioExportReceiptObservedMs: null, waitElapsedMs: -1100, manualMs: -1000, visibleTokens: null },
+        steps: null,
+      },
+    } });
+    await expect(run('production.status', { ...comparisonRequest, view: undefined })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    await expect(run('production.status', { ...comparisonRequest, compare: { operationId: uncertain.operationId } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    await expect(run('production.status', { ...comparisonRequest, compare: { operationId: randomUUID() } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('NOT_FOUND'),
+    });
     const draft = await run('production.status', { ...uncertain, view: 'feedback' });
     expect(draft).toMatchObject({ ok: true, data: { draftOnly: true, status: 'unknown', timingEvidence: 'not-recorded',
       issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],

@@ -1,3 +1,4 @@
+import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
@@ -61,6 +62,9 @@ type ProductionReceipt = {
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
+  submittedAt: number;
+  copyReceiptObservedMs?: number;
+  audioReceiptObservedMs?: number;
   result?: DesktopAutomationResult;
   steps?: ProductionStepReceipt[];
   unitDetails?: Map<string, ProductionUnitDetail[]>;
@@ -617,9 +621,17 @@ export async function startDesktopAutomation(options: {
     step.revision = revision;
     const rows = unitDetails(result.data);
     const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
-    if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
+    if (copy.success) {
+      rows.push({ kind: 'project-copy', ...copy.data });
+      job.copyReceiptObservedMs ??= Math.round(performance.now() - job.submittedAt);
+    }
     const output = ProductionMediaDelivery.safeParse(result.data.output);
-    if (output.success) rows.push({ kind: 'media-export', ...output.data });
+    if (output.success) {
+      rows.push({ kind: 'media-export', ...output.data });
+      if (output.data.verification === 'formal-media-probe' && output.data.audioPresent === true) {
+        job.audioReceiptObservedMs ??= Math.round(performance.now() - job.submittedAt);
+      }
+    }
 
     if (rows.length) {
       details.set(unit.id, rows);
@@ -1447,11 +1459,49 @@ export async function startDesktopAutomation(options: {
               complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
             }
           }
+          if (command.name === 'production.status' && command.compare && (command.view !== 'feedback' || command.unit)) {
+            reply(failure('INVALID_REQUEST', 'Feedback comparison requires view feedback, without a unit detail.'));
+            return;
+          }
           if (command.name === 'production.status' && command.view === 'feedback') {
             if (!prior) { reply(failure('NOT_FOUND', 'Production receipt not found in this desktop session.')); return; }
             if (command.unit) { reply(failure('INVALID_REQUEST', 'Request the operation feedback and a unit detail separately.')); return; }
             const status = describeProduction(command.operationId, prior);
             if (!status.ok) { reply(status); return; }
+            if (command.compare) {
+              if (command.compare.operationId === command.operationId) {
+                reply(failure('INVALID_REQUEST', 'Choose two distinct operations to compare.'));
+                return;
+              }
+              const earlier = production.get(productionKey(command.compare.operationId, command.generation));
+              if (!earlier || !sameProductionSession(earlier.session, command.session)) {
+                reply(failure('NOT_FOUND', 'Comparison receipt not found in this Project instance.'));
+                return;
+              }
+              const before = describeProduction(command.compare.operationId, earlier);
+              if (!before.ok) { reply(before); return; }
+              const exportStats = z.object({ elapsedMs: z.number().nonnegative().optional(),
+                renderedFrames: z.number().int().nonnegative().optional(), encoderInputFrames: z.number().int().nonnegative().optional(),
+                encodedReuseFrames: z.number().int().nonnegative().optional() });
+              const evidence = (receipt: ProductionReceipt, operationStatus: unknown) => ({
+                status: operationStatus, steps: (receipt.steps ?? []).map(({ id, status: stepStatus }) => ({ id, status: stepStatus })),
+                copyReceiptObservedMs: receipt.copyReceiptObservedMs, audioReceiptObservedMs: receipt.audioReceiptObservedMs,
+                verifiedMediaCount: [...receipt.unitDetails?.values() ?? []].flat()
+                  .filter(row => row.kind === 'media-export' && row.verification === 'formal-media-probe').length,
+                exports: (receipt.steps ?? []).flatMap(step => {
+                  if (!step.exportJobId) return [];
+                  const native = options.exportJobs?.inspect({ name: 'job.status', jobId: step.exportJobId });
+                  if (!native?.ok || native.data.status !== 'completed' || native.data.jobId !== step.exportJobId ||
+                      native.data.projectId !== receipt.session.projectId || native.data.instanceId !== receipt.session.instanceId ||
+                      native.data.revision !== step.revision) return [];
+                  const stats = exportStats.safeParse(native.data.exportStats);
+                  return stats.success ? [{ jobId: step.exportJobId, ...stats.data }] : [];
+                }),
+              });
+              reply({ ok: true, data: { operationId: command.operationId, earlierOperationId: command.compare.operationId, draftOnly: true,
+                comparison: compareProductionFeedback(evidence(earlier, before.data.status), evidence(prior, status.data.status), command.compare) } });
+              return;
+            }
             const steps = prior.steps ?? [];
             const issues = steps.filter(step => step.status !== 'succeeded' && step.status !== 'running').map(step => ({
               unitId: step.id, status: step.status, ...(step.code ? { code: step.code } : {}),
@@ -1521,7 +1571,7 @@ export async function startDesktopAutomation(options: {
             reply(failure('INVALID_REQUEST', 'This operationId already belongs to a staged script.'));
             return;
           }
-          const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision };
+          const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, submittedAt: performance.now() };
           production.set(key, receipt);
           runProduction(readyWindow, operationId, { name: 'batch', session: command.session,
             expectedRevision: command.expectedRevision, operations: command.operations }, receipt, value => {
@@ -1572,7 +1622,7 @@ export async function startDesktopAutomation(options: {
           reply(failure('INVALID_REQUEST', 'Production units have repeated IDs, unknown dependencies or Shot aliases, or a cycle.'));
           return;
         }
-        const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest };
+        const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest, submittedAt: performance.now() };
         production.set(key, receipt);
         if (typeof input === 'string') {
           const scriptCommand: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
