@@ -1,4 +1,5 @@
-import { groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
+import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
+import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
@@ -257,12 +258,14 @@ type Batch = {
   playback?: { owner: Job; path: string };
   frozenRequest?: string;
   borrowedJobs?: Set<Job>;
-  continuousFrames?: number[]; audit?: { rules: RehearsalObservationAudit; shotId: string };
+  continuousFrames?: number[];
+  picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
+  audit?: { rules: RehearsalObservationAudit; shotId: string };
   alignment?: { referenceId: string; layerId: string };
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
-    soundtrack?: { owner: Job; path: string }; audioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number }>;
+    soundtrack?: { owner: Job; path: string }; audioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
@@ -469,7 +472,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const verify = verifiedFrameReader(job);
     return (job.frames ?? []).filter(frame => verify(frame.path)).map(frame => frame.frameIndex);
   })).size;
+  const retainedContinuousFrames = (batch: Batch, candidateId: string) =>
+    new Map(batch.continuousRows?.get(candidateId)?.jobs.flatMap(job => {
+      const verify = verifiedFrameReader(job);
+      return job.frames?.flatMap(frame => frame.frameIndex !== null && verify(frame.path)
+        ? [[frame.frameIndex, { frame, job }] as const] : []) ?? [];
+    }) ?? []);
   const describeBatch = (batch: Batch, gui = false) => {
+    const pictureRule = batch.audit?.rules.pictureComparison;
+    const pictureRows = pictureRule && batch.picturePairs && batch.continuousFrames && (() => {
+      const a = retainedContinuousFrames(batch, pictureRule.referenceId);
+      const b = retainedContinuousFrames(batch, pictureRule.candidateId);
+      return summarizeRehearsalPixelPairs(pictureRule, batch.continuousFrames!, batch.picturePairs!,
+        frame => a.has(frame) && b.has(frame));
+    })();
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
@@ -521,9 +537,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         })();
         const audit = batch.audit && continuous.finalShotFrame !== undefined ? rehearsalAuditReport({
           shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames!, finalShotFrame: continuous.finalShotFrame,
-          samples: auditedSamples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) }, audioClock: continuous.auditAudio, soundtrack: !!audioPath,
+          samples: auditedSamples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) },
+          audioClock: continuous.auditAudio, soundtrack: !!audioPath, noteSources: continuous.noteSources,
         }) : undefined;
-        return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit }),
+        return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
           ...(!gui && { frames }), missing, totalFrames: frames.length, completedFrames: available.size,
           ...(!gui && audioPath && { audioPath }), ...(continuous.audioError && { audioError: continuous.audioError }),
           ...(error && { error: gui ? '本版未能取全，请查看缺帧范围。' : error }), status: batch.status === 'running' ? 'running'
@@ -816,6 +833,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       (note.layerId && !shot.layers.some(layer => layer.id === note.layerId)))) {
       return fail('INVALID_REQUEST', '审片记录需要所选镜头内的对象和成像范围内的区域。');
     }
+    const picture = action.continuous?.audit?.pictureComparison;
+    if (picture && (!action.candidateIds.includes(picture.referenceId) || !action.candidateIds.includes(picture.candidateId) ||
+      picture.region && !observationRegionFits(picture.region, renderSettings.width, renderSettings.height) ||
+      picture.locationLayerId && !shot.layers.some(layer => layer.id === picture.locationLayerId))) {
+      return fail('INVALID_REQUEST', '像素对照须选择已取样的两个版本，且区域和定位对象有效。');
+    }
     const per = new Map(action.perCandidateSamples?.map(plan => [plan.candidateId, plan]));
     const resolveTimes = (samples: Samples, target: Shot) => samples.kind === 'milestones'
       ? milestoneSamples(target, baseline.project.fps, samples.limit ?? 6, action.layerIds).map(marker => marker.timeMs)
@@ -923,6 +946,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 let finalFrame = Math.max(0, Math.ceil(target.durationMs * preview.fps / 1000) - 1);
                 if (finalFrame > 0 && frameTimeMs(finalFrame, preview.fps) >= target.durationMs) finalFrame--;
                 continuous.finalShotFrame = finalFrame;
+                continuous.noteSources = new Set(batch.audit.rules.notes?.flatMap(note => {
+                  const time = frameTimeMs(note.frame, preview.fps);
+                  return note.candidateId === variant.id && note.source && matchesAuditNoteSource(target, time, note.source, note.layerId)
+                    ? [auditNoteSourceKey(note.frame, note.source, note.layerId)] : [];
+                }) ?? []);
                 const sound = batch.audit.rules.contactSound;
                 if (sound) continuous.auditAudio = readAuditAudioClock(target, preview.fps, sound);
               }
@@ -1005,6 +1033,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
         if (!batch.cancelling && !batch.continuousRows) await summarizeBatch(batch, action, variants, session.projectId);
         if (!batch.cancelling && batch.continuousRows) {
+          if (picture && frameIndexes) {
+            const a = retainedContinuousFrames(batch, picture.referenceId);
+            const b = retainedContinuousFrames(batch, picture.candidateId);
+            batch.picturePairs = await captureRehearsalPixelPairs(picture, renderSettings, frameIndexes, async frame => {
+              const left = a.get(frame), right = b.get(frame);
+              const expectedTime = frameTimeMs(frame, batch.fps!);
+              if (!left || !right || left.frame.shotTimeMs !== expectedTime || right.frame.shotTimeMs !== expectedTime) return;
+              const first = await readCapturedFrame(left.job, left.frame.path, batch);
+              const second = await readCapturedFrame(right.job, right.frame.path, batch);
+              if (first && second) return { frame, timeMs: expectedTime, a: first, b: second };
+            }, () => batch.cancelling);
+          }
           const owner = [...batch.continuousRows.values()].flatMap(row => row.jobs).find(job => job.owned && job.status === 'completed');
           const owned = owner?.owned;
           if (owner && owned) {

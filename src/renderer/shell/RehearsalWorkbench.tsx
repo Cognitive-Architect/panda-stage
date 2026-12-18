@@ -2,6 +2,7 @@ import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
+import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -192,13 +193,23 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }
     const target = current.project.shots.find(item => item.id === shotId);
     if (!target || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
-        (finding.clipId && !target.audioClips.some(clip => clip.id === finding.clipId))) {
+        (finding.clipId && !target.audioClips.some(clip => clip.id === finding.clipId)) ||
+        (finding.source && !matchesAuditNoteSource(target, finding.timeMs, finding.source, finding.layerIds[0]))) {
       setError('当前时间轴没有同一位置或对象。'); return;
     }
     selectionStore.clear();
     audioClipSelectionStore.clear();
     dialogueSelectionStore.clear();
-    if (finding.clipId) audioClipSelectionStore.select(finding.clipId);
+    if (finding.source?.kind === 'dialogue') dialogueSelectionStore.select(finding.source.id);
+    else if (finding.source?.kind === 'audio-clip') audioClipSelectionStore.select(finding.source.id);
+    else if (finding.source?.kind === 'timeline-event') {
+      const event = target.timelineEvents.find(row => row.id === finding.source?.id);
+      if (event) {
+        selectionStore.select(event.layerId);
+        if (event.type === 'character-action') selectionStore.selectCharacterAction(event.id);
+      }
+    }
+    else if (finding.clipId) audioClipSelectionStore.select(finding.clipId);
     else if (finding.layerIds[0]) selectionStore.select(finding.layerIds[0]);
     timelineUiStore.seek(finding.timeMs, target.durationMs);
     onClose();
@@ -619,6 +630,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           const clip = shot.audioClips.find(item => item.id === clipId && !item.muted && item.volume > 0);
           return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
         })).slice(0, 128)}
+        auditLayers={shot.layers.map(layer => ({ id: layer.id, label: layer.name }))}
+        auditSources={[
+          ...shot.dialogues.slice(0, 50).map(row => ({ kind: 'dialogue' as const, id: row.id, label: '对白 · ' + row.text.slice(0, 45) })),
+          ...shot.audioClips.slice(0, 50).map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),
+          ...shot.timelineEvents.slice(0, 50).map(row => ({ kind: 'timeline-event' as const, id: row.id,
+            label: row.type + ' · ' + (shot.layers.find(layer => layer.id === row.layerId)?.name ?? '') + ' · ' + row.startMs + ' ms' })),
+          ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
+        ]}
         jumpToAudit={jumpToAudit}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}

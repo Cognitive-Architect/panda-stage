@@ -1,4 +1,4 @@
-import type { RehearsalAuditFinding, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
@@ -34,7 +34,7 @@ export function readAuditSupportPoint(project: Project, shot: Shot, layers: read
   }
 }
 
-function ranges(frames: readonly number[]): Range[] {
+export function rehearsalAuditRanges(frames: readonly number[]): Range[] {
   const out: Range[] = [];
   for (const frame of frames) {
     const previous = out.at(-1);
@@ -59,9 +59,10 @@ export function readAuditAudioClock(shot: Shot, fps: number, input: NonNullable<
 }
 
 /** First retained evidence per kind/object, independent of capture chunk or retry order. */
-export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, samples, rules, audioClock, soundtrack }:
+export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, samples, rules, audioClock, soundtrack, noteSources }:
 { shotId: string; requestedFrames: readonly number[]; finalShotFrame: number; samples: readonly AuditSample[];
-  rules: RehearsalObservationAudit; audioClock?: AuditAudioClock; soundtrack: boolean }): RehearsalAuditReport {
+  rules: RehearsalObservationAudit; audioClock?: AuditAudioClock; soundtrack: boolean;
+  noteSources?: ReadonlySet<string> }): RehearsalAuditReport {
   const received = new Map(samples.map(sample => [sample.frameIndex, sample]));
   const startFrame = requestedFrames[0]!, endFrame = requestedFrames.at(-1)!;
   const geometryIds = new Set(samples.flatMap(sample => sample.layerIds));
@@ -109,15 +110,17 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   return { shotId, requested: { startFrame, endFrame },
     outsideSelection: [...(startFrame > 0 ? [{ startFrame: 0, endFrame: startFrame - 1 }] : []),
       ...(endFrame < finalShotFrame ? [{ startFrame: endFrame + 1, endFrame: finalShotFrame }] : [])],
-    retainedFrames: ranges(requestedFrames.filter(frame => received.has(frame))),
-    missingFrames: ranges(requestedFrames.filter(frame => !received.has(frame))),
+    retainedFrames: rehearsalAuditRanges(requestedFrames.filter(frame => received.has(frame))),
+    missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
-    supportUnchecked: ranges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    supportUnchecked: rehearsalAuditRanges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),
     authoredNotes: (rules.notes ?? []).map(note => {
       const sample = received.get(note.frame);
-      return { ...note, retainedFrame: !!sample, ...(sample ? { timeMs: sample.shotTimeMs } : {}) };
+      return { ...note, retainedFrame: !!sample, ...(sample ? { timeMs: sample.shotTimeMs } : {}),
+        ...(note.source ? { sourceStatus: sample && noteSources?.has(auditNoteSourceKey(note.frame, note.source, note.layerId))
+          ? 'resolved' as const : 'unavailable' as const } : {}) };
     }),
   };
 }
@@ -156,9 +159,30 @@ export function groupRehearsalAuditSources(
       // A category and object (even at the same beat) do not prove a shared cause.
       append('note:' + candidateId + ':' + index,
         { kind: 'note' }, { candidateId, label, timeMs: note.timeMs, frame: note.frame, layerIds,
-          retained: note.retainedFrame, ...coverage, message: note.text });
+          retained: note.retainedFrame && (!note.source || note.sourceStatus === 'resolved'),
+          ...(note.source && note.sourceStatus === 'resolved' && { source: note.source }), ...coverage, message: note.text });
     }
   }
   return [...groups.values()].sort((left, right) => right.entries.length - left.entries.length ||
     Math.min(...left.entries.map(row => row.frame)) - Math.min(...right.entries.map(row => row.frame)));
+}
+
+export const auditNoteSourceKey = (frame: number, source: AuthoredReviewSource, layerId?: string) => JSON.stringify([frame, source.kind, source.id, layerId]);
+
+/** Source locations are exact candidate-native objects, never selected by
+ * display names or a nearest position. Zero-length markers are exact points. */
+export function matchesAuditNoteSource(shot: Shot, timeMs: number, source: AuthoredReviewSource, layerId?: string): boolean {
+  if (timeMs >= shot.durationMs || layerId && !shot.layers.some(row => row.id === layerId)) return false;
+  const active = (row: { startMs: number; endMs: number }) =>
+    row.startMs === row.endMs ? timeMs === row.startMs : row.startMs <= timeMs && timeMs < row.endMs;
+  switch (source.kind) {
+    case 'dialogue': return shot.dialogues.some(row => row.id === source.id && active(row) &&
+      (!layerId || row.speakerLayerId === layerId));
+    case 'audio-clip': return shot.audioClips.some(row => row.id === source.id && active(row) &&
+      (!layerId || shot.effectCues?.some(cue => cue.audioClipIds.includes(row.id) && cue.sourceLayerId === layerId)));
+    case 'timeline-event': return shot.timelineEvents.some(row => row.id === source.id && active(row) &&
+      (!layerId || row.layerId === layerId));
+    case 'marker': return !!shot.timelineMarkers?.some(row => row.id === source.id && row.timeMs === timeMs &&
+      (!layerId || row.footContact?.layerId === layerId));
+  }
 }

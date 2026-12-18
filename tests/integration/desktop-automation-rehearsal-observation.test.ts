@@ -37,11 +37,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
   for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
   const audioId = randomUUID(), cueId = randomUUID(), audioClipId = randomUUID();
-  const landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
+  const seamMarkerId = randomUUID(), landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
   const timelineMarkers = [{ id: landingId, name: '左脚 1', timeMs: frameTimeMs(20), footContact: {
     layerId: IDS.layerChar, side: 'left', occurrence: 1, phase: 'landing', origin: 'observed',
     source: { version: referenceHash, frame: 25, fps: 30 },
-  } }];
+  } }, { id: seamMarkerId, name: '单帧原位', timeMs: frameTimeMs(32) }];
   const project = ProjectSchema.parse({
     ...source,
     characters: [{ ...source.characters[0], baseAssetId: IDS.assetBg,
@@ -102,7 +102,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       const draft = ProjectSchema.parse(loaded.project);
       const row = evaluateExportShotAtTime(draft, draft.shots[0]!, request.shotLocalTimeMs!);
       const x = row.layers[0]!.x;
-      const frame = new Uint8Array([x % 255, request.frameIndex, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const baselineX = evaluateExportShotAtTime(project, project.shots[0]!, frameTimeMs(32)).layers[0]!.x;
+      const oneFrame = request.shotLocalTimeMs === frameTimeMs(32) && x !== baselineX;
+      const frame = new Uint8Array([x % 255, request.frameIndex, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, oneFrame ? 240 : 0, 0, 0, 255]);
       return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: frame })) };
     },
     cancelJob: () => true,
@@ -211,7 +213,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       continuous: { startFrame: 20, endFrame: 38, alignFootContactLayerId: IDS.layerChar, audit: {
         ...(testAudio && { contactSound: { cueId, clipId: audioClipId, expectedOffsetMs: 0 } }),
         notes: [{ category: 'seam', frame: 32, candidateId: candidateIds[0], text: '人工检查标注',
-          layerId: IDS.layerChar, region: { x: 0, y: 0, width: 2, height: 2 } }],
+          source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
+          region: { x: 0, y: 0, width: 2, height: 2 } }],
+        pictureComparison: { referenceId: started.setId, candidateId: candidateIds[0], region: { x: 1, y: 1, width: 1, height: 1 },
+          locationLayerId: IDS.layerChar },
       }, follow: { width: 2, height: 2,
         tracks: [{ candidateId: started.setId, frames: [{ frameIndex: 20, points: [{ x: 1, y: 1 }] }] }],
       } },
@@ -231,8 +236,14 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       })]) });
     expect(first.authoredNotes).toEqual([]);
     expect(continuous.candidates[1].audit.authoredNotes).toMatchObject([{
-      category: 'seam', frame: 32, retainedFrame: true, timeMs: frameTimeMs(32), layerId: IDS.layerChar,
+      category: 'seam', frame: 32, retainedFrame: true, timeMs: frameTimeMs(32), sourceStatus: 'resolved',
+      source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
     }]);
+    const changedFrame = { frame: 32, timeMs: frameTimeMs(32), changedPixels: 1, bounds: { x: 1, y: 1, width: 1, height: 1 } };
+    expect(continuous.candidates[1].audit.pictureEvidence).toMatchObject({
+      referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }], unexamined: [],
+      changes: [changedFrame], firstChangeCertainInRange: true,
+    });
     if (testAudio) expect(first.findings).toContainEqual(expect.objectContaining({
       code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20, actualOffsetMs: -frameTimeMs(20), clipId: audioClipId,
     }));
@@ -289,6 +300,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         missingFrames: [{ startFrame: 23, endFrame: 23 }], findings: expect.arrayContaining([
           expect.objectContaining({ code: 'off-canvas', frame: 32, firstCertainInRange: false }),
         ]) });
+      expect(partial.candidates[1].audit.pictureEvidence).toMatchObject({
+        unexamined: [{ startFrame: 23, endFrame: 23 }], changes: [changedFrame], firstChangeCertainInRange: false,
+      });
       expect(partial.candidates[0].frames[3].path).toBeNull();
       expect(partial.candidates[0].frames[4].path).toEqual(expect.any(String));
       const scoped = observation.controls(partialId, root, session, revision, 'status');
@@ -316,6 +330,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(loads).toHaveLength(loadsBeforeRepair + 1);
       expect(renderedTimes.slice(framesBeforeRepair)).toEqual([frameTimeMs(23, project.fps)]);
       expect(repaired.playbackPath).not.toBe(partial.playbackPath);
+      expect(repaired.candidates[1].audit.pictureEvidence).toMatchObject({
+        unexamined: [], changes: [changedFrame], firstChangeCertainInRange: true,
+      });
       for (const [candidate, row] of repaired.candidates.entries()) {
         for (const [frame, value] of row.frames.entries()) {
           if (candidate === 0 && frame === 3) expect(value.path).toEqual(expect.any(String));

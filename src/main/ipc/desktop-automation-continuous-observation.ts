@@ -108,12 +108,25 @@ const columns=candidates.map(candidate=>{
       button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
       line.append(button);audit.append(line);
     }
+    const picture=candidate.audit.pictureEvidence;
+    if(picture){
+      const status=create('p'), frameRanges=rows=>rows.map(row=>'F'+row.startFrame+(row.endFrame===row.startFrame?'':'–F'+row.endFrame)).join('、');
+      status.textContent='像素证据（非自动穿帮）：'+(frameRanges(picture.compared)||'无')+'；未查：'+(frameRanges(picture.unexamined)||'无');
+      audit.append(status);
+      for(const change of picture.changes){
+        const n=candidate.frames.findIndex(frame=>frame.frameIndex===change.frame&&frame.src), button=create('button');
+        button.type='button';button.disabled=n<0;
+        button.textContent='F'+change.frame+' · 像素差 '+change.changedPixels;
+        button.onclick=()=>{viewClock.value='real';move(n);syncAudio();};audit.append(button);
+      }
+    }
     for(const note of candidate.audit.authoredNotes){
       const line=create('p'), button=create('button'), description=create('span');
       const target=candidate.frames.findIndex(frame=>frame.frameIndex===note.frame&&frame.src);
       button.type='button';button.disabled=target<0;button.textContent='人工 · F'+note.frame+' · '+authoredLabels[note.category];
       button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
-      description.textContent=' '+note.text;line.append(button,description);audit.append(line);
+      description.textContent=' '+note.text+(note.possibleCause?' · 人工推测：'+note.possibleCause:'')+
+        (note.sourceStatus==='unavailable'?' · 未核到源位置':'');line.append(button,description);audit.append(line);
     }
     section.append(audit);
   }
