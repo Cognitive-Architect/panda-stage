@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { characterBoneProtectedPartIds, resolveCharacterBoneTree } from '../character-bone-pose';
+import { contactHandBones } from '../character-semantic-slots';
 import {
   applyCharacterEndEffectorLocks, characterEndEffectorLayerStageMatrix, CHARACTER_END_EFFECTOR_LOCK_TOLERANCE,
   evaluateCharacterBonePoseFromValues, resolveCharacterEndEffectorLockChain,
@@ -9,7 +10,7 @@ import {
 import { createCharacterPartAnimationClip, resolveCharacterActionForLayer } from '../character-part-animation';
 import { evaluatePreparedShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, layerPoseMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
-import { LayeredCharacterActionSchema, type AdaptivePartsCharacter } from '../models/character';
+import { LayeredCharacterActionSchema } from '../models/character';
 import { DoorGripInputSchema, type DoorGripInput } from '../models/doorGrip';
 import type { Layer, LayerParentKey } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
@@ -36,15 +37,7 @@ class DoorGripLimit extends Error {
   constructor(readonly frame: number, message: string) { super(message); }
 }
 
-/** Select only unambiguous formal hand leaves; no generic limb/prop is a hand. */
-export function doorGripHands(rig: AdaptivePartsCharacter) {
-  const bones = rig.bones ?? [];
-  const parents = new Set(bones.map(row => row.parentBoneId));
-  return (['hand.L', 'hand.R'] as const).flatMap(slot => {
-    const leaves = bones.filter(row => !parents.has(row.id) && row.semanticSlot === slot);
-    return leaves.length === 1 ? leaves : [];
-  });
-}
+export const doorGripHands = contactHandBones;
 
 function around(hinge: Point, radians: number): AffineMatrix2D {
   const a = Math.cos(radians), b = Math.sin(radians);

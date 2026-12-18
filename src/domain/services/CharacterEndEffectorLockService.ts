@@ -54,6 +54,7 @@ export interface CharacterEndEffectorLockCreateInput {
   readonly boneId: string;
   readonly space: CharacterEndEffectorLockSpace;
   readonly target: CharacterEndEffectorLockTarget;
+  readonly targetSamples?: CharacterEndEffectorLock['targetSamples'];
   readonly footRotationDeg?: number;
   readonly weight?: number;
   readonly activeRange?: { readonly startMs: number; readonly endMs: number };
@@ -234,6 +235,7 @@ export class CharacterEndEffectorLockService {
       boneId: input.boneId,
       space: input.space,
       target: input.target,
+      ...(input.targetSamples && { targetSamples: input.targetSamples }),
       ...(input.footRotationDeg === undefined ? {} : { footRotationDeg: input.footRotationDeg }),
       ...(input.weight === undefined ? {} : { weight: input.weight }),
       ...(input.activeRange === undefined ? {} : { activeRange: input.activeRange }),
@@ -255,6 +257,7 @@ export class CharacterEndEffectorLockService {
       boneId: existing.boneId,
       space: patch.space ?? existing.space,
       target: patch.target ?? existing.target,
+      ...(!patch.target && existing.targetSamples && { targetSamples: existing.targetSamples }),
       ...(patch.footRotationDeg === null
         ? {}
         : { footRotationDeg: patch.footRotationDeg ?? existing.footRotationDeg }),

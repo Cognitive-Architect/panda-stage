@@ -2641,7 +2641,12 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(true);
   };
 
-  const openDraftPreview = (draft: Project, startMs = 0): void => {
+  const openDraftPreview = (draft: Project, startMs = 0, fullProject = false): void => {
+    const shotId = shotStore.getCurrentShotId();
+    if (fullProject && shotId) {
+      openGenesisPreview.current(draft, shotId, 'project');
+      return;
+    }
     if (productPreviewOpenRef.current) return;
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;

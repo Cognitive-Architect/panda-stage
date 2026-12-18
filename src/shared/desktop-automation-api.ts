@@ -1,5 +1,6 @@
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
+import { PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
@@ -825,6 +826,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     basis: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('frozen'), jobId: z.uuid(), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('live-reviewed') })]), ...Scene, expectedRevision: TimeMsSchema,
     locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional() }),
+  z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema, previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema }),
   z.strictObject({ name: z.literal('prop.rebound.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: PropReboundInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),

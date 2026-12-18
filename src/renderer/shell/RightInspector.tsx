@@ -1,5 +1,6 @@
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { DoorGripControl } from '../features/properties/DoorGripControl';
+import { PropHandoffControl } from '../features/properties/PropHandoffControl';
 import { PropReboundControl } from '../features/properties/PropReboundControl';
 import type { Project } from '../../domain/models/project';
 import { SeatSupportControl } from '../features/properties/SeatSupportControl';
@@ -353,7 +354,7 @@ export interface RightInspectorProps {
   layerListDocked?: boolean;
   editingSuspended?: boolean;
   onClose?(): void;
-  onPreviewDraft?(project: Project, startMs: number): void;
+  onPreviewDraft?(project: Project, startMs: number, fullProject?: boolean): void;
 }
 
 export function RightInspector({
@@ -922,6 +923,8 @@ export function RightInspector({
         shot={currentShot}
       />
       {snapshot && <DoorGripControl key={`door:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}

@@ -304,6 +304,10 @@ export const CharacterEndEffectorLockSchema = z
     boneId: IdSchema,
     space: z.enum(CHARACTER_END_EFFECTOR_LOCK_SPACES),
     target: CharacterEndEffectorLockTargetSchema,
+    /** Optional editable Shot-time contact trajectory in the lock's own space. */
+    targetSamples: z.array(z.strictObject({
+      timeMs: MillisecondsSchema, point: CharacterEndEffectorLockTargetSchema,
+    })).min(2).max(145).refine(samples => samples.every((sample, i) => !i || sample.timeMs > samples[i - 1]!.timeMs)).optional(),
     /** Optional held foot direction; degrees counter-clockwise from +X in the lock's own space. */
     footRotationDeg: FiniteNumberSchema.min(-360).max(360).optional(),
     /** Solver authority in (0, 1]; missing means a full lock (1). */

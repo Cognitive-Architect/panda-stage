@@ -1,5 +1,6 @@
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
+import { planPropHandoff } from '../../domain/services/PropHandoffService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -604,6 +605,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
+      const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);
+      if (command.name === 'prop.handoff.plan') {
+        const previewed = command.previewInEditor ? previewDraft(project, command.shotId, receipt.split || receipt.transfer ? 'project' : 'shot') : false;
+        return { ok: true, data: { ...receipt, status: 'planned', previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳双人道具交接');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.rebound.plan' || command.name === 'prop.rebound.apply') {
       const plan = planPropRebound(current.project, { shotId: command.shotId, ...command.input });

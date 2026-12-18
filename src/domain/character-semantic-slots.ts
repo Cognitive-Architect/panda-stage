@@ -330,6 +330,17 @@ export function resolveCharacterSemanticBoneSlots(
   return byBoneId;
 }
 
+/** Contact solvers require explicitly mapped, unambiguous hand leaves.
+ * Do not infer a safe attachment point from a display name or general rig role. */
+export function contactHandBones(rig: AdaptivePartsCharacter) {
+  const bones = rig.bones ?? [];
+  const parents = new Set(bones.map(row => row.parentBoneId));
+  return (['hand.L', 'hand.R'] as const).flatMap(slot => {
+    const matches = bones.filter(row => row.semanticSlot === slot);
+    return matches.length === 1 && !parents.has(matches[0]!.id) ? matches : [];
+  });
+}
+
 export function characterSemanticBoneSlotIndex(
   character: AdaptivePartsCharacter,
 ): ReadonlyMap<CharacterSemanticSlot, CharacterSemanticBoneSlot> {
