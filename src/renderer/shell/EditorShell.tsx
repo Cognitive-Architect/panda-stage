@@ -149,6 +149,7 @@ import { useDesktopAutomation } from './useDesktopAutomation';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
 import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
+import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
@@ -1093,14 +1094,17 @@ export function EditorShell(): React.JSX.Element {
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
     const { draftId, revision, session, imageIds, unlistedImagesUnavailable,
-      historicalAudioUnavailable, historicalVideoUnavailable } = retainedRehearsalPreview;
+      historicalAudioIds, liveAudioIds, historicalAudioUnavailable, historicalVideoUnavailable } = retainedRehearsalPreview;
     return {
-      audio: {
-        // Live catalog metadata cannot describe historical bytes.
-        getAudioInfo: async () => null,
-        readAudio: ({ assetId, sha256 }) =>
+      audio: createRetainedProductPreviewAudioSource({
+        historicalAudioIds, liveAudioIds,
+        readHistorical: ({ assetId, sha256 }) =>
           window.pandaStage.desktopAutomation.readRehearsalAudio({ draftId, revision, session, assetId, sha256 }),
-      },
+        live: {
+          getAudioInfo: request => window.pandaStage.assets.getAudioInfo(request),
+          readAudio: request => window.pandaStage.assets.readAudio(request),
+        },
+      }),
       image: async request => {
         const { assetId, sha256 } = request;
         if (imageIds.has(assetId)) {

@@ -3,6 +3,7 @@ import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCover
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
+import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { Project } from '../../domain/models/project';
 import {
   analyzeRehearsalSharedImpact,
@@ -26,6 +27,8 @@ type Candidate = { id: string; label: string; version: number; parentIds: string
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
+  retainedOrigin?: RehearsalDraft;
+  originalAudioIds?: ReadonlySet<string>;
   candidates: Map<string, Candidate>;
 };
 type Editor = {
@@ -62,16 +65,38 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const cost = JSON.stringify(changes).length * 2 + 256;
     const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
-    const retained = parents.length === 1 ? parents[0]?.retained : undefined;
-    const inheritedImages = retained?.imageLayerSources?.filter(source => {
-      const actual = project.shots.find(shot => shot.id === source.shotId)?.layers.find(layer => layer.id === source.layerId)?.source;
-      return actual?.kind === 'asset' && actual.assetId === source.assetId;
-    });
     const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
       parentIds: parents.map(parent => parent.id), project, changes, cost,
-      retained: retained ? { ...retained, imageLayerSources: inheritedImages } : undefined };
+      retained: scopedRetainedMedia(set, project) };
     set.candidates.set(candidate.id, candidate);
     return candidate;
+  }
+  function scopedAudioIds(project: Project, shotIds: string[]) {
+    return new Set(project.shots.filter(shot => shotIds.includes(shot.id))
+      .flatMap(shot => resolveCompositionAudioClips(project, shot).map(clip => clip.assetId)));
+  }
+  function scopedRetainedMedia(set: Set, project: Project): RehearsalDraft | undefined {
+    const origin = set.retainedOrigin;
+    if (!origin) return undefined;
+    // All parents of a combine are from one set; only resume can supply its
+    // one retained source. Keep evidence for the final projection, not the
+    // union of parent previews (which includes paths the user did not pick).
+    const shots = project.shots.filter(shot => set.shotIds.includes(shot.id));
+    const used = new Set(collectExportPreparationMedia({ ...project, shots }).map(({ asset }) => asset.id));
+    const imageLayerSources = origin.imageLayerSources?.filter(({ shotId, layerId, assetId }) => {
+      const actual = shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.source;
+      return used.has(assetId) && actual?.kind === 'asset' && actual.assetId === assetId;
+    });
+    const unfrozenMedia = origin.unfrozenMedia?.filter(asset => used.has(asset.id));
+    const unknownUnfrozenCount = Math.max(0, (origin.unfrozenMediaCount ?? 0) - (origin.unfrozenMedia?.length ?? 0));
+    return {
+      ...origin, imageLayerSources, unfrozenMedia,
+      unfrozenMediaCount: (unfrozenMedia?.length ?? 0) + unknownUnfrozenCount,
+      images: origin.images?.filter(asset => used.has(asset.id)),
+      audio: origin.audio?.filter(asset => used.has(asset.id)),
+      missingImageIds: origin.missingImageIds?.filter(id => used.has(id)),
+      missingAudioIds: origin.missingAudioIds?.filter(id => used.has(id)),
+    };
   }
   function use(set: Set) {
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512);
@@ -139,14 +164,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       const verifiedProject = parseProjection(presentation);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
-        revision: editor.current.revision, base: parseProjection(base), scopeOptions, candidates: new Map() };
+        revision: editor.current.revision, base: parseProjection(base), scopeOptions, retainedOrigin: draft,
+        originalAudioIds: new Set([
+          ...scopedAudioIds(verifiedProject, draft.shotIds),
+          ...(draft.audio ?? []).map(asset => asset.id),
+          ...(draft.unfrozenMedia ?? []).filter(asset => asset.kind === 'audio').map(asset => asset.id),
+        ]),
+        candidates: new Map() };
       const candidate = makeCandidate(set, draft.label, verifiedProject, []);
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
-      candidate.retained = draft;
       sets.set(set.id, set);
       return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base),
-        ...retainedRehearsalCoverage(draft), rebaseConflicts: rebased.conflicts });
+        ...retainedRehearsalCoverage(candidate.retained!), rebaseConflicts: rebased.conflicts });
     }
 
     const set = sets.get(action.setId);
@@ -173,6 +203,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       };
     }
     const scopedShotIds = set.shotIds;
+    const originalAudioIds = set.originalAudioIds;
     function changedMedia(candidate: Candidate): string[] {
       if (!candidate.retained?.images?.length && !candidate.retained?.audio?.length) return [];
       const current = new Map(editor.current.project.assets.map(asset => [asset.id, asset.sha256]));
@@ -185,6 +216,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (actual?.kind !== 'asset' || actual.assetId !== source.assetId) versions.push(source.assetId);
       }
       return [...new Set(versions)];
+    }
+    function scopedPreviewAudio(candidate: Candidate, mediaListIncomplete = false) {
+      const historicalAudioIds = new Set<string>();
+      const liveAudioIds = new Set<string>();
+      let historicalAudioUnavailable = mediaListIncomplete;
+      const pinned = new Set(candidate.retained?.audio?.map(asset => asset.id));
+      const missing = new Set(candidate.retained?.missingAudioIds);
+      for (const id of scopedAudioIds(candidate.project, scopedShotIds)) {
+        if (originalAudioIds?.has(id)) {
+          historicalAudioIds.add(id);
+          if (!pinned.has(id) || missing.has(id)) historicalAudioUnavailable = true;
+        } else {
+          liveAudioIds.add(id);
+        }
+      }
+      return { historicalAudioIds, liveAudioIds, historicalAudioUnavailable };
     }
     const retainedDraft = (candidate: Candidate, changes: RehearsalChange[], draftId: string, beforeConfirmation = false, baseline = editor.current.project) => {
       // Scope the capture to assets actually used in the candidate's Shots,
@@ -259,7 +306,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const candidate = find(id);
           const retained = candidate.retained;
           return changedMedia(candidate).length > 0 || !!retained?.imageManifestTruncated || !!retained?.unfrozenMediaCount ||
-            !!retained?.missingImageIds?.length || !!retained?.missingAudioIds?.length;
+            !!retained?.missingImageIds?.length || (!!retained && scopedPreviewAudio(candidate).historicalAudioUnavailable);
         })) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Use the retained candidate preview for historical media. The live observation uses current source assets.' };
         }
@@ -469,14 +516,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const view = projectWithRetainedImages(candidate);
         const unavailable = new Set(retained?.unfrozenMedia?.map(asset => asset.id));
         const mediaListIncomplete = (retained?.unfrozenMediaCount ?? 0) > unavailable.size;
-        const historicalAudioUnavailable = !!retained?.missingAudioIds?.length || mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'audio') === true;
         const historicalVideoUnavailable = mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'video') === true;
         const preview = historicalVideoUnavailable ? { ...view,
           assets: view.assets.filter(asset => asset.kind !== 'video' || (!mediaListIncomplete && !unavailable.has(asset.id))),
         } : view;
         if (!set.shotIds.includes(action.shotId) || !editor.preview(preview, action.shotId, retained ? {
           draftId: retained.id, revision: editor.current.revision, session, imageIds,
-          unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable, historicalAudioUnavailable,
+          ...scopedPreviewAudio(candidate, mediaListIncomplete),
+          unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable,
         } : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }

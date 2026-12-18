@@ -1963,8 +1963,10 @@ export async function startDesktopAutomation(options: {
               if (!socket.destroyed) dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, draft);
             }, () => reply(failure('NOT_FOUND', 'No readable rehearsal draft belongs to this Project and root.')));
           } else {
-            void rehearsalDrafts.discard(command.session.projectId, scope.root, action.draftId).then(
-              () => reply({ ok: true, data: { status: 'discarded', draftId: action.draftId } }),
+            void rehearsalDrafts.discard(command.session.projectId, scope.root, action.draftId, action.expectedSource).then(
+              status => reply(status === 'changed'
+                ? failure('REVISION_CONFLICT', 'This retained draft changed. Select it again before removing it.')
+                : { ok: true, data: { status: 'discarded', draftId: action.draftId } }),
               () => reply(failure('NOT_FOUND', 'No removable rehearsal draft belongs to this Project and root.')));
           }
         });

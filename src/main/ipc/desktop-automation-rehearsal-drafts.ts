@@ -200,10 +200,11 @@ export function createRehearsalDraftStore(userData: string) {
       }
       return { summaries, offset, total: drafts.length, unreadableCount: Math.min(Math.max(0, drafts.length - offset), limit) - summaries.length };
     },
-    async discard(projectId: string, root: string, draftId: string) {
+    async discard(projectId: string, root: string, draftId: string, expectedSource?: RehearsalDraft['source']) {
       const file = await filename(projectId, root, draftId);
-      await writes.runExclusive(path.dirname(file), async () => {
+      return writes.runExclusive(path.dirname(file), async () => {
         const draft = await store.get(projectId, root, draftId);
+        if (expectedSource && !isDeepStrictEqual(draft.source, expectedSource)) return 'changed';
         await unlink(file);
         const unusedHashes = new Set([...draft.images ?? [], ...draft.audio ?? []].flatMap(image => image.sha256 ? [image.sha256] : []));
         if (!unusedHashes.size) return;

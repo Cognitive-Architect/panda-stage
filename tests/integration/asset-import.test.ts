@@ -29,6 +29,8 @@ import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSys
 import { ProjectService } from '../../src/main/services/ProjectService';
 
 const fixtureDirectory = path.resolve('tests/fixtures/assets');
+// Three 8x8 colour frames of 10, 120 and 40ms, with a loop extension.
+const VARIABLE_DURATION_GIF = Buffer.from('R0lGODlhCAAIAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwAAAAACAAIAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBDAABACwAAAAACAAIAIEAgAAAAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBBAABACwAAAAACAAIAIEAAP8AAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAA7', 'base64');
 const temporaryDirectories: string[] = [];
 const IDS = Array.from(
   { length: 40 },
@@ -155,8 +157,7 @@ describe('asset import integration', () => {
   it('imports an authorised animated GIF and reopens the exact variable-duration reference frame', async () => {
     const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
     const sourcePath = path.join(parent, '合法参考.gif');
-    // Three 8x8 colour frames with 10, 120 and 40ms delays, including a loop extension.
-    await writeFile(sourcePath, Buffer.from('R0lGODlhCAAIAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwAAAAACAAIAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBDAABACwAAAAACAAIAIEAgAAAAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBBAABACwAAAAACAAIAIEAAP8AAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAA7', 'base64'));
+    await writeFile(sourcePath, VARIABLE_DURATION_GIF);
     const sourceHash = await hash(sourcePath);
     const ffmpeg = new FFmpegAdapter(process.platform === 'win32' ? {
       ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
@@ -183,6 +184,45 @@ describe('asset import integration', () => {
     } finally {
       await reader.dispose();
     }
+  }, 20_000);
+
+  it('reimports a missing GIF copy and only reuses a readable, matching range in the same batch', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const sourcePath = path.join(parent, 'replaceable-reference.gif');
+    await writeFile(sourcePath, VARIABLE_DURATION_GIF);
+    const ffmpeg = new FFmpegAdapter(process.platform === 'win32' ? {
+      ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+      ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe'),
+    } : {});
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId, videoProbe: ffmpeg });
+    const sourceHash = await hash(sourcePath);
+    const full = { sourcePath, declaredMimeType: 'image/gif' };
+    const cut = { ...full, referenceRange: { startMs: 10, endMs: 140 } };
+    const imported = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0, candidates: [full] });
+    const missing = imported.results[0]!.asset!;
+    await rm(path.join(projectRoot, missing.relativePath));
+
+    const snapshot = getCurrentProjectSnapshot();
+    const retry = await service.importCandidates({ projectRoot, project: snapshot.project,
+      baseRevision: snapshot.revision, candidates: [full, cut, full, cut] });
+    const [liveFull, liveCut, dupFull, dupCut] = retry.results;
+    expect(retry.results.map(result => result.status)).toEqual(['imported', 'imported', 'duplicate', 'duplicate']);
+    expect(liveFull?.asset?.id).not.toBe(missing.id);
+    expect(liveCut?.asset?.id).not.toBe(liveFull?.asset?.id);
+    expect(dupFull?.duplicateOfAssetId).toBe(liveFull?.asset?.id);
+    expect(dupCut?.duplicateOfAssetId).toBe(liveCut?.asset?.id);
+    expect(await hash(path.join(projectRoot, liveFull!.asset!.relativePath))).toBe(sourceHash);
+    expect(await hash(path.join(projectRoot, liveCut!.asset!.relativePath))).toBe(sourceHash);
+    expect(await hash(sourcePath)).toBe(sourceHash);
+
+    await writeFile(path.join(projectRoot, liveCut!.asset!.relativePath), 'not the original bytes');
+    const updated = getCurrentProjectSnapshot();
+    const repaired = await service.importCandidates({ projectRoot, project: updated.project,
+      baseRevision: updated.revision, candidates: [cut, full] });
+    expect(repaired.results.map(result => result.status)).toEqual(['imported', 'duplicate']);
+    expect(repaired.results[0]?.asset?.id).not.toBe(liveCut?.asset?.id);
+    expect(repaired.results[1]?.duplicateOfAssetId).toBe(liveFull?.asset?.id);
+    expect(await hash(path.join(projectRoot, repaired.results[0]!.asset!.relativePath))).toBe(sourceHash);
   }, 20_000);
 
   it('indexes and decodes only an authorised short window of a 41s, 30fps reference', async () => {

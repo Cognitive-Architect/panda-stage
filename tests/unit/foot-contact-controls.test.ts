@@ -7,6 +7,7 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { ProjectSchema } from '../../src/domain/models/project';
 import { IDS, buildProject } from './domain/testProject';
 
 it('rejects a picked point after a seek, a changed range, or a formal edit, while stable picks save', async () => {
@@ -18,10 +19,10 @@ it('rejects a picked point after a seek, a changed range, or a formal edit, whil
   timelineUiStore.seek(frameTimeMs(20), duration);
   let accept: Parameters<RequestFootContactPick>[1] | undefined;
   const onPick: RequestFootContactPick = (layer, apply) => { expect(layer).toBe(IDS.layerChar); accept = apply; };
-  function Editor() {
+  function Editor({ suspended }: { suspended?: boolean }) {
     const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
     return createElement(FootContactControls, { shot: snapshot!.project.shots[0]!, layerId: IDS.layerChar,
-      onPick, onClose() {} });
+      onPick, onClose() {}, suspended });
   }
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
@@ -33,7 +34,7 @@ it('rejects a picked point after a seek, a changed range, or a formal edit, whil
   });
   const markers = () => editorProjectStore.getSnapshot()!.project.shots[0]!.timelineMarkers ?? [];
   try {
-    await act(() => root.render(createElement(Editor)));
+    await act(() => root.render(createElement(Editor, {})));
     await click('点鞋跟');
     await act(() => accept?.({ point: { x: 50, y: 60 } }));
     await act(() => timelineUiStore.seek(frameTimeMs(38), duration));
@@ -49,9 +50,32 @@ it('rejects a picked point after a seek, a changed range, or a formal edit, whil
     expect(host.textContent).not.toContain('重选鞋跟');
     await click('点鞋跟');
     await act(() => accept?.({ point: { x: 200, y: 300 } }));
+    await click('点前掌');
+    const stale = accept;
+    await act(() => root.render(createElement(Editor, { suspended: true })));
+    expect(host.querySelector('[data-testid="foot-contact-controls"]')).toBeNull();
+    await act(() => stale?.({ point: { x: 80, y: 100 } }));
+    await act(() => root.render(createElement(Editor, {})));
+    await act(() => stale?.({ point: { x: 80, y: 100 } }));
+    expect(host.textContent).toContain('重选鞋跟');
+    expect(host.textContent).not.toContain('重选前掌');
+    await click('点前掌');
+    await act(() => accept?.({ point: { x: 230, y: 310 } }));
     await click('保存标定');
     expect(markers()[0]).toMatchObject({ timeMs: 1583, footContact: { heel: { x: 200, y: 300 },
-      source: { version: `${project.id}/${IDS.shot}/manual`, frame: 38 } } });
+      forefoot: { x: 230, y: 310 }, source: { version: `${project.id}/${IDS.shot}/manual`, frame: 38 } } });
+    const side = host.querySelector<HTMLSelectElement>('select[aria-label="左右脚"]')!;
+    await act(() => { side.value = 'right'; side.dispatchEvent(new Event('change', { bubbles: true })); });
+    await click('保存标定');
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+    expect(reopened.shots[0]!.timelineMarkers![0]).toMatchObject({ footContact: { side: 'right',
+      heel: { x: 200, y: 300 }, forefoot: { x: 230, y: 310 } } });
+    await click('点位留空');
+    await click('保存标定');
+    expect(markers()[0]?.footContact?.heel).toBeUndefined();
+    expect(markers()[0]?.footContact?.forefoot).toBeUndefined();
+    await act(() => { editorProjectStore.undo(); });
+    expect(markers()[0]).toEqual(reopened.shots[0]!.timelineMarkers![0]);
   } finally {
     await act(() => root.unmount());
     host.remove();

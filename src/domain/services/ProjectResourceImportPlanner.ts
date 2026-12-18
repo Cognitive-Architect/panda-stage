@@ -6,6 +6,9 @@ import { actorResourceRequiredSlots, findActorResource, nativeActorResources, pl
 import type { UserMotionPreset } from '../models/userMotionPreset';
 import { BUILTIN_UNIVERSAL_MOTIONS } from '../universal-motion-library';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { DialogueService } from './DialogueService';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
@@ -14,7 +17,7 @@ import type { SharedSceneDefinition } from '../models/sharedScene';
 import type { ShotTemplate } from '../models/shotTemplate';
 import { ShotSchema } from '../models/shot';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
-import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
+import { remapBorrowedRigAssets, resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
@@ -26,6 +29,7 @@ import {
   type Asset,
   type Character,
   type CharacterAction,
+  type CharacterPartVisualSource,
   type CharacterBodyPose,
   type CharacterExpression,
   type CharacterMotionMapping,
@@ -1290,8 +1294,9 @@ export interface EffectiveImportScope {
 function collectCharacterDirectAssetIds(
   character: Character,
   out: Set<string>,
+  appearanceOnly = false,
 ): void {
-  if (character.mode !== 'composite') for (const skin of character.skins ?? []) {
+  if (!appearanceOnly && character.mode !== 'composite') for (const skin of character.skins ?? []) {
     for (const assetId of layerAppearanceAssetIds(skin)) out.add(assetId);
   }
   for (const pose of character.mouthPoseSet?.poses ?? []) {
@@ -1302,7 +1307,7 @@ function collectCharacterDirectAssetIds(
       const vs = resolveCharacterPartVisualSource(part);
       if (vs.kind === 'image') {
         out.add(vs.assetId);
-        if (part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
+        if (!appearanceOnly && part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
       }
     }
     for (const expression of character.expressions ?? []) {
@@ -1311,7 +1316,7 @@ function collectCharacterDirectAssetIds(
       }
     }
     if (character.mode === 'adaptive-parts' && character.riglessAppearance) out.add(character.riglessAppearance.assetId);
-    for (const part of character.borrowedRig?.parts ?? []) {
+    for (const part of appearanceOnly ? [] : (character.borrowedRig?.parts ?? [])) {
       const visual = resolveCharacterPartVisualSource(part);
       if (visual.kind === 'image') out.add(visual.assetId);
     }
@@ -1334,6 +1339,7 @@ function collectCharacterDirectAssetIds(
 function collectCharacterDirectAnimationIds(
   character: Character,
   out: Set<string>,
+  appearanceOnly = false,
 ): void {
   if (character.talkingAnimationId) out.add(character.talkingAnimationId);
   for (const source of Object.values(character.expressionTalkingSources ?? {})) {
@@ -1342,7 +1348,7 @@ function collectCharacterDirectAnimationIds(
   for (const pose of character.mouthPoseSet?.poses ?? []) {
     if (pose.source.kind !== 'image') out.add(pose.source.animationId);
   }
-  for (const action of character.actions ?? []) {
+  for (const action of appearanceOnly ? [] : (character.actions ?? [])) {
     if (!('kind' in action)) out.add(action.animationId);
   }
   if (character.mode === 'adaptive-parts') {
@@ -1364,6 +1370,61 @@ function collectCharacterDirectAnimationIds(
       out.add(character.mouthOpenVisualSource.animationId);
     }
   }
+}
+
+/** Appearance inputs pinned by a performance review; standalone Action imports stay track-only. */
+export function collectPerformanceAppearanceSources(project: Project, actor: Character, shot: Shot,
+  layer: Shot['layers'][number], startMs: number, endMs: number) {
+  const assets = new Set<string>();
+  const animations = new Set<string>();
+  const boundaries = new Set([startMs]);
+  const attachmentEvents: Extract<Shot['timelineEvents'][number], { type: 'character-part-attachment' }>[] = [];
+  const skinEvents: Extract<Shot['timelineEvents'][number], { type: 'character-skin' }>[] = [];
+  for (const event of shot.timelineEvents) {
+    if (event.layerId !== layer.id || event.startMs >= endMs) continue;
+    if (event.type === 'character-part-attachment') attachmentEvents.push(event);
+    if (event.type === 'character-skin') skinEvents.push(event);
+    if ((event.type === 'character-skin' || event.type === 'character-part-attachment') && event.startMs > startMs) {
+      boundaries.add(event.startMs);
+    }
+  }
+  const schedule = [];
+  let previous = '';
+  for (const at of [...boundaries].sort((left, right) => left - right)) {
+    const skinId = resolveActiveSkinIdAtTime(actor, layer, skinEvents, at);
+    const active = resolveLayerCharacter(project, layer, skinId);
+    if (!active) continue;
+    const visuals = [];
+    if (active.mode === 'adaptive-parts') {
+      const protectedParts = characterBoneProtectedPartIds(active);
+      const attachments = resolveCharacterPartAttachmentsAtTime(attachmentEvents, layer.id, at);
+      for (const part of active.parts) {
+        if (protectedParts.has(part.partId) || (!layer.characterPartOverrides?.[part.partId]?.visual &&
+            attachments.get(part.partId)?.attachment.kind !== 'source')) continue;
+        const { visual } = resolveCharacterPartInstanceVisualSelection(project, layer, active, part.partId, attachments.get(part.partId));
+        if (visual) visuals.push({ partId: part.partId, visual });
+      }
+    }
+    const state = { skinId, visuals };
+    const signature = JSON.stringify(state);
+    if (signature === previous) continue;
+    previous = signature;
+    schedule.push({ at, ...state });
+    const collectVisual = (source: CharacterPartVisualSource) => {
+      if (source.kind === 'image') assets.add(source.assetId);
+      else animations.add(source.animationId);
+    };
+    for (const { visual } of visuals) collectVisual(visual.source);
+    const replaced = new Set(visuals.map(item => item.partId));
+    for (const basis of layer.shotMotion?.adaptiveBasis?.parts ?? []) {
+      if (!replaced.has(basis.target.partId)) collectVisual(basis.visualSource);
+    }
+    const visibleBasis = active.mode === 'adaptive-parts' && replaced.size
+      ? { ...active, parts: active.parts.filter(part => !replaced.has(part.partId)) } : active;
+    collectCharacterDirectAssetIds(visibleBasis, assets, true);
+    collectCharacterDirectAnimationIds(visibleBasis, animations, true);
+  }
+  return { assets, animations, schedule };
 }
 
 interface TemplateDirectDependencyIds {

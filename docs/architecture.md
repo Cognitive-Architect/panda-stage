@@ -224,7 +224,9 @@ implemented without a new sniffing dependency or license obligation.
 SHA-256 is fixed as the content identity algorithm and is computed with
 streams. Existing project assets are hashed from their project-relative paths;
 matching content returns `duplicate` and creates neither a file nor a model
-entry. A same-name, different-content file keeps its original name when free,
+entry. Video deduplication also requires the recorded digest to match disk and
+the same full clip or selected reference range. Missing copies are not duplicates.
+A same-name, different-content file keeps its original name when free,
 otherwise receives `-<first 8 SHA-256 hex>` before its extension, with a
 numeric suffix only for the remaining collision case. Unicode and spaces are
 preserved while control characters and Windows-unsafe filename characters are

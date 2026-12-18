@@ -10,7 +10,7 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -89,12 +89,15 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const projects = new ProjectService();
     const created = await projects.create(root, { name: '原始工程' });
     const shots = new ShotService();
-    const fixture = buildProject();
+    // The retained candidate now verifies the project-scoped bytes of every image it uses.
+    const asset = { ...buildProject().assets[0]!, relativePath: 'assets/director-plate.png',
+      width: 16, height: 12, sha256: createHash('sha256').update(beforeBytes).digest('hex') };
+    await writeFile(path.join(root, asset.relativePath), beforeBytes);
     const bareProject = [1, 2, 3].reduce((current, i) => shots.create(current, { name: '原镜 ' + i, durationMs: 1000 }), created.project);
     const { project: withLayer, layer } = new LayerService().createFromAsset(
-      { ...bareProject, assets: [fixture.assets[0]!] },
+      { ...bareProject, assets: [asset] },
       bareProject.shots[2]!.id,
-      { version: 2, type: 'asset-image', assetId: fixture.assets[0]!.id, position: { x: 25, y: 25 } },
+      { version: 2, type: 'asset-image', assetId: asset.id, position: { x: 25, y: 25 } },
     );
     const project = { ...withLayer, shots: withLayer.shots.map((item, index) => index !== 2 ? item : {
       ...item, layers: item.layers.map(existing => existing.id !== layer.id ? existing : {
@@ -126,7 +129,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const firstUnit = await commitUnit(0);
     const secondUnit = await commitUnit(1);
     const chosen = await commitUnit(2);
-    expect(chosen).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
+    expect(chosen).toMatchObject({ status: 'confirmed', changed: true, missingImageIds: [], directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(chosen).not.toHaveProperty('directorReceipt');
     expect(trackValue()).toBe(400);
     const committed = await getState();

@@ -179,6 +179,48 @@ describe('#1642 Body Pose effective Part and Bone application', () => {
     expect(second.tracks.find(track => track.property === P.x)?.keys).toHaveLength(13);
   });
 
+  it('reopens the exact final still when the authoring clock persists rounded milliseconds', () => {
+    const f = fixture();
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 83 };
+    const keyed = motion.apply(f.project, { ...address, autoKey: true, partId: f.partId }, { [P.x]: 30 });
+    const stills = ['a', 'b', 'c', 'd'].map((digit) => ({
+      id: randomUUID(), name: digit, kind: 'image', relativePath: `assets/${digit}.png`,
+      mimeType: 'image/png', width: 16, height: 16, usage: 'uncategorized', keywords: [], sha256: digit.repeat(64),
+    }));
+    const withReference = ProjectSchema.parse({ ...keyed, assets: [...keyed.assets, ...stills] });
+    const range = { kind: 'range' as const, startMs: 0, endMs: 83, partIds: [f.partId], boneIds: [] };
+    const capture = saveCharacterBodyPoseAsAction(withReference, address, {
+      ...range, reference: { kind: 'stills', assetIds: stills.slice(0, 3).map(asset => asset.id),
+        fps: 24, startMs: 0, sampleIndex: 0 },
+    }, 'Three stills');
+    const offsetCapture = saveCharacterBodyPoseAsAction(capture, address, {
+      ...range, reference: { kind: 'stills', assetIds: stills.map(asset => asset.id),
+        fps: 24, startMs: 1000 / 24, sampleIndex: 1 },
+    }, 'Offset stills');
+    const actions = adaptiveCharacterOf(ProjectSchema.parse(JSON.parse(JSON.stringify(offsetCapture))), f.characterId).actions;
+    expect(actions?.map(action => 'captureSource' in action ? action.captureSource?.media : null)).toEqual([
+      expect.objectContaining({ firstFrame: 0, lastFrame: 2 }),
+      expect.objectContaining({ firstFrame: 1, lastFrame: 3 }),
+    ]);
+  });
+
+  it('keeps the exact final video frame when advancing from a nonzero selected sample', () => {
+    const f = fixture();
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 42 };
+    const keyed = motion.apply(f.project, { ...address, autoKey: true, partId: f.partId }, { [P.x]: 30 });
+    const video = { id: randomUUID(), name: 'CFR reference', kind: 'video',
+      relativePath: 'assets/reference.mp4', mimeType: 'video/mp4', width: 16, height: 16,
+      sha256: 'a'.repeat(64), videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 },
+        startTick: 20, endTick: 27, presentationTicks: [20, 21, 22, 23, 24, 25, 26], hasAudio: false } };
+    const project = ProjectSchema.parse({ ...keyed, assets: [...keyed.assets, video] });
+    const captured = saveCharacterBodyPoseAsAction(project, address, {
+      kind: 'range', startMs: 0, endMs: 42, partIds: [f.partId], boneIds: [],
+      reference: { kind: 'video', assetId: video.id, startMs: 4000 / 24, sampleIndex: 4 },
+    }, 'One frame');
+    const action = adaptiveCharacterOf(ProjectSchema.parse(JSON.parse(JSON.stringify(captured))), f.characterId).actions?.[0];
+    expect(action).toMatchObject({ captureSource: { media: { firstFrame: 4, lastFrame: 5 } } });
+  });
+
   it('captures the displayed Part pose and does not double it or write on a same-frame reapply', () => {
     const f = fixture();
     const address = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };

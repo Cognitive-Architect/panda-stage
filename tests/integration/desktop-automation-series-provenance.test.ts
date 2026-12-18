@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -87,7 +87,10 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       ...tokens, approval } as const;
     expect(await series(uiApproval, { ...uiScope, revision: 3 })).toMatchObject({ ok: false, code: 'STALE_SESSION' });
     expect(await series(uiApproval, { ...uiScope, projectRoot: otherRoot })).toMatchObject({ ok: false });
-    expect(await series(uiApproval, uiScope)).toMatchObject({ ok: true });
+    const editorAlias = path.join(folder, 'editor-project-alias');
+    await symlink(root, editorAlias, 'junction');
+    expect(await series(uiApproval, { ...uiScope, projectRoot: editorAlias })).toMatchObject({ ok: true });
+    await rm(editorAlias);
     expect(await suggestions()).toMatchObject({ recommendations: [{ resourceRecordId: resource.id,
       sourcePin: { definitionHash: firstPin.definitionHash }, approval: { performance } }], counterexamples: [] });
     const styledApproval = { director: 'Director', scope: { kind: 'style' as const, label: '机器人戏' }, performance,

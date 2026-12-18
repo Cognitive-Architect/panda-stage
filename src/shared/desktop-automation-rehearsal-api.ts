@@ -30,9 +30,10 @@ export const RehearsalChangeSchema = z.strictObject({
 }, 'The receipt must target an existing Shot or authorized shared definition.');
 export const MAX_REHEARSAL_DRAFT_BYTES = 256 * 1024;
 const RehearsalDraftIdSchema = z.uuid().transform(value => value.toLowerCase());
+const DraftSourceSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive() });
 export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
-  source: z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive() }),
+  source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
   shotIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
@@ -109,6 +110,8 @@ export const RetainedRehearsalImageRequestSchema = z.strictObject({ ...scope,
 export type RetainedRehearsalImageRequest = z.infer<typeof RetainedRehearsalImageRequestSchema>;
 export type RetainedRehearsalPreview = Omit<RetainedRehearsalImageRequest, 'assetId' | 'sha256'> & {
   imageIds: ReadonlySet<string>;
+  historicalAudioIds: ReadonlySet<string>;
+  liveAudioIds: ReadonlySet<string>;
   unlistedImagesUnavailable: boolean;
   historicalAudioUnavailable: boolean;
   historicalVideoUnavailable: boolean;
@@ -204,7 +207,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),
-    z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(),
+      expectedSource: DraftSourceSchema.optional() }),
     z.strictObject({ kind: z.literal('release'), setId: z.uuid(), candidateId: z.uuid().optional() }),
   ]) });
 }

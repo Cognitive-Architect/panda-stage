@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
@@ -12,6 +12,7 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { ProjectService } from '../../src/main/services/ProjectService';
 import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
@@ -171,13 +172,32 @@ function startClient(file: string) {
 
 it('binds native rehearsal start, derive, compare, confirm, and extract over the real dispatch contract', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-rehearsal-'));
-  const project = buildProject();
+  const root = path.join(dir, 'stream-rehearsal.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '排练工程' });
+  const fixture = buildProject();
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), plate);
+    return { ...asset, relativePath, width: 16, height: 12, sha256: createHash('sha256').update(plate).digest('hex') };
+  }));
+  const project = { ...fixture, id: created.project.id, assets };
   project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
-  editorProjectStore.open('stream-rehearsal.pandastage', project);
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const instanceId = editorProjectStore.getProjectInstanceId()!;
   const projectId = project.id;
   const before = editorProjectStore.getSnapshot()!;
-  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    // Simulate only the actual EditorShell transport envelope, not the rehearsal outcome.
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
   const client = startClient(wire.file);
   const send = (action: object) => client.send({ name: 'rehearsal', action }, true);
   try {
@@ -199,7 +219,8 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
       .toMatchObject({ ok: false, code: 'CLI_ERROR' });
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect((await send({ kind: 'confirm', setId, candidateId })).result)
-      .toMatchObject({ ok: true, data: { revision: before.revision + 1 } });
+      .toMatchObject({ ok: true, data: { status: 'confirmed', revision: before.revision + 1,
+        retainedDraftId: candidateId, missingImageIds: [] } });
     expect((await send({ kind: 'extract-motion', setId, candidateId: motion.id, shotId: IDS.shot, layerId: IDS.layerChar,
       startMs: 0, endMs: 500, title: '退一步' })).result).toMatchObject({ ok: true, data: { revision: before.revision + 2 } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);

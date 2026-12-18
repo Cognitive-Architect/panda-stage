@@ -141,6 +141,12 @@ interface PendingFile extends RegisteredAssetFile {
   resultIndex: number | null;
 }
 
+function assetDeduplicationKey(sha256: string, kind: Asset['kind'],
+  range?: { readonly startMs: number; readonly endMs: number }): string {
+  if (kind !== 'video') return sha256;
+  return range ? `video:${sha256}:${range.startMs}:${range.endMs}` : `video:${sha256}`;
+}
+
 export class AssetImportService {
   private readonly projectService: ProjectService;
   private readonly getCurrentProjectSnapshot: (
@@ -281,7 +287,7 @@ export class AssetImportService {
                 throw new Error('该创建操作已写入项目，请重新打开项目核对。');
               }
             }
-            const hashToAsset = await this.hashExistingAssets(
+            const duplicates = await this.indexExistingDuplicates(
               transaction.projectRoot,
               completion
                 ? baseProject.assets.filter(asset => asset.kind === 'image' &&
@@ -394,13 +400,8 @@ export class AssetImportService {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
               }
-              const duplicate = referenceRange || inspected.kind === 'video'
-                ? [...baseProject.assets, ...pendingFiles.flatMap(file => file.asset ? [file.asset] : [])].find(asset => {
-                    if (asset.kind !== 'video' || asset.sha256 !== sha256) return false;
-                    const existing = asset.videoTiming.referenceRange;
-                    return referenceRange ? existing?.startMs === referenceRange.startMs && existing.endMs === referenceRange.endMs : !existing;
-                  })
-                : hashToAsset.get(sha256);
+              const duplicateKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
+              const duplicate = duplicates.get(duplicateKey);
               if (duplicate && !restoreTarget) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push({
@@ -553,7 +554,7 @@ export class AssetImportService {
               });
               pending.asset = asset;
               pending.resultIndex = resultIndex;
-              hashToAsset.set(sha256, asset);
+              duplicates.set(duplicateKey, asset);
               occupiedNames.add(targetFileName.toLowerCase());
             }
 
@@ -725,11 +726,11 @@ export class AssetImportService {
     return current;
   }
 
-  private async hashExistingAssets(
+  private async indexExistingDuplicates(
     projectRoot: string,
     assets: Asset[],
   ): Promise<Map<string, Asset>> {
-    const hashToAsset = new Map<string, Asset>();
+    const duplicates = new Map<string, Asset>();
     for (const asset of assets) {
       const assetPath = path.resolve(projectRoot, asset.relativePath);
       const assetsRoot = `${path.resolve(projectRoot, 'assets')}${path.sep}`;
@@ -740,15 +741,18 @@ export class AssetImportService {
         continue;
       }
       try {
-        hashToAsset.set(
-          (await this.hashService.hashFile(assetPath)).hex,
-          asset,
-        );
+        const sha256 = (await this.hashService.hashFile(assetPath)).hex;
+        // Video timing (including the selected window) is pinned to the verified bytes.
+        // Changed or missing copies must not reuse that timing or masquerade as duplicates.
+        if (asset.kind === 'video' && asset.sha256 !== sha256) continue;
+        const key = assetDeduplicationKey(sha256, asset.kind,
+          asset.kind === 'video' ? asset.videoTiming.referenceRange : undefined);
+        if (asset.kind !== 'video' || !duplicates.has(key)) duplicates.set(key, asset);
       } catch {
         // A broken existing reference must not be treated as a duplicate.
       }
     }
-    return hashToAsset;
+    return duplicates;
   }
 
   private async availableTargetName(

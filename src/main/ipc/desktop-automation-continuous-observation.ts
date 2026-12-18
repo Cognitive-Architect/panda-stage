@@ -90,7 +90,8 @@ function draw(canvas,img,box){
   canvas.getContext('2d').drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
 }
 function render(){
-  seek.value=String(index); byId('frame').textContent='第 '+(columns[0]?.frames[index]?.frameIndex??'—')+' 帧';
+  const frameIndex=columns[0]?.frames[index]?.frameIndex;
+  seek.value=String(index); byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
   for(const {overall,foot,status,frames} of columns){
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;

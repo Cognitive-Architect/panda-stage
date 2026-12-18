@@ -30,7 +30,7 @@ it('includes the last selected frame, corrects only one occurrence, and preserve
   expect(add(base, 36, {source: { version: 'reference-A', frame: 16, fps: 24 }}).sourceTimeMs).toBeCloseTo(result.sourceTimeMs);
 });
 
-it('bounds an inferred correction between the closest reliable anchors and leaves other loops unchanged', () => {
+it('does not use opposite-foot anchors to bound a correction and leaves other loops unchanged', () => {
   const base = buildProject();
   const input = { layerId: IDS.layerChar, occurrence: 2, side: 'left' as const,
     origin: 'observed' as const, source: { version: 'source-v1', frame: 7, fps: 30 },
@@ -42,7 +42,7 @@ it('bounds an inferred correction between the closest reliable anchors and leave
   const edit = { ...input, side: 'right' as const, phase: 'heel-lift' as const, frame: 27, markerId: b.marker.id,
     origin: 'manual' as const, source: { version: 'not-the-original', frame: 18, fps: 24 } };
   const result = setFootContactMarker(d.project, IDS.shot, edit);
-  expect(result.range).toEqual({ first: 22, last: 31, count: 10 });
+  expect(result.range).toEqual({ first: 20, last: 38, count: 19 });
   expect(result.marker.footContact?.source).toEqual(input.source);
   expect(result.project.shots[0]!.timelineMarkers).toEqual([a.marker, result.marker, c.marker, d.marker]);
   expect(setFootContactMarker(result.project, IDS.shot, edit).project).toBe(result.project);
@@ -98,4 +98,22 @@ it('maps the same occurrence from 20/30 and 16/24 to the same authoring frame, w
   expect(explicit.sourceAlignedFrame).toBe(16);
   expect(explicit.marker.id).toBe(a.marker.id);
   expect(explicit.marker.footContact?.source).toEqual(a.marker.footContact?.source);
+});
+
+it('recomputes between reliable same-foot points even with an intervening opposite-foot observation', () => {
+  const basis = { layerId: IDS.layerChar, occurrence: 2, side: 'right' as const,
+    origin: 'observed' as const, source: { version: 'source-v1', frame: 9, fps: 30 },
+    range: { first: 20, last: 38 } };
+  const a = setFootContactMarker(buildProject(), IDS.shot, { ...basis, phase: 'support', frame: 20, heel: { x: 10, y: 0 } });
+  const b = setFootContactMarker(a.project, IDS.shot, { ...basis, phase: 'passing', frame: 24, origin: 'inferred', heel: { x: 90, y: 0 } });
+  const c = setFootContactMarker(b.project, IDS.shot, { ...basis, phase: 'support', side: 'left', frame: 26 });
+  const d = setFootContactMarker(c.project, IDS.shot, { ...basis, phase: 'landing', side: 'left', frame: 30, heel: { x: 30, y: 0 } });
+  const fixed = setFootContactMarker(d.project, IDS.shot, { ...basis, phase: 'landing', frame: 30,
+    markerId: d.marker.id, origin: 'manual' });
+  expect(fixed.refreshedEstimateCount).toBe(1);
+  expect(fixed.marker.footContact?.heel).toEqual({ x: 30, y: 0 });
+  const [rightAnchor, estimate, leftAnchor] = fixed.project.shots[0]!.timelineMarkers!;
+  expect(rightAnchor).toEqual(a.marker);
+  expect(estimate?.footContact?.heel?.x).toBeCloseTo(18, 1);
+  expect(leftAnchor).toEqual(c.marker);
 });

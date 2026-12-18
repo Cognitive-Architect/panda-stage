@@ -24,6 +24,23 @@ describe('the Muse reference clock', () => {
     expect(resolveVideoReferenceFrame(timing, { sourceTimeMs: edge - 1e-9 })?.sampleIndex).toBe(1);
   });
 
+  it('advances from a nonzero reference sample exactly without promoting just-before queries', () => {
+    const timing = { timeBase: { numerator: 1, denominator: 24 }, startTick: 20,
+      endTick: 27, presentationTicks: [20, 21, 22, 23, 24, 25, 26] };
+    const start = resolveVideoReferenceFrame(timing, { sampleIndex: 4 })!.sourceTimeMs;
+    const frameOffset = { frames: 1, fps: 24 };
+    expect(resolveVideoReferenceFrame(timing, { sourceTimeMs: start, frameOffset })?.sampleIndex).toBe(5);
+    expect(resolveVideoReferenceFrame(timing, { sourceTimeMs: start - 1e-12, frameOffset })?.sampleIndex).toBe(4);
+
+    // The first included sample is already displayed when the approved range starts.
+    const window = { ...timing, startTick: 21, streamStartTick: 20, endTick: 26,
+      presentationTicks: [21, 22, 23, 24, 25], referenceRange: { startMs: 75, endMs: 210 } };
+    const selected = resolveVideoReferenceFrame(window, { sampleIndex: 3 })!.sourceTimeMs;
+    expect(resolveVideoReferenceFrame(window, { sourceTimeMs: selected, frameOffset })?.sampleIndex).toBe(4);
+    expect(resolveVideoReferenceFrame(window, { sourceTimeMs: 0, frameOffset })?.sampleIndex).toBe(1);
+    expect(resolveVideoReferenceFrame(window, { sourceTimeMs: selected, frameOffset: { frames: 2, fps: 24 } })).toBeNull();
+  });
+
   it('includes the frame already displayed at selection start and clips its display interval', () => {
     const stream = readFlaNativeVideoStream({ streams: [{ index: 0, codec_type: 'video', codec_name: 'h264',
       width: 16, height: 16, time_base: '1/1000', start_pts: 0 }] }, true, { startMs: 50, endMs: 90 });

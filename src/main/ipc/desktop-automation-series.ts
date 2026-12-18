@@ -2,9 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import type { CharacterAction, Project } from '../../domain/models';
+import type { CharacterAction, CharacterActionEvent, Project } from '../../domain/models';
 import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
-import { collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
+import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
 import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
@@ -216,6 +216,12 @@ function matchingScopedOrigin(action: CharacterAction, layerId: string): string 
     ? action.originActionId : undefined;
 }
 
+function occurrencePlayback(event: CharacterActionEvent) {
+  const { sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior } = event;
+  return { basis: 'authored' as const, playbackRate: event.playbackRate ?? 1, reverse: event.reverse ?? false, loop: event.loop ?? false,
+    sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior };
+}
+
 function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource) {
   if (resource.kind !== 'character-action') return { status: 'not-an-action' };
   const owner = project.characters.find(character => character.id === characterId);
@@ -236,7 +242,7 @@ function borrowedTarget(project: Project, characterId: string, source: Project, 
         const used = owned.get(event.actionId);
         const derivative = used && matchingScopedOrigin(used, event.layerId) === action.id;
         if (event.actionId === action.id || derivative) placements.push({ shotId: shot.id, layerId: event.layerId,
-          eventId: event.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
+          eventId: event.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs, playback: occurrencePlayback(event),
           ...(derivative ? { adaptation: 'modified' } : {}) });
       }
     }
@@ -268,7 +274,7 @@ function savedActionUse(project: Project, source: Project, resource: Resource,
   const origin = scopedOriginId ? actor.actions?.find(item => item.id === scopedOriginId) : undefined;
   const stamp = matchingBorrow(project, actor.id, origin || action, source, sourceOwner.id, resource, sourceAction);
   const persisted = { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs,
-    endMs: event.endMs, definitionHash: fingerprint({ action, event }) };
+    endMs: event.endMs, definitionHash: fingerprint({ action, event }), playback: occurrencePlayback(event) };
   if (stamp) return { ...persisted, characterId: actor.id,
     adaptation: !origin && borrowedActionContentHash(action) === stamp.importedContentHash ? 'as-imported' as const : 'modified' as const,
     sourceProjectId: stamp.sourceProjectId, sourceCharacterId: stamp.sourceCharacterId, sourceActionId: stamp.sourceActionId,
@@ -324,14 +330,21 @@ function performanceEvidence(project: Project, resource: Resource,
   if (event?.type !== 'character-action' || event.layerId !== layer.id || event.actionId !== resource.resourceId ||
     !actor || !action || performance.startMs < event.startMs ||
     performance.endMs > event.endMs) return undefined;
-  const { assets, animations } = collectProjectResourceClosure(project, [{ kind: 'character-action', id: event.actionId }]);
+  if (!shot) return undefined;
+  const look = collectPerformanceAppearanceSources(project, actor, shot, layer, performance.startMs, performance.endMs);
+  const { assets, animations } = collectProjectResourceClosure(project, [
+    { kind: 'character-action', id: event.actionId },
+    ...[...look.animations].map(id => ({ kind: 'animation' as const, id })),
+  ]);
+  for (const asset of assets) look.assets.add(asset.id);
+  const versions = new Map(project.assets.filter(asset => look.assets.has(asset.id)).map(asset => [asset.id, asset.sha256]));
   const { actions, importProvenance, name: actorName, ...performer } = actor;
   const { name: layerName, ...occurrence } = layer;
   void actions; void importProvenance; void actorName; void layerName;
   // Pin the selected actor's underlying rig/rest appearance and the layer that
   // evaluates it, without pulling unrelated actors or the actor's other Action definitions.
   return fingerprint({ action, event, performer, occurrence, startMs: performance.startMs, endMs: performance.endMs,
-    animations, assets: assets.map(asset => ({ id: asset.id, sha256: asset.sha256 })) });
+    animations, appearanceSchedule: look.schedule, assets: [...look.assets].sort().map(id => ({ id, present: versions.has(id), sha256: versions.get(id) })) });
 }
 
 function statusOf(resource: Resource): Resource['status'] {
@@ -397,8 +410,15 @@ export function createDesktopAutomationSeries(options: {
     const store = await read();
     const editor = workbench && matchedEditor(workbench);
     if (workbench && !editor) return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
+    // link-episode stores a real path. An open editor can present a Windows short
+    // path or a junction spelling; do not equate nearby paths or Project IDs alone.
+    const editorRoot = workbench && path.isAbsolute(workbench.projectRoot)
+      ? await realpath(workbench.projectRoot).catch(() => undefined) : undefined;
+    if (workbench && !matchedEditor(workbench)) {
+      return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
+    }
     const belongs = (episode: Episode, scope: WorkbenchPerformanceScope) =>
-      episode.projectId === scope.projectId && samePath(episode.projectRoot, scope.projectRoot);
+      episode.projectId === scope.projectId && !!editorRoot && samePath(episode.projectRoot, editorRoot);
     if (command.action === 'performance-context') {
       if (workbench && command.projectId !== workbench.projectId) return reject('The requested project is not active.');
       return ok({ links: store.series.flatMap(row => row.episodes

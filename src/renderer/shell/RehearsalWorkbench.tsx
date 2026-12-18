@@ -6,13 +6,13 @@ import type { Shot } from '../../domain/models/shot';
 import type { Project } from '../../domain/models/project';
 import { useTimelineUi } from '../features/timeline/timelineUiStore';
 import type { DesktopRehearsalSchema, DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
-import { Button } from '../ui';
+import { Button, useConfirmDialog } from '../ui';
 import './rehearsal-workbench.css';
 
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type Candidate = { id: string; label: string; version: number; changed: number };
-type Draft = { id: string; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
+type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
@@ -20,7 +20,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [discardId, setDiscardId] = useState<string>();
+  const discardOpener = useRef<HTMLButtonElement | null>(null);
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [session, setSession] = useState<Command['session']>();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [offset, setOffset] = useState(0);
@@ -46,6 +47,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
+  const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
+  useLayoutEffect(() => {
+    const previous = currentScope.current;
+    currentScope.current = { revision, session, visible,
+      visibilityEpoch: previous.visibilityEpoch + (visible === previous.visible ? 0 : 1) };
+  }, [revision, session, visible]);
   const validInput = Boolean(text.trim()) && (!selectedPart || Number.isFinite(Number(text)));
   const footBones = shot.layers.flatMap(layer => {
     if (layer.source.kind !== 'character') return [];
@@ -71,9 +78,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   useLayoutEffect(() => {
     const current = dialog.current!;
     if (!visible) return;
-    current.showModal();
+    if (!discardOpener.current) current.showModal();
     return () => current.close();
   }, [visible]);
+  useEffect(() => {
+    const opener = discardOpener.current;
+    if (pending || !opener) return;
+    discardOpener.current = null;
+    const workbench = dialog.current;
+    if (!visible || !workbench?.isConnected) return;
+    if (!workbench.open) workbench.showModal();
+    if (workbench.contains(opener) && !opener.disabled) opener.focus();
+  }, [pending, visible]);
   useEffect(() => {
     let active = true;
     void window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } }).then(reply => {
@@ -161,7 +177,30 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     })();
   }
 
-  return <dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
+  function discard(run: Run, draft: Draft, opener: HTMLButtonElement) {
+    return (async () => {
+      const workbench = dialog.current;
+      if (!workbench?.open) return;
+      // Shared confirmation portals to body; close the native top-layer
+      // modal while confirming, without unmounting the workbench or its draft.
+      const { visibilityEpoch } = currentScope.current;
+      discardOpener.current = opener;
+      workbench.close();
+      const confirmed = await requestConfirm({
+        title: `移除留存「${draft.label}」？`, danger: true, confirmLabel: '移除留存',
+        description: `影响 ${draft.shotIds.length} 个镜头的排练留存及 ${draft.pinnedImageCount} 张历史图片、${draft.pinnedAudioCount ?? 0} 项历史音频的引用；保留正式镜头。`,
+      });
+      if (!confirmed || !workbench.isConnected || !currentScope.current.visible ||
+        currentScope.current.visibilityEpoch !== visibilityEpoch) return;
+      if (currentScope.current.session !== session || currentScope.current.revision !== revision) {
+        throw Error('工程版本已变更，请重新选择要移除的留存。');
+      }
+      await run({ kind: 'discard-draft', draftId: draft.id, expectedRevision: revision, expectedSource: draft.source });
+      await refresh(run);
+    })();
+  }
+
+  return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
     <div className="rehearsal-workbench-edit">
@@ -236,15 +275,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
           reportCoverage(data);
         })}>找回</Button>
-        {discardId === draft.id ? <>
-          <span>影响 {draft.shotIds.length} 个镜头的排练留存及 {draft.pinnedImageCount} 张历史图片、{draft.pinnedAudioCount ?? 0} 项历史音频的引用；保留正式镜头。</span>
-          <Button variant="secondary" onClick={() => setDiscardId(undefined)}>取消</Button>
-          <Button variant="danger" disabled={pending} onClick={() => handle(async run => {
-            await run({ kind: 'discard-draft', draftId: draft.id, expectedRevision: revision });
-            setDiscardId(undefined);
-            await refresh(run);
-          })}>确认移除</Button>
-        </> : <Button variant="secondary" disabled={pending} onClick={() => setDiscardId(draft.id)}>移除</Button>}
+        <Button variant="secondary" disabled={pending} onClick={event => {
+          const opener = event.currentTarget;
+          handle(run => discard(run, draft, opener));
+        }}>移除</Button>
       </div>)}
       {unreadable > 0 && <p>本页有 {unreadable} 份留存无法读取。</p>}
       {total > PAGE_SIZE && <div className="rehearsal-workbench-row">
@@ -254,5 +288,5 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       </div>}
     </section>
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
-  </dialog>;
+  </dialog>{confirmDialog}</>;
 }

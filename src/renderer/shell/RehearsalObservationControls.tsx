@@ -32,8 +32,8 @@ export interface RehearsalObservationControlsProps {
 export function RehearsalObservationControls({
   setId, shotId, revision, session, candidates, currentFrame, frameCount, output, followTargets, adjacentShots, submit,
 }: RehearsalObservationControlsProps) {
-  const [first, setFirst] = useState(currentFrame + 1);
-  const [last, setLast] = useState(Math.min(frameCount, currentFrame + 19));
+  const [first, setFirst] = useState(currentFrame);
+  const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [jobId, setJobId] = useState<string>();
   const [receipt, setReceipt] = useState<Receipt>();
@@ -43,8 +43,8 @@ export function RehearsalObservationControls({
   const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
   const { sessionId, projectId, instanceId } = session;
   const running = receipt?.status === 'running';
-  const invalid = !Number.isInteger(first) || !Number.isInteger(last) || first < 1 ||
-    last > frameCount || last < first || last - first >= 24;
+  const firstValid = Number.isInteger(first) && first >= 0 && first < frameCount;
+  const invalid = !firstValid || !Number.isInteger(last) || last >= frameCount || last < first || last - first >= 24;
 
   useEffect(() => {
     if (!jobId || !running) return;
@@ -88,8 +88,8 @@ export function RehearsalObservationControls({
 
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }) {
     if (!context && (!chosen.length || invalid)) return;
-    const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first - 1;
-    const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last - 1;
+    const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
+    const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
     if (to < from) return;
     return perform({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
@@ -119,10 +119,11 @@ export function RehearsalObservationControls({
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
     <div className="rehearsal-continuous-controls">
-      <label>起始帧 <input type="number" min={1} max={frameCount} value={first}
-        onChange={event => setFirst(Number(event.target.value))} disabled={busy || running} /></label>
-      <label>结束帧 <input type="number" min={first} max={Math.min(frameCount, first + 23)} value={last}
-        onChange={event => setLast(Number(event.target.value))} disabled={busy || running} /></label>
+      <label>起始帧 <input type="number" min={0} max={frameCount - 1} value={Number.isNaN(first) ? '' : first}
+        onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy || running} /></label>
+      <label>结束帧 <input type="number" min={firstValid ? first : 0}
+        max={firstValid ? Math.min(frameCount - 1, first + 23) : frameCount - 1} value={Number.isNaN(last) ? '' : last}
+        onChange={event => setLast(event.target.valueAsNumber)} disabled={busy || running} /></label>
       <Button onClick={() => void start()} disabled={busy || running || !chosen.length || invalid}>连续对照</Button>
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
       {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放对照</Button>}
@@ -147,7 +148,7 @@ export function RehearsalObservationControls({
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
         {row.error ? ' · ' + row.error : ''}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
-          range.startFrame === range.endFrame ? range.startFrame + 1 : (range.startFrame + 1) + '–' + (range.endFrame + 1)).join('、') + ' 帧'}
+          range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
       </li>)}
     </ul>}
     {(error ?? receipt?.sheetError) && <p role="alert">{error ?? receipt?.sheetError}</p>}

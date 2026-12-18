@@ -14,6 +14,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import type { RetainedRehearsalPreview } from '../../src/shared/desktop-automation-rehearsal-api';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 
@@ -24,11 +25,16 @@ it('explicitly keeps a native Project draft across a server restart without expo
   const projects = new ProjectService();
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   let preview: Project | undefined;
+  let mediaSource: RetainedRehearsalPreview | undefined;
   const senderFrame = { routingId: 2 };
   const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
-      const result = executeDesktopAutomation(request, project => { preview = project; return true; });
+      const result = executeDesktopAutomation(request, (project, _shotId, _range, _geometry, retained) => {
+        preview = project;
+        mediaSource = retained;
+        return true;
+      });
       if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
         hasProject: true, dirty: false, paused: false, busy: false,
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
@@ -64,8 +70,11 @@ it('explicitly keeps a native Project draft across a server restart without expo
     const newWav = wav(-1000);
     const audio = { id: randomUUID(), kind: 'audio' as const, name: '同期对白', relativePath: 'assets/dialogue.wav',
       mimeType: 'audio/wav', durationMs: 100, sha256: createHash('sha256').update(oldWav).digest('hex') };
-    const project: Project = { ...shotOnly, assets: [asset, audio], shots: [{ ...shotOnly.shots[0]!,
-      audioClips: [{ id: randomUUID(), name: '对白', assetId: audio.id, role: 'dialogue', startMs: 0, endMs: 100,
+    const separateWav = wav(800);
+    const separateAudio = { ...audio, id: randomUUID(), name: '尚未放入的音效', relativePath: 'assets/unused.wav',
+      sha256: createHash('sha256').update(separateWav).digest('hex') };
+    const project: Project = { ...shotOnly, assets: [asset, audio, separateAudio], shots: [{ ...shotOnly.shots[0]!,
+      audioClips: [{ id: randomUUID(), name: '同期音效', assetId: audio.id, role: 'sfx', startMs: 0, endMs: 100,
         offsetMs: 0, volume: 1 }],
       backgroundLayerId: backgroundId, layers: [{ id: backgroundId, name: '背景', source: { kind: 'asset', assetId },
         x: 0, y: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, depth: 0, opacity: 1, visible: true, locked: false, anchor: 'center', zIndex: 0, flipX: false }],
@@ -75,6 +84,7 @@ it('explicitly keeps a native Project draft across a server restart without expo
     await writeFile(assetFile, oldPng);
     const audioFile = path.join(root, audio.relativePath);
     await writeFile(audioFile, oldWav);
+    await writeFile(path.join(root, separateAudio.relativePath), separateWav);
     const shotId = project.shots[0]!.id;
     await projects.save(root, project);
     const documentFile = path.join(root, 'project.json');
@@ -84,7 +94,7 @@ it('explicitly keeps a native Project draft across a server restart without expo
     const readState = async () => (await run('query', { target: { kind: 'project' } })).data;
     const submit = async (action: object) => {
       const { session, revision } = await readState();
-      return (await run('rehearsal', { session, action: { ...action, ...('kind' in action && action.kind === 'derive' ? {} : { expectedRevision: revision }) } })).data;
+      return (await run('rehearsal', { session, action: { ...action, ...('kind' in action && (action.kind === 'derive' || action.kind === 'combine') ? {} : { expectedRevision: revision }) } })).data;
     };
     const begin = await submit({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
       { label: '备选标题', operations: [{ name: 'shot.rename', shotId, title: '候选镜头' },
@@ -95,9 +105,9 @@ it('explicitly keeps a native Project draft across a server restart without expo
       const matches = ipc.handle.mock.calls.filter(([name]) => name === channel);
       return matches.at(-1)![1]({ sender, senderFrame }, command);
     };
-    const byWorkbench = async (action: object) => {
+    const byWorkbench = async (action: { kind: string; [key: string]: unknown }) => {
       const { session, revision } = await readState();
-      return browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal', session, action: { ...action, expectedRevision: revision } });
+      return browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal', session, action: action.kind === 'preview' ? action : { ...action, expectedRevision: revision } });
     };
     expect(await byWorkbench({ kind: 'list-drafts' })).toMatchObject({ ok: true, data: { summaries: [] } });
     const draftId = randomUUID();
@@ -189,7 +199,7 @@ it('explicitly keeps a native Project draft across a server restart without expo
     await writeFile(assetFile, newPng);
     const changedAudio = { ...audio, sha256: createHash('sha256').update(newWav).digest('hex') };
     await writeFile(audioFile, newWav);
-    await projects.save(root, { ...editorProjectStore.getSnapshot()!.project, assets: [changedImage, changedAudio] });
+    await projects.save(root, { ...editorProjectStore.getSnapshot()!.project, assets: [changedImage, changedAudio, separateAudio] });
     close();
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     run = await connect();
@@ -220,12 +230,70 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(oldImage.ok).toBe(true);
     expect(Buffer.from(oldImage.bytes)).toEqual(Buffer.from(oldPng));
     expect(await readFile(assetFile)).toEqual(Buffer.from(newPng));
+    const [fromTitle, fromCamera] = await Promise.all([
+      submit({ kind: 'derive', setId: reopened.setId, candidateId: reopened.candidate.id,
+        variant: { label: '排练标题', operations: [{ name: 'shot.rename', shotId, title: '合版标题' }] } }),
+      submit({ kind: 'derive', setId: reopened.setId, candidateId: reopened.candidate.id,
+        variant: { label: '排练运镜', operations: [{ name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'speaker-focus' } }] } }),
+    ]);
+    const combined = await submit({ kind: 'combine', setId: reopened.setId, label: '合版',
+      picks: [
+        { candidateId: fromTitle.candidate.id, paths: [fromTitle.candidate.paths.find((row: Array<{ field?: string }>) => row.at(-1)?.field === 'name')] },
+        { candidateId: fromCamera.candidate.id, paths: [fromCamera.candidate.paths.find((row: Array<{ field?: string }>) => row.some(part => part.field === 'camera'))] },
+      ],
+    });
+    expect(combined).toMatchObject({ appliedCount: 2, candidate: { changed: 2 } });
+    const beforeCombineConfirm = editorProjectStore.getSnapshot();
+    const savedBeforeCombineConfirm = await readFile(documentFile);
+    expect(await byWorkbench({ kind: 'preview', setId: combined.setId, candidateId: combined.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed', pinnedAudioCount: 1 } });
+    expect(mediaSource?.draftId).toBe(confirmed.retainedDraftId);
+    expect(preview?.assets.find(row => row.id === assetId)?.sha256).toBe(asset.sha256);
+    expect(preview?.assets.find(row => row.id === audio.id)?.sha256).toBe(audio.sha256);
+    expect(await submit({ kind: 'confirm', setId: combined.setId, candidateId: combined.candidate.id,
+      acceptPartialMedia: true })).toMatchObject({ status: 'conflict', mediaChangedIds: expect.arrayContaining([assetId, audio.id]) });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeCombineConfirm);
+    expect(await readFile(documentFile)).toEqual(savedBeforeCombineConfirm);
+
+    const addedSound = await submit({ kind: 'derive', setId: reopened.setId, candidateId: reopened.candidate.id,
+      variant: { label: '新加入的音效', operations: [{ name: 'audio.place', shotId, assetId: separateAudio.id,
+        role: 'sfx', startMs: 100, endMs: 200 }] } });
+    const mixed = await submit({ kind: 'combine', setId: reopened.setId, label: '新旧音效合版',
+      picks: [
+        { candidateId: fromTitle.candidate.id, paths: [fromTitle.candidate.paths.find((row: Array<{ field?: string }>) => row.at(-1)?.field === 'name')] },
+        { candidateId: addedSound.candidate.id, scope: { collections: ['audioClips'] } },
+      ],
+    });
+    expect(await byWorkbench({ kind: 'preview', setId: mixed.setId, candidateId: mixed.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(mediaSource).toMatchObject({
+      draftId: confirmed.retainedDraftId, historicalAudioIds: new Set([audio.id]),
+      liveAudioIds: new Set([separateAudio.id]), historicalAudioUnavailable: false,
+    });
+    expect(preview?.assets.find(row => row.id === audio.id)?.sha256).toBe(audio.sha256);
+    expect(preview?.assets.find(row => row.id === separateAudio.id)?.sha256).toBe(separateAudio.sha256);
+
+    const withoutAudio = await submit({ kind: 'derive', setId: reopened.setId, candidateId: reopened.candidate.id,
+      variant: { label: '不使用旧对白', operations: [{ name: 'audio.edit', shotId, clipId: project.shots[0]!.audioClips[0]!.id,
+        edit: { kind: 'remove' } }] } });
+    const reduced = await submit({ kind: 'combine', setId: reopened.setId, label: '无旧对白合版',
+      picks: [
+        { candidateId: fromTitle.candidate.id, paths: [fromTitle.candidate.paths.find((row: Array<{ field?: string }>) => row.at(-1)?.field === 'name')] },
+        { candidateId: withoutAudio.candidate.id, scope: { collections: ['audioClips'] } },
+      ],
+    });
+    expect(await byWorkbench({ kind: 'preview', setId: reduced.setId, candidateId: reduced.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed', pinnedAudioCount: 0 } });
+    expect(await submit({ kind: 'confirm', setId: reduced.setId, candidateId: reduced.candidate.id }))
+      .toMatchObject({ status: 'conflict', mediaChangedIds: [assetId] });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeCombineConfirm);
+
     // The same-name replacement can also change the direct layer reference,
     // even if the prior image still exists in the library.
     const replacementId = randomUUID();
     const beforeReplacement = editorProjectStore.getSnapshot()!.project;
     const replacement = { ...changedImage, id: replacementId };
-    const replacementProject = { ...beforeReplacement, assets: [changedImage, replacement, changedAudio],
+    const replacementProject = { ...beforeReplacement, assets: [changedImage, replacement, changedAudio, separateAudio],
       shots: beforeReplacement.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => ({
         ...layer, source: { kind: 'asset' as const, assetId: replacementId },
       })) })) };
@@ -267,7 +335,13 @@ it('explicitly keeps a native Project draft across a server restart without expo
       missingImageIds: [replacementId] });
     expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('缺件后采纳');
 
-    expect(await submit({ kind: 'discard-draft', draftId: retained.draftId })).toMatchObject({ status: 'discarded' });
+    expect(await byWorkbench({ kind: 'discard-draft', draftId: retained.draftId,
+      expectedSource: { candidateId: begin.candidates[0].id, candidateVersion: 2 } }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const remaining = await submit({ kind: 'list-drafts' });
+    expect(remaining.summaries).toContainEqual(expect.objectContaining({ id: retained.draftId, source: stored.source }));
+    expect(await byWorkbench({ kind: 'discard-draft', draftId: retained.draftId, expectedSource: stored.source }))
+      .toMatchObject({ ok: true, data: { status: 'discarded' } });
     await expect(submit({ kind: 'resume', draftId: retained.draftId })).rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
   } finally {
     close();

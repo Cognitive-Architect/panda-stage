@@ -239,8 +239,12 @@ export function TimelineDock({
   const intentEditorSerial = useRef(0);
   const [contactTarget, setContactTarget] = useState<{ instance: typeof projectInstance; shotId: string; layerId: string } | null>(null);
   const canMarkContact = !!shot?.layers.some(layer => layer.id === selectedLayerId && layer.source.kind === 'character' && !layer.locked);
-  const contactOpen = !!contactTarget && contactTarget.instance === projectInstance && contactTarget.shotId === shot?.id
-    && contactTarget.layerId === selectedLayerId && !clipGesturesSuspended && canMarkContact;
+  const contactMatches = !!contactTarget && contactTarget.instance === projectInstance && contactTarget.shotId === shot?.id
+    && contactTarget.layerId === selectedLayerId && canMarkContact;
+  const contactOpen = contactMatches && !clipGesturesSuspended;
+  useLayoutEffect(() => {
+    if (!contactOpen) onCancelFootContactPick?.();
+  }, [contactOpen, onCancelFootContactPick]);
   const [intentEditor, setIntentEditor] = useState<{
     instance: number | null; shotId: string; target: CreativeIntentTarget; startMs: number; serial: number;
   } | null>(null);
@@ -1311,9 +1315,9 @@ export function TimelineDock({
           </button>
         </div>
       </header>
-      {contactOpen && shot && contactTarget && onPickFootContact && <FootContactControls
+      {contactMatches && shot && contactTarget && onPickFootContact && <FootContactControls
         key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId}
-        onPick={onPickFootContact} onClose={() => { onCancelFootContactPick?.(); setContactTarget(null); }} />}
+        suspended={clipGesturesSuspended} onPick={onPickFootContact} onClose={() => { onCancelFootContactPick?.(); setContactTarget(null); }} />}
       {intentEditor && shot && snapshot && intentEditor.shotId === shot.id && intentEditor.instance === projectInstance ? (
         <CreativeIntentEditor key={intentEditor.serial} snapshot={snapshot} shot={shot}
           target={intentEditor.target} initialStartMs={intentEditor.startMs} suspended={clipGesturesSuspended}

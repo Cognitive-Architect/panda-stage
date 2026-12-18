@@ -1,7 +1,7 @@
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import type { DesktopSeriesCommand } from '../../src/shared/desktop-automation-series-api';
-import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEdit, writeCharacterActionInstanceValues } from '../../src/domain/services/CharacterActionCopyService';
+import { applyCharacterActionEventSourceMapping, duplicateCharacterActionForInstance, resolveCharacterActionInstanceEdit, writeCharacterActionInstanceValues } from '../../src/domain/services/CharacterActionCopyService';
 import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
 import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -379,6 +379,11 @@ describe('ProjectResourceImportService integration', () => {
     if (sourceActor.mode !== 'adaptive-parts' || targetActor.mode !== 'adaptive-parts') throw new Error('Expected part characters');
     const sourcePart = sourceActor.parts[0]!.partId, targetPart = targetActor.parts[0]!.partId;
     const actionId = randomUUID();
+    const retainedAsset = source.sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+    sourceActor.parts[0] = { ...sourceActor.parts[0]!, visualSource: { kind: 'image', assetId: retainedAsset.id,
+      imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } } };
+    sourceActor.expressions = undefined;
+    sourceActor.defaultExpressionId = undefined;
     sourceActor.actions = [{
       id: actionId, name: '抬跟', kind: 'layered',
       tracks: [{ partId: sourcePart, property: 'transform.rotationDeg',
@@ -406,7 +411,69 @@ describe('ProjectResourceImportService integration', () => {
     const sourceShot = source.sourceProject.shots[0]!;
     const resource = { id: 'heel', episodeId: 'episode-0', resourceId: actionId, kind: 'character-action' as const,
       status: 'unused-candidate' as const, recordedBy: 'Director', suitability: '先抬跟' };
-    await call({ action: 'save-resource', sourceLocation: { shotId: sourceShot.id, timeMs: 0 }, resource });
+    const sourceLayerId = sourceShot.layers[0]!.id;
+    const withUse = upsertCharacterActionEvent(source.sourceProject, sourceShot.id, sourceLayerId,
+      { actionId, startMs: 0, endMs: 500 });
+    const occurrence = withUse.shots[0]!.timelineEvents.find(item => item.type === 'character-action')!;
+    await projects.save(source.sourceRoot, withUse);
+    const selection = { shotId: sourceShot.id, layerId: sourceLayerId, eventId: occurrence.id, startMs: 0, endMs: 500 };
+    await call({ action: 'save-resource', sourceLocation: { shotId: sourceShot.id, timeMs: 0 }, resource: { ...resource, selection } });
+    const review = () => call({ action: 'review-performance', resourceRecordId: 'heel' });
+    const reviewed = await review();
+    const recommend = () => call({ action: 'query', episodeId: 'episode-0', recommendResources: true });
+    const approve = () => series({ name: 'series.continuity', seriesId: 'muse', action: 'approve-resource', resourceRecordId: 'heel',
+      expectedDefinitionHash: reviewed.definitionHash as string, expectedPerformanceHash: reviewed.performanceHash as string,
+      approval: { director: 'Director', scope: { kind: 'series' }, note: '先抬跟',
+        performance: { ...selection, usage: 'example', reasonAuthor: 'Director', conditions: '普通戏' } } });
+    expect(await approve()).toMatchObject({ ok: true });
+    expect(await recommend()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+    const oldAppearance = (await projects.openReadOnly(source.sourceRoot)).project;
+    const changeTexture = async (assetId: string, bytes: Buffer) => {
+      const asset = oldAppearance.assets.find(item => item.id === assetId)!;
+      const filename = path.join(source.sourceRoot, asset.relativePath);
+      const original = await readFile(filename);
+      await writeFile(filename, bytes);
+      await projects.save(source.sourceRoot, { ...oldAppearance, assets: oldAppearance.assets.map(item =>
+        item.id === assetId ? { ...item, sha256: sha256(bytes) } : item) });
+      return () => writeFile(filename, original);
+    };
+    const restoreProp = await changeTexture(source.propAssetId, TINY_PNG_B);
+    expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+    await restoreProp();
+    const restorePart = await changeTexture(retainedAsset.id, TINY_PNG_B);
+    expect((await review()).performanceHash).not.toBe(reviewed.performanceHash);
+    expect(await recommend()).toMatchObject({ recommendations: [] });
+    expect(await approve()).toMatchObject({ ok: false });
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ scopedApprovals: [{ performanceHash: reviewed.performanceHash }] }],
+    });
+    await call({ action: 'save-resource', resource: { ...resource, selection } });
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ approvalHistory: [{ performanceHash: reviewed.performanceHash, outcome: 'source-replaced' }] }],
+    });
+    await restorePart();
+    const skinId = randomUUID();
+    const sourcePartVisual = sourceActor.parts[0]!.visualSource;
+    if (sourcePartVisual?.kind !== 'image') throw new Error('Expected a visible bitmap Part.');
+    const skinProject = ProjectSchema.parse({ ...oldAppearance, characters: oldAppearance.characters.map(actor =>
+      actor.id === sourceActor.id ? { ...actor, skins: [{ id: skinId, name: '换装',
+        partImages: { [sourcePart]: { ...sourcePartVisual, assetId: source.bgAssetId } } }] } : actor) });
+    const skinAt = (timeMs: number) => upsertCharacterSkinEvent(skinProject, selection.shotId, selection.layerId, timeMs, skinId).project;
+    const timed = skinAt(125);
+    await projects.save(source.sourceRoot, timed);
+    const timingReview = await review();
+    expect(await series({ name: 'series.continuity', seriesId: 'muse', action: 'approve-resource', resourceRecordId: 'heel',
+      expectedDefinitionHash: timingReview.definitionHash as string, expectedPerformanceHash: timingReview.performanceHash as string,
+      approval: { director: 'Director', scope: { kind: 'series' }, note: '提前换装',
+        performance: { ...selection, usage: 'example', reasonAuthor: 'Director', conditions: '普通戏' } } })).toMatchObject({ ok: true });
+    const afterReviewRange = upsertCharacterSkinEvent(timed, selection.shotId, selection.layerId, 625, null).project;
+    await projects.save(source.sourceRoot, afterReviewRange);
+    expect((await review()).performanceHash).toBe(timingReview.performanceHash);
+    await projects.save(source.sourceRoot, skinAt(250));
+    expect((await review()).performanceHash).not.toBe(timingReview.performanceHash);
+    expect(await recommend()).toMatchObject({ recommendations: [] });
+    await projects.save(source.sourceRoot, oldAppearance);
+    await call({ action: 'save-resource', resource: { ...resource, selection } });
     const locate = () => call({ action: 'locate-resource', resourceRecordId: 'heel',
       target: { episodeId: 'episode-1', characterId: targetActor.id } });
     expect(await locate()).toMatchObject({ target: { status: 'not-imported' } });
@@ -428,21 +495,23 @@ describe('ProjectResourceImportService integration', () => {
     const shot = importedProject.shots[0]!;
     const layer = shot.layers.find(item => item.source.kind === 'character' && item.source.characterId === targetActor.id)!;
     const placed = upsertCharacterActionEvent(importedProject, shot.id, layer.id, { actionId: targetId, startMs: 0, endMs: 500 });
-    await projects.save(projectRoot, placed);
     const event = placed.shots[0]!.timelineEvents.find(item => item.type === 'character-action' && item.actionId === targetId)!;
     const use = { episodeId: 'episode-1', shotId: shot.id, layerId: layer.id, eventId: event.id };
+    const settings = { playbackRate: 2, reverse: true, sourceStartMs: 42, sourceEndMs: 500, sourceEndBehavior: 'release' as const };
+    await projects.save(projectRoot, applyCharacterActionEventSourceMapping(placed, use, settings));
+    const playback = { basis: 'authored', ...settings, loop: false };
     expect(await locate()).toMatchObject({ target: { status: 'placed',
-      actions: [{ actionId: targetId, placements: [{ shotId: shot.id, layerId: layer.id, eventId: event.id }] }] } });
+      actions: [{ actionId: targetId, placements: [{ shotId: shot.id, layerId: layer.id, eventId: event.id, playback }] }] } });
     // Updating the present-day location cannot retroactively relabel the imported version.
     await call({ action: 'save-resource', sourceLocation: { shotId: sourceShot.id, timeMs: 250 }, resource });
     const recorded = await call({ action: 'record-resource-use', resourceRecordId: 'heel', use });
     expect(recorded).toMatchObject({
-      status: 'recorded', use: { actionId: targetId, characterId: targetActor.id, adaptation: 'as-imported', sourceActionId: actionId },
+      status: 'recorded', use: { actionId: targetId, characterId: targetActor.id, adaptation: 'as-imported', sourceActionId: actionId, playback },
     });
     expect(recorded.use).not.toHaveProperty('sourceLocation');
     expect(await call({ action: 'record-resource-use', resourceRecordId: 'heel', use })).toMatchObject({ status: 'already-recorded' });
     expect(await call({ action: 'query', resourceStatus: 'used' })).toMatchObject({
-      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'verified' }] }],
+      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'verified', playback }] }],
     });
 
     const reloaded = (await projects.openReadOnly(projectRoot)).project;
@@ -463,7 +532,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(await readFile(savedPath, 'utf8')).toBe(beforeRetry);
 
     const duplicate = duplicateCharacterActionForInstance(reloaded, use);
-    const edit = resolveCharacterActionInstanceEdit(duplicate.project, shot.id, layer.id, 250);
+    const edit = resolveCharacterActionInstanceEdit(duplicate.project, shot.id, layer.id, 125);
     if (!edit) throw new Error('Expected an editable borrowed action copy');
     await projects.save(projectRoot, writeCharacterActionInstanceValues(duplicate.project, edit, targetPart,
       { 'transform.rotationDeg': 60 }));

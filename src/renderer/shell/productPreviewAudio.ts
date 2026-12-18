@@ -87,6 +87,26 @@ export interface ProductPreviewAudioTransportOptions {
 
 export type ProductPreviewAudioSource = Required<Pick<ProductPreviewAudioTransportOptions, 'readAudio' | 'getAudioInfo'>>;
 
+/** Unlisted audio must not silently borrow bytes from the live project. */
+export function createRetainedProductPreviewAudioSource(options: {
+  historicalAudioIds: ReadonlySet<string>;
+  liveAudioIds: ReadonlySet<string>;
+  readHistorical: ProductPreviewAudioSource['readAudio'];
+  live: ProductPreviewAudioSource;
+}): ProductPreviewAudioSource {
+  const { historicalAudioIds, liveAudioIds, readHistorical, live } = options;
+  const isLive = (id: string) => liveAudioIds.has(id) && !historicalAudioIds.has(id);
+  return {
+    getAudioInfo: request => isLive(request.assetId) ? live.getAudioInfo(request) : Promise.resolve(null),
+    readAudio: request => {
+      if (historicalAudioIds.has(request.assetId)) return readHistorical(request);
+      if (isLive(request.assetId)) return live.readAudio(request);
+      return Promise.resolve({ ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED',
+        assetId: request.assetId, message: '该历史音频未留存。' } });
+    },
+  };
+}
+
 export interface ProductPreviewAudioSyncInput {
   projectRoot: string;
   project: Project;

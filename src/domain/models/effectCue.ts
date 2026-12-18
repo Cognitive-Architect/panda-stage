@@ -24,6 +24,7 @@ export const FootContactSchema = z.strictObject({
 });
 export const FootContactEditSchema = FootContactSchema.extend({
   markerId: IdSchema.optional(), frame: ms.optional(),
+  clearPoints: z.boolean().optional(),
   alignment: z.strictObject({ sourceStartFrame: ms, shotStartFrame: ms }).optional(),
   range: z.strictObject({ first: ms, last: ms }),
 });

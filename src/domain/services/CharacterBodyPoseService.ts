@@ -14,7 +14,7 @@ import { CharacterBodyPoseSchema, LayeredCharacterActionSchema, type CharacterBo
 import type { AdaptiveShotMotion, CharacterPartTargetBasis } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
-import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { CharacterMotionService, characterMotionValues } from './CharacterMotionService';
 import { simplifyLinearKeys } from './CharacterControllerService';
 import { CharacterBoneService, characterBonePoseValues } from './CharacterBoneService';
@@ -384,8 +384,8 @@ export type CharacterBodyPoseActionInput =
   | { readonly kind: 'pose'; readonly poseId: string; readonly durationMs: number; readonly placement?: CharacterBodyPosePlacement }
   | { readonly kind: 'range' | 'bake'; readonly startMs: number; readonly endMs: number; readonly partIds: readonly string[]; readonly boneIds: readonly string[]; readonly compact?: boolean; readonly retainedSourceTimesMs?: readonly number[]; readonly reference?: ActionReferenceSelection };
 
-function captureMediaSource(project: Project, selection: ActionReferenceSelection, durationMs: number) {
-  const pick = (position: { sourceTimeMs?: number; sampleIndex?: number }) => {
+function captureMediaSource(project: Project, selection: ActionReferenceSelection, durationFrames: number) {
+  const pick = (position: Parameters<typeof resolveVideoReferenceFrame>[1]) => {
     if (selection.kind === 'stills') {
       return resolveImageSequenceReferenceFrame(selection.assetIds.length, selection.fps, position);
     }
@@ -400,10 +400,11 @@ function captureMediaSource(project: Project, selection: ActionReferenceSelectio
     return asset.sha256;
   });
   const first = pick(selection.sampleIndex === undefined ? { sourceTimeMs: selection.startMs } : { sampleIndex: selection.sampleIndex });
-  const last = pick({ sourceTimeMs: selection.startMs + durationMs });
   if (selection.sampleIndex !== undefined && first?.sourceTimeMs !== selection.startMs) {
     throw new Error('参考原帧和时刻已不一致，请重新选择。');
   }
+  // The authoring grid persists rounded milliseconds; advance via the exact frame span.
+  const last = pick({ sourceTimeMs: selection.startMs, frameOffset: { frames: durationFrames, fps: TIMELINE_FPS } });
   if (!first || !last) throw new Error('动作区间超出参考末帧，请调整参考起点或选段。');
   return { selection, sourceHashes, firstFrame: first.sampleIndex, lastFrame: last.sampleIndex };
 }
@@ -548,7 +549,8 @@ export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPos
     ...(input.kind === 'pose' ? {} : { captureSource: { projectId: project.id, shotId: address.shotId,
       layerId: address.layerId, mode: input.kind, startFrame: frameIndexForTimeMs(input.startMs),
       endFrame: frameIndexForTimeMs(input.endMs),
-      ...(input.reference ? { media: captureMediaSource(project, input.reference, input.endMs - input.startMs) } : {}) } }) });
+      ...(input.reference ? { media: captureMediaSource(project, input.reference,
+        frameIndexForTimeMs(input.endMs) - frameIndexForTimeMs(input.startMs)) } : {}) } }) });
   return ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id === character.id
     ? { ...row, actions: [...actions, action] } : row) });
 }

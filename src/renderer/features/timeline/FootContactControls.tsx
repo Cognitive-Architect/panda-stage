@@ -10,8 +10,8 @@ import { timelineUiStore, useTimelineUi } from './timelineUiStore';
 
 export type RequestFootContactPick = (layerId: string, apply: (hit: StageHit) => void) => void;
 
-export function FootContactControls({ shot, layerId, onPick, onClose }: {
-  shot: Shot; layerId: string; onPick: RequestFootContactPick; onClose: () => void;
+export function FootContactControls({ shot, layerId, onPick, onClose, suspended = false }: {
+  shot: Shot; layerId: string; onPick: RequestFootContactPick; onClose: () => void; suspended?: boolean;
 }) {
   const ui = useTimelineUi();
   const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
@@ -29,7 +29,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose }: {
   const [side, setSide] = useState<'left' | 'right'>('left');
   const [phase, setPhase] = useState<FootContactEdit['phase']>('landing');
   const [occurrence, setOccurrence] = useState(1);
-  type Points = Pick<FootContactEdit, 'heel' | 'forefoot'>;
+  type Points = Pick<FootContactEdit, 'heel' | 'forefoot' | 'clearPoints'>;
   const [draft, setDraft] = useState<{ scope: string; points: Points }>();
   const [notice, setNotice] = useState('');
   const pickSerial = useRef(0);
@@ -37,13 +37,17 @@ export function FootContactControls({ shot, layerId, onPick, onClose }: {
     const current = position(timelineUiStore.getSnapshot());
     const revision = editorProjectStore.getEditingSnapshot()?.revision;
     return JSON.stringify([editorProjectStore.getProjectInstanceId(), revision, shotStore.getCurrentShotId(),
-      shot.id, layerId, markerId, side, occurrence, phase, current.frame, current.range.first, current.range.last]);
+      shot.id, layerId, markerId, occurrence, current.frame, current.range.first, current.range.last]);
   };
   const scope = currentScope();
-  useLayoutEffect(() => { pickSerial.current++; }, [scope]);
+  useLayoutEffect(() => {
+    pickSerial.current++;
+    return () => { pickSerial.current++; };
+  }, [scope, side, phase, suspended]);
   const selected = markers.find(row => row.id === markerId);
-  const savedPoints = selected && frameIndexForTimeMs(selected.timeMs) === frame && selected.footContact?.side === side
-    ? { heel: selected.footContact.heel, forefoot: selected.footContact.forefoot } : {};
+  const saved = selected?.footContact;
+  const savedPoints: Points = selected && saved && frameIndexForTimeMs(selected.timeMs) === frame
+    ? { heel: saved.heel, forefoot: saved.forefoot } : {};
   const points = draft?.scope === scope ? draft.points : savedPoints;
   const staleDraft = Boolean(draft && draft.scope !== scope);
   const pick = (point: keyof Points) => {
@@ -72,6 +76,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose }: {
       setNotice(`已标定 F${frame}；本次范围 F${value.range.first}–F${value.range.last}。`);
     } catch (error) { setNotice(error instanceof Error ? error.message : '无法标定落脚。'); }
   };
+  if (suspended) return null;
   return <div className="timeline-selection-bar" role="group" aria-label="标定落脚" data-testid="foot-contact-controls">
     <span>F{frame} · F{range.first}–F{range.last}</span>
     <select aria-label="落脚标记" value={markerId} onChange={event => {
@@ -92,7 +97,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose }: {
     </select>
     <button type="button" className="timeline-selection-btn" onClick={() => pick('heel')}>{points.heel ? '重选鞋跟' : '点鞋跟'}</button>
     <button type="button" className="timeline-selection-btn" onClick={() => pick('forefoot')}>{points.forefoot ? '重选前掌' : '点前掌'}</button>
-    <button type="button" className="timeline-selection-btn" onClick={() => { pickSerial.current++; setDraft({ scope, points: { heel: undefined, forefoot: undefined } }); }}>点位留空</button>
+    <button type="button" className="timeline-selection-btn" onClick={() => { pickSerial.current++; setDraft({ scope, points: { clearPoints: true } }); }}>点位留空</button>
     <button type="button" className="timeline-selection-btn" onClick={commit}>保存标定</button>
     <button type="button" className="timeline-selection-btn" onClick={onClose}>关闭</button>
     {staleDraft ? <span role="status">选区或工程已变化，请重新点位，或将点位留空。</span> : notice && <span role="status">{notice}</span>}

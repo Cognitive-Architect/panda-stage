@@ -1,6 +1,9 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DesktopSeriesCommand, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
+import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
 import { useConfirmDialog } from '../ui/ConfirmDialog';
@@ -11,7 +14,7 @@ type Selection = { seriesId: string; episodeId: string; label: string };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
 type Recommendation = { resourceRecordId: string; approval: Approval; excludedInCurrentWork?: boolean };
 type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number };
-type RecordRow = { approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
+type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
 type Removal = { historyHash: string; historyIndex?: number; approvalCount: number; actualUseCount: number; canClear: boolean };
 
 async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof WorkbenchPerformanceCommandSchema>) {
@@ -42,7 +45,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [style, setStyle] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
   const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[] }>();
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; selectionKey?: string }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
@@ -50,14 +53,27 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [refresh, refreshRecords] = useState(0);
   const link = links?.[linkIndex];
   const shot = snapshot.project.shots.find(item => item.id === shotId);
-  const events = shot?.timelineEvents.filter(item => item.type === 'character-action') ?? [];
+  const events = shot?.timelineEvents.filter((item): item is CharacterActionEvent => {
+    if (item.type !== 'character-action') return false;
+    const source = shot.layers.find(layer => layer.id === item.layerId)?.source;
+    if (source?.kind !== 'character') return false;
+    return snapshot.project.characters.find(actor => actor.id === source.characterId)
+      ?.actions?.some(action => action.id === item.actionId && !('instanceScope' in action && action.instanceScope)) ?? false;
+  }) ?? [];
   const event = events.find(item => item.id === eventId);
   const startMs = Number(start), endMs = Number(end);
   const valid = !!event && !!start && !!end && Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) &&
     startMs >= event.startMs && endMs <= event.endMs && startMs < endMs;
-  // The range belongs to its occurrence, not the reusable Action definition.
-  const resourceRecordId = valid && event ? `${event.id}:${startMs}:${endMs}` : undefined;
   const seriesId = link?.seriesId, episodeId = link?.episodeId;
+  const actionId = event?.actionId, layerId = event?.layerId;
+  // The ID is scoped to the saved occurrence and selected shared Action. A swap
+  // to a different Action is a separate record, not a rewrite of existing proof.
+  const selectionKey = valid && shot && event && episodeId
+    ? `performance:${bytesToHex(sha256(JSON.stringify([seriesId, episodeId, shot.id, event.layerId, event.id, actionId, startMs, endMs])))}`
+    : undefined;
+  const legacyKey = selectionKey && event ? `${event.id}:${startMs}:${endMs}` : undefined;
+  const currentRecord = selectionKey && records?.selectionKey === selectionKey ? records.current : undefined;
+  const resourceRecordId = currentRecord?.id ?? selectionKey;
   const { projectRoot, revision } = snapshot;
   const projectId = snapshot.project.id;
   const reviewCurrent = reviewed?.resourceRecordId === resourceRecordId && reviewed?.revision === revision;
@@ -80,18 +96,30 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   useEffect(() => {
     if (!seriesId || !episodeId) return;
     let live = true;
-    const task = send({ projectRoot, projectId, revision, openInstanceId, episodeId },
-      { name: 'series.continuity', seriesId, episodeId, action: 'query',
-      recommendResources: true, ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}),
-      ...(resourceRecordId ? { resourceRecordId } : {}) });
-    void task.then(data => {
+    const work = { projectRoot, projectId, revision, openInstanceId, episodeId };
+    const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const, recommendResources: true as const };
+    const task = async () => {
+      const data = await send(work, { ...base,
+        ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}),
+        ...(selectionKey ? { resourceRecordId: selectionKey } : {}) });
+      let current: RecordRow | undefined = (data.resources as RecordRow[])[0];
+      if (!current && legacyKey && legacyKey.length <= 128) {
+        const legacy = await send(work, { ...base, resourceRecordId: legacyKey });
+        current = (legacy.resources as RecordRow[]).find(row => row.episodeId === episodeId &&
+          row.resourceId === actionId && row.kind === 'character-action' && row.selection?.shotId === shotId &&
+          row.selection?.layerId === layerId && row.selection?.eventId === eventId &&
+          row.selection?.startMs === startMs && row.selection?.endMs === endMs);
+      }
+      return { data, current };
+    };
+    void task().then(({ data, current }) => {
       if (!live) return;
-      setRecords({ current: (data.resources as RecordRow[])[0],
+      setRecords({ current, selectionKey,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
         excludedRecommendations: data.excludedRecommendations as Recommendation[] });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
-  }, [seriesId, episodeId, resourceRecordId, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId]);
+  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId]);
 
   function choose(id: string) {
     const selected = events.find(item => item.id === id);
@@ -162,9 +190,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       setIssue(error instanceof Error ? error.message : String(error));
     } finally { setBusy(false); }
   }
-  const ready = !!link && !!event && valid && !busy && !snapshot.dirty;
+  const ready = !!link && !!event && valid && !!records && records.selectionKey === selectionKey && !busy && !snapshot.dirty;
   const named = ready && !!director.trim();
-  const current = records?.current;
+  const current = currentRecord;
   return <><dialog ref={dialog} className="performance-notes-dialog" aria-labelledby="performance-notes-title"
     onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
     <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy} onClick={onClose}>关闭</Button></header>
@@ -184,6 +212,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           return <option key={item.id} value={item.id}>{name ?? '动作'} · {formatTimecode(item.startMs)}</option>;
         })}
       </select></label>
+      {!events.length && <p>表演场记仅支持时间轴上的共享角色动作，不包含实例私有动作。</p>}
       {event && <>
         <div className="performance-note-row">
           <label>起点（毫秒）<input type="number" min={event.startMs} max={event.endMs - 1} value={start} onChange={e => { setStart(e.target.value); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}/></label>

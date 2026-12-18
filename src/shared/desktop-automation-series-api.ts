@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CharacterActionEventSchema } from '../domain/models/character-performance-event';
 
 const id = z.string().min(1).max(128);
 const label = z.string().trim().min(1).max(256);
@@ -34,7 +35,15 @@ const sourcePin = z.strictObject({ projectId: id, definitionHash: z.string().reg
   location: sourceLocation.optional() });
 const useTarget = z.strictObject({ episodeId: id, shotId: id, layerId: id, eventId: id });
 const definitionHash = z.string().regex(/^[0-9a-f]{64}$/u);
+const timing = CharacterActionEventSchema.shape;
+const savedPlayback = z.strictObject({
+  basis: z.literal('authored'),
+  playbackRate: timing.playbackRate.unwrap(), reverse: z.boolean(), loop: z.boolean(),
+  sourceStartMs: timing.sourceStartMs, sourceEndMs: timing.sourceEndMs,
+  loopCount: timing.loopCount, sourceEndBehavior: timing.sourceEndBehavior,
+});
 const savedUse = useTarget.extend({
+  playback: savedPlayback.optional(),
   startMs: clock, endMs: clock, projectId: id, actionId: id, definitionHash,
   characterId: id.optional(), adaptation: z.enum(['as-imported', 'modified']).optional(),
   sourceProjectId: id.optional(), sourceCharacterId: id.optional(), sourceActionId: id.optional(),
