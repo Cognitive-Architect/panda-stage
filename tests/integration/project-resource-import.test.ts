@@ -7,7 +7,10 @@ import { setResourceLibraryCharacterMode } from '../../src/domain/services/Resou
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { ExportPreparationService, readFrozenMediaBytes } from '../../src/main/services/ExportPreparationService';
 import { AudioClipService } from '../../src/domain/services/AudioClipService';
-import { planCharacterSteps } from '../../src/domain/services/CharacterGaitService';
+import { captureBorrowedGaitRhythms } from '../../src/domain/services/CharacterGaitRhythm';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateAnimationTrackAtTime } from '../../src/domain/evaluate-animation-core';
@@ -830,11 +833,39 @@ describe('ProjectResourceImportService integration', () => {
     const sourceSpans = [12, 6, 6, 6, 6, 8, 8, 8];
     let currentFrame = 0;
     let performed = source.project;
-    for (const duration of sourceSpans) {
+    for (const [index, duration] of sourceSpans.entries()) {
       const startMs = frameTimeMs(currentFrame), endMs = frameTimeMs(currentFrame + duration);
       performed = upsertCharacterActionEvent(performed, source.shotId, source.layerId, { actionId, startMs, endMs });
+      performed = setFootContactMarker(performed, source.shotId, { layerId: source.layerId,
+        side: index % 2 ? 'right' : 'left', occurrence: Math.floor(index / 2) + 1,
+        phase: 'landing', origin: 'manual', source: { version: actionId, fps: 24, frame: currentFrame + duration },
+        frame: currentFrame + duration, range: { first: currentFrame, last: currentFrame + duration } }).project;
       currentFrame += duration;
     }
+    // This shared Action has other, longer takes, so its default shortlist
+    // does not contain the approved occurrence. Select the exact one.
+    const primary = performed.shots.find(row => row.id === source.shotId)!;
+    const sourceLayer = primary.layers.find(row => row.id === source.layerId)!;
+    const sourceEvents = primary.timelineEvents.filter(row => row.type === 'character-action');
+    const sourceEvent = sourceEvents[0]!;
+    if (sourceEvent.type !== 'character-action') throw new Error('Expected a source Action event');
+    performed = duplicateCharacterActionForInstance(performed, { shotId: source.shotId, layerId: source.layerId,
+      eventId: sourceEvents[1]!.id }).project;
+    const alternatives = Array.from({ length: 9 }, (_, index) => {
+      const layerId = randomUUID(), id = randomUUID();
+      return { ...primary, id, name: '独立试拍 ' + index, layers: [{ ...sourceLayer, id: layerId }], backgroundLayerId: null,
+        timelineEvents: Array.from({ length: 9 }, (_, beat) => ({ ...sourceEvent, layerId, id: randomUUID(),
+          startMs: frameTimeMs(beat * 6), endMs: frameTimeMs((beat + 1) * 6) })),
+        timelineMarkers: Array.from({ length: 9 }, (_, beat) => ({
+          id: randomUUID(), name: '落脚 ' + (beat + 1), timeMs: frameTimeMs((beat + 1) * 6),
+          footContact: { ...primary.timelineMarkers![0]!.footContact!, layerId, side: (beat % 2 ? 'right' : 'left') as 'left' | 'right',
+            occurrence: Math.floor(beat / 2) + 1, source: { version: actionId, fps: 24, frame: (beat + 1) * 6 } },
+        })),
+      };
+    });
+    performed = ProjectSchema.parse({ ...performed, shots: [...performed.shots, ...alternatives] });
+    expect(captureBorrowedGaitRhythms(performed, sourceActor.id, actionId).map(row => row.eventId))
+      .not.toContain(sourceEvent.id);
     await projects.save(original.sourceRoot, performed);
     await projects.save(sequel.sourceRoot, target.project);
     const originals = await readFile(path.join(original.sourceRoot, 'project.json'));
@@ -863,7 +894,10 @@ describe('ProjectResourceImportService integration', () => {
     series = createDesktopAutomationSeries({ userData });
     const recommend = () => run({ action: 'query', episodeId: 'episode-1', recommendResources: true });
     const recalled = await recommend();
-    expect(recalled).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+    expect(recalled).toMatchObject({ recommendations: [{ resourceRecordId: 'heel', approval: { performance: selection } }] });
+    const [recommendation] = recalled.recommendations as { sourcePin: { projectUpdatedAt: string }; approval: { performance: typeof selection } }[];
+    const { shotId, layerId, eventId } = recommendation!.approval.performance;
+    const gaitRhythmSource = { shotId, layerId, eventId };
     expect(JSON.stringify(recalled.recommendations)).toContain(note);
     const locate = () => run({ action: 'locate-resource', resourceRecordId: 'heel',
       target: { episodeId: 'episode-1', characterId: targetActor.id } });
@@ -875,23 +909,56 @@ describe('ProjectResourceImportService integration', () => {
     const chosen = await importer.selectSourceProject(scope, original.sourceRoot, true);
     if (!chosen.ok || chosen.status !== 'selected') throw Error('Expected selectable source');
     const command = { ...scope, sourceToken: chosen.sourceToken, resources: [{ kind: 'character-action' as const,
-      id: actionId, actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+      id: actionId, gaitRhythmSource, actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+    expect(importer.previewImport({ ...command, resources: [{ ...command.resources[0]!,
+      gaitRhythmSource: { ...gaitRhythmSource, eventId: randomUUID() },
+    }] })).toMatchObject({ ok: true, issues: expect.arrayContaining([expect.stringContaining('指定动作实例')]) });
     expect(importer.previewImport(command)).toMatchObject({ ok: true });
     const imported = await importer.importResources(command);
     const borrowed = imported.importedActions![0]!.actionId;
     expect(await locate()).toMatchObject({ target: { status: 'imported-not-placed' } });
 
-    const originalEvents = (await projects.openReadOnly(original.sourceRoot)).project.shots[0]!.timelineEvents
-      .filter(item => item.type === 'character-action');
-    const rhythm = originalEvents.slice(0, 5).map(row =>
-      frameIndexForTimeMs(row.endMs) - frameIndexForTimeMs(row.startMs));
     const witnessed = upsertCharacterActionEvent(imported.project, witnessShotId, witnessLayer.layer.id,
       { actionId: borrowed, startMs: 0, endMs: 250 });
     const borrowedEventId = witnessed.shots.find(shot => shot.id === witnessShotId)!.timelineEvents.find(item => item.type === 'character-action')!.id;
-    const planned = planCharacterSteps(witnessed, { shotId: target.shotId, layerId: target.layerId, gait: 'walk',
-      startMs: 0, endMs: 2000, firstSide: 'left', direction: 1, distance: 100,
-      steps: 5, rhythm, parts: { left: leg(0), right: leg(3) } });
+    // The new editor sees only the saved target. Its official query resolves
+    // the same rhythm option as the inspector from the borrowed Action stamp.
+    await projects.save(sequel.sourceRoot, witnessed);
+    const newSession = (await projects.openReadOnly(sequel.sourceRoot)).project;
+    const prePlan = newSession.shots.find(item => item.id === target.shotId)!;
+    editorProjectStore.open(sequel.sourceRoot, newSession);
+    const session = { sessionId: randomUUID(), projectId: newSession.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const beforePlan = editorProjectStore.getSnapshot()!;
+    const revision = beforePlan.revision;
+    const execute = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId: session.sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test', command,
+    }), () => false);
+    const rhythmSource = { projectId: performed.id, shotId: selection.shotId, layerId: selection.layerId,
+      eventId: selection.eventId, projectUpdatedAt: recommendation!.sourcePin.projectUpdatedAt, startFrame: 0, borrowedActionId: borrowed };
+    let planned: Project;
+    try {
+      const queried = execute({ name: 'query', target: { kind: 'gait-rhythms', steps: 5 },
+        snapshot: { ...session, revision } });
+      expect(queried).toMatchObject({ ok: true, data: { items: expect.arrayContaining([
+        expect.objectContaining({ source: rhythmSource, rhythm: [12, 6, 6, 6, 6] }),
+      ]) } });
+      if (!queried.ok) throw new Error(queried.message);
+      const sourceOption = (queried.data.items as { id: string; source: typeof rhythmSource }[]).find(row =>
+        row.source.eventId === selection.eventId && row.source.borrowedActionId === borrowed)!;
+      const input = { name: 'character.steps.apply', session, expectedRevision: revision, shotId: target.shotId,
+        layerId: target.layerId, gait: 'walk', startMs: 0, endMs: 2000, firstSide: 'left', direction: 1, distance: 100,
+        steps: 5, parts: { left: leg(0), right: leg(3) } };
+      expect(execute({ ...input, rhythmSourceId: 'missing' })).toMatchObject({ ok: false });
+      expect(editorProjectStore.getSnapshot()).toBe(beforePlan);
+      expect(execute({ ...input, rhythmSourceId: sourceOption.id })).toMatchObject({
+        ok: true, data: { rhythmBasis: 'borrowed-timing', rhythmSourceId: sourceOption.id },
+      });
+      planned = editorProjectStore.getSnapshot()!.project;
+    } finally {
+      editorProjectStore.clear();
+    }
     const dancing = planned.shots[0]!;
+    expect(dancing.layers).toEqual(prePlan.layers);
     const appearances = dancing.timelineEvents.filter(item => item.type === 'character-action');
     expect(appearances.map(item => item.startMs)).toEqual([0, 667, 1000, 1333, 1667]);
     expect(new Set(appearances.map(item => item.actionId)).size).toBe(5);

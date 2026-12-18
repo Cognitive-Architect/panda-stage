@@ -1,3 +1,5 @@
+import { captureBorrowedGaitRhythms, sameGaitRhythmSource } from './CharacterGaitRhythm';
+import { MAX_BORROWED_GAIT_RHYTHMS, type GaitRhythm, type GaitRhythmSource } from '../models/gaitRhythm';
 import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from './BorrowedCharacterAction';
 import { ensembleRecipeAssetDependencies } from '../models/actionRecipe';
 import type { CompositionDefinition } from '../models/composition';
@@ -79,6 +81,7 @@ export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
   id: string;
   templateMode?: 'instantiate' | 'retain';
+  gaitRhythmSource?: GaitRhythmSource;
   dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
   actorOverrides?: readonly { layerId: string; characterId: string; voice: 'keep' | 'clear' }[];
   actionTarget?: { characterId: string; partMap: Record<string, string>; boneMap?: Record<string, string> };
@@ -1637,9 +1640,11 @@ function actionBones(action: CharacterAction) {
   return 'kind' in action ? [...new Set(action.boneTracks?.map(track => track.boneId) ?? [])] : [];
 }
 
-type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>; name: string; reusedActionId?: string };
+type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>;
+  name: string; reusedActionId?: string; gaitRhythms?: GaitRhythm[] };
 
-function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[], trackBorrowedActions: boolean) {
+function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[],
+  trackBorrowedActions: boolean, captureDefaultRhythms = true) {
   const plans: ActionPlan[] = [];
   const issues: string[] = [];
   for (const selection of selections) {
@@ -1679,14 +1684,38 @@ function planActionImports(source: Project, target: Project, selections: readonl
         stamp.bindingHash === bindingHash &&
         stamp.targetProjectId === target.id && stamp.targetCharacterId === owner.id && stamp.targetActionId === candidate.id;
     }) ?? [] : [];
+    const exactRhythm = selection.gaitRhythmSource;
+    if (exactRhythm && !trackBorrowedActions) {
+      issues.push('请单独借入一个动作来保存其指定落脚节奏。');
+      continue;
+    }
+    const capture = () => trackBorrowedActions ? captureBorrowedGaitRhythms(source, sourceOwnerId, action.id, exactRhythm) : [];
+    const selectedRhythms = exactRhythm ? capture() : [];
+    if (exactRhythm && selectedRhythms.length !== 1) {
+      issues.push('指定动作实例没有可借的落脚节奏，请在来源工程核对并保存。');
+      continue;
+    }
     if (exactImports.length > 1) {
       issues.push(`动作“${action.name}”已有多个匹配的借入版本，请先从目标角色选择要放置的动作。`);
       continue;
     }
     if (exactImports.length === 1) {
       const reused = exactImports[0]!;
+      const prior = ('borrowedAction' in reused ? reused.borrowedAction?.gaitRhythms : undefined) ?? [];
+      const rhythm = selectedRhythms[0];
+      const existing = rhythm && prior.find(item => sameGaitRhythmSource(item, rhythm));
+      if (existing && rhythm && (existing.startFrame !== rhythm.startFrame ||
+          JSON.stringify(existing.landings) !== JSON.stringify(rhythm.landings))) {
+        issues.push('已借入的该动作实例节奏与当前来源不同，请保留旧版本或单独导入新动作版本。');
+        continue;
+      }
+      const next = rhythm ? (existing ? [] : [...prior, rhythm]) : (prior.length || !captureDefaultRhythms ? [] : capture());
+      if (next.length > MAX_BORROWED_GAIT_RHYTHMS) {
+        issues.push('该借入动作可留存的单步节奏已满。');
+        continue;
+      }
       plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap,
-        name: reused.name, reusedActionId: reused.id });
+        name: reused.name, reusedActionId: reused.id, ...(next.length ? { gaitRhythms: next } : {}) });
       continue;
     }
     const prior = plans.filter(plan => plan.characterId === owner.id);
@@ -1696,7 +1725,9 @@ function planActionImports(source: Project, target: Project, selections: readonl
       continue;
     }
     const { name } = allocateUniqueResourceName(action.name, new Set(names));
-    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name });
+    const gaitRhythms = exactRhythm ? selectedRhythms : (captureDefaultRhythms ? capture() : []);
+    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name,
+      ...(gaitRhythms.length ? { gaitRhythms } : {}) });
   }
   return { plans, issues };
 }
@@ -1733,7 +1764,7 @@ export function buildProjectResourceImportPreview(
   trackBorrowedActions = selections.length === 1 && selections[0]?.kind === 'character-action',
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
-  const actions = planActionImports(sourceProject, targetProject, selections, trackBorrowedActions);
+  const actions = planActionImports(sourceProject, targetProject, selections, trackBorrowedActions, false);
   const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections);
   const reuseAnalysis = analyzeProjectResourceReuse({
     sourceProject,
@@ -1884,7 +1915,10 @@ export function buildProjectResourceImportPreview(
         !templateCharacterIds.has(diagnostic.sourceId),
     ),
     nameConflicts,
-    ...(actions.plans.length ? { actionPlans: actions.plans } : {}),
+    ...(actions.plans.length ? { actionPlans: actions.plans.map(({ gaitRhythms: _rhythms, ...summary }) => {
+      void _rhythms;
+      return summary;
+    }) } : {}),
     issues: [...closure.issues, ...actions.issues, ...actorResources.issues],
   };
 }
@@ -3392,15 +3426,18 @@ export function buildImportedProjectCandidate(options: {
   const actorIssues = [...actionImports.issues, ...actorResources.issues];
   if (actorIssues.length) throw new Error(actorIssues.join('；'));
   const importedActions: NonNullable<BuiltProjectResourceImportCandidate['importedActions']> = [];
+  let enrichedBorrowedRhythm = false;
   const targetCharacters = targetProject.characters.map(owner => {
+    const enrichments = new Map<string, GaitRhythm[]>();
     const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).flatMap(plan => {
+      const source = sharedAction(sourceProject, plan.sourceId)!;
+      const sourceOwner = sourceProject.characters.find(item => item.actions?.includes(source))!;
       if (plan.reusedActionId) {
+        if (plan.gaitRhythms) enrichments.set(plan.reusedActionId, plan.gaitRhythms);
         importedActions.push({ sourceId: plan.sourceId, characterId: owner.id, actionId: plan.reusedActionId, reused: true });
         return [];
       }
-      const source = sharedAction(sourceProject, plan.sourceId)!;
       const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId, undefined, id => plan.boneMap[id]!).actions![0]!;
-      const sourceOwner = sourceProject.characters.find(item => item.actions?.includes(source))!;
       const action = CharacterActionSchema.parse({ ...mapped, name: plan.name });
       importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: action.id });
       if (!trackBorrowedActions) return [action];
@@ -3410,6 +3447,7 @@ export function buildImportedProjectCandidate(options: {
         targetProjectId: targetProject.id, targetCharacterId: owner.id, targetActionId: action.id,
         bindingHash: actionBindingHash(plan.partMap, plan.boneMap),
         importedContentHash: borrowedActionContentHash(action),
+        ...(plan.gaitRhythms ? { gaitRhythms: plan.gaitRhythms } : {}),
       } }];
     });
     additions.push(...importedPrivateActions.get(owner.id) ?? []);
@@ -3417,11 +3455,17 @@ export function buildImportedProjectCandidate(options: {
       remapActorResource(plan.resource, plan.binding, allocateId(), plan.name, remapAsset));
     const poses = resources.flatMap(item => item.kind === 'character-pose' ? [item.definition] : []);
     const skins = resources.flatMap(item => item.kind === 'character-skin' ? [item.definition] : []);
-    return { ...owner, ...(additions.length ? { actions: [...(owner.actions ?? []), ...additions] } : {}),
+    if (enrichments.size) enrichedBorrowedRhythm = true;
+    const actions = (owner.actions ?? []).map(action => {
+      const gaitRhythms = enrichments.get(action.id);
+      return 'borrowedAction' in action && action.borrowedAction && gaitRhythms
+        ? { ...action, borrowedAction: { ...action.borrowedAction, gaitRhythms } } : action;
+    });
+    return { ...owner, ...(additions.length || enrichments.size ? { actions: [...actions, ...additions] } : {}),
       ...(owner.mode === 'adaptive-parts' && poses.length ? { bodyPoses: [...(owner.bodyPoses ?? []), ...poses] } : {}),
       ...(owner.mode !== 'composite' && skins.length ? { skins: [...(owner.skins ?? []), ...skins] } : {}) };
   });
-  const hasChanges = importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.some(item => !item.reused) ||
+  const hasChanges = enrichedBorrowedRhythm || importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.some(item => !item.reused) ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||

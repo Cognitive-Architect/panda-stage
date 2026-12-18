@@ -604,7 +604,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const before = new Set(current.project.shots.find(shot => shot.id === command.shotId)?.timelineEvents.map(event => event.id));
       const steps = next.shots.find(shot => shot.id === command.shotId)!.timelineEvents.filter(event =>
         event.type === 'character-action' && !before.has(event.id));
-      return outcome(current.revision, { steps, rhythmBasis: command.rhythm ? 'borrowed-timing' : 'inferred', stopMs: command.endMs });
+      return outcome(current.revision, { steps, rhythmBasis: command.rhythm || command.rhythmSourceId ? 'borrowed-timing' : 'inferred',
+        ...(command.rhythmSourceId ? { rhythmSourceId: command.rhythmSourceId } : {}), stopMs: command.endMs });
     }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');

@@ -1,3 +1,4 @@
+import { GaitRhythmSourceSchema } from '../domain/models/gaitRhythm';
 import { BorrowedRigSchema } from '../domain/models/character';
 import { ImageAssetSchema } from '../domain/models/asset';
 import { z } from 'zod';
@@ -37,6 +38,7 @@ export const ProjectResourceImportSelectionSchema = z
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
     templateMode: z.enum(['instantiate', 'retain']).optional(),
+    gaitRhythmSource: GaitRhythmSourceSchema.optional(),
     dialogueOverrides: z.array(z.strictObject({
       dialogueId: IdSchema, text: z.string().trim().min(1).max(10_000),
       voice: z.enum(['keep', 'clear']),
@@ -49,6 +51,8 @@ export const ProjectResourceImportSelectionSchema = z
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
+  .refine(item => item.gaitRhythmSource === undefined || item.kind === 'character-action',
+    'gaitRhythmSource applies only to Character Actions.')
   .refine(item => item.dialogueOverrides === undefined || item.kind === 'whole-shot',
     'dialogueOverrides applies only to complete Shots.')
   .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',

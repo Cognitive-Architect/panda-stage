@@ -15,9 +15,9 @@ function editableContact(project: Scope, shot: Shot, contact: FootContact, timeM
   if (!actor) return [];
   // New gait markers explicitly identify their source. Older gait markers used
   // the owning action ID; a UUID alone is not proof (reference versions are opaque).
-  const sourceBelongsToActor = actor.actions?.some(action => 'kind' in action &&
-    (action.id === source.version && (!action.instanceScope || action.instanceScope.layerId === layerId) ||
-      isCharacterActionInstanceCopyForLayer(action, layerId) && action.originActionId === source.version));
+  const sourceAction = resolveCharacterActionForLayer(actor, source.version, layerId);
+  const sourceBelongsToActor = Boolean(sourceAction && 'kind' in sourceAction && sourceAction.id === source.version) ||
+    actor.actions?.some(action => isCharacterActionInstanceCopyForLayer(action, layerId) && action.originActionId === source.version);
   const gaitLanding = source.kind === 'gait-action' || (
     contact.phase === 'landing' && (contact.origin === 'inferred' || contact.origin === 'manual') &&
     source.fps === TIMELINE_FPS && sourceBelongsToActor && !project.assets.some(asset => asset.id === source.version)

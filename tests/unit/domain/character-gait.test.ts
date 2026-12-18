@@ -1,5 +1,9 @@
+// @vitest-environment happy-dom
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { CharacterMotionTemplateControl } from '../../../src/renderer/features/properties/CharacterMotionTemplateControl';
 import { CharacterService, LayerService, evaluateShotAtTime, type CharacterPart } from '../../../src/domain';
 import { ProjectSchema } from '../../../src/domain/models/project';
 import { planCharacterGait, planCharacterSteps } from '../../../src/domain/services/CharacterGaitService';
@@ -163,4 +167,54 @@ it('locates each generated landing at its own action endpoint, including the reo
     ...copiedEvent, id: randomUUID(),
   }] };
   expect(footContactObservation(reopened, ambiguous, layer.id, 2000, 2000)[0]?.placements).toEqual([]);
+});
+
+it('uses the shared numeric editing gestures for step count and returns a cleared distance to automatic', async () => {
+  const { project, layer } = fixture();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(async () => root.render(createElement(CharacterMotionTemplateControl, {
+      snapshot: { projectRoot: '/gait', revision: 0, dirty: false, project },
+      shot: project.shots.find(shot => shot.id === IDS.shot)!, layer, embedded: true,
+    })));
+    const select = host.querySelector('select')!;
+    await act(async () => {
+      select.value = 'walk';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const enableSteps = [...host.querySelectorAll('label')].find(node => node.textContent?.includes('按单步编排并停住'))!;
+    await act(async () => enableSteps.querySelector<HTMLInputElement>('input')!.click());
+    const steps = host.querySelector<HTMLInputElement>('input[aria-label="步数"]')!;
+    const distance = host.querySelector<HTMLInputElement>('input[aria-label="到停点的距离"]')!;
+    const key = (input: HTMLInputElement, key: string, mods: KeyboardEventInit = {}) =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, ...mods, bubbles: true, cancelable: true }));
+    const type = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    expect(steps.value).toBe('5');
+    expect(distance.placeholder).toBe('按腿长推演');
+    await act(async () => { steps.focus(); key(steps, 'ArrowUp', { shiftKey: true }); });
+    expect(steps.value).toBe('15');
+    await act(async () => { distance.focus(); type(distance, '100'); key(distance, 'Enter'); });
+    await act(async () => { key(distance, 'ArrowUp', { altKey: true }); });
+    expect(distance.value).toBe('100.1');
+    const scrub = host.querySelector<HTMLButtonElement>('button[aria-label="到停点的距离拖动调值"]')!;
+    vi.spyOn(scrub, 'getClientRects').mockReturnValue([scrub.getBoundingClientRect()] as unknown as DOMRectList);
+    vi.spyOn(scrub, 'setPointerCapture').mockImplementation(() => {});
+    const pointer = (name: string, x: number) => scrub.dispatchEvent(new PointerEvent(name, {
+      pointerId: 5, isPrimary: true, button: 0, clientX: x, bubbles: true,
+    }));
+    await act(async () => { pointer('pointerdown', 5); pointer('pointermove', 15); pointer('pointerup', 15); });
+    expect(distance.value).toBe('105.1');
+    await act(async () => { type(distance, ''); key(distance, 'Enter'); });
+    expect(distance.value).toBe('');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
 });

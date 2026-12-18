@@ -13,6 +13,8 @@ import { ProjectSchema, type Project } from '../models/project';
 import { frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
 import { setFootContactMarker } from './EffectCueService';
+import { gaitRhythmOptions } from './CharacterGaitRhythm';
+import { MAX_GAIT_STEPS } from '../models/gaitRhythm';
 
 export type CharacterGait = 'walk' | 'run';
 export type GaitLegParts = { thigh: string; shin: string; foot: string; footFollower?: string };
@@ -36,6 +38,8 @@ export interface CharacterStepsInput extends Omit<GaitInput, 'cycles' | 'travel'
   distance?: number;
   /** Optional measured step lengths in source-frame units; only ratios are borrowed. */
   rhythm?: readonly number[];
+  /** Read the selected local or borrowed source from the current formal project. */
+  rhythmSourceId?: string;
 }
 
 type Leg = {
@@ -221,12 +225,15 @@ export function planCharacterSteps(project: Project, input: CharacterStepsInput,
   const characterId = layer?.source.kind === 'character' ? layer.source.characterId : null;
   const character = project.characters.find(({ id }) => id === characterId);
   if (!shot || !layer || layer.locked || character?.mode !== 'adaptive-parts') throw new Error('分步排演需要可编辑的分件角色。');
-  const { startMs, endMs, steps, firstSide, rhythm, direction } = input;
+  const { startMs, endMs, steps, firstSide, rhythmSourceId, direction } = input;
+  const namedRhythm = rhythmSourceId && gaitRhythmOptions(project, steps).find(row => row.id === rhythmSourceId);
+  if (rhythmSourceId && (!namedRhythm || input.rhythm)) throw new Error('所选节奏已不可用，请重新选择。');
+  const rhythm = namedRhythm ? namedRhythm.rhythm : input.rhythm;
   const startFrame = Math.round(startMs * TIMELINE_FPS / 1000);
   const frames = Math.round(endMs * TIMELINE_FPS / 1000) - startFrame;
   const minFrames = input.gait === 'walk' ? 6 : 5;
   if (!isValidFrameTime(startMs) || !isValidFrameTime(endMs) || startMs < 0 || endMs >= shot.durationMs ||
-      !Number.isInteger(steps) || steps < 1 || steps > 24 || frames < steps * minFrames || frames > 288 ||
+      !Number.isInteger(steps) || steps < 1 || steps > MAX_GAIT_STEPS || frames < steps * minFrames || frames > 288 ||
       (direction !== 1 && direction !== -1) || (input.gait !== 'walk' && input.gait !== 'run') ||
       (firstSide !== 'left' && firstSide !== 'right') ||
       (rhythm && (rhythm.length !== steps || rhythm.some(weight => !Number.isFinite(weight) || weight <= 0 || weight > 10000)))) {

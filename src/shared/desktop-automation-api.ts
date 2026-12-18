@@ -1,3 +1,4 @@
+import { MAX_GAIT_STEPS } from '../domain/models/gaitRhythm';
 import { FootContactObservationSchema, MAX_REFERENCE_FOOT_ANCHORS, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
 import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
 import { ActionReferenceSelectionSchema } from '../domain/models/actionReference';
@@ -259,6 +260,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
     section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('universal-motions'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('gait-rhythms'), steps: z.number().int().min(1).max(MAX_GAIT_STEPS), ...QueryPage }),
   z.strictObject({ kind: z.literal('bitmap-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('character-swap'), shotId: z.uuid(), layerId: z.uuid(), targetCharacterId: z.uuid(),
     targetOverrides: CharacterReplacementMappingOverridesSchema.optional() }),
@@ -780,8 +782,9 @@ const c02SharedSceneStep = z.strictObject({ name: z.literal('c02.shared-scene'),
 const gaitLegParts = z.strictObject({ thigh: z.uuid(), shin: z.uuid(), foot: z.uuid(), footFollower: z.uuid().optional() });
 const characterSteps = z.strictObject({ name: z.literal('character.steps.apply'),
   shotId: z.uuid(), layerId: z.uuid(), gait: z.enum(['walk', 'run']), startMs: TimeMsSchema, endMs: TimeMsSchema,
-  steps: z.number().int().min(1).max(24), firstSide: z.enum(['left', 'right']), direction: z.union([z.literal(-1), z.literal(1)]),
-  distance: z.number().positive().finite().optional(), rhythm: z.array(z.number().positive().max(10000)).min(1).max(24).optional(),
+  steps: z.number().int().min(1).max(MAX_GAIT_STEPS), firstSide: z.enum(['left', 'right']), direction: z.union([z.literal(-1), z.literal(1)]),
+  distance: z.number().positive().finite().optional(), rhythm: z.array(z.number().positive().max(10000)).min(1).max(MAX_GAIT_STEPS).optional(),
+  rhythmSourceId: z.string().min(1).max(160).optional(),
   parts: z.strictObject({ left: gaitLegParts, right: gaitLegParts }),
 });
 

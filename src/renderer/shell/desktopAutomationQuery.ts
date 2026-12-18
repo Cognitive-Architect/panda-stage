@@ -1,3 +1,4 @@
+import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
@@ -447,6 +448,8 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'action-recipe':
       try { return ok(readDesktopActionRecipe(project, target)); }
       catch (error) { return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : 'Recipe not found.' }; }
+    case 'gait-rhythms':
+      return ok(page(gaitRhythmOptions(project, target.steps), target));
     case 'animation-segments':
       return ok(projectPage(project.animationSegments ?? [], target, item => item.name, item => item));
     case 'shot-templates':

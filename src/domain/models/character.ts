@@ -31,6 +31,7 @@ import {
 import { FlaGraphicInstanceTransformOverridesV22Schema, type FlaGraphicInstanceTransformOverrides } from './flaGraphicInstanceOverrides';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
+import { GaitRhythmSchema, MAX_BORROWED_GAIT_RHYTHMS } from './gaitRhythm';
 
 export const CharacterExpressionV19Schema = z
   .object({
@@ -691,6 +692,7 @@ const BorrowedCharacterActionSchema = z.strictObject({
   targetProjectId: IdSchema, targetCharacterId: IdSchema, targetActionId: IdSchema,
   bindingHash: z.string().regex(/^[0-9a-f]{64}$/u),
   importedContentHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  gaitRhythms: z.array(GaitRhythmSchema).min(1).max(MAX_BORROWED_GAIT_RHYTHMS).optional(),
 });
 
 export const BakedCharacterActionSchema = z.object({

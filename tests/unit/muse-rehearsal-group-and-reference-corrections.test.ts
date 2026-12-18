@@ -98,7 +98,7 @@ it('allows a same-frame shoe detail at capacity, rejects a new frame honestly, a
   const project = buildProject();
   const assetId = crypto.randomUUID();
   project.assets.push({ kind: 'video', id: assetId, name: '参考', sha256: 'f'.repeat(64), relativePath: 'reference.mp4',
-    mimeType: 'video/mp4', width: 1280, height: 720, usage: 'uncategorized', keywords: [],
+    mimeType: 'video/mp4', width: 1280, height: 720,
     videoTiming: { codec: 'h264', streamIndex: 0, timeBase: { numerator: 1, denominator: 1000 }, startTick: 0, endTick: 1000, hasAudio: false,
       presentationTicks: Array.from({ length: 26 }, (_, frame) => frame * 30) } });
   const shot = project.shots[0]!;
