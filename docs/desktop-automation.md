@@ -21,6 +21,10 @@
 
 `timings:true` 按毫秒报告本次 CLI 收发（`elapsedMs`）、是否复用连接（冷连接另报 `connectMs`）、Main 验证和分派前耗时（`mainAuthenticateMs / mainDispatchMs`）、可信编辑器回执往返（`rendererRoundTripMs`）和之后 Main 整理回执（`mainReceiptMs`）。未收到编辑器回执只报告 `rendererAwaitMs`，不当作编辑成功或 Renderer 的执行耗时。首条另报当前 CLI 进程启动到就绪与会话发现（`startupToReadyMs / discoveryMs`，不含外部 Windows 启动器前置耗时）；显式探查或重绑可报告 `selectionDiscoveryMs`。Renderer 往返包含其排队及处理，尚不能拆成独立领域执行、提交时间，也不测量退出。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。
 
+### 安装版常驻入口验收
+
+在 Windows 上先打开要核对的工程，从工具抽屉复制当前会话文件的路径。在仓库运行 `node scripts/verify-installed-automation-stream.cjs "<实际安装目录>" "<当前会话文件>"`。脚本只读取会话和工程，不修改工程；它调用安装目录中的 `panda-live.cmd`，收到第一条对应回执才发送第二条，两条都不靠关闭 stdin。成功时记录两个请求号、是否复用连接及退出码，不打印会话文件或项目内容。验证脚本用 Node.js，安装客户端本身不需要另装 Node.js。开发态测试和模拟打包入口的测试不能代替这一步。
+
 ## 工程、查询和人工接管
 
 - 对同一已捕获工程的多段查询，使用 `query` 的可选 `snapshot: {sessionId, projectId, instanceId, revision?}`。带 revision 时，任何版本变化都会返回 `REVISION_CONFLICT`，而不是返回新版本的某一页；不带 revision 仍检查工程、会话与实例。按明确工程绑定后，stream 也可用 `useBoundProject: true` 查询已绑定快照。
