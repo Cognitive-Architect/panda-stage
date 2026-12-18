@@ -55,11 +55,19 @@ export function AssetSequenceReference({ assets, projectRoot, readback }: {
   </details>;
 }
 
-function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint, onPickRegion, onPickNormalizedPoint }: {
+export function AssetReferenceRegionPicker({ asset, projectRoot, region, onPickRegion }: {
+  asset: Image; projectRoot: string; region?: ActionReferenceRegion; onPickRegion(region: ActionReferenceRegion): void;
+}) {
+  return asset.sha256 ? <AssetReferenceFrame projectRoot={projectRoot} assetKey={asset.id} sha={asset.sha256}
+    frame={{ sampleIndex: 0, frameCount: 1, sourceTimeMs: 0 }} onFrame={() => {}} still region={region} onPickRegion={onPickRegion} />
+    : <p role="status">当前原图没有可核对的文件版本。</p>;
+}
+
+function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint, onPickRegion, onPickNormalizedPoint, still }: {
   projectRoot: string; assetKey: string; sha: string;
   frame: { sampleIndex: number; frameCount: number; sourceTimeMs: number }; onFrame(index: number): void;
   range?: readonly [number, number]; region?: ActionReferenceRegion; onSelect?(region?: ActionReferenceRegion): void; onPickPoint?: PickReferencePoint;
-  onPickRegion?(region: ActionReferenceRegion): void; onPickNormalizedPoint?: PickReferencePoint;
+  onPickRegion?(region: ActionReferenceRegion): void; onPickNormalizedPoint?: PickReferencePoint; still?: boolean;
 }) {
   const key = JSON.stringify([projectRoot, assetKey, sha]);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
@@ -116,9 +124,9 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
         width: `${selected.width * 100}%`, height: `${selected.height * 100}%` }} />}
     </div> : null}
     {failedKey === key ? <p role="status">当前参考帧无法读取。</p> : null}
-    <label>参考原帧 <input type="range" min={range?.[0] ?? 0} max={range?.[1] ?? frame.frameCount - 1}
+    {!still && <><label>参考原帧 <input type="range" min={range?.[0] ?? 0} max={range?.[1] ?? frame.frameCount - 1}
       value={frame.sampleIndex} onChange={event => onFrame(event.currentTarget.valueAsNumber)} /></label>
-    <output>第 {frame.sampleIndex + 1} 帧 · {(frame.sourceTimeMs / 1000).toFixed(3)} 秒</output>
+    <output>第 {frame.sampleIndex + 1} 帧 · {(frame.sourceTimeMs / 1000).toFixed(3)} 秒</output></>}
     {onSelect && <button type="button" disabled={image?.key !== key || failedKey === key}
       onClick={() => onSelect(selected)}>{selected ? '将框选区域用作参考' : '用此帧作动作参考'}</button>}
   </div>;

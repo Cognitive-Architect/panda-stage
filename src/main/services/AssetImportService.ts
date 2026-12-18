@@ -83,6 +83,8 @@ export interface AssetImportCompletion {
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
   restoreAssetId?: string;
+  /** Internal derived media must establish its own identity, even for identical bytes. */
+  freshImageIds?: true;
   settleRecoveredSave(project: Project): boolean;
   apply(project: Project, results: readonly AssetImportResult[]): Project | Promise<Project>;
 }
@@ -287,7 +289,7 @@ export class AssetImportService {
                 throw new Error('该创建操作已写入项目，请重新打开项目核对。');
               }
             }
-            const duplicates = await this.indexExistingDuplicates(
+            const duplicates = completion?.freshImageIds ? new Map<string, Asset>() : await this.indexExistingDuplicates(
               transaction.projectRoot,
               completion
                 ? baseProject.assets.filter(asset => asset.kind === 'image' &&
@@ -402,7 +404,7 @@ export class AssetImportService {
               }
               const duplicateKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
               const duplicate = duplicates.get(duplicateKey);
-              if (duplicate && !restoreTarget) {
+              if (duplicate && !restoreTarget && !(completion?.freshImageIds && inspected.kind === 'image')) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push({
                   sourceName,

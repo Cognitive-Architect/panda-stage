@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
+import { externalPropReview, localPropCropSource } from '../../domain/services/LocalPropService';
 import type { ImageAsset } from '../../domain/models/asset';
 import type { Project } from '../../domain/models/project';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -11,6 +12,7 @@ import type { AssetImportRevisionSnapshot, AssetImportService } from './AssetImp
 import { commitTrackedGenesisProject } from './GenesisActorCreation';
 import { renderGenesisVisual } from './genesis-actor-art';
 import { inspectGenesisAsset } from './genesis-asset-health';
+import { coverLocalPropHole, cropLocalPropPng, paintLocalPropPlaceholder, readLocalPropPng } from './local-prop-raster';
 import type { ProjectService } from './ProjectService';
 
 type Options = {
@@ -21,7 +23,7 @@ type Options = {
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
 };
 type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisualPlanResponse, { ok: true }>;
-  staged?: { image: ImageAsset; bytes: Uint8Array } };
+  staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset };
 
 export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
@@ -33,35 +35,71 @@ export class GenesisVisualService {
     if (!this.sessionMatches(request)) return { ok: false, message: '工程已切换，请重新预演。' };
     try {
       let project = request.project;
-      let staged: Planned['staged'];
+      const staged: Planned['staged'] = [];
+      const freshImageIds = edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder';
       let image: ImageAsset | undefined;
-      if (edit.kind === 'create' || edit.kind === 'restyle') {
-        const bytes = renderGenesisVisual(edit.art);
+      let repair: ImageAsset | undefined;
+      let original: ImageAsset | undefined;
+      const existing = (id: string) => {
+        const asset = project.assets.find((row): row is ImageAsset => row.kind === 'image' && row.id === id);
+        if (!asset?.sha256) throw new Error('请选择有确切版本的本地图片。');
+        return asset;
+      };
+      const prepare = async (bytes: Uint8Array, name: string, usage: ImageAsset['usage']) => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
-        const existing = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.sha256 === sha256);
-        if (existing) {
-          await this.assertAvailable(request.projectRoot, existing);
-          image = existing;
-        } else {
-          const id = randomUUID();
-          const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          image = { kind: 'image', id, name: genesisVisualNames[edit.art.style], relativePath: `assets/genesis-${id}.png`,
-            sha256, mimeType: 'image/png', width: encoded.readUInt32BE(16), height: encoded.readUInt32BE(20),
-            usage: genesisVisualUsage(edit.art.style), keywords: [] };
-          staged = { bytes, image };
-          project = { ...project, assets: [...project.assets, image] };
+        const saved = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.sha256 === sha256);
+        if (saved && !freshImageIds) {
+          if (!staged.some(row => row.image.id === saved.id)) await this.assertAvailable(request.projectRoot, saved);
+          return saved;
         }
-      }
+        const id = randomUUID(), encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const created: ImageAsset = { kind: 'image', id, name, relativePath: `assets/genesis-${id}.png`, sha256, mimeType: 'image/png',
+          width: encoded.readUInt32BE(16), height: encoded.readUInt32BE(20), usage, keywords: [] };
+        staged.push({ image: created, bytes });
+        project = { ...project, assets: [...project.assets, created] };
+        return created;
+      };
       const token = randomUUID();
-      const plan = planGenesisVisual(project, edit, image, token);
+      if (edit.kind === 'prop-external-review') {
+        // Trust only the tracked editor snapshot, not rights records supplied
+        // in a preview request from a renderer or automation caller.
+        const active = this.options.getSnapshot(request.projectRoot);
+        if (!active || active.openInstanceId !== request.openInstanceId || active.project.id !== project.id ||
+          active.revision !== request.baseRevision) throw new Error('工程范围尚未同步，请重新核对。');
+        const { asset } = localPropCropSource(active.project, edit);
+        const proof = externalPropReview(active.project, edit);
+        if (proof.status === 'unavailable') await this.assertAvailable(request.projectRoot, asset);
+        if (!this.sessionMatches(request)) throw new Error('工程已切换，请重新核对。');
+        // Scope report only: no pending plan, transmission or execution.
+        return { ok: true, token, shotId: edit.shotId, layerId: edit.propLayerId ?? edit.backgroundLayerId, project, externalReview: proof };
+      }
+      if (edit.kind === 'create' || edit.kind === 'restyle') {
+        image = await prepare(renderGenesisVisual(edit.art), genesisVisualNames[edit.art.style], genesisVisualUsage(edit.art.style));
+      } else if (edit.kind === 'prop-cutout') {
+        original = localPropCropSource(project, edit).asset;
+        const pixels = edit.foreground.kind === 'crop' || edit.repair.kind === 'color-fill'
+          ? await readLocalPropPng(request.projectRoot, original) : undefined;
+        if (!pixels) await this.assertAvailable(request.projectRoot, original);
+        image = edit.foreground.kind === 'crop' ? await prepare(cropLocalPropPng(pixels!, edit.crop), '桌子 · 本地裁片', 'prop')
+          : edit.foreground.kind === 'placeholder' ? await prepare(paintLocalPropPlaceholder(edit.crop, edit.foreground.color), '桌子 · 占位', 'prop')
+          : existing(edit.foreground.assetId);
+        repair = edit.repair.kind === 'color-fill'
+          ? await prepare(coverLocalPropHole(pixels!, edit.crop, edit.repair.color), '桌子移出 · 背景补色', 'background') : existing(edit.repair.assetId);
+        if (repair.sha256 === original.sha256) throw new Error('清洁底图不能是原来粘着桌子的同一张图。');
+      } else if (edit.kind === 'prop-placeholder') {
+        const registered = this.layer(project, edit.shotId, edit.layerId)?.localProp;
+        if (!registered) throw new Error('此图层没有独立道具登记。');
+        image = await prepare(paintLocalPropPlaceholder(registered.crop, edit.color), '桌子 · 占位', 'prop');
+      }
+      const plan = planGenesisVisual(project, edit, image, token, repair);
       const asset = plan.layer.source.kind === 'asset'
-        ? plan.project.assets.find(item => plan.layer.source.kind === 'asset' && item.id === plan.layer.source.assetId)
-        : undefined;
-      if (!staged && asset?.kind === 'image') await this.assertAvailable(request.projectRoot, asset);
+        ? plan.project.assets.find(item => plan.layer.source.kind === 'asset' && item.id === plan.layer.source.assetId) : undefined;
+      for (const live of [asset, repair]) if (live?.kind === 'image' && !staged.some(row => row.image.id === live.id))
+        await this.assertAvailable(request.projectRoot, live);
       if (!this.sessionMatches(request)) throw new Error('工程已切换，请重新预演。');
       const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: plan.project,
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result });
+      this.plans.set(token, { request, staged, result, image, repair, original });
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 6) break;
         if (old !== this.settling) this.plans.delete(old);
@@ -74,9 +112,10 @@ export class GenesisVisualService {
 
   readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
     for (const { request: scope, staged } of this.plans.values()) {
-      if (!staged || scope.projectRoot !== request.projectRoot || staged.image.id !== request.assetId ||
-        staged.image.sha256 !== request.sha256 || !this.sessionMatches(scope)) continue;
-      const { bytes, image } = staged;
+      if (scope.projectRoot !== request.projectRoot || !this.sessionMatches(scope)) continue;
+      const candidate = staged.find(row => row.image.id === request.assetId && row.image.sha256 === request.sha256);
+      if (!candidate) continue;
+      const { bytes, image } = candidate;
       return { ok: true, status: 'ready', assetId: image.id, mimeType: 'image/png', width: image.width,
         height: image.height, bytes: new Uint8Array(bytes), byteLength: bytes.byteLength };
     }
@@ -85,7 +124,8 @@ export class GenesisVisualService {
   async commit(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse> {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '预演已过期，请重新预演。', ...(request.checkOnly ? { uncertain: true } : {}) };
-    const { request: captured, result, staged } = prepared;
+    const { request: captured, result, staged, image, original, repair } = prepared;
+    const freshImageIds = captured.edit.kind === 'prop-cutout' || captured.edit.kind === 'prop-placeholder';
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
       return { ok: false, message: '工程已变更，请重新预演。' };
@@ -93,48 +133,59 @@ export class GenesisVisualService {
     if (this.settling && this.settling !== request.token) return { ok: false, message: '另一项操作正在保存。' };
     this.settling = request.token;
     const { projects, getSnapshot, getSavedProject, settleRecoveredSave } = this.options;
-    const proof = this.layer(result.project, result.shotId, result.layerId);
     const response = await commitTrackedGenesisProject({ ...request, operationId: request.token },
       projects, getSnapshot, getSavedProject, settleRecoveredSave, {
         identity: 'genesis-visual',
         hasCommit: project => {
-          const actual = this.layer(project, result.shotId, result.layerId);
-          if (!actual || !proof) return false;
-          if (!staged) return JSON.stringify(actual) === JSON.stringify(proof);
-          if (actual.source.kind !== 'asset') return false;
-          const actualId = actual.source.assetId;
-          const asset = project.assets.find(entry => entry.id === actualId);
-          return asset?.sha256 === staged.image.sha256 &&
-            JSON.stringify({ ...actual, source: proof.source }) === JSON.stringify(proof);
+          const sameLayer = (layerId: string) => {
+            const actual = this.layer(project, result.shotId, layerId), expected = this.layer(result.project, result.shotId, layerId);
+            if (!actual || !expected) return false;
+            if (actual.source.kind !== 'asset' || expected.source.kind !== 'asset') return JSON.stringify(actual) === JSON.stringify(expected);
+            const asset = project.assets.find(entry => actual.source.kind === 'asset' && entry.id === actual.source.assetId);
+            const needed = staged.find(entry => expected.source.kind === 'asset' && entry.image.id === expected.source.assetId);
+            return needed ? asset?.sha256 === needed.image.sha256 &&
+              (!freshImageIds || !captured.project.assets.some(row => row.id === asset?.id)) &&
+              JSON.stringify({ ...actual, source: expected.source }) === JSON.stringify(expected)
+              : JSON.stringify(actual) === JSON.stringify(expected);
+          };
+          return sameLayer(result.layerId) && (captured.edit.kind !== 'prop-cutout' || sameLayer(captured.edit.backgroundLayerId));
         },
         success: project => ({ ok: true as const, operationId: request.token, shotId: result.shotId,
           visualLayerId: result.layerId, savedRevision: request.baseRevision + 1, project }),
         create: async settle => {
-          const directory = staged ? await mkdtemp(path.join(tmpdir(), 'panda-genesis-visual-')) : undefined;
+          const directory = staged.length ? await mkdtemp(path.join(tmpdir(), 'panda-genesis-visual-')) : undefined;
           try {
-            const sourcePath = directory && path.join(directory, 'Genesis-visual.png');
-            if (sourcePath && staged) await writeFile(sourcePath, staged.bytes, { flag: 'wx' });
+            const candidates = await Promise.all(staged.map(async ({ bytes }, index) => {
+              const sourcePath = path.join(directory!, `Genesis-visual-${index}.png`);
+              await writeFile(sourcePath, bytes, { flag: 'wx' });
+              return { sourcePath, declaredMimeType: 'image/png' as const };
+            }));
             const imported = await this.options.importer.importCandidates({
-              projectRoot: request.projectRoot, project: request.project, baseRevision: request.baseRevision,
-              candidates: sourcePath ? [{ sourcePath, declaredMimeType: 'image/png' }] : [],
+              projectRoot: request.projectRoot, project: request.project, baseRevision: request.baseRevision, candidates,
             }, {
               openInstanceId: request.openInstanceId, operationId: request.token,
-              imageHashes: new Set(staged?.image.sha256 ? [staged.image.sha256] : []),
+              imageHashes: new Set(staged.flatMap(row => row.image.sha256 ?? [])),
+              ...(freshImageIds ? { freshImageIds: true as const } : {}),
               settleRecoveredSave: settle,
               apply: async (project, rows) => {
-                const actual = rows[0]?.asset;
-                if (staged && (actual?.kind !== 'image' || actual.sha256 !== staged.image.sha256 ||
-                  !['imported', 'duplicate'].includes(rows[0]!.status))) throw new Error('视觉素材未能完整保存。');
-                const image = staged && actual?.kind === 'image' ? actual : undefined;
-                const base = image && rows[0]!.status === 'imported'
-                  ? { ...project, assets: project.assets.map(item => item.id === image.id && item.kind === 'image'
-                    ? { ...item, name: staged!.image.name, usage: staged!.image.usage } : item) } : project;
-                const applied = planGenesisVisual(base, captured.edit, image ?? this.existingGenerated(captured, result), result.layerId);
+                const mapped = new Map<string, ImageAsset>();
+                for (const [index, source] of staged.entries()) {
+                  const row = rows[index], actual = row?.asset;
+                  if (!row || actual?.kind !== 'image' || actual.sha256 !== source.image.sha256 ||
+                    !(row.status === 'imported' || !freshImageIds && row.status === 'duplicate')) throw new Error('视觉素材未能完整保存。');
+                  if (row.status === 'duplicate') await this.assertAvailable(request.projectRoot, actual);
+                  mapped.set(source.image.id, row.status === 'imported'
+                    ? { ...actual, name: source.image.name, usage: source.image.usage } : actual);
+                }
+                const newRows = new Map([...mapped.values()].map(asset => [asset.id, asset]));
+                const base = { ...project, assets: project.assets.map(row => newRows.get(row.id) ?? row) };
+                if (original) await this.assertAvailable(request.projectRoot, original);
+                const applied = planGenesisVisual(base, captured.edit, image && (mapped.get(image.id) ?? image), result.layerId,
+                  repair && (mapped.get(repair.id) ?? repair));
                 const layer = applied.layer;
-                const asset = layer.source.kind === 'asset'
-                  ? applied.project.assets.find(item => layer.source.kind === 'asset' && item.id === layer.source.assetId) : undefined;
-                if (asset?.kind === 'image' && !(image?.id === asset.id && rows[0]!.status === 'imported')) {
-                  await this.assertAvailable(request.projectRoot, asset);
+                const asset = layer.source.kind === 'asset' ? applied.project.assets.find(item => layer.source.kind === 'asset' && item.id === layer.source.assetId) : undefined;
+                for (const live of [asset, repair && !mapped.has(repair.id) ? repair : undefined]) {
+                  if (live?.kind === 'image' && !newRows.has(live.id)) await this.assertAvailable(request.projectRoot, live);
                 }
                 return applied.project;
               },
@@ -147,15 +198,6 @@ export class GenesisVisualService {
       });
     if (response.ok || !response.uncertain) this.settling = null;
     return response;
-  }
-
-  private existingGenerated(captured: GenesisVisualPlanRequest, result: Planned['result']): ImageAsset | undefined {
-    if (captured.edit.kind !== 'create' && captured.edit.kind !== 'restyle') return undefined;
-    const layer = this.layer(result.project, result.shotId, result.layerId);
-    if (layer?.source.kind !== 'asset') return undefined;
-    const assetId = layer.source.assetId;
-    const image = captured.project.assets.find(item => item.id === assetId);
-    return image?.kind === 'image' ? image : undefined;
   }
 
   private sessionMatches(scope: GenesisVisualPlanRequest): boolean {

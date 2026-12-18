@@ -1,4 +1,5 @@
 import { DoorGripReceiptSchema } from './doorGrip';
+import { LocalPropProvenanceSchema } from './localProp';
 import { LayerContactMarksSchema } from './layerContactMark';
 import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
@@ -409,6 +410,7 @@ export const LayerSchema = z
     compositionCrop: CompositionCropSchema.optional(),
     compositionVolume: z.number().finite().min(0).max(2).optional(),
     /** Explicit unfinished visual, independent of file availability. */
+    localProp: LocalPropProvenanceSchema.optional(),
     visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
     anchor: z.literal(LAYER_ANCHOR),

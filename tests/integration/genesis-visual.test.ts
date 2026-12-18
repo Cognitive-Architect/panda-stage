@@ -1,5 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { applyPresetEvents, createPresetEvents } from '../../src/domain';
+import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from '../../src/main/services/autorig/RgbaImageCodec';
+import { bindEffectCue } from '../../src/domain/services/EffectCueService';
+import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
+import { executeGenesisVisualCommand } from '../../src/renderer/shell/desktopAutomationVisual';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { createHash, randomUUID } from 'node:crypto';
+import { applyPresetEvents, CharacterMotionService, createPresetEvents, ProjectSchema, CharacterService } from '../../src/domain';
 import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation';
 import { GenesisCompletionService } from '../../src/main/services/GenesisCompletionService';
 import { genesisExportSummary, listGenesisCompletion, planGenesisCompletion } from '../../src/domain/services/GenesisCompletionService';
@@ -17,7 +22,7 @@ import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import type { GenesisVisualEdit } from '../../src/shared/genesis-visual-api';
+import type { GenesisVisualEdit, GenesisVisualPlanRequest } from '../../src/shared/genesis-visual-api';
 import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
 const folders: string[] = [];
@@ -288,4 +293,160 @@ it('rejects binding with a missing action-frame file, then binds the same arrang
   expect(frame.layers.find(item => item.id === layerId)?.characterAction?.animationId).toBe(prefab.id);
   expect(editor.undo()).toBe(true);
   expect(capture().project.shots[0]?.creativeIntents?.map(intent => intent.id)).toEqual([arranged.intentId]);
+});
+
+it('cuts a local table from the verified managed background, protects the live scene, and reports external scope without sending (#1860)', async () => {
+  const { root, projects, editor, visual, shotId, capture, sync, plan, commit, createRole } = await workspace();
+  const initial = await commit({ kind: 'create', shotId, art: { style: 'solid', color: '#eeeeee' }, placeholder: false });
+  const background = initial.project.shots[0]!.layers.find(row => row.id === initial.visualLayerId)!;
+  if (background.source.kind !== 'asset') throw new Error('Expected native background');
+  const sourceId = background.source.assetId;
+  const original = initial.project.assets.find(row => row.id === sourceId)!;
+  const crop = { x: 50, y: 80, width: 42, height: 28 };
+  const picture = decodePngBufferToRgba(await readFile(path.join(root, original.relativePath)));
+  const decoyRepair = encodeRgbaToPngBuffer(picture);
+  const decoyPixels = new Uint8ClampedArray(crop.width * crop.height * 4);
+  for (let i = 0; i < decoyPixels.length; i += 4) decoyPixels.set([211, 19, 77, 255], i);
+  const decoyProp = encodeRgbaToPngBuffer({ width: crop.width, height: crop.height, data: decoyPixels });
+  const foreignAssets = await Promise.all([decoyProp, decoyRepair].map(async (bytes, index) => {
+    const id = randomUUID(), relativePath = `assets/foreign-${index}.png`;
+    const decoded = decodePngBufferToRgba(bytes), sha256 = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(root, relativePath), bytes);
+    return { id, kind: 'image' as const, name: '外部独立来历 ' + index, width: decoded.width, height: decoded.height, relativePath,
+      mimeType: 'image/png', usage: 'uncategorized' as const, keywords: [], sha256,
+      importedImageOrigin: { projectId: randomUUID(), assetId: randomUUID(), version: sha256 } };
+  }));
+  for (let y = crop.y; y < crop.y + crop.height; y++) for (let x = crop.x; x < crop.x + crop.width; x++)
+    picture.data.set([211, 19, 77, 255], 4 * (y * picture.width + x));
+  const bytes = encodeRgbaToPngBuffer(picture), sourceVersion = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(path.join(root, original.relativePath), bytes);
+  editor.editProject(project => {
+    let next = { ...project, assets: [...project.assets.map(asset => asset.id === sourceId ? { ...asset, sha256: sourceVersion } : asset), ...foreignAssets] };
+    for (const asset of foreignAssets) {
+      next = recordPartSourceEvidence(next, asset.id, asset.sha256,
+        { use: 'external-distribution', decision: 'allowed', basis: '只有这张独立原件可外用（夹具）' });
+      next = new CharacterService().create(next, { name: '保留的表情 ' + asset.id, expressions: [{ name: '默认', assetId: asset.id }] });
+    }
+    return next;
+  });
+  await sync();
+  await createRole();
+  const actor = capture().project.characters.find(row => row.mode === 'adaptive-parts');
+  if (!actor) throw new Error('Expected editable actor');
+  const layers = new LayerService();
+  const body = layers.createFromAdaptiveCharacter(capture().project, shotId, actor.id, { x: 520, y: 610 });
+  const moved = applyPresetEvents(body.project, shotId, createPresetEvents(body.project, shotId, body.layer.id, 'move-to',
+    { startMs: 0, durationMs: 300, targetX: 575, targetY: 610 }));
+  const arm = actor.parts.find(part => /手|臂|arm/iu.test(part.displayName ?? '')) ?? actor.parts.at(-1)!;
+  const acted = new CharacterMotionService().apply(moved, { shotId, layerId: body.layer.id, partId: arm.partId,
+    timeMs: 250, autoKey: true, actionEdit: null }, { 'transform.rotationDeg': 22 });
+  const impactId = randomUUID(), impactAsset = randomUUID(), marker = randomUUID();
+  const wav = Buffer.alloc(1644);
+  wav.write('RIFF'); wav.writeUInt32LE(1636, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36);
+  wav.writeUInt32LE(1600, 40); wav.writeInt16LE(123, 44);
+  await writeFile(path.join(root, 'assets/table-impact.wav'), wav);
+  const recorded = ProjectSchema.parse({ ...acted, assets: [...acted.assets, { id: impactAsset, name: '拍桌原声', kind: 'audio',
+    relativePath: 'assets/table-impact.wav', mimeType: 'audio/wav', sha256: createHash('sha256').update(wav).digest('hex'), durationMs: 100 }],
+    shots: acted.shots.map(row => ({ ...row, timelineMarkers: [{ id: marker, name: '拍桌', timeMs: 250 }], audioClips: [
+      { id: impactId, name: '拍桌', role: 'sfx', assetId: impactAsset, startMs: 250, endMs: 350, offsetMs: 0, volume: 1 },
+    ] })) });
+  const cue = bindEffectCue(recorded, shotId, { name: '拍桌', driver: { kind: 'marker', id: marker }, layerIds: [], eventIds: [],
+    audioClipIds: [impactId] }).project;
+  editor.updateProject(cue, '原演员表演和拍桌原声');
+  await sync();
+  const base = capture().project;
+  const edit = { kind: 'prop-cutout', shotId, backgroundLayerId: background.id, sourceVersion, crop,
+    foreground: { kind: 'crop' }, repair: { kind: 'color-fill', color: '#eeeeee' },
+  } as const;
+  for (const forced of [
+    { ...edit, foreground: { kind: 'imported' as const, assetId: foreignAssets[0]!.id } },
+    { ...edit, repair: { kind: 'clean-plate' as const, assetId: foreignAssets[1]!.id } },
+  ]) expect(await visual.plan({ ...capture(), edit: forced })).toMatchObject({ ok: false, message: expect.stringContaining('表情') });
+  for (const treatment of [{ opacity: 0.5 }, { visualEffects: {
+    blend: 'normal' as const, blur: 2, glow: { radius: 0, color: '#ffffff' }, outline: { radius: 0, color: '#000000' }, feather: 0,
+  } }]) {
+    const changed = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, layers: shot.layers.map(
+      row => row.id === background.id ? { ...row, ...treatment } : row),
+    })) });
+    expect(await visual.plan({ ...capture(), project: changed, edit })).toMatchObject({
+      ok: false, message: expect.stringContaining('静态不透明原图'),
+    });
+  }
+  const disk = await readFile(path.join(root, 'project.json'));
+  const files = await readdir(path.join(root, 'assets'));
+  // Close a preview without applying it. Both staged pictures are read-only
+  // and the original disk, editor revision, actor key and source are unchanged.
+  const canceled = await plan(edit);
+  const canceledProp = canceled.project.shots[0]!.layers.find(row => row.id === canceled.layerId)!;
+  expect(canceledProp.localProp).toMatchObject({ sourceAssetId: sourceId, sourceVersion, crop });
+  expect(capture().project).toBe(base);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(disk);
+  expect(await readdir(path.join(root, 'assets'))).toEqual(files);
+  const approved = await commit(edit);
+  const next = (await projects.openReadOnly(root)).project;
+  const scene = next.shots[0]!, layer = scene.layers.find(row => row.id === approved.visualLayerId)!;
+  expect(scene.timelineEvents).toEqual(base.shots[0]!.timelineEvents);
+  expect(scene.audioClips).toEqual(base.shots[0]!.audioClips);
+  expect(scene.effectCues).toEqual(base.shots[0]!.effectCues);
+  expect(await readFile(path.join(root, 'assets/table-impact.wav'))).toEqual(wav);
+  expect(scene.layers.find(row => row.id === body.layer.id)?.shotMotion).toEqual(base.shots[0]!.layers.find(row => row.id === body.layer.id)?.shotMotion);
+  const assetOn = (project: typeof next, layerId: string) => {
+    const source = project.shots[0]!.layers.find(row => row.id === layerId)?.source;
+    if (source?.kind !== 'asset') throw new Error('Expected asset layer');
+    return project.assets.find(row => row.id === source.assetId)!;
+  };
+  const pixel = (image: typeof picture, x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
+  const prop = assetOn(next, layer.id), fix = assetOn(next, background.id);
+  expect([prop.sha256, fix.sha256]).toEqual(foreignAssets.map(asset => asset.sha256));
+  expect([prop.id, fix.id]).not.toEqual(foreignAssets.map(asset => asset.id));
+  for (const current of [prop, fix]) {
+    expect(foreignAssets.some(asset => asset.id === current.id)).toBe(false);
+    expect(readImageSourceEvidence(next, current.id, 'external-distribution')).toMatchObject({ status: 'unknown' });
+  }
+  const cropped = decodePngBufferToRgba(await readFile(path.join(root, prop.relativePath)));
+  const patched = decodePngBufferToRgba(await readFile(path.join(root, fix.relativePath)));
+  expect(cropped).toMatchObject({ width: crop.width, height: crop.height });
+  expect(pixel(cropped, 0, 0)).toEqual([211, 19, 77, 255]);
+  expect(pixel(patched, crop.x, crop.y)).toEqual([238, 238, 238, 255]);
+  expect(pixel(patched, 1, 1)).toEqual(pixel(picture, 1, 1));
+  expect(await readFile(path.join(root, original.relativePath))).toEqual(bytes);
+  const flipped = applyPresetEvents(next, shotId, createPresetEvents(next, shotId, layer.id, 'move-to',
+    { startMs: 250, durationMs: 400, targetX: layer.x + 80, targetY: layer.y - 30 }));
+  editor.updateProject(flipped, '掀起桌子');
+  await sync();
+  const motion = capture().project.shots[0]!.timelineEvents;
+  const manual = await commit({ kind: 'replace', shotId, layerId: layer.id, assetId: sourceId });
+  expect(manual.project.shots[0]!.timelineEvents).toEqual(motion);
+  const fallback = await commit({ kind: 'prop-placeholder', shotId, layerId: layer.id, color: '#777777' });
+  expect(fallback.project.shots[0]!.timelineEvents).toEqual(motion);
+  expect(fallback.project.shots[0]!.layers.find(row => row.id === layer.id)).toMatchObject({
+    localProp: { sourceAssetId: sourceId, sourceVersion, crop }, visualPlaceholder: true, x: layer.x, y: layer.y,
+  });
+  const external = { kind: 'prop-external-review', shotId, backgroundLayerId: background.id, propLayerId: layer.id, sourceVersion, crop,
+    bounds: { allowedCrop: crop, currency: 'CNY', maxCostMinor: 500, maxAttempts: 1 },
+    requested: { currency: 'CNY', costMinor: 450, attempts: 1 },
+  } as const;
+  const denied = await plan(external);
+  expect(denied.externalReview).toMatchObject({ status: 'permission-required', called: false });
+  expect(await visual.commit(denied.request)).toMatchObject({ ok: false });
+  editor.editProject(project => recordPartSourceEvidence(project, sourceId, sourceVersion,
+    { decision: 'allowed', use: 'external-distribution', basis: '夹具：仅批准圈定原图局部' }));
+  await sync();
+  expect((await plan({ ...external, requested: { ...external.requested, attempts: 2 } })).externalReview)
+    .toMatchObject({ status: 'scope-exceeded', called: false });
+  const beforeExternal = await readFile(path.join(root, 'project.json'));
+  editorProjectStore.open(root, capture().project);
+  try {
+    const sessionId = randomUUID();
+    const reply = await executeGenesisVisualCommand(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'visual.plan', session: { sessionId, projectId: next.id, instanceId: editorProjectStore.getProjectInstanceId() }, edit: external },
+    }), { planVisual: (request: GenesisVisualPlanRequest) => visual.plan({ ...capture(), edit: request.edit }),
+      commitVisual: () => { throw new Error('external report cannot commit'); } } as never, () => true);
+    expect(reply).toMatchObject({ ok: true, data: { externalReview: { status: 'unavailable', called: false, approvedRange: crop } } });
+    if (reply.ok) expect(reply.data.token).toBeUndefined();
+  } finally { editorProjectStore.clear(); }
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(beforeExternal);
 });

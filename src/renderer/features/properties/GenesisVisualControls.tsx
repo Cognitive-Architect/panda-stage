@@ -1,7 +1,8 @@
+import { LocalPropControls } from './LocalPropControls';
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Layer } from '../../../domain';
 import { genesisVisualNames } from '../../../domain/services/GenesisVisualService';
-import type { GenesisVisualArt, GenesisVisualCommitRequest, GenesisVisualEdit } from '../../../shared/genesis-visual-api';
+import type { GenesisVisualArt, GenesisVisualCommitRequest, GenesisVisualEdit, PropExternalReview } from '../../../shared/genesis-visual-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -19,6 +20,7 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
   const [placeholder, setPlaceholder] = useState(false);
   const [assetId, setAssetId] = useState('');
   const [issue, setIssue] = useState('');
+  const [externalReview, setExternalReview] = useState<PropExternalReview>();
   const [busy, setBusy] = useState(false);
   const [confirmation, setConfirmation] = useState<{ request: GenesisVisualCommitRequest; note?: string }>();
   const generation = useRef(0);
@@ -33,13 +35,13 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
   const art = { style, color, size: Number(size) };
   const available = snapshot.project.assets.filter(asset => asset.kind === 'image' && asset.id !== oldAssetId);
   const configurable = ['solid', 'rectangle', 'circle', 'glow'].includes(style);
-  const resetPlan = () => { generation.current += 1; setConfirmation(undefined); setIssue(''); setBusy(false); };
+  const resetPlan = () => { generation.current += 1; setConfirmation(undefined); setExternalReview(undefined); setIssue(''); setBusy(false); };
   async function preview(edit: GenesisVisualEdit) {
     const openInstanceId = editorProjectStore.getProjectInstanceId();
     if (openInstanceId === null) return;
     const scope = { project: captured.project, projectRoot: captured.projectRoot, baseRevision: captured.revision, openInstanceId };
     const serial = ++generation.current;
-    setBusy(true); setIssue(''); setConfirmation(undefined);
+    setBusy(true); setIssue(''); setConfirmation(undefined); setExternalReview(undefined);
     try {
       const plan = await activeActions.planVisual!({ ...scope, edit });
       if (serial !== generation.current) return;
@@ -49,6 +51,7 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
         return;
       }
       if (!plan.ok) { setIssue(plan.message); return; }
+      if (plan.externalReview) { setExternalReview(plan.externalReview); return; }
       if (edit.kind !== 'finish' && !activeActions.preview(plan.project, currentShotId)) {
         setIssue('请先关闭正在打开的预演。');
         return;
@@ -103,12 +106,14 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
       <Button disabled={busy || (configurable && style !== 'solid' && (!Number.isInteger(art.size) || art.size < 16 || art.size > 512))}
         onClick={() => void preview(layer ? { kind: 'restyle', shotId, layerId: layer.id, art }
           : { kind: 'create', shotId, art: configurable ? art : { style }, placeholder })}>预演生成</Button>
-      {currentConfirmation && <>
-        {currentConfirmation.note && <p>{currentConfirmation.note}</p>}
-        <Button disabled={busy} onClick={() => void apply(currentConfirmation.request)}>确认</Button>
-        <Button disabled={busy} variant="secondary" onClick={resetPlan}>取消</Button>
-      </>}
-      {issue && <p role="alert">{issue}</p>}
     </div>}
+    {layer && <LocalPropControls project={snapshot.project} projectRoot={snapshot.projectRoot} layer={layer} shotId={shotId}
+      busy={busy} preview={edit => void preview(edit)} review={externalReview} invalidate={resetPlan} />}
+    {currentConfirmation && <>
+      {currentConfirmation.note && <p>{currentConfirmation.note}</p>}
+      <Button disabled={busy} onClick={() => void apply(currentConfirmation.request)}>确认</Button>
+      <Button disabled={busy} variant="secondary" onClick={resetPlan}>取消</Button>
+    </>}
+    {issue && <p role="alert">{issue}</p>}
   </section>;
 }

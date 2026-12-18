@@ -369,6 +369,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 ### Genesis 视觉图层
 
 `visual.plan` 接收 `session` 与 `edit`，返回只读候选的 `token`、`revision` 与 `layerId`。编辑类型为
+- 背景里的桌子可在视觉属性里框选源图局部，或用 `visual.plan` 的 `prop-cutout`：传 `shotId/backgroundLayerId/sourceVersion/crop`（文件 SHA-256 和原图像素边界）。`foreground` 选 `crop`（本地 PNG 矩形裁片）、`placeholder`（指定颜色）或 `imported`（工程里已导入的同尺寸图片）；`repair` 必须选 `clean-plate`（同尺寸清洁底图）或 `color-fill`（明确暂用补色，不是自动还原）。只接受不透明、未做动态变换或效果／遮罩处理的背景；保留给角色表情的图片不可回填。只有 `visual.apply` 才保存，取消预演不写；新裁片和补色使用独立的素材身份，同字节也不沿用别的素材许可。正式结果保留原图、背景原定位和所有现有动作／音轨。独立道具沿用普通图层动作和 `replace` 换人工成品，可用 `prop-placeholder` 按原框回退占位，不影响已写键。`prop-external-review` 仅核对 M30 当前文件版本对外记录、声明允许的 `bounds:{allowedCrop,currency,maxCostMinor,maxAttempts}` 与 `requested:{currency,costMinor,attempts}`；已有独立道具可用 `propLayerId` 查原范围。范围不足不产生提交凭证；满足也只返回外制不可用、未调用，不发送任何图像或工程。
 `create`（`shotId`、`art`、`placeholder`）、`restyle`（`shotId`、`layerId`、`art`）、
 `replace`（`shotId`、`layerId`、`assetId`）或 `finish`（`shotId`、`layerId`）。
 `art` 由 `style` 和可选的十六进制颜色 `color`、像素 `size` 组成。确认时调用 `visual.apply`，

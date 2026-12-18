@@ -597,6 +597,11 @@ function validateLayerPosition(point: Point): Point {
   return position;
 }
 
+export function isReservedLayerExpressionAsset(project: Project, assetId: string): boolean {
+  return project.characters.some(character => character.mode !== 'adaptive-parts' &&
+    character.expressions.some(expression => expression.assetId === assetId));
+}
+
 export class LayerService {
   private readonly createId: () => string;
   private readonly now: () => Date;
@@ -656,14 +661,7 @@ export class LayerService {
       );
     }
 
-    const expressionAssetIds = new Set(
-      project.characters.flatMap((character) =>
-        character.mode === 'adaptive-parts'
-          ? []
-          : character.expressions.map((expression) => expression.assetId),
-      ),
-    );
-    if (input.type === 'asset-image' && expressionAssetIds.has(asset.id)) {
+    if (input.type === 'asset-image' && isReservedLayerExpressionAsset(project, asset.id)) {
       throw new LayerServiceError(
         'ASSET_TYPE_MISMATCH',
         '素材类型与受控拖放载荷不一致。',
