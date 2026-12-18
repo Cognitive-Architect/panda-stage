@@ -21,6 +21,7 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 const bitmapSkinService = new CharacterBitmapSkinService();
 
 const AUTORIG_COMMANDS = [
+  'character.autorig.import.psd',
   'character.autorig.prepare',
   'character.autorig.inspect',
   'character.autorig.edit',
@@ -185,6 +186,24 @@ export async function runDesktopAutoRigCommand(
           universalMotionMappings: char.universalMotionMappings ?? [],
         },
       };
+    }
+
+    if (command.name === 'character.autorig.import.psd') {
+      const openInstanceId = editorProjectStore.getProjectInstanceId();
+      if (!projectRoot || openInstanceId !== command.session.instanceId) return fail('UNAVAILABLE', 'Current project instance is unavailable.');
+      if (current.revision !== command.expectedRevision) return fail('REVISION_CONFLICT', '工程已变更，请重新读取最新修订。');
+      const lease = editorProjectStore.acquireProjectOperationLease({ projectRoot, projectId: current.project.id,
+        revision: current.revision, openInstanceId });
+      try {
+        const answer = await window.pandaStage.autorig.importLayeredPsd({ projectRoot, project: current.project,
+          baseRevision: lease.revision, openInstanceId: lease.openInstanceId, operationId: command.operationId,
+          shotId: command.shotId, sourcePath: command.sourcePath, ...(command.characterName ? { name: command.characterName } : {}),
+        });
+        if (!answer) return fail('COMMAND_FAILED', 'PSD import was canceled.');
+        editorProjectStore.acceptSavedProjectCommand(lease, answer.project, answer.savedRevision, '导入原始 PSD 拆件');
+        return outcome(current.revision, { characterId: answer.characterId, layerId: answer.layerId,
+          matchedSlots: answer.matchedSlots, skinPartIds: answer.skinPartIds, warnings: answer.warnings, omitted: answer.omitted });
+      } finally { editorProjectStore.releaseProjectOperationLease(lease); }
     }
 
     if (command.name === 'character.autorig.prepare') {

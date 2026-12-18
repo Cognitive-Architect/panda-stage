@@ -2,6 +2,7 @@ import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService'
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
+import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -666,6 +667,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       editorProjectStore.updateProject(project, '采纳转面装配');
       return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
+    if (command.name === 'character.knee-audition.plan') {
+      const plan = planKneeAudition(current.project, command.shotId, command.input);
+      const receipt = kneeAuditionReceipt(plan);
+      const previewed = command.preview && plan.status !== 'approximate' &&
+        (command.preview === 'original' || plan.status === 'compatible')
+        ? previewDraft(command.preview === 'candidate' && plan.status === 'compatible' ? plan.patchedPreview : plan.baselinePreview, command.shotId)
+        : false;
+      return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
     }
     if (command.name === 'prop.rebound.plan' || command.name === 'prop.rebound.apply') {
       const plan = planPropRebound(current.project, { shotId: command.shotId, ...command.input });

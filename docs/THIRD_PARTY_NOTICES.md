@@ -4,6 +4,14 @@ This file records upstream sources that materially informed Panda Stage code.
 It is intentionally small: only sources with a concrete implementation or
 compatibility relationship belong here.
 
+## ag-psd 34.2.3
+
+[Upstream source](https://github.com/Agamnentzar/ag-psd) (MIT), pinned in the
+application lockfile. Main uses its read-only PSD layer structure and raster
+channel decoder. Panda's adapter does not write PSDs, bake Photoshop effects,
+or load linked smart objects. The [bundled license](../resources/licenses/AG-PSD-MIT.txt)
+contains the original copyright and permission text.
+
 ## @noble/hashes 1.4.0
 
 The renderer and Main use the same synchronous SHA-256 implementation for local

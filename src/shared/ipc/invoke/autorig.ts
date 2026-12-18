@@ -122,6 +122,20 @@ export const autorigInvoke = {
       inpaintModelPath: z.string().nullable(),
     }),
   },
+  importLayeredPsd: {
+    channel: IPC_CHANNELS.AUTORIG_IMPORT_PSD,
+    request: z.strictObject({
+      projectRoot: ProjectRootSchema, project: ProjectSchema, shotId: z.uuid(),
+      baseRevision: z.number().int().nonnegative(), openInstanceId: z.number().int().nonnegative(),
+      operationId: z.uuid(), name: z.string().trim().min(1).max(48).optional(),
+      sourcePath: z.string().trim().min(1).max(32_767).optional(),
+    }),
+    response: z.strictObject({
+      project: ProjectSchema, savedRevision: z.number().int().nonnegative(),
+      characterId: z.uuid(), layerId: z.uuid(), matchedSlots: z.array(z.string()), skinPartIds: z.array(z.uuid()), warnings: z.array(z.string()),
+      omitted: z.array(z.strictObject({ name: z.string(), reason: z.string() })),
+    }).nullable(),
+  },
   prepareImage: {
     channel: IPC_CHANNELS.AUTORIG_PREPARE_IMAGE,
     request: PrepareImageRequestSchema,

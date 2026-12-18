@@ -1,3 +1,4 @@
+import { executeKneeAuditionApply } from './KneeAuditionAutomation';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
@@ -132,6 +133,8 @@ export function useDesktopAutomation(state: EditorState): void {
           : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
+          : name === 'character.knee-audition.apply'
+          ? executeKneeAuditionApply(request, canCommit)
           : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')

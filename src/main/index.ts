@@ -874,6 +874,7 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     autoRigJobService,
     assetImportService,
+    getCurrentProjectSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });

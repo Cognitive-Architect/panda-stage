@@ -1,7 +1,10 @@
+import path from 'node:path';
+import { dialog } from 'electron';
+import { assertPsdImportScope, importLayeredPsd } from '../services/autorig/LayeredPsdImport';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import type { AutoRigPlannedBone, Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
-import type { AssetImportService } from '../services/AssetImportService';
+import type { AssetImportRevisionSnapshot, AssetImportService } from '../services/AssetImportService';
 import type { AutoRigDraftRecord, AutoRigJobService } from '../services/autorig/AutoRigJobService';
 import { encodeRgbaToPngBuffer } from '../services/autorig/RgbaImageCodec';
 import { createIpcRegistrar } from './registration';
@@ -11,6 +14,7 @@ export interface AutoRigIpcDependencies {
   readonly getMainWindow: () => BrowserWindow | null;
   readonly autoRigJobService: AutoRigJobService;
   readonly assetImportService: AssetImportService;
+  readonly getCurrentProjectSnapshot?: (root: string) => AssetImportRevisionSnapshot | null;
   readonly settleRecoveredSave?: (
     projectRoot: string,
     saved: Project,
@@ -156,6 +160,24 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     return autorigInvoke.runtimeStatus.response.parse(
       await deps.autoRigJobService.inspectRuntimeStatus(),
     );
+  });
+
+  ipc.handle(autorigInvoke.importLayeredPsd, async (event, rawRequest: unknown) => {
+    requireMainSender(event, autorigInvoke.importLayeredPsd.channel);
+    const req = autorigInvoke.importLayeredPsd.request.parse(rawRequest);
+    const readScope = deps.getCurrentProjectSnapshot;
+    if (!readScope) throw new Error('PSD 导入没有可验证的 Main 工程会话。');
+    assertPsdImportScope(req, readScope);
+    const window = deps.getMainWindow();
+    if (!window) throw new Error('当前编辑窗口已关闭。');
+    const sourcePath = req.sourcePath ?? (await dialog.showOpenDialog(window, {
+      properties: ['openFile'], title: '导入分层 PSD 试演', filters: [{ name: '分层 Photoshop 画稿', extensions: ['psd'] }],
+    })).filePaths[0];
+    if (!sourcePath) return null;
+    const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
+    const result = await importLayeredPsd({ ...req, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
+      saved => deps.settleRecoveredSave?.(req.projectRoot, saved, req.baseRevision, req.openInstanceId) ?? false, readScope, deps.autoRigJobService);
+    return autorigInvoke.importLayeredPsd.response.parse(result);
   });
 
   ipc.handle(autorigInvoke.prepareImage, async (event, rawRequest: unknown) => {

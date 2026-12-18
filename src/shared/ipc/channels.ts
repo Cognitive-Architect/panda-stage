@@ -134,6 +134,7 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_RESPONSE: 'desktop-automation:response',
   DESKTOP_AUTOMATION_IMPORT: 'desktop-automation:import',
   AUTORIG_RUNTIME_STATUS: 'autorig:runtime-status',
+  AUTORIG_IMPORT_PSD: 'autorig:import-layered-psd',
   AUTORIG_PREPARE_IMAGE: 'autorig:prepare-image',
   AUTORIG_START_IMAGE_JOB: 'autorig:start-image-job',
   AUTORIG_RETRY_JOB: 'autorig:retry-job',

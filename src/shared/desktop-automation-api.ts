@@ -2,6 +2,7 @@ import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
 import { VerticalCutRequestSchema, VerticalInsertRequestSchema } from '../domain/models/verticalCut';
+import { KneeAuditionSchema } from '../domain/models/kneeAudition';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { PropHandoffSchema } from '../domain/models/propHandoff';
@@ -1394,6 +1395,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('c02.skin'), ...Scene, expectedRevision: TimeMsSchema, operation: DesktopC02SkinOperationSchema }),
 
   // Project AutoRig (V1–V5): Unified AutoRig & Universal Motion Retargeting commands.
+  z.strictObject({ name: z.literal('character.knee-audition.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: KneeAuditionSchema, preview: z.enum(['original', 'candidate']).optional() }),
+  z.strictObject({ name: z.literal('character.knee-audition.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: KneeAuditionSchema }),
+  z.strictObject({ name: z.literal('character.autorig.import.psd'), ...Scene, expectedRevision: TimeMsSchema,
+    shotId: z.uuid(), sourcePath: z.string().trim().min(1).max(32_767), characterName: z.string().trim().min(1).max(48).optional(), operationId: z.uuid() }),
   z.strictObject({ name: z.literal('character.autorig.prepare'), ...Scene, operation: AutoRigPrepareOperationSchema }),
   z.strictObject({ name: z.literal('character.autorig.inspect'), ...Scene, operation: AutoRigInspectOperationSchema }),
   z.strictObject({ name: z.literal('character.autorig.edit'), ...Scene, expectedRevision: TimeMsSchema, operation: AutoRigEditOperationSchema }),

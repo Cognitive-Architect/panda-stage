@@ -116,12 +116,15 @@ const ImageAssetV16Shape = {
 const ImageDerivedSourceSchema = z
   .object({
     sourceAssetId: IdSchema.optional(),
-    originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg']).optional(),
-    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract']),
+    originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg', 'psd']).optional(),
+    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer']),
     originalBasename: z.string().trim().min(1).max(260).optional(),
     partSlot: z.string().trim().min(1).max(64).optional(),
+    psd: z.strictObject({ sha256: z.string().regex(/^[0-9a-f]{64}$/u), layerPath: z.array(z.int().min(0).max(160)).min(1).max(13) }).optional(),
   })
-  .strict();
+  .strict().refine(source => source.origin === 'psd-layer'
+    ? !!source.psd && source.originalFormat === 'psd'
+    : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.');
 
 const ImageAssetV22Schema = z
   .object({

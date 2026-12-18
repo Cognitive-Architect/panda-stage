@@ -1,3 +1,4 @@
+import { shotStore } from '../../stores/shotStore';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { FileArchive, FolderInput, X } from 'lucide-react';
@@ -372,6 +373,28 @@ export function AssetImportPanel({
         )
       : null;
 
+  const [psdMessage, setPsdMessage] = useState('');
+  const importPsd = async () => {
+    const live = editorProjectStore.getEditingSnapshot();
+    const openInstanceId = editorProjectStore.getProjectInstanceId();
+    const shotId = shotStore.getCurrentShotId();
+    if (!live?.projectRoot || openInstanceId === null || !shotId || busy) return;
+    setBusy(true);
+    setPsdMessage('');
+    try {
+      const lease = editorProjectStore.acquireProjectOperationLease({ projectRoot: live.projectRoot,
+        projectId: live.project.id, revision: live.revision, openInstanceId });
+      try {
+        const result = await window.pandaStage.autorig.importLayeredPsd({ projectRoot: live.projectRoot,
+          project: live.project, shotId, baseRevision: live.revision, openInstanceId, operationId: crypto.randomUUID() });
+        if (!result) return;
+        editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '导入 PSD 分层角色');
+        setPsdMessage(['已导入可编辑拆件，原 PSD 未改动。', ...result.warnings,
+          ...result.omitted.map(row => row.name + '：' + row.reason)].join(' '));
+      } finally { editorProjectStore.releaseProjectOperationLease(lease); }
+    } catch (cause) { setPsdMessage(cause instanceof Error ? cause.message : 'PSD 导入未完成。'); }
+    finally { setBusy(false); }
+  };
   const [referenceStart, setReferenceStart] = useState(0);
   const [referenceEnd, setReferenceEnd] = useState(1);
   return (
@@ -402,6 +425,12 @@ export function AssetImportPanel({
             startMs: Math.round(referenceStart * 1000), endMs: Math.round(referenceEnd * 1000),
           })}>选择参考文件</button>
         </details>
+        {window.pandaStage?.autorig?.importLayeredPsd && <div className="asset-import-actions">
+          <button className="asset-import-fla-button" type="button" disabled={!snapshot || busy}
+            onClick={() => void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
+            <span>导入分层 PSD 角色</span></button>
+          {psdMessage && <p role="status">{psdMessage}</p>}
+        </div>}
         {showFlaAction ? (
           <div className="asset-import-actions">
             <button

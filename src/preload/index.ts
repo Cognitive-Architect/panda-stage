@@ -315,6 +315,7 @@ const pandaStageApi = {
   },
   autorig: {
     runtimeStatus: () => invokeContract(autorigInvoke.runtimeStatus)({}),
+    importLayeredPsd: invokeContract(autorigInvoke.importLayeredPsd),
     prepareImage: invokeContract(autorigInvoke.prepareImage),
     startImageJob: invokeContract(autorigInvoke.startImageJob),
     retryJob: invokeContract(autorigInvoke.retryJob),
