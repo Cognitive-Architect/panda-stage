@@ -560,14 +560,15 @@ describe('product preview overlay contract', () => {
     const overlay = readSource(OVERLAY_PATH);
 
     expect(overlay).toContain('const audioInput = useMemo(');
-    expect(overlay).toContain('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);');
+    expect(overlay.match(/useProductPreviewAudio\(/gu)).toHaveLength(1);
+    expect(overlay).toContain('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, mediaSource?.audio);');
     const audio = readSource(AUDIO_PATH);
     expect(audio).toContain('private planFor(');
     expect(audio).toContain('const position = this.masterPosition(snapshot, input);');
     expect(audio).toContain('for (const clip of resolveCompositionAudioClips(input.project, shot))');
     expect(audio).toContain('clipEndMasterMs <= position || clipStartMasterMs >= horizon');
     expect(overlay).not.toContain('activeDialogueId: activeCue?.id ?? null');
-    const audioCall = overlay.slice(overlay.indexOf('const audioInput = useMemo('), overlay.indexOf('const audioWarning = audioController.warning;'));
+    const audioCall = overlay.slice(overlay.indexOf('const audioInput = useMemo('), overlay.indexOf('const audioController = useProductPreviewAudio('));
     expect(audioCall).toContain('readMasterSnapshot');
     expect(audioCall).not.toContain('timeMs: activeShotTimeMs');
     expect(overlay).toContain('playing,');

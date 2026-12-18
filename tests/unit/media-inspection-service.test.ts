@@ -57,6 +57,10 @@ describe('MediaInspectionService', () => {
   it('maps only the supported native-picker extensions', () => {
     expect(declaredMimeTypeForPath('asset.PNG')).toBe('image/png');
     expect(declaredMimeTypeForPath('asset.jpeg')).toBe('image/jpeg');
-    expect(declaredMimeTypeForPath('asset.gif')).toBeNull();
+    expect(declaredMimeTypeForPath('asset.gif')).toBe('image/gif');
+    expect(declaredMimeTypeForPath('asset.mp4')).toBe('video/mp4');
+    expect(declaredMimeTypeForPath('asset.mov')).toBe('video/mp4');
+    expect(declaredMimeTypeForPath('asset.webm')).toBe('video/webm');
+    expect(declaredMimeTypeForPath('asset.mkv')).toBeNull();
   });
 });

@@ -85,6 +85,8 @@ export interface ProductPreviewAudioTransportOptions {
   onWarning?: (message: string | null) => void;
 }
 
+export type ProductPreviewAudioSource = Required<Pick<ProductPreviewAudioTransportOptions, 'readAudio' | 'getAudioInfo'>>;
+
 export interface ProductPreviewAudioSyncInput {
   projectRoot: string;
   project: Project;
@@ -2174,7 +2176,7 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioTransportOptions): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
   useEffect(() => {

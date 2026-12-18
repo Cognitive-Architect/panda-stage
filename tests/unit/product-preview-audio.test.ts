@@ -983,7 +983,9 @@ describe('Product Preview Shot-local multi-clip mixer — #659', () => {
     expect(reader).toContain('resolveProductPreviewClockTime(anchor, sampledAtMs, durationMs)');
     expect(reader).toContain('playbackClockGenerationRef.current');
     const audioInputStart = overlay.indexOf('const audioInput = useMemo(');
-    const audioControllerStart = overlay.indexOf('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);');
+    const audioControllerStart = overlay.indexOf('const audioController = useProductPreviewAudio(', audioInputStart);
+    expect(audioInputStart).toBeGreaterThanOrEqual(0);
+    expect(audioControllerStart).toBeGreaterThan(audioInputStart);
     const call = overlay.slice(audioInputStart, audioControllerStart);
     expect(call).not.toContain('activeDialogueId');
     expect(call).toContain('readMasterSnapshot');

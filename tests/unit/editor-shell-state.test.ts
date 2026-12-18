@@ -293,7 +293,7 @@ describe('EditorShell state boundary', () => {
     expect(shell).toContain(
       'const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);',
     );
-    expect(shell).toContain('modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen || exportQueueOpen}');
+    expect(shell).toContain('modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen || exportQueueOpen || performanceNotesOpen}');
     expect(shell).toContain('dirty={projectSnapshot.dirty}');
     expect(shell).toContain('projectName={projectSnapshot.project.name}');
     expect(shell).toContain('await session.closeProject()');

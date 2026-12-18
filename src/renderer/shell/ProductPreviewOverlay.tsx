@@ -1,4 +1,3 @@
-import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
@@ -78,9 +77,9 @@ import {
 import {
   PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS,
   useProductPreviewAudio,
-  type ProductPreviewAudioTransportOptions,
+  type ProductPreviewAudioSource,
 } from './productPreviewAudio';
-import { useProductPreviewImages } from './productPreviewImages';
+import { useProductPreviewImages, type ProductPreviewImageSessionOptions } from './productPreviewImages';
 import {
   advanceProductPreviewHandoffPhase,
   canStartProductPreviewPlayback,
@@ -92,6 +91,13 @@ import {
   type ProductPreviewHandoffPhase,
 } from './productPreviewReveal';
 
+/** Optional read-only media source for a frozen Preview revision. */
+export interface ProductPreviewMediaSource {
+  audio: ProductPreviewAudioSource;
+  image: NonNullable<ProductPreviewImageSessionOptions['readCanvasImage']>;
+  missingAudioOrVideo: boolean;
+}
+
 export interface ProductPreviewOverlayProps {
   dialogueSilence?: DialogueSilence;
   /** Project folder of the current project, used by bounded asset reads. */
@@ -100,7 +106,7 @@ export interface ProductPreviewOverlayProps {
   project: Project;
   /** Computed edit preview, discarded when the overlay closes. */
   draftProject?: Project | null;
-  retainedRehearsal?: RetainedRehearsalPreview;
+  mediaSource?: ProductPreviewMediaSource;
   layerEffectPreview?: LayerEffectPreview;
   /** Shot selected in the editor, or `null` when nothing is selected. */
   shotId: string | null;
@@ -132,7 +138,7 @@ export function ProductPreviewOverlay({
   projectRoot,
   project: formalProject,
   draftProject,
-  retainedRehearsal,
+  mediaSource,
   layerEffectPreview,
   shotId,
   autoPlay = false,
@@ -304,18 +310,8 @@ export function ProductPreviewOverlay({
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
-  const historicalAudioSource = useMemo<ProductPreviewAudioTransportOptions | undefined>(() => {
-    if (!retainedRehearsal) return undefined;
-    const { draftId, revision, session } = retainedRehearsal;
-    return {
-      // Live catalog metadata cannot describe historical bytes.
-      getAudioInfo: async () => null,
-      readAudio: ({ assetId, sha256 }) =>
-        window.pandaStage.desktopAutomation.readRehearsalAudio({ draftId, revision, session, assetId, sha256 }),
-    };
-  }, [retainedRehearsal]);
-  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, historicalAudioSource);
-  const historicalMediaWarning = retainedRehearsal?.historicalAudioUnavailable || retainedRehearsal?.historicalVideoUnavailable
+  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, mediaSource?.audio);
+  const historicalMediaWarning = mediaSource?.missingAudioOrVideo
     ? '部分历史音视频未留存；不会用当前素材替代。' : undefined;
   const audioWarning = audioController.warning || historicalMediaWarning;
 
@@ -739,20 +735,7 @@ export function ProductPreviewOverlay({
       ...new Set([...imagePlan.requiredAssetIds, ...decodeFallbackAssetIds]),
     ],
   };
-  const readRetainedImage = useCallback((request: { projectRoot: string; assetId: string; sha256: string }) => {
-    if (retainedRehearsal?.imageIds.has(request.assetId)) {
-      const { draftId, revision, session } = retainedRehearsal;
-      return window.pandaStage.desktopAutomation.readRehearsalImage({ draftId, revision, session,
-        assetId: request.assetId, sha256: request.sha256 });
-    }
-    if (retainedRehearsal?.unlistedImagesUnavailable) return Promise.resolve({
-      ok: false as const, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' as const,
-        assetId: request.assetId, message: '该历史图片未留存。' },
-    });
-    return window.pandaStage.assets.readCanvasImage(request);
-  }, [retainedRehearsal]);
-  const assets = useProductPreviewImages(projectRoot, project, imageScope, nextAssetIds,
-    retainedRehearsal ? readRetainedImage : undefined);
+  const assets = useProductPreviewImages(projectRoot, project, imageScope, nextAssetIds, mediaSource?.image);
   const currentStageImageFailures = stageImageFailures.filter(
     (failure) =>
       imagePlan.requiredAssetIds.includes(failure.assetId) &&
