@@ -1,3 +1,5 @@
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
 import type { Project } from '../../domain/models/project';
 import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
@@ -80,6 +82,61 @@ export class SeriesDeliveryService {
       '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
   }
 
+  private async audioStems(action: Extract<SeriesDeliveryAction, { kind: 'audio-stems' }>) {
+    if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.directory))
+      throw new Error('请选择保存工程和本机分轨输出目录。');
+    const fingerprint = digest(JSON.stringify({ ...action, mode: undefined }));
+    const prior = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 })).items;
+    if (prior.some(row => row.series?.requestFingerprint !== fingerprint || !row.series.audioStem))
+      throw new Error('这个批次 ID 已绑定另一份交付计划。');
+    const jobs = action.buses.map(bus => ({ bus, jobId: occurrenceId(action.batchId, [], 'audio-stem:' + bus) }));
+    const known = new Map(prior.map(row => [row.jobId, row]));
+    if (prior.length) return { batchId: action.batchId, results: jobs.map(({ bus, jobId }) => {
+      const receipt = known.get(jobId);
+      return receipt ? { ...receipt, existing: true as const } : { jobId, projectRoot: action.projectRoot, format: 'wav',
+        presetName: SERIES_AUDIO_BUS_LABELS[bus], error: '该批已有冻结录音；允许重试已有项，未分配的规格须另行确认保存版。' };
+    }) };
+    const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
+    const sourceSignature = await readSourceSignature(file);
+    const { project } = await this.openDeliveryProject(root);
+    if (project.id !== action.projectId || project.updatedAt !== action.expectedUpdatedAt ||
+      sourceSignature !== action.expectedSourceSignature || sourceSignature !== await readSourceSignature(file))
+      throw new Error('保存版内容已变，重新读取后再确认分轨。');
+    const sequence = project.editorialSequences?.find(item => item.id === action.sequenceId);
+    if (!sequence) throw new Error('所选作品序列已不存在。');
+    const scope = { kind: 'sequence' as const, sequenceId: sequence.id, selectedRange: action.selectedRange };
+    const { startMs, durationMs } = resolveExportScope(project, scope);
+    const directory = await deliveryFile(() => realpath(action.directory), outputDirectoryRecovery);
+    if (!(await deliveryFile(() => stat(directory), outputDirectoryRecovery)).isDirectory())
+      throw new Error('分轨输出目标不是目录。');
+    const relative = path.relative(root, directory);
+    if (!relative || !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+      throw new Error('请把 WAV 交付到工程目录之外，避免回填或覆盖原素材。');
+    const rows = await Promise.all(jobs.map(async ({ bus, jobId }, priority) => {
+      const presetName = SERIES_AUDIO_BUS_LABELS[bus];
+      const outputPath = path.join(directory, `${sanitize(project.name)}-${sanitize(sequence.name)}-${presetName}.wav`);
+      const conflict = await deliveryFile(() => lstat(outputPath).then(() => true, error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }), '无法核对分轨目标。');
+      const output = DEFAULT_EXPORT_OUTPUT_CONFIGURATION;
+      const series = { batchId: action.batchId, requestFingerprint: fingerprint, projectRoot: root, sourceUpdatedAt: project.updatedAt,
+        sourceSignature, sequenceId: sequence.id, sequenceName: sequence.name, selectedRange: action.selectedRange,
+        presetId: jobId, presetName, output, libraryVersions: [], priority,
+        productionOrder: project.seriesTemplate?.episode?.productionOrder ?? 0, audioStem: { bus, originMs: startMs, durationMs } };
+      return { row: { jobId, projectId: project.id, projectName: project.name, durationMs, outputPath, conflict, series },
+        request: QueueSubmissionSchema.parse({ jobId, outputPath, startPaused: action.startPaused, series, target: { format: 'mp4', output, scope } }) };
+    }));
+    if (action.mode === 'preview') return { batchId: action.batchId, results: rows.map(item => item.row) };
+    const snapshot = { project, dirty: false, openInstanceId: 1, revision: Number.parseInt(sourceSignature.slice(0, 12), 16) };
+    const submitted = await this.queue.submitMany(root, snapshot, rows.map(item => item.request));
+    return { batchId: action.batchId, results: rows.map(({ row }) => {
+      const item = submitted.deliveries.find(receipt => receipt.jobId === row.jobId);
+      return item?.ok ? { ...row, queue: QueueReceiptSchema.parse(item.data) } :
+        { ...row, error: item?.reason ?? '未获得队列回执。' };
+    }) };
+  }
+
   async command(action: SeriesDeliveryAction) {
     if (action.kind === 'inspect-artifact') {
       if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
@@ -94,6 +151,7 @@ export class SeriesDeliveryService {
         kind: action.kind === 'retry-item' ? 'retry' : 'cancel', jobId: row.jobId,
       }));
     }
+    if (action.kind === 'audio-stems') return this.audioStems(action);
     if (action.kind === 'otio.bake') {
       if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
           path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
@@ -121,6 +179,7 @@ export class SeriesDeliveryService {
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
       const original = row.series;
       if (!original) throw new Error('该任务不是系列交付。');
+      if (original.audioStem) throw new Error('WAV 分轨不能更换冻结目标；原任务可在原位置确认后重试。');
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
       if (original.approval?.kind === 'master') throw new Error('已确认的母版只可重试原冻结稿；新保存版需另行确认母版。');

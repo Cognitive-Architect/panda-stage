@@ -19,7 +19,7 @@ import type { ExportService } from './ExportService';
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
   & Partial<Pick<ExportQueueStore, 'retarget' | 'candidate' | 'saveDeliveryProvenance' | 'readDeliveryProvenance' | 'removeDeliveryProvenance' | 'locateDeliveryRehearsal'>>;
 type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalExport' | 'startPngSequenceExport' |
-  'interruptIdle' | 'cancelJob'>;
+  'interruptIdle' | 'cancelJob'> & Partial<Pick<ExportService, 'renderSeriesAudio'>>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
   dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
 type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortController; publishing?: boolean };
@@ -141,10 +141,10 @@ export class ExportQueue {
     if (!item?.series) throw new QueueCommandError('UNKNOWN_JOB');
     const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series };
     if (item.state !== 'completed') return { ...common, verification: 'not-completed' };
-    if (!item.sourceIdentity || !item.media) return { ...common, verification: 'no-media-evidence' };
+    if (!item.sourceIdentity || (item.series.audioStem ? !item.stemMedia : !item.media)) return { ...common, verification: 'no-media-evidence' };
     const observed = await readDeliveryIdentity(item.outputPath).catch(() => null);
     return sameTargetIdentity(item.sourceIdentity, observed)
-      ? { ...common, verification: 'verified', media: item.media }
+      ? { ...common, verification: 'verified', ...(item.series.audioStem ? { stemMedia: item.stemMedia } : { media: item.media }) }
       : { ...common, verification: 'changed-or-unavailable' };
   }
 
@@ -259,9 +259,12 @@ export class ExportQueue {
         if (previous.signature !== signature) throw new QueueCommandError('JOB_ID_CONFLICT');
         return { item: previous, created: false };
       }
+      if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
+        item.series.requestFingerprint !== request.series!.requestFingerprint))
+        throw new QueueCommandError('JOB_ID_CONFLICT');
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
-        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: target.format,
+        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}) };
       draft.items.push(item);
       return { item, created: true };
@@ -288,7 +291,7 @@ export class ExportQueue {
         item.state = request.startPaused ? 'paused' : 'queued';
         item.snapshotId = candidate.snapshotId;
         item.capturedAt = candidate.capturedAt;
-        item.outputPath = candidate.outputIntent.targetPath;
+        if (!item.series?.audioStem) item.outputPath = candidate.outputIntent.targetPath;
         if (item.series) item.series.mediaFingerprint = mediaFingerprint(candidate.mediaManifest);
         return true;
       }).catch(async error => {
@@ -547,6 +550,24 @@ export class ExportQueue {
       if (current.stop || this.stopped) return;
       if (this.foregroundBusy() || this.exporter.getActiveJobId()) {
         await this.change(index => { const e = find(index, id)!; if (e.state === 'running') e.state = 'queued'; });
+        return;
+      }
+      if (item.series?.audioStem) {
+        if (!this.exporter.renderSeriesAudio) throw new DeliveryError('QUEUE_UNAVAILABLE');
+        current.work = new AbortController();
+        const result = await this.exporter.renderSeriesAudio(input, item.outputPath, item.series.audioStem.bus, current.work.signal,
+          () => { current.publishing = true; });
+        const identity = await readDeliveryIdentity(result.outputPath).catch(() => null);
+        await this.change(index => {
+          const entry = find(index, id)!;
+          if (entry.state !== 'running') return;
+          entry.state = 'completed';
+          entry.attempts++;
+          entry.outputPath = result.outputPath;
+          entry.stemMedia = result.media;
+          if (identity) entry.sourceIdentity = identity;
+          entry.completedAt = new Date().toISOString();
+        });
         return;
       }
       const check = () => assertFrozenOutputUnchanged(input.candidate);

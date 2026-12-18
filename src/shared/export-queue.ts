@@ -1,3 +1,4 @@
+import { SeriesAudioFileSchema } from './series-audio-delivery';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
 import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from './delivery-provenance';
 import { z } from 'zod';
@@ -41,7 +42,7 @@ export const QueueItemSchema = z.strictObject({
   })).max(32).optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
-  sourceIdentity: ExportOutputTargetIdentitySchema.optional(), media: DeliveryMediaSchema.optional(),
+  sourceIdentity: ExportOutputTargetIdentitySchema.optional(), stemMedia: SeriesAudioFileSchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),

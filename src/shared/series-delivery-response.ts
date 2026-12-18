@@ -4,6 +4,7 @@ import { EditorialPresentationSchema } from '../domain/models/editorialPresentat
 import { EditorialRangeSchema } from '../domain/models/editorialSequence';
 import { QueuePageSchema, QueueReceiptSchema } from './export-queue';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
+import { SeriesAudioFileSchema } from './series-audio-delivery';
 
 const Id = z.uuid();
 const QueueFailure = z.strictObject({ ok: z.literal(false), jobId: Id, reason: z.string() });
@@ -34,7 +35,7 @@ const Bake = z.strictObject({
 export const SeriesArtifactInspectionSchema = z.strictObject({
   jobId: Id, state: QueueReceiptSchema.shape.state, outputPath: z.string(),
   verification: z.enum(['verified', 'not-completed', 'changed-or-unavailable', 'no-media-evidence']),
-  series: SeriesDeliveryTagSchema, media: DeliveryMediaSchema.optional(),
+  series: SeriesDeliveryTagSchema, media: DeliveryMediaSchema.optional(), stemMedia: SeriesAudioFileSchema.optional(),
 });
 export type SeriesArtifactInspection = z.infer<typeof SeriesArtifactInspectionSchema>;
 export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [

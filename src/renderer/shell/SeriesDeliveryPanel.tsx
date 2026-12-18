@@ -1,3 +1,4 @@
+import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { useRef, useState } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
@@ -162,6 +163,9 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       {page.offset > 0 && <button type="button" onClick={() => void operate(() => refreshBatch(Math.max(0, page.offset - 100)))}>上一页</button>}
       {page.offset + 100 < page.total && <button type="button" onClick={() => void operate(() => refreshBatch(page.offset + 100))}>下一页</button>}
     </fieldset>
+    {targets.filter(target => target.sequenceId).map(target => <SeriesAudioDeliveryPanel
+      key={[target.landscapeId, target.sequenceId, target.root.sourceSignature, directory, target.selectedRange].join(':')}
+      source={target.root} sequenceId={target.sequenceId} directory={directory} selectedRange={target.selectedRange} />)}
     {!!results.length && <ol>{results.map(row => {
       const queue = 'queue' in row ? row.queue : undefined;
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;

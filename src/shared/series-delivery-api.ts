@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SeriesAudioDeliveryActionSchema, SeriesAudioSpecSchema } from './series-audio-delivery';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
 
 const Id = z.uuid();
@@ -43,6 +44,7 @@ export const SeriesDeliveryTagSchema = z.strictObject({
   output: ExportOutputConfigurationSchema,
   libraryVersions: z.array(Id).max(256),
   approval: Approval.optional(), review: ReviewEvidence.optional(),
+  audioStem: SeriesAudioSpecSchema.optional(),
   mediaFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 });
 export const SeriesRetargetSchema = z.strictObject({
@@ -52,6 +54,7 @@ export const SeriesRetargetSchema = z.strictObject({
 });
 export type SeriesRetarget = z.infer<typeof SeriesRetargetSchema>;
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
+  SeriesAudioDeliveryActionSchema,
   z.strictObject({ kind: z.literal('list-source'), root: Path }),
   z.strictObject({ kind: z.literal('preview'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),

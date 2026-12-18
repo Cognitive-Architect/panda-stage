@@ -1,4 +1,5 @@
-import { rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
+import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
+import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import type { Project } from '../../domain/models/project';
@@ -117,6 +118,7 @@ export interface FullProbeMediaAdapter {
     signal?: AbortSignal,
   ): Promise<unknown>;
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
+  renderAlignedSoundtrack?: FFmpegAdapter['renderAlignedSoundtrack'];
   encodePngStream?(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
@@ -640,6 +642,7 @@ export class ExportService {
     input: FrozenExportInput,
     assertOutputTargetUnchanged: () => Promise<void>,
   ): FullProbeExportHandle {
+    if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作正式画面导出。');
     if (!this.mediaAdapter) {
       throw new Error('Formal export requires an FFmpeg adapter.');
     }
@@ -686,6 +689,7 @@ export class ExportService {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
+    if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作图像序列。');
     const settings = input.candidate.pngSequence;
     if (!settings || !this.renderer.loadFormal) throw new Error('PNG export requires a frozen Shot and the formal renderer.');
     const normal = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
@@ -2208,17 +2212,51 @@ export class ExportService {
     }
   }
 
+  async renderSeriesAudio(input: FrozenExportInput, outputPath: string, bus: SeriesAudioBus, signal: AbortSignal,
+    publishing: () => void): Promise<{ outputPath: string; media: SeriesAudioFile }> {
+    const adapter = this.mediaAdapter;
+    if (input.candidate.mediaScope !== 'audio-only' || input.candidate.audioBus !== bus) throw new Error('缺少正式的音频冻结稿。');
+    if (!adapter?.renderAlignedSoundtrack || !adapter.probeAudioFile || path.extname(outputPath).toLowerCase() !== '.wav')
+      throw new Error('当前媒体工具不支持可核对的本机 WAV 分轨。');
+    const destination = await this.fileSystem.prepareFinalOutput(outputPath, false);
+    const nonce = randomUUID();
+    const staging = this.fileSystem.createFinalOutputStagingPath(nonce, destination).replace(/\.mp4$/iu, '.wav');
+    const directory = await this.fileSystem.createJobDirectory(nonce);
+    try {
+      const project = input.candidate.project;
+      const selection = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : undefined;
+      const durationMs = selection?.durationMs ?? projectDurationMs(project);
+      const plan = await this.prepareFormalAudioMixPlan(input, directory, adapter, signal, bus) ??
+        { durationMs, clips: [], preserveSilentTail: true };
+      signal.throwIfAborted();
+      await adapter.renderAlignedSoundtrack(plan, staging, signal);
+      const probe = await adapter.probeAudioFile(staging, signal);
+      if (probe.codecName !== 'pcm_s16le' || probe.sampleRate !== 48000 || probe.channels !== 2 ||
+        !Number.isFinite(probe.durationSeconds) || Math.round(probe.durationSeconds * 48000) !== durationMs * 48)
+        throw new Error('分轨的实际采样规格或时长不符合保存版。');
+      signal.throwIfAborted();
+      publishing();
+      await this.fileSystem.commitFormalOutputNoReplace(staging, destination);
+      return { outputPath: destination, media: { bus, originMs: selection?.startMs ?? 0, durationMs, sampleRate: 48000, channels: 2,
+        codec: 'pcm_s16le', silence: !plan.clips.length } };
+    } finally {
+      await this.fileSystem.cleanupFinalOutputStaging(staging);
+      await this.fileSystem.cleanupJobDirectory(directory);
+    }
+  }
+
   private async prepareFormalAudioMixPlan(
     input: FrozenExportInput,
     jobDirectory: string,
     adapter: FullProbeMediaAdapter,
     signal: AbortSignal,
+    stem?: SeriesAudioBus,
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const voices = selectExportAudioGroups(project, range ?? undefined);
+    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem);
     if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');

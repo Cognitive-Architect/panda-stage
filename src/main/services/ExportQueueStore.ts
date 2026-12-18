@@ -184,14 +184,18 @@ export class ExportQueueStore {
       const selected = await service.selectOutput({ ...context, projectName: project.name,
         ...(images ? { pngSequence: { ...target.options,
           ...(target.format === 'sprite-sheet' ? { spriteSheet: true as const } : {}) } } : { videoFormat: target.format }),
-      }, request.outputPath, !images && target.overwrite ? async () => true : undefined, true);
+      // Reuse the formal range/snapshot preflight. Audio jobs never publish
+      // the candidate's video target; that capture slot stays private.
+      }, request.series?.audioStem ? path.join(this.root, 'audio-capture-' + request.jobId + '.mp4') : request.outputPath,
+      !images && target.overwrite ? async () => true : undefined, true);
       if (selected.status !== 'selected') {
         throw new QueuePreparationError(selected.status === 'blocked' ? selected.issue.code : 'SELECTION_CANCELLED');
       }
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
         project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
-        ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) });
+            ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
+      { audioBus: request.series?.audioStem?.bus });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
       }

@@ -533,3 +533,9 @@ For a multi-person video reference, both extraction commands accept optional `re
 `series.delivery / inspect-artifact` 按 `jobId` 核对实际本机文件的原发布身份，才返回编码、宽高、帧率、帧数、时长和实际探测的音轨；文件被换掉、遗失或旧回执未探测时为未知。规格与已核对结果分开；媒体探测不代表人工听看。批次 `status` 可分页（`offset`, `limit`）；`retry-item` 和 `cancel-item` 给出原 `batchId` 和具体 `jobId`，复用同一个队列，不重做其他项。已开始冻结的剪法不会从后来工程补造遗漏的同批规格；已分配失败项沿原回执重试，新规格需另行确认。
 
 可编辑工程使用正式「另存工程副本」独立授权，不从视频回推工程。现有 `export.derive / audio` 只从已经交付的原文件提取混音，不是对白、音乐、音效独立分轨。本机交付不涉及上传或外部发布。
+
+#### 本地分轨
+
+先用 `series.delivery / list-source` 读取已保存的作品序列和 `sourceSignature`。再用 `series.delivery` 的 `audio-stems`，传 `mode: "preview"` 或 `"submit"`，以及 `batchId / directory / projectRoot / projectId / sequenceId / expectedUpdatedAt / expectedSourceSignature`。按需传 `selectedRange: true`，在 `buses` 中选择 `dialogue / effects / ambience / music / mix`（完整混音单独选）。目标必须是工程目录以外的本机 WAV；输出不发布、不覆盖。不读取与声部无关的视觉素材；除完整混音外，只冻结所选声部实际会读取的录音。全部规格共用保存版序列起点、长度、48 kHz/双声道/16 位 PCM；没有启用片段的已选声部输出同长度静音，避免后续对齐时失去时间原点。每条有独立队列编号、取消和原冻结稿重试。队列的 `stemMedia` 记录编码、采样率、声道及实际验证的时长，不代替试听。
+
+在混音台用既有「独听」、音量关键点、跨镜头片段和对白压低配乐进行试听、定位与修改；Agent 用 `editorial.mix` 操作同一个混音。分轨先解析保存的完整混音，再按真实总线隔离，因此对白触发的配乐压低、刻意留空、静音和突强沿用原计划，不因输出只含音乐而丢失。门动作本身不会自动停乐：可按门标记定位并在音乐总线上分切或设静音点；既有动作关联音效仍只结算一次。工具不自动把沉默或突强判断为故障。

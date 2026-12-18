@@ -653,7 +653,7 @@ function issue(
 export function evaluateExportPreparationSupport(
   project: Project,
   cameraMode: ExportPreparationCameraMode,
-  options?: { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[] },
+  options?: { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[]; audioOnly?: boolean },
 ): ExportPreparationIssue[] {
   const issues: ExportPreparationIssue[] = [];
   if (project.shots.length === 0) {
@@ -676,7 +676,7 @@ export function evaluateExportPreparationSupport(
     );
   }
   if (
-    !EXPORT_PREPARATION_SUPPORT_PROFILE.cameraModes.includes(cameraMode)
+    !options?.audioOnly && !EXPORT_PREPARATION_SUPPORT_PROFILE.cameraModes.includes(cameraMode)
   ) {
     issues.push(
       issue(
@@ -687,7 +687,7 @@ export function evaluateExportPreparationSupport(
     );
   }
 
-  project.shots.forEach((shot) => {
+  if (!options?.audioOnly) project.shots.forEach((shot) => {
     const location = '镜头“' + shot.name + '”';
     if (shot.backgroundLayerId === null && !options?.imagesOnly && !options?.workbench) {
       issues.push(
