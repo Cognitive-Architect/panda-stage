@@ -1,3 +1,4 @@
+import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalWorkbench } from './RehearsalWorkbench';
@@ -1093,6 +1094,7 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
   const [deliveryDraft, setDeliveryDraft] = useState<(DeliveryDraftLocator & { instanceId: number })>();
+  const [impactEntry, setImpactEntry] = useState<(ImpactReworkEntry & { instanceId: number })>();
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
@@ -4272,7 +4274,9 @@ export function EditorShell(): React.JSX.Element {
               receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
               deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
-              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); }} />
+              impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
+              onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
+              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen ? (
             <ProductPreviewOverlay
@@ -4451,12 +4455,23 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
-        currentProjectId={projectSnapshot?.project.id} openDraft={locator => {
+        currentProjectId={projectSnapshot?.project.id} openImpact={entry => {
+          const current = editorProjectStore.getEditingSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||
+            !current.project.shots.some(shot => shot.id === entry.locator.shotId)) return;
+          shotStore.select(entry.locator.shotId);
+          setDeliveryDraft(undefined);
+          setImpactEntry({ ...entry, instanceId });
+          setExportQueueOpen(false);
+          setRehearsalOpen(true);
+        }} openDraft={locator => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
           if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== locator.projectId ||
             !current.project.shots.some(shot => shot.id === locator.shotId)) return;
           shotStore.select(locator.shotId);
+          setImpactEntry(undefined);
           setDeliveryDraft({ ...locator, instanceId });
           setExportQueueOpen(false);
           setRehearsalOpen(true);

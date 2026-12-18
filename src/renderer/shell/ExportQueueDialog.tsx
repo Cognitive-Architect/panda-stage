@@ -1,3 +1,4 @@
+import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
@@ -37,9 +38,9 @@ function ReviewDetails({ report }: { report: ReviewResult }) {
 }
 
 export type DeliveryDraftLocator = { projectId: string; shotId: string; draftId: string };
-type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void };
+type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => void };
 
-function FrozenSourceDetails({ trace, currentProjectId, openDraft }: { trace: DeliveryProvenanceResult } & DraftNavigation) {
+function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }: { trace: DeliveryProvenanceResult } & DraftNavigation) {
   if (trace.status === 'unknown') {
     return <p role="status">{trace.reason === 'OUTPUT_CHANGED' ? '成片已移动或替换，无法确认旧来源。'
       : trace.reason === 'TIME_OUTSIDE' ? '此时刻不在交付区间内。' : '这条交付没有可核实的留档来源。'}</p>;
@@ -54,7 +55,16 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft }: { trace: De
         {shot.selectionReason ? ' · ' + (shot.reasonScope === 'occurrence' ? '出镜说明：' : '') + shot.selectionReason : ' · 未留选版理由'}
         {shot.rehearsalDraftId && <Button variant="secondary" disabled={!openDraft || currentProjectId !== trace.projectId}
           title={currentProjectId === trace.projectId ? undefined : '先打开本交付的原工程'}
-          onClick={() => openDraft?.({ projectId: trace.projectId, shotId: shot.shotId, draftId: shot.rehearsalDraftId! })}>打开关联排练</Button>}</span>
+          onClick={() => openDraft?.({ projectId: trace.projectId, shotId: shot.shotId, draftId: shot.rehearsalDraftId! })}>打开关联排练</Button>}
+        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => openImpact({
+          locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
+            sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
+            sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
+          jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
+          sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
+            sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
+            ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
+        })}>返工这次出镜</Button>}</span>
     </div>)}
     {trace.sound.length > 0 && <span>{trace.audioEvidence === 'unverified' ? '混音安排（未验证输出音轨）' : '输出音轨存在；下列为此刻的混音安排，不代表已回听。'}</span>}
     {trace.sound.map(sound => <div key={sound.id}>
@@ -71,7 +81,7 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft }: { trace: De
   </section>;
 }
 
-function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft }: { jobId: string; timeMs: number; disabled: boolean } & DraftNavigation) {
+function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft, openImpact }: { jobId: string; timeMs: number; disabled: boolean } & DraftNavigation) {
   const [trace, setTrace] = useState<DeliveryProvenanceResult>();
   const [problem, setProblem] = useState('');
   const [loading, setLoading] = useState(false);
@@ -89,12 +99,12 @@ function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft
         if (id === request.current) setLoading(false);
       });
     }}>查这一刻的来源</Button>
-    {trace && <FrozenSourceDetails trace={trace} currentProjectId={currentProjectId} openDraft={openDraft} />}
+    {trace && <FrozenSourceDetails trace={trace} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
     {problem && <p role="status">{problem}</p>}
   </>;
 }
 
-function ReviewTools({ item, previous, choose, run, pending, currentProjectId, openDraft }: {
+function ReviewTools({ item, previous, choose, run, pending, currentProjectId, openDraft, openImpact }: {
   item: QueueReceipt; previous?: QueueReceipt; choose: (item?: QueueReceipt) => void;
   run: (action: Control) => Promise<void>; pending: boolean;
 } & DraftNavigation) {
@@ -109,7 +119,7 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
       max={(item.media.durationMs - 1) / 1000} onChange={event => setPosition(event.target.value)} />秒</label>
     <Button variant="secondary" disabled={pending || !position || timeMs < 0 || timeMs >= item.media.durationMs}
       onClick={() => derive({ kind: 'still', timeMs })}>取画格</Button>
-    <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft}
+    <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact}
       disabled={pending || !position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= item.media.durationMs} />
     <Button variant="secondary" disabled={pending} onClick={() => choose(item.jobId === previous?.jobId ? undefined : item)}>
       {item.jobId === previous?.jobId ? '取消选定' : '设为旧版'}</Button>
@@ -119,7 +129,7 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
 }
 
 
-export function ExportQueueDialog({ onClose, currentProjectId, openDraft }: { onClose: () => void } & DraftNavigation) {
+export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openImpact }: { onClose: () => void } & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState<QueuePage>();
   const [offset, setOffset] = useState(0);
@@ -231,7 +241,7 @@ export function ExportQueueDialog({ onClose, currentProjectId, openDraft }: { on
       </div>
           {expanded === jobId && item.review && <ReviewDetails report={item.review} />}
           {expanded === jobId && item.canReview && <ReviewTools item={item} previous={previous}
-            choose={setPrevious} run={run} pending={pending} currentProjectId={currentProjectId} openDraft={openDraft} />}
+            choose={setPrevious} run={run} pending={pending} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
         </li>;
       })}
     </ol>

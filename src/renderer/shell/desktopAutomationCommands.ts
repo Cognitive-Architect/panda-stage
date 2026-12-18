@@ -1,3 +1,4 @@
+import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -617,6 +618,22 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { ok: true, data: { status: 'planned', ...plan, previewed, revision: current.revision } };
       }
       editorProjectStore.updateProject(project, '编排落座支撑');
+      return outcome(current.revision, { status: 'applied', ...plan });
+    }
+    if (command.name === 'impact.rework.plan' || command.name === 'impact.rework.apply') {
+      if (command.edit.kind === 'sound') editorProjectStore.assertAssetNotDeleting(command.edit.assetId);
+      const { project, ...plan } = planImpactRework(current.project, command.locator, command.edit, command.protected);
+      if (command.name === 'impact.rework.plan') {
+        const previewed = command.preview ? previewDraft(
+          impactPreviewProject(command.preview === 'original' ? current.project : project, command.locator.sequenceId, plan.previewRange),
+          command.locator.shotId, 'project',
+        ) : false;
+        // Planned IDs are ephemeral; only the explicit Apply may create a take.
+        return { ok: true, data: { status: 'planned', revision: current.revision, label: plan.label, direct: plan.direct,
+          following: plan.following, preserved: plan.preserved, reviewOccurrenceIds: plan.reviewOccurrenceIds,
+          previewRange: plan.previewRange, observation: plan.observation, previewed } };
+      }
+      editorProjectStore.updateProject(project, '采纳指定出镜的拍桌返工');
       return outcome(current.revision, { status: 'applied', ...plan });
     }
     if (command.name === 'character.steps.apply') {

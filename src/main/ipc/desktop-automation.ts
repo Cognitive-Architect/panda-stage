@@ -2479,6 +2479,33 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if ((command.name === 'impact.rework.plan' || command.name === 'impact.rework.apply') && command.basis.kind === 'frozen') {
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        const queue = options.exportQueue?.worker;
+        if (!queue?.provenance) { reply(failure('UNAVAILABLE', 'Frozen delivery provenance is unavailable.')); return; }
+        const { jobId, timeMs } = command.basis;
+        void queue.provenance({ kind: 'provenance', jobId, timeMs }).then(trace => {
+          if (socket.destroyed) return;
+          const { locator, edit } = command;
+          const hit = trace.status === 'frozen' ? trace.picture.find(row => row.occurrenceId === locator.occurrenceId) : undefined;
+          const matchingSound = edit.kind !== 'sound' || (trace.status === 'frozen' && trace.sound.find(sound =>
+            sound.role === 'sfx' && sound.origin.kind === 'occurrence' && sound.origin.occurrenceId === locator.occurrenceId &&
+            sound.origin.clipId === edit.clipId && !sound.origin.instancePath?.length && sound.assetId === edit.expectedAssetId));
+          if (trace.status !== 'frozen' || !hit?.contentSha256 || !matchingSound || trace.projectId !== locator.projectId ||
+            trace.sequenceId !== locator.sequenceId || trace.sequenceTimeMs !== locator.sequenceTimeMs ||
+            hit.shotId !== locator.shotId || hit.takeId !== locator.takeId || hit.sourceTimeMs !== locator.sourceTimeMs ||
+            hit.startMs !== locator.startMs || hit.endMs !== locator.endMs || hit.sourceInMs !== locator.sourceInMs ||
+            hit.sourceOutMs !== locator.sourceOutMs || hit.rate !== locator.rate || hit.reverse !== locator.reverse ||
+            locator.contentSha256 !== hit.contentSha256) {
+            reply(failure('COMMAND_FAILED', 'The locator does not match the verified frozen delivery.')); return;
+          }
+          dispatch(readyWindow, { ...command,
+            ...(edit.kind === 'sound' && matchingSound !== true
+              ? { edit: { ...edit, expectedAssetSha256: matchingSound.assetSha256 } } : {}),
+          });
+        }, error => reply(queueFailure(error)));
+        return;
+      }
       dispatch(readyWindow, command);
 
       function authorizeProject(target: BrowserWindow,

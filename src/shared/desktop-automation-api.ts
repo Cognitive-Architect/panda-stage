@@ -1,4 +1,5 @@
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
+import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
 import { PropReboundInputSchema } from '../domain/models/propRebound';
@@ -812,6 +813,15 @@ export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsa
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
   characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('impact.rework.plan'),
+    basis: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('frozen'), jobId: z.uuid(), timeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('live-reviewed') })]), ...Scene, expectedRevision: TimeMsSchema,
+    locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional(),
+    preview: z.enum(['original', 'candidate']).optional() }),
+  z.strictObject({ name: z.literal('impact.rework.apply'),
+    basis: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('frozen'), jobId: z.uuid(), timeMs: TimeMsSchema }),
+      z.strictObject({ kind: z.literal('live-reviewed') })]), ...Scene, expectedRevision: TimeMsSchema,
+    locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional() }),
   z.strictObject({ name: z.literal('prop.rebound.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: PropReboundInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),

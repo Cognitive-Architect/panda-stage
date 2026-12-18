@@ -6,7 +6,8 @@ const Time = z.number().int().nonnegative().safe();
 const Scalar = z.number().finite().nonnegative();
 const AudioEvidence = z.enum(['stream-present', 'stream-absent', 'unverified']);
 const Identity = { shotId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().optional() };
-const Span = z.strictObject({ ...Identity, shotName: z.string(), takeName: z.string().optional(),
+const Span = z.strictObject({ ...Identity,
+  contentSha256: z.string().regex(/^[0-9a-f]{64}$/u).optional(), shotName: z.string(), takeName: z.string().optional(),
   selectionReason: z.string().max(240).optional(), reasonScope: z.enum(['occurrence', 'take']).optional(), rehearsalDraftId: z.uuid().optional(),
   index: Time, startMs: Time, endMs: Time, sourceInMs: Time, sourceOutMs: Time, rate: z.number().finite().positive(),
   reverse: z.boolean(), transitionMs: Time, transition: EditorialTransitionSchema.optional() });

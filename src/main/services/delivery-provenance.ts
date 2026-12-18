@@ -1,3 +1,4 @@
+import { impactShotDigest } from '../../domain/services/ImpactReworkService';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
@@ -26,7 +27,7 @@ export function freezeDeliveryProvenance(jobId: string, candidate: ExportPrepara
     const set = project.shotTakes?.find(takes => takes.shotId === row.shotId);
     const takeId = row.takeId ?? set?.activeId;
     const takeName = set?.takes.find(take => take.id === takeId)?.name;
-    return [{ shotId: row.shotId, occurrenceId: row.id, index: span.index, shotName: span.shot.name,
+    return [{ contentSha256: impactShotDigest(span.shot), shotId: row.shotId, occurrenceId: row.id, index: span.index, shotName: span.shot.name,
       ...(takeId ? { takeId } : {}), ...(takeName ? { takeName } : {}),
       ...(row.selectionReason && (!row.selectionReasonTakeId || row.selectionReasonTakeId === row.takeId)
         ? { selectionReason: row.selectionReason, reasonScope: row.selectionReasonTakeId ? 'take' as const : 'occurrence' as const } : {}),
