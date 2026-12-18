@@ -207,6 +207,14 @@ function matchingBorrow(project: Project, characterId: string, action: Character
   return stamp;
 }
 
+function matchingScopedOrigin(action: CharacterAction, layerId: string): string | undefined {
+  if (!('originActionId' in action) || typeof action.originActionId !== 'string' ||
+      !('instanceScope' in action)) return undefined;
+  const scope = action.instanceScope;
+  return scope && typeof scope === 'object' && 'layerId' in scope && scope.layerId === layerId
+    ? action.originActionId : undefined;
+}
+
 function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource) {
   if (resource.kind !== 'character-action') return { status: 'not-an-action' };
   const owner = project.characters.find(character => character.id === characterId);
@@ -225,8 +233,7 @@ function borrowedTarget(project: Project, characterId: string, source: Project, 
       for (const event of shot.timelineEvents) {
         if (event.type !== 'character-action' || !matchingLayers.has(event.layerId)) continue;
         const used = owned.get(event.actionId);
-        const derivative = used && 'kind' in used && used.originActionId === action.id &&
-          used.instanceScope?.layerId === event.layerId;
+        const derivative = used && matchingScopedOrigin(used, event.layerId) === action.id;
         if (event.actionId === action.id || derivative) placements.push({ shotId: shot.id, layerId: event.layerId,
           eventId: event.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
           ...(derivative ? { adaptation: 'modified' } : {}) });
@@ -256,8 +263,8 @@ function savedActionUse(project: Project, source: Project, resource: Resource,
   if (!action) return undefined;
   const sourceOwner = sourceOwners[0]!;
   const sourceAction = sourceOwner.actions!.find(item => item.id === resource.resourceId)!;
-  const scopedOriginId = 'kind' in action && action.instanceScope?.layerId === layer.id ? action.originActionId : undefined;
-  const origin = scopedOriginId && actor.actions?.find(item => item.id === scopedOriginId);
+  const scopedOriginId = matchingScopedOrigin(action, layer.id);
+  const origin = scopedOriginId ? actor.actions?.find(item => item.id === scopedOriginId) : undefined;
   const stamp = matchingBorrow(project, actor.id, origin || action, source, sourceOwner.id, resource, sourceAction);
   const persisted = { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs,
     endMs: event.endMs, definitionHash: fingerprint({ action, event }) };

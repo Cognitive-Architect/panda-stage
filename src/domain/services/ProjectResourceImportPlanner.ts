@@ -1612,7 +1612,7 @@ function planActionImports(source: Project, target: Project, selections: readonl
     const sourceHash = actionDefinitionHash(action);
     const bindingHash = actionBindingHash(binding.partMap, boneMap);
     const exactImports = trackBorrowedActions && 'kind' in action ? owner.actions?.filter(candidate => {
-      const stamp = candidate.borrowedAction;
+      const stamp = 'borrowedAction' in candidate ? candidate.borrowedAction : undefined;
       return stamp?.sourceProjectId === source.id && stamp.sourceActionId === action.id &&
         stamp.sourceCharacterId === sourceOwnerId && stamp.sourceDefinitionHash === sourceHash &&
         stamp.bindingHash === bindingHash &&
