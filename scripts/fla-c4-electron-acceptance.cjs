@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto');
 const { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const JSZip = require('jszip');
+const { sourceHashStatus } = require('./lib/verification-fla-handoff.cjs');
 
 const CONTROLS = [
   {
@@ -103,9 +104,7 @@ function bounded(control, probe) {
   const sourceSha256Before = probe.result?.sourceSha256Before ?? null;
   const sourceSha256After = probe.result?.sourceSha256After ?? null;
   const sourceSha256Inspected = response?.trace?.originalSourceSha256 ?? null;
-  const sourceHashInvariance = [sourceSha256Before, sourceSha256After, sourceSha256Inspected]
-    .some(hash => hash !== null && hash !== control.sha256) ? 'FAIL' :
-    sourceSha256Before === null || sourceSha256After === null || (response?.ok && sourceSha256Inspected === null) ? 'UNKNOWN' : 'PASS';
+  const sourceHashInvariance = sourceHashStatus(control.sha256, sourceSha256Before, sourceSha256Inspected, sourceSha256After);
   return {
     id: control.id,
     basename: control.basename,

@@ -17,4 +17,10 @@ async function readUnifiedFlaHandoff(window, waitForSelector) {
   }))()`);
 }
 
-module.exports = { unifiedReview, candidate, readUnifiedFlaHandoff };
+function sourceHashStatus(expected, before, inspected, after) {
+  const hashes = [before, inspected, after];
+  if (hashes.some(hash => hash && hash !== expected)) return 'FAIL';
+  return hashes.every(Boolean) ? 'PASS' : 'UNKNOWN';
+}
+
+module.exports = { unifiedReview, candidate, readUnifiedFlaHandoff, sourceHashStatus };

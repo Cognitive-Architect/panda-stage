@@ -640,6 +640,10 @@ async function run() {
     const shortCue = initialState.sources.find(shortCueSource);
     assert(shortCue, 'Could not identify the startup short cue source.');
     const shortCueBufferKey = shortCue.startCalls.find(call => isFullCue(call.args)).bufferKey;
+    // The fixture has two buffers. All subsequent SFX share the short cue's PCM.
+    const dialogueStart = afterGate.sources.flatMap(source => source.startCalls)
+      .find(call => call.bufferKey && call.bufferKey !== shortCueBufferKey);
+    assert(shortCueBufferKey && dialogueStart, 'Missing distinct dialogue or short cue at startup.');
     const shortLeadMs = (Number(shortCue.startArgs[0]) - shortCue.contextTimeAtStartCall) * 1_000;
     receipt.shortCueGap = { cueStartMs: SHORT_CUE_START_MS, cueEndMs: SHORT_CUE_END_MS,
       sourceStartCount: shortCue.startCount, scheduledLeadMs: shortLeadMs,
@@ -684,11 +688,16 @@ async function run() {
     await waitFor(window, `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false'`,
       'Preview did not pause before future-source cancellation.');
     const firstPlayEnd = await readState(window);
+    const dialogueStartCount = firstPlayEnd.sources.flatMap(source => source.startCalls)
+      .filter(call => call.bufferKey === dialogueStart.bufferKey).length;
+    receipt.startupGate.dialogueStartCount = dialogueStartCount;
     const shortCueStartCount = countShortCueStarts(firstPlayEnd.sources, shortCueBufferKey);
     receipt.shortCueGap = { ...receipt.shortCueGap, startCount: shortCueStartCount,
       missed: shortCueStartCount === 0, duplicates: Math.max(0, shortCueStartCount - 1) };
     assert(shortCueStartCount === 1,
       `Native short cue must start exactly once in the first playback window (observed ${shortCueStartCount}).`);
+    assert(dialogueStartCount === 1,
+      `Dialogue must start exactly once in the first playback window (observed ${dialogueStartCount}).`);
     await seek(window, 600);
     await click(window, '[data-testid="product-preview-play-pause"]');
     await waitFor(window,

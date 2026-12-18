@@ -639,7 +639,9 @@ async function run() {
     const beforeEdit = await rendererJs('window.__pandaStageIssue816Acceptance.inspect()');
     await waitForTrackedOpenInstance(beforeEdit.openInstanceId);
     const originalSubtitle = beforeEdit.project.shots[0].dialogues[0]?.text;
-    const edited = await rendererJs('window.__pandaStageIssue816Acceptance.editUnsavedFixture("DL-01 首次字幕编辑")');
+    // A reused F01 may already contain the subtitle saved by a previous run.
+    const firstSubtitle = originalSubtitle === 'DL-01 首次字幕编辑' ? 'DL-01 再次字幕编辑' : 'DL-01 首次字幕编辑';
+    const edited = await rendererJs(`window.__pandaStageIssue816Acceptance.editUnsavedFixture(${JSON.stringify(firstSubtitle)})`);
     const capturedSubtitle = edited.project.shots[0].dialogues[0]?.text;
     assert(typeof capturedSubtitle === 'string' && capturedSubtitle !== originalSubtitle, 'Acceptance edit did not change the subtitle.');
     assert(edited.dirty === true && edited.revision === beforeEdit.revision + 1, 'Acceptance edit did not enter the dirty EditorProjectStore revision.');
@@ -896,6 +898,20 @@ async function run() {
     assert(candidateCharacter?.x === editedCharacter?.x && candidateCharacter?.y === editedCharacter?.y, 'Post-capture edits changed the frozen candidate position.');
 
     assert((await fsp.readFile(candidateProjectEvidencePath)).equals(candidateProjectEvidenceBeforeSave), 'Post-capture edit changed the frozen candidate evidence file.');
+    // Acquire the actual export input for the captured revision after the live edit.
+    const { candidate: frozen } = await exportPreparationService.acquireCandidateForExport(candidate.snapshotId, true);
+    try {
+      const frozenShot = frozen.project.shots[0];
+      const frozenCharacter = frozenShot.layers.find(layer => layer.id === candidateCharacter.id);
+      assert(frozen.snapshotId === candidate.snapshotId && frozen.revision === candidate.revision,
+        'Main returned a different frozen export snapshot.');
+      assert(frozenShot.dialogues[0]?.text === capturedSubtitle,
+        'Main lost the captured subtitle after the live edit.');
+      assert(frozenCharacter && frozenCharacter.x === candidateCharacter.x && frozenCharacter.y === candidateCharacter.y,
+        'Main lost the captured character position after the live edit.');
+    } finally {
+      exportPreparationService.releaseCandidateExport(candidate.snapshotId);
+    }
     await exportPreparationService.discard(undefined, candidate.snapshotId);
 
     const previousAttemptId = await rendererJs('window.__pandaStageIssue816Acceptance.lastAttemptId');

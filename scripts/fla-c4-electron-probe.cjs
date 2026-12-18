@@ -15,7 +15,7 @@ const { join, resolve } = require('node:path');
 const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
 const { tmpdir } = require('node:os');
 const { openFlaImport } = require('./lib/verification-menus.cjs');
-const { unifiedReview, candidate, readUnifiedFlaHandoff } = require('./lib/verification-fla-handoff.cjs');
+const { unifiedReview, candidate, readUnifiedFlaHandoff, sourceHashStatus } = require('./lib/verification-fla-handoff.cjs');
 const { FlaImportService } = require('../dist-electron/main/services/FlaImportService.js');
 const { HiddenWindowManager } = require('../dist-electron/main/windows/hidden-window-manager.js');
 const { FlaStaticSnapshotRenderSession } = require('../dist-electron/main/services/fla-static-snapshot-render-session.js');
@@ -175,6 +175,7 @@ async function main() {
   let originalSha256 = args.originalSha256?.toLowerCase() ?? null;
   let sourceSha256Before = null;
   let sourceSha256After = null;
+  let observation;
   let response;
   try {
     sourceSha256Before = sha256(sourcePath);
@@ -185,7 +186,7 @@ async function main() {
     app.setPath('userData', userData);
     process.env.VITE_DEV_SERVER_URL = '';
     process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
-    const observation = observeProductionCalls();
+    observation = observeProductionCalls();
     require('../dist-electron/main/index.js');
     response = await inspectAndRoute(userData, observation, args);
     // Do not tear down Main while it still awaits the normal hidden-window handshake.
@@ -193,7 +194,9 @@ async function main() {
     while (!observation.hiddenReady && Date.now() < readyDeadline) await delay(50);
     if (!observation.hiddenReady) throw new Error('Export renderer startup handshake did not finish.');
   } catch (error) {
-    response = { ...response, ok: false, error: sourceSha256Before === null ? 'C4 source could not be read.' :
+    response = { ...response, ok: false,
+      trace: response?.trace ?? { originalSourceSha256: observation?.inspection?.trace?.originalSourceSha256 ?? null },
+      error: sourceSha256Before === null ? 'C4 source could not be read.' :
       sourceSha256Before !== originalSha256 ? 'C4 source hash drift.' : 'C4 product probe failed.' };
     process.stderr.write(`${error.stack || error.message}\n`);
   }
@@ -206,10 +209,7 @@ async function main() {
     originalSha256,
     sourceSha256Before,
     sourceSha256After,
-    sourceHashInvariance: [sourceSha256Before, sourceSha256After, response.trace?.originalSourceSha256 ?? null]
-      .some(hash => hash !== null && hash !== originalSha256) ? 'FAIL' :
-      sourceSha256Before === null || sourceSha256After === null ||
-        (response.ok && !response.trace?.originalSourceSha256) ? 'UNKNOWN' : 'PASS',
+    sourceHashInvariance: sourceHashStatus(originalSha256, sourceSha256Before, response.trace?.originalSourceSha256, sourceSha256After),
     sourceBasename: sourcePath.split(/[\\/]/u).pop(),
     parserPath: 'real Electron Main -> C3 strict/recovery -> isolated parser -> C4 unified workbench and target directory',
     response,
