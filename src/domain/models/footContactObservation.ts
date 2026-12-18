@@ -4,6 +4,7 @@ import { NameSchema } from './common';
 const point = z.strictObject({ x: z.number().finite(), y: z.number().finite() });
 const shoe = z.strictObject({ ankle: point.optional(), heel: point.optional(), forefoot: point.optional() });
 export const ReferenceShoeAnchorsSchema = z.strictObject({ left: shoe.optional(), right: shoe.optional() });
+export const MAX_REFERENCE_FOOT_ANCHORS = 24;
 export const ReferenceFootAnchorSchema = z.strictObject({ frame: z.number().int().nonnegative().safe(),
   side: z.enum(['left', 'right']), points: shoe.refine(value => Boolean(value.ankle || value.heel || value.forefoot)) });
 export type ReferenceFootAnchor = z.infer<typeof ReferenceFootAnchorSchema>;

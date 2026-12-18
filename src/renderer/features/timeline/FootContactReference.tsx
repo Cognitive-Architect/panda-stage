@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { z } from 'zod';
 import type { Shot } from '../../../domain';
-import type { ReferenceFootAnchor } from '../../../domain/models/footContactObservation';
+import { MAX_REFERENCE_FOOT_ANCHORS, type ReferenceFootAnchor } from '../../../domain/models/footContactObservation';
 import { AssetVideoReference } from '../assets/AssetVideoReference';
 import { FootContactSchema } from '../../../domain/models/effectCue';
 import { mergeLocalContactProposals } from '../../../domain/services/FootContactObservationService';
@@ -39,7 +39,7 @@ export function FootContactReference({ shot, layerId, suspended }: { shot: Shot;
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState('');
   const [proposalIndex, setProposalIndex] = useState(0);
-  const [anchors, setAnchors] = useState<ReferenceFootAnchor[]>([]);
+  const [{ anchors, feedback }, setCorrections] = useState<{ anchors: ReferenceFootAnchor[]; feedback?: string }>({ anchors: [] });
   const [anchorSide, setAnchorSide] = useState<'left' | 'right'>('left');
   const [anchorPoint, setAnchorPoint] = useState<'ankle' | 'heel' | 'forefoot'>('ankle');
   const [analysis, setAnalysis] = useState<{ result: Result; token: Token; firstFrame: number; anchorFrame: number }>();
@@ -107,12 +107,12 @@ export function FootContactReference({ shot, layerId, suspended }: { shot: Shot;
     <summary>从参考片找落脚</summary>
     <div className="timeline-selection-bar">
       <select aria-label="参考片" value={asset.id} disabled={pending} onChange={event => {
-        setAssetId(event.target.value); setFirstFrame(0); setLastFrame(undefined); setAnalysis(undefined); setAnchors([]);
+        setAssetId(event.target.value); setFirstFrame(0); setLastFrame(undefined); setAnalysis(undefined); setCorrections({ anchors: [] });
       }}>{videos.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>
       <label>参考起帧 <input type="number" value={firstFrame} min={0} max={frameCount - 1} disabled={pending}
-        onChange={e => { setFirstFrame(Number(e.currentTarget.value)); setAnalysis(undefined); setAnchors([]); }} /></label>
+        onChange={e => { setFirstFrame(Number(e.currentTarget.value)); setAnalysis(undefined); setCorrections({ anchors: [] }); }} /></label>
       <label>末帧 <input type="number" value={last} min={firstFrame} max={Math.min(frameCount - 1, firstFrame + 143)} disabled={pending}
-        onChange={e => { setLastFrame(e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value)); setAnalysis(undefined); setAnchors([]); }} /></label>
+        onChange={e => { setLastFrame(e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value)); setAnalysis(undefined); setCorrections({ anchors: [] }); }} /></label>
       <button type="button" className="timeline-selection-btn" onClick={() => void analyze()} disabled={pending}>对应当前帧分析</button>
       {pending && <span role="status">正在本地分析…</span>}
       {notice && <span role="status">{notice}</span>}
@@ -143,13 +143,33 @@ export function FootContactReference({ shot, layerId, suspended }: { shot: Shot;
       <AssetVideoReference key={`${asset.id}:${firstFrame}:${last}`} asset={asset}
         projectRoot={editorProjectStore.getEditingSnapshot()!.projectRoot} range={[firstFrame, last]}
         onPickPoint={pending ? undefined : (frame, point) => {
-          setAnchors(current => {
+          setCorrections(({ anchors: current }) => {
             const old = current.find(row => row.frame === frame && row.side === anchorSide);
-            const rest = current.filter(row => row !== old);
-            return rest.length < 24 ? [...rest, { frame, side: anchorSide, points: { ...old?.points, [anchorPoint]: point } }] : current;
+            if (!old && current.length >= MAX_REFERENCE_FOOT_ANCHORS) {
+              return { anchors: current, feedback: `校正点已满（${MAX_REFERENCE_FOOT_ANCHORS} 个）。请在下方移除一个旧点，或补充已有帧的同侧鞋点。` };
+            }
+            const updated = { frame, side: anchorSide, points: { ...old?.points, [anchorPoint]: point } };
+            return {
+              anchors: old ? current.map(row => row === old ? updated : row) : [...current, updated],
+              feedback: `已标记参考 F${frame}，可补分析附近画格。`,
+            };
           });
-          setNotice(`已标记参考 F${frame}，可补分析附近画格。`);
         }} />
+      {feedback && <span role="status">{feedback}</span>}
+      {anchors.length > 0 && <details>
+        <summary>管理校正点（{anchors.length}）</summary>
+        {anchors.map(anchor => {
+          const label = `F${anchor.frame} ${anchor.side === 'left' ? '左脚' : '右脚'}`;
+          return <div key={anchor.frame + ':' + anchor.side} className="timeline-selection-bar">
+            <span>{label}</span>
+            <button type="button" className="timeline-selection-btn" aria-label={`移除校正点 ${label}`} disabled={pending}
+              onClick={() => setCorrections(({ anchors: current }) => ({
+                anchors: current.filter(row => row.frame !== anchor.frame || row.side !== anchor.side),
+                feedback: `已移除 ${label} 校正点。`,
+              }))}>移除</button>
+          </div>;
+        })}
+      </details>}
       <button type="button" className="timeline-selection-btn" onClick={() => void analyze(true)} disabled={pending || !anchors.length}>
         补分析标记附近
       </button>

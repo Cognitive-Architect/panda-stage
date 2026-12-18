@@ -1,5 +1,5 @@
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { DirectorSelectionHistory } from './DirectorSelectionHistory';
@@ -31,6 +31,7 @@ type PickDetail = {
   beforePresent: boolean; currentPresent: boolean; afterPresent: boolean; targetPresent: boolean;
 };
 type PickRow = { key: string; candidate: Candidate; change: PickDetail };
+type Comparison = { setId: string; revision: number; rows: PickRow[] };
 const scopeLabels: Record<string, string> = {
   name: '名称', layers: '画面', camera: '运镜', timelineEvents: '动作事件', audioClips: '音轨',
   dialogues: '对白', dialogueAnchors: '对白锚点', text: '文本', tracks: '轨道',
@@ -89,9 +90,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
-  const [combineRows, setCombineRows] = useState<PickRow[]>();
+  const [comparison, setComparison] = useState<Comparison>();
+  const running = useRef(false);
   const [selectedPicks, setSelectedPicks] = useState<string[]>([]);
-  const [compareRevision, setCompareRevision] = useState(revision);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
   const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
   useLayoutEffect(() => {
@@ -225,7 +226,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   }
 
   function handle(task: (run: Run) => Promise<void>, showConflicts = false) {
-    if (!session || pending) return;
+    if (!session || running.current) return;
+    running.current = true;
     setPending(true);
     setError('');
     setNotice('');
@@ -237,7 +239,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       if (result.data.status === 'authorization-required') throw Error('候选会影响共享内容，需另行审阅。');
       return result.data;
     };
-    void task(run).catch(reason => setError(String(reason.message ?? reason))).finally(() => setPending(false));
+    void task(run).catch(reason => setError(String(reason.message ?? reason))).finally(() => {
+      running.current = false;
+      setPending(false);
+    });
   }
 
   async function refresh(run: Run) {
@@ -260,6 +265,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     ].filter(Boolean);
     if (warnings.length) setNotice(warnings.join(''));
   }
+  function clearComparison() {
+    setComparison(undefined);
+    setSelectedPicks([]);
+  }
+
+  function showCandidates(nextSetId: string, nextCandidates: SetStateAction<Candidate[]>) {
+    clearComparison();
+    if (nextSetId !== setId) setPartialCandidateId(undefined);
+    setSetId(nextSetId);
+    setCandidates(nextCandidates);
+  }
+
   function derive(run: Run, parent?: Candidate, sameBase = false) {
     return (async () => {
       const operation: z.infer<typeof DesktopRehearsalOperationSchema> = selectedContact?.footContact
@@ -281,10 +298,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       const created = (data.candidate ?? (data.candidates as Candidate[] | undefined)?.[0]) as Candidate | undefined;
       if (!created) throw Error('未取得排练候选。');
       const newSetId = String(data.setId);
-      setSetId(newSetId);
-      setCombineRows(undefined);
-      setSelectedPicks([]);
-      setCandidates(parent || sameBase ? previous => [...previous, created] : [created]);
+      showCandidates(newSetId, parent || sameBase ? previous => [...previous, created] : [created]);
       if (label.trim() && created.changed) {
         reportCoverage(await run({ kind: 'retain', setId: newSetId, candidateId: created.id, expectedRevision: revision }));
         await refresh(run);
@@ -293,26 +307,33 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   }
 
   async function comparePicks(run: Run) {
-    const data = await run({ kind: 'compare', setId: setId!, candidateIds: candidates.map(candidate => candidate.id), includeValues: true });
+    if (!setId) return;
+    const scope = currentScope.current;
+    const data = await run({ kind: 'compare', setId, candidateIds: candidates.map(candidate => candidate.id), includeValues: true });
+    if (scope !== currentScope.current) return;
     const compared = data.candidates as Array<Candidate & { details: PickDetail[]; omittedDetailCount: number }>;
     const rows = compared.flatMap(candidate => candidate.details.map(change => ({
       key: candidate.id + ':' + JSON.stringify(change.path), candidate, change,
     })));
-    setCompareRevision(Number(data.currentRevision));
-    setCombineRows(rows);
+    setComparison({ setId, revision: Number(data.currentRevision), rows });
     setSelectedPicks(previous => previous.filter(key => rows.some(row => row.key === key)));
     if (compared.some(candidate => candidate.omittedDetailCount)) setNotice('差异很多，这里只显示可核对的部分。未显示的改动不会被选进合版。');
   }
 
   async function combinePicks(run: Run, conflictPolicy: 'report' | 'skip-conflicts') {
+    if (!comparison || comparison.setId !== setId || comparison.revision !== currentScope.current.revision ||
+      session !== currentScope.current.session || !currentScope.current.visible) return;
     const byCandidate = new Map<string, RehearsalSelector[][]>();
-    for (const row of combineRows ?? []) if (selectedPicks.includes(row.key)) {
+    for (const row of comparison.rows) if (selectedPicks.includes(row.key)) {
       const paths = byCandidate.get(row.candidate.id) ?? [];
       paths.push(row.change.path);
       byCandidate.set(row.candidate.id, paths);
     }
-    const data = await run({ kind: 'combine', setId: setId!, label: '合版候选', conflictPolicy, expectedRevision: compareRevision,
+    if (!byCandidate.size) return;
+    const scope = currentScope.current;
+    const data = await run({ kind: 'combine', setId: comparison.setId, label: '合版候选', conflictPolicy, expectedRevision: comparison.revision,
       picks: [...byCandidate].map(([candidateId, paths]) => ({ candidateId, paths })) });
+    if (scope !== currentScope.current) return;
     if (data.status === 'conflict') {
       setNotice('有重叠、锁定或失效的改动。可先预览对应原候选，也可只合成互不冲突的部分。');
       return;
@@ -320,8 +341,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     const candidate = data.candidate as Candidate | undefined;
     if (!candidate?.changed) { setNotice('选中的改动已在正式版，或没有可独立合并的内容。'); return; }
     setCandidates(previous => [...previous, candidate]);
-    setCombineRows(undefined);
-    setSelectedPicks([]);
+    clearComparison();
     setNotice(data.historicalOnly === true ? '合版使用历史内容，可预览和留存；当前工程已变更，不能直接采纳。' : data.alreadyPresent === true ? '选中差异已在正式版，可以继续预览，不需再次采纳。' : Array.isArray(data.skippedConflicts)
       ? '仅合成无冲突部分，冲突留在原候选。正式工程尚未改动。' : '合版候选已准备好，正式工程尚未改动。');
   }
@@ -378,8 +398,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
             { label: 'B · 只抬跟', operations: [{ ...operation, delayFrames: 0 }] },
             ...(operation.delayFrames > 0 ? [{ label: `C · 抬跟再晚 ${operation.delayFrames} 帧`, operations: [operation] }] : []),
           ] });
-        setSetId(String(proposal.setId));
-        setCandidates(proposal.candidates as Candidate[]);
+        showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations)) setNotice(proposal.limitations.join(''));
       })} />
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
@@ -418,10 +437,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       </div>)}
       {candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}
-      {combineRows && <section aria-label="合版选择">
-        {compareRevision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}
-        {combineRows.map(({ key, candidate, change }) => <label className="rehearsal-workbench-pick" key={key}>
-          <input type="checkbox" checked={selectedPicks.includes(key)} disabled={pending || compareRevision !== revision}
+      {comparison && comparison.setId === setId && <section aria-label="合版选择">
+        {comparison.revision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}
+        {comparison.rows.map(({ key, candidate, change }) => <label className="rehearsal-workbench-pick" key={key}>
+          <input type="checkbox" checked={selectedPicks.includes(key)} disabled={pending || comparison.revision !== revision}
             onChange={event => {
               const checked = event.target.checked;
               setSelectedPicks(previous => checked ? [...previous, key] : previous.filter(item => item !== key));
@@ -432,11 +451,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
             候选：{pickValue(change.after, change.afterPresent)}</small>
         </label>)}
         <div className="rehearsal-workbench-row">
-          <Button disabled={pending || compareRevision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
+          <Button disabled={pending || comparison.revision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
             onClick={() => handle(run => combinePicks(run, 'report'), true)}>合成候选</Button>
-          <Button variant="secondary" disabled={pending || compareRevision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
+          <Button variant="secondary" disabled={pending || comparison.revision !== revision || selectedPicks.length === 0 || selectedPicks.length > 256}
             onClick={() => handle(run => combinePicks(run, 'skip-conflicts'), true)}>只合无冲突项</Button>
-          <Button variant="secondary" disabled={pending} onClick={() => setCombineRows(undefined)}>收起</Button>
+          <Button variant="secondary" disabled={pending} onClick={() => setComparison(undefined)}>收起</Button>
         </div>
       </section>}
     </section>}
@@ -468,10 +487,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => handle(async run => {
           const data = await run({ kind: 'resume', draftId: draft.id, expectedRevision: revision });
           if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
-          setCombineRows(undefined);
-          setSelectedPicks([]);
-          setCandidates([data.candidate as Candidate]);
-          setSetId(String(data.setId));
+          showCandidates(String(data.setId), [data.candidate as Candidate]);
           if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
           reportCoverage(data);
         })}>找回</Button>
