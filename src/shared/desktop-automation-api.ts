@@ -1,3 +1,4 @@
+import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
 import { PropReboundInputSchema } from '../domain/models/propRebound';
@@ -798,6 +799,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
   dialogueCreateStep, dialogueEditStep, footContactStep,
+  z.strictObject({ name: z.literal('character.seat-support'), shotId: z.uuid(), input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
     sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
     delayFrames: z.number().int().min(0).max(92), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
@@ -814,6 +816,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     input: PropReboundInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: PropReboundInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.seat-support.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
+    input: SeatSupportInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.seat-support.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: SeatSupportInputSchema.omit({ shotId: true }) }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),

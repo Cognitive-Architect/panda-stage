@@ -57,6 +57,8 @@ Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，�
 
 道具单次回弹（M23）在检查器的「道具飞行与回弹」与 `prop.rebound.plan` / `prop.rebound.apply` 共用。先用画布接触标记在桌上画支撑线、在盘上标落点（线标记取中点）。命令传 `session / expectedRevision / shotId / input`；`input` 包含 `layerId / startFrame / releaseDelayFrames / landingFrame / plate:{layerId,markId} / reaction / weight / elasticity / friction / holdFrames`，可选 `table:{layerId,markId} / lockedContactFrame / keepHold / reactionDelayFrames / replaceInside`。帧号从 0 起，`reaction` 支持 `graze / block / impact / rebound / pass-through`。只处理显式目标：没点名的物件不碰撞，桌面异深度不强制接触。只读计划返脱手、接触、回弹顶点、落盘帧及该落点；时间不足返回排布建议，不改变锁定拍或自动让步。按同一工程修订明确应用后，对象位移键可照常编辑、保存和撤销；选段已有位移键须显式允许替换，绑定对白的键不覆盖。回执的实际接触帧可给下游声画联动使用，本命令不生成声音。
 
+落座与抽椅（M20）使用角色臀、背两个点标记，独立家具的座面线和靠背标记。角色检查器可分别预览 `hover`（悬停）和 `stumble`（失衡），不改正式工程；也可用 `character.seat-support.plan`（可选 `previewInEditor:true`）及 `character.seat-support.apply`。命令传 `session / expectedRevision / shotId / input`，`input` 含角色和家具图层 `layerId / seatLayerId`、四个标记 `hipMarkId / backMarkId / seatMarkId / chairBackMarkId`，以及按顺序的零起帧 `approachFrame / sitFrame / releaseFrame / recoveryFrame`、`reaction / reactionDelayFrames`。选填 `limbs:[{boneId,layerId,markId,phase:"seated"|"reaction"}]` 以正式末端锁保持手脚支撑，可微调 `fallDistance / leanDeg`。也可作为 `rehearsal.start / derive` 的 `character.seat-support` 操作留版。不同深度、超出可达范围或者已有手排亲子键冲突时不写入。正式应用只写这段图层亲子键及请求的末端锁；离座后的身体不再跟着椅子走，恢复点回到原亲子关系，原动作和骨骼手修不覆盖。
+
 
 ## 正式画面观察
 

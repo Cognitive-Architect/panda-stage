@@ -1,4 +1,6 @@
 import { PropReboundControl } from '../features/properties/PropReboundControl';
+import type { Project } from '../../domain/models/project';
+import { SeatSupportControl } from '../features/properties/SeatSupportControl';
 import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
@@ -349,10 +351,12 @@ export interface RightInspectorProps {
   layerListDocked?: boolean;
   editingSuspended?: boolean;
   onClose?(): void;
+  onPreviewDraft?(project: Project, startMs: number): void;
 }
 
 export function RightInspector({
   onClose,
+  onPreviewDraft,
   layerListDocked = false,
   editingSuspended = false,
 }: RightInspectorProps): React.JSX.Element {
@@ -917,6 +921,8 @@ export function RightInspector({
       />
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}
+      {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl

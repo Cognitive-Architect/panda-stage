@@ -1,4 +1,5 @@
 import { planPropRebound } from '../../domain/services/PropReboundService';
+import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -530,6 +531,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'character.seat-support':
+            return planSeatSupport(project, { shotId: operation.shotId, ...operation.input }).project;
           case 'foot-contact.rehearse':
             return rehearseFootContact(project, operation);
           case 'subtitle.style.duplicate':
@@ -606,6 +609,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (command.name === 'prop.rebound.plan') return { ok: true, data: { ...receipt, revision: current.revision } };
       editorProjectStore.updateProject(project, '编排道具单次接触');
       return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
+    if (command.name === 'character.seat-support.plan' || command.name === 'character.seat-support.apply') {
+      const { project, ...plan } = planSeatSupport(current.project, { shotId: command.shotId, ...command.input });
+      if (command.name === 'character.seat-support.plan') {
+        const previewed = command.previewInEditor ? previewDraft(project, command.shotId) : false;
+        return { ok: true, data: { status: 'planned', ...plan, previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '编排落座支撑');
+      return outcome(current.revision, { status: 'applied', ...plan });
     }
     if (command.name === 'character.steps.apply') {
       const next = planCharacterSteps(current.project, command);
