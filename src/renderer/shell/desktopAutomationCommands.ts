@@ -1,6 +1,7 @@
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
+import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -416,7 +417,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -846,6 +847,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'import') editorProjectStore.editProject(() => project, '导入可编辑 OTIO 剪辑');
       return outcome(current.revision, report);
     }
+    if (command.name === 'editorial.vertical-cut') {
+      const { action } = command;
+      if (action.kind === 'review') {
+        const view = verticalCutPreview(current.project, action.sequenceId, action.portrait);
+        return { ok: true, data: { ...view.audit, range: view.range, receipt: view.receipt, revision: current.revision,
+          previewed: !!action.preview && previewDraft(view.project, view.shotId, 'project', view.geometry) } };
+      }
+      if (action.kind === 'remove-insert') {
+        editorProjectStore.updateProject(removeVerticalInsert(current.project, action.sequenceId, action.occurrenceId), '仅撤回竖屏补镜');
+        return outcome(current.revision, { status: 'insert-removed', sequenceId: action.sequenceId });
+      }
+      const digest = verticalCutDigest(current.revision, action.request, command.session);
+      if ('expectedPlanDigest' in action && action.expectedPlanDigest !== digest)
+        return fail('REVISION_CONFLICT', '授权范围有变化，请重新检查同一切口。');
+      const plan = action.kind === 'fork.plan' || action.kind === 'fork.apply'
+        ? forkVerticalCut(current.project, action.request) : planVerticalInsert(current.project, action.request);
+      const { project, ...receipt } = plan;
+      if (action.kind === 'fork.apply' || action.kind === 'insert.apply') {
+        if (plan.audit.cutsProtectedRegion) return fail('INVALID_REQUEST', '裁切会挡住已标记需保留的区域；先调整位置或完整适配。');
+        editorProjectStore.updateProject(project, action.kind === 'fork.apply' ? '另存竖屏序列' : '加入获准的竖屏补镜');
+        return outcome(current.revision, { status: 'applied', ...receipt });
+      }
+      const view = action.preview ? verticalCutPreview(project, plan.sequenceId, true) : undefined;
+      return { ok: true, data: { status: 'planned', ...receipt, planDigest: digest, revision: current.revision,
+        previewed: !!view && previewDraft(view.project, view.shotId, 'project', view.geometry) } };
+    }
     if (command.name === 'editorial.presentation') {
       const { action } = command, project = current.project;
       const sequence = editorialSequence(project, action.sequenceId);
@@ -865,7 +892,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const sample = editorialClock(presentation.project);
         return outcome(current.revision, { profile: presentation.profile, prependedMs: presentation.prependedMs, durationMs: sample.durationMs,
           previewed: !!sample.spans[0] && previewDraft(presentation.project, sample.spans[0].shot.id, 'project',
-            { width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit }) });
+            { width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit, cropPosition: presentation.profile.cropPosition }) });
       }
       if (action.kind === 'subtitle.save') editorProjectStore.editProject(() => saveSequenceSubtitles(project, sequence.id, action.cues), '保存作品字幕');
       else editorProjectStore.editProject(() => saveSequencePresentation(project, sequence.id, action.profile), '保存交付包装');

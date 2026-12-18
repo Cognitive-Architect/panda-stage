@@ -74,7 +74,11 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
-    const { transitions } = JSON.parse(report!) as { transitions: Record<string, number[]> };
+    const { transitions, verticalCut } = JSON.parse(report!) as { transitions: Record<string, number[]>;
+      verticalCut: { landscape: number[]; portrait: number[]; center: number[] }[] };
+    expect(verticalCut.map(row => row.landscape)).toEqual([[17, 170, 85, 255], [40, 118, 186, 255]]);
+    expect(verticalCut.map(row => row.portrait)).toEqual(verticalCut.map(row => row.landscape));
+    expect(verticalCut.map(row => row.center)).toEqual([[0, 0, 0, 0], [0, 0, 0, 0]]);
     expect(transitions.dissolve?.[0]).toBeGreaterThan(120);
     expect(transitions.dissolve?.[2]).toBeGreaterThan(120);
     expect(transitions.wipeLeft).toEqual([0, 0, 255, 255]);

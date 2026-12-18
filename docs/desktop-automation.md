@@ -541,3 +541,11 @@ For a multi-person video reference, both extraction commands accept optional `re
 先用 `series.delivery / list-source` 读取已保存的作品序列和 `sourceSignature`。再用 `series.delivery` 的 `audio-stems`，传 `mode: "preview"` 或 `"submit"`，以及 `batchId / directory / projectRoot / projectId / sequenceId / expectedUpdatedAt / expectedSourceSignature`。按需传 `selectedRange: true`，在 `buses` 中选择 `dialogue / effects / ambience / music / mix`（完整混音单独选）。目标必须是工程目录以外的本机 WAV；输出不发布、不覆盖。不读取与声部无关的视觉素材；除完整混音外，只冻结所选声部实际会读取的录音。全部规格共用保存版序列起点、长度、48 kHz/双声道/16 位 PCM；没有启用片段的已选声部输出同长度静音，避免后续对齐时失去时间原点。每条有独立队列编号、取消和原冻结稿重试。队列的 `stemMedia` 记录编码、采样率、声道及实际验证的时长，不代替试听。
 
 在混音台用既有「独听」、音量关键点、跨镜头片段和对白压低配乐进行试听、定位与修改；Agent 用 `editorial.mix` 操作同一个混音。分轨先解析保存的完整混音，再按真实总线隔离，因此对白触发的配乐压低、刻意留空、静音和突强沿用原计划，不因输出只含音乐而丢失。门动作本身不会自动停乐：可按门标记定位并在音乐总线上分切或设静音点；既有动作关联音效仍只结算一次。工具不自动把沉默或突强判断为故障。
+
+### 独立竖屏与单切口复核（M37）
+
+在「作品序列」选原横屏，打开「另排竖屏」，指定相邻硬切的两侧。可记录移动方向、视线、出入画、动作阶段与道具状态；有意越轴／跳切明确保留，不触发补镜。标注原横屏两侧实际画面中的手、表情和道具范围（0–1 的归一化矩形）；工具只核对这些手标区域在正式竖屏裁切中的几何覆盖。被裁掉的已标保护区须调位置或使用完整适配才能采纳。同一镜头若重连了可达素材或改动角色外观，旧框不算当前证据；无法核对素材版本时保留未知。没标的区域和其他画格不计为通过；字幕只核对切口时间上的正式排程，字形与效果仍要用真实预览看。试听预览定位到切前约一秒，可继续播放切后和补镜。
+
+保存为独立的原生序列及竖屏包装，保留原横屏、它的混音、字幕、镜头和原剪辑。正式包装、画幅预览与导出共用裁切位置。复查时可分别播放原横屏和竖屏；不足处可明确选用至多 8 秒的一段现有镜头、说明要澄清的细节并审批，试播带前后文的竖屏后才采纳。跨切字幕／混音或混音曲线妨碍无损换位时不自动插镜。保存重开后，可单撤未被手改的补镜并还原其后合法的时间偏移；别处已做的合法调整保留。继续延长或换机位仍在独立竖屏中用现有镜头和引用编辑完成。
+
+Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`fork.plan` 传 `request:{sourceSequenceId,leftId,rightId,name,framing:{fit,cropPosition,subtitleAnchorY},intent,before,after,cues}`；`before/after` 包含方向、视线、出入画和可选文本阶段及道具，`cues` 每条为 `{side,kind,box:{x,y,width,height}}`。可选 `preview:true`。`fork.apply` 用同一项目实例、会话、修订和 request 所绑定的 `expectedPlanDigest`。`insert.plan/apply` 同样检查已选版本，request 含 `sequenceId,shotId,takeId?,sourceInMs,sourceOutMs,clarifies,approved:true`。`review` 可带 `preview:true`，以 `portrait:false` 回看原横屏。`remove-insert` 传 `sequenceId,occurrenceId,confirm:true`，只撤这一项。

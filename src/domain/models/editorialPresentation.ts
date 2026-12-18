@@ -10,6 +10,7 @@ export const EditorialPresentationSchema = z.strictObject({
   id: IdSchema, name: NameSchema,
   width: z.number().int().min(2).max(8192).multipleOf(2), height: z.number().int().min(2).max(8192).multipleOf(2),
   fit: z.enum(['contain', 'cover']).default('cover'),
+  cropPosition: z.number().min(0).max(1).optional(),
   centerX: z.number().min(0).max(1).optional(), centerY: z.number().min(0).max(1).optional(),
   subtitleAnchorY: z.number().min(0).max(1).optional(),
   introShotId: IdSchema.optional(), outroShotId: IdSchema.optional(),

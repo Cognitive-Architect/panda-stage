@@ -1127,7 +1127,7 @@ export function EditorShell(): React.JSX.Element {
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
-  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover' } | undefined>(undefined);
+  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
@@ -2666,7 +2666,7 @@ export function EditorShell(): React.JSX.Element {
       if (productPreviewOpenerRef.current) productPreviewOpenerRef.current.sessionId = sessionId;
       setProductPreviewSurfaceActive(false);
     }
-    draftPreviewTime.current = 0;
+    draftPreviewTime.current = geometry?.startTimeMs ?? 0;
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;

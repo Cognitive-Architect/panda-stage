@@ -15,7 +15,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, withPresentationViewport, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
   type Asset,
@@ -696,8 +696,7 @@ export class ExportPreparationService {
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
-      const output = presentation ? { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output,
-        width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit === 'cover' ? 'crop' as const : 'fit' as const }
+      const output = presentation ? withPresentationViewport({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output }, presentation.profile)
         : request.output ?? (projection ? {
         ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
         width: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.width / 2) * 2) : sourceProject.width,

@@ -1,6 +1,7 @@
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
+import { VerticalCutRequestSchema, VerticalInsertRequestSchema } from '../domain/models/verticalCut';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { PropHandoffSchema } from '../domain/models/propHandoff';
@@ -1100,6 +1101,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('list') }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.otio'), ...Scene, action: OtioActionSchema }),
+  z.strictObject({ name: z.literal('editorial.vertical-cut'), ...Scene, expectedRevision: TimeMsSchema,
+    action: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('fork.plan'), request: VerticalCutRequestSchema, preview: z.literal(true).optional() }),
+      z.strictObject({ kind: z.literal('fork.apply'), request: VerticalCutRequestSchema, expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
+      z.strictObject({ kind: z.literal('insert.plan'), request: VerticalInsertRequestSchema, preview: z.literal(true).optional() }),
+      z.strictObject({ kind: z.literal('insert.apply'), request: VerticalInsertRequestSchema, expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
+      z.strictObject({ kind: z.literal('remove-insert'), sequenceId: z.uuid(), occurrenceId: z.uuid(), confirm: z.literal(true) }),
+      z.strictObject({ kind: z.literal('review'), sequenceId: z.uuid(), portrait: z.boolean().default(true), preview: z.literal(true).optional() }),
+    ]) }),
   z.strictObject({ name: z.literal('editorial.presentation'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), sequenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, profile: EditorialPresentationSchema }),

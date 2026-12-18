@@ -1,3 +1,4 @@
+import { resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
@@ -397,7 +398,17 @@ async function verify() {
   const flash = compositeEditorialCanvases(previous, incoming, { kind: 'flash', progress: 0.5 });
   const get = (surface: HTMLCanvasElement, x: number) => [...surface.getContext('2d')!.getImageData(x, 0, 1, 1).data];
   const transitions = { dissolve: get(dissolve, 2), wipeLeft: get(wipe, 1), wipeRight: get(wipe, 7), flash: get(flash, 1) };
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const cropFrame = (fill: string) => {
+    const landscape = document.createElement('canvas'); landscape.width = 16; landscape.height = 8;
+    const context = landscape.getContext('2d')!; context.fillStyle = '#ff3939'; context.fillRect(1, 1, 3, 6);
+    context.fillStyle = fill; context.fillRect(11, 1, 3, 6);
+    const portrait = resizeExportOutputCanvas(landscape, 8, 16, 'crop', true, undefined, undefined, .86);
+    const centered = resizeExportOutputCanvas(landscape, 8, 16, 'crop', true, undefined, undefined, .5);
+    return { landscape: [...context.getImageData(12, 4, 1, 1).data], portrait: [...portrait.getContext('2d')!.getImageData(4, 8, 1, 1).data],
+      center: [...centered.getContext('2d')!.getImageData(4, 8, 1, 1).data] };
+  };
+  const verticalCut = [cropFrame('#11aa55'), cropFrame('#2876ba')];
+  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

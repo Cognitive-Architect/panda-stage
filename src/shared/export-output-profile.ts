@@ -31,6 +31,14 @@ export const DEFAULT_EXPORT_OUTPUT_CONFIGURATION: ExportOutputConfiguration = {
   width: 1920, height: 1080, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false,
 };
 
+/** A saved presentation temporarily owns its viewport, not the caller's free export settings. */
+export function withPresentationViewport(output: ExportOutputConfiguration,
+  profile?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number }): ExportOutputConfiguration {
+  if (!profile) return output;
+  return { ...output, width: profile.width, height: profile.height, fit: profile.fit === 'cover' ? 'crop' : 'fit',
+    cropPosition: profile.cropPosition ?? 0.5 };
+}
+
 const workbenchOutput = ExportOutputConfigurationSchema.shape;
 const outputDimensions = [
   z.object({ width: z.literal(1920), height: z.literal(1080) }),
