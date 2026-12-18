@@ -12,13 +12,14 @@ import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-gri
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
-  DesktopSeriesCommandSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
+  DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
   type DesktopSeriesCommand, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
+import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
@@ -42,7 +43,7 @@ const SeriesStoreSchema = z.strictObject({
   version: z.literal(1),
   series: z.array(z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
-    facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]),
+    facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
   })),
 });
 type Store = z.infer<typeof SeriesStoreSchema>;
@@ -385,8 +386,9 @@ export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
   exportUsesJobId?: (jobId: string) => boolean;
+  voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
-}): ((command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
+}): ((command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
   observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, project: Project, currentRoot: string): Promise<DesktopAutomationResult>;
   listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
   searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
@@ -423,14 +425,15 @@ export function createDesktopAutomationSeries(options: {
       live.openInstanceId === scope.openInstanceId ? live : undefined;
   };
 
-  return Object.assign(async (raw: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> => {
-    const parsed = DesktopSeriesCommandSchema.safeParse(raw);
+  return Object.assign(async (raw: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> => {
+    const parsed = workbench && raw.action === 'voice-audition' ? WorkbenchVoiceAuditionSchema.safeParse(raw) : DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
     if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
-      command.action === 'identity-list' || command.action === 'preview-identity-split') {
+      command.action === 'identity-list' || command.action === 'preview-identity-split' ||
+      (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
         ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to read series continuity records.' }));
@@ -495,7 +498,7 @@ export function createDesktopAutomationSeries(options: {
       resourceId: resource.resourceId, labels: [resource.suitability, confirmed.note ?? '', confirmed.performance?.conditions ?? ''].filter(Boolean) };
   }
 
-  async function execute(command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
+  async function execute(command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
     const store = await read();
     const editor = workbench && matchedEditor(workbench);
     if (workbench && !editor) return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
@@ -522,7 +525,11 @@ export function createDesktopAutomationSeries(options: {
       const currentScope = (command.action === 'query' && command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
-      if (isIdentityOperation(command)) {
+      if (isVoiceOperation(command)) {
+        if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程使用本集声音场记。');
+        if (editor?.dirty && (command.action === 'voice-review' || command.action === 'voice-approve' ||
+          command.action === 'voice-resolve' || command.action === 'voice-audition' && command.trial)) return reject('请先保存当前工程，再认可或试替本集声音。');
+      } else if (isIdentityOperation(command)) {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
         if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
       } else if (!forTarget) {
@@ -542,7 +549,7 @@ export function createDesktopAutomationSeries(options: {
       const verified = await verify(command.episode);
       if (verified.status !== 'verified') return reject('Select an existing local project with the declared project ID.');
       if (!series) {
-        series = { id: command.seriesId, episodes: [], bindings: [], facts: [], resources: [] };
+        series = { id: command.seriesId, episodes: [], bindings: [], facts: [], resources: [], voices: [] };
         store.series.push(series);
       }
       const prior = series.episodes.find(item => item.episodeId === command.episode.episodeId);
@@ -558,6 +565,17 @@ export function createDesktopAutomationSeries(options: {
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');
+    if (isVoiceOperation(command)) {
+      return handleSeriesVoice(command, { series, audioRenderer: options.voiceAuditionRenderer,
+        validateEditor: workbench ? () => {
+          const current = matchedEditor(workbench);
+          return !!current && (command.action !== 'voice-audition' || !command.trial || !current.dirty);
+        } : undefined,
+        save: () => save(store, workbench), open: async episode => {
+        const saved = await verify(episode);
+        return saved.status === 'verified' ? saved : undefined;
+      } });
+    }
     if (isIdentityOperation(command)) return manageIdentity(store, series, command, workbench);
     if (command.action === 'asset-references') {
       const episode = series.episodes.find(item => item.episodeId === command.episodeId);

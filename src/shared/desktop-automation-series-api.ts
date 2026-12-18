@@ -30,6 +30,47 @@ const previewIdentitySplit = z.strictObject({ ...correction, action: z.literal('
 const applyIdentitySplit = z.strictObject({ ...correction, action: z.literal('apply-identity-split'), expectedImpact: z.string().regex(/^[0-9a-f]{64}$/u) });
 const resolveIdentityFact = z.strictObject({ ...base, action: z.literal('resolve-identity-fact'), episodeId: id, factId: id, identityId: id });
 
+const voiceBase = { ...base, episodeId: id };
+const voiceHash = z.string().regex(/^[0-9a-f]{64}$/u);
+const voiceSelection = z.strictObject({ shotId: id, dialogueId: id, label });
+const voiceKind = z.enum(['original', 'temporary', 'substitute', 'standby']);
+const voiceConditions = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('series'), story: SeriesTimeRangeSchema }),
+  z.strictObject({ kind: z.literal('episode'), episodeId: id, story: SeriesTimeRangeSchema }),
+]);
+const voiceProfile = {
+  recordId: id, identityId: id, version: label, kind: voiceKind, conditions: voiceConditions,
+  pronunciation: label, speechHabits: label, director: label, reason: label,
+  samples: z.array(voiceSelection).min(1).max(8).refine(rows => new Set(rows.map(row =>
+    JSON.stringify([row.shotId, row.dialogueId]))).size === rows.length, 'Select distinct saved lines.'),
+};
+const voiceReview = z.strictObject({ ...voiceBase, action: z.literal('voice-review'), identityId: id,
+  samples: voiceProfile.samples });
+const voiceApprove = z.strictObject({ ...voiceBase, action: z.literal('voice-approve'), ...voiceProfile,
+  expectedVersion: voiceHash });
+const voiceList = z.strictObject({ ...voiceBase, action: z.literal('voice-list'), identityId: id.optional(), offset: clock.optional() });
+const voiceWithdraw = z.strictObject({ ...voiceBase, action: z.literal('voice-withdraw'), recordId: id, director: label, reason: label });
+const voiceResolve = z.strictObject({ ...voiceBase, action: z.literal('voice-resolve'), recordId: id,
+  shotId: id, dialogueId: id, storyTime: clock, sampleIndex: clock.max(7) });
+const voiceLocate = z.strictObject({ ...voiceBase, action: z.literal('voice-locate'), recordId: id, sampleIndex: clock.max(7) });
+const voiceActions = [voiceReview, voiceApprove, voiceList, voiceWithdraw, voiceResolve, voiceLocate] as const;
+export const SeriesVoiceCommandSchema = z.discriminatedUnion('action', voiceActions);
+export type SeriesVoiceCommand = z.infer<typeof SeriesVoiceCommandSchema>;
+export const SeriesVoiceRecordSchema = z.strictObject({
+  ...voiceProfile, sourceEpisodeId: id, sourceProjectId: id, versionHash: voiceHash,
+  pins: z.array(z.strictObject({ shotId: id, dialogueId: id, dialogueText: z.string(), characterId: id,
+    clipId: id, assetId: id, assetHash: voiceHash, voiceProfileId: id, voiceProfileHash: voiceHash, lineStartMs: clock, lineEndMs: clock,
+    clipStartMs: clock, clipEndMs: clock, sourceStartMs: clock, sourceEndMs: clock })).min(1).max(8),
+  approval: z.strictObject({ acceptedAt: z.iso.datetime() }),
+  withdrawal: z.strictObject({ director: label, reason: label, at: z.iso.datetime() }).optional(),
+});
+export type SeriesVoiceRecord = z.infer<typeof SeriesVoiceRecordSchema>;
+export type SeriesVoiceSample = SeriesVoiceRecord['pins'][number];
+// Large native audio bytes never travel through the Agent socket.
+export const WorkbenchVoiceAuditionSchema = voiceLocate.extend({ action: z.literal('voice-audition'), trial: voiceResolve.pick({ shotId: true, dialogueId: true, storyTime: true }).extend({
+    expectedTrialSignature: voiceHash, mode: z.enum(['substitute', 'target-original']),
+  }).optional() });
+
 const record = z.strictObject({
   ...base, action: z.literal('record'), factId: id, context: SeriesFactContextSchema,
   kind: z.enum(['story-declaration', 'creative-inference']),
@@ -124,7 +165,7 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -141,7 +182,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 });
 export const WorkbenchPerformanceCommandSchema = z.union([
   projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
-  previewRemoval, clearPerformance, workbenchQuery,
+  previewRemoval, clearPerformance, workbenchQuery, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({
   projectRoot: z.string().min(1).max(4096), projectId: z.uuid(), openInstanceId: clock, revision: clock, episodeId: id.optional(),

@@ -1,3 +1,4 @@
+import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
 import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
@@ -205,6 +206,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
       <SeriesIdentityPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
+      <SeriesVoicePanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <label>本集查找的风格（选填）<input maxLength={256} value={receivingStyle}
         onChange={e => setReceivingStyle(e.target.value)} /></label>

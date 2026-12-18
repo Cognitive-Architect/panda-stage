@@ -1,0 +1,198 @@
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { DialogueService, ProjectSchema } from '../../src/domain';
+import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { DesktopSeriesCommandSchema, WorkbenchPerformanceCommandSchema } from '../../src/shared/desktop-automation-series-api';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+function wave(seed: number) {
+  const bytes = Buffer.alloc(44 + 24_000 * 2);
+  bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(24_000, 24); bytes.writeUInt32LE(48_000, 28); bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
+  for (let i = 0; i < 24_000; i++) {
+    const sourceWindow = i >= 4_800 && i < 14_400;
+    bytes.writeInt16LE(sourceWindow ? i % seed * 33 - 1_000 : 14_000, 44 + i * 2);
+  }
+  return bytes;
+}
+const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+const hasFfmpeg = ['ffmpeg', 'ffprobe'].every(command => spawnSync(command, ['-version']).status === 0);
+const audio = new FFmpegAdapter();
+function pcm(bytes: Uint8Array) {
+  const file = Buffer.from(bytes);
+  expect(file.toString('ascii', 0, 4)).toBe('RIFF');
+  for (let at = 12; at + 8 <= file.length;) {
+    const size = file.readUInt32LE(at + 4);
+    if (file.toString('ascii', at, at + 4) === 'data') return file.subarray(at + 8, at + 8 + size);
+    at += 8 + size + size % 2;
+  }
+  throw Error('Clipped WAV has no PCM data.');
+}
+
+it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, refuses reused names and expiry, and preserves historic native audio', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'panda-series-voice-'));
+  try {
+    const projects = new ProjectService();
+    const voices = new DialogueService();
+    async function episode(episodeId: string, order: number, captions: string[]) {
+      const root = path.join(parent, `${episodeId}.pandastage`);
+      const created = await projects.create(root, { name: episodeId });
+      let project = ProjectSchema.parse({ ...buildProject(), id: created.project.id, name: episodeId });
+      const recordings = captions.map((_, index) => ({ id: randomUUID(), bytes: wave(31 + index),
+        relativePath: `assets/take-${index}.wav` }));
+      for (const recording of recordings) await writeFile(path.join(root, recording.relativePath), recording.bytes);
+      project = ProjectSchema.parse({ ...project, assets: [...project.assets, ...recordings.map(recording => ({
+        id: recording.id, kind: 'audio', relativePath: recording.relativePath, sha256: sha(recording.bytes),
+        durationMs: 1_000, mimeType: 'audio/wav', name: '同名老板录音',
+      }))] });
+      for (const [index, text] of captions.entries()) {
+        project = voices.create(project, { shotId: IDS.shot, characterId: IDS.character, text, pointTimeMs: 100 + index * 600 });
+        const dialogueId = project.shots[0]!.dialogues.at(-1)!.id;
+        project = voices.setTiming(project, { shotId: IDS.shot, dialogueId, startMs: 100 + index * 600, endMs: (episodeId === 'ep2' ? 400 : 500) + index * 600 });
+        project = voices.bindAudio(project, { shotId: IDS.shot, dialogueId, assetId: recordings[index]!.id, sourceStartMs: 200, sourceEndMs: 600 });
+      }
+      await projects.save(root, project);
+      const story = { start: order * 100, end: order * 100 + 100 };
+      const scope = { projectRoot: root, episodeId, projectId: project.id, openInstanceId: order, revision: 1 };
+      return { root, project, scope, recordings, episode: { episodeId, projectRoot: root, projectId: project.id,
+        productionOrder: order, story, label: episodeId },
+        selections: project.shots[0]!.dialogues.map(row => ({ shotId: IDS.shot, dialogueId: row.id, label: row.text })) };
+    }
+    const first = await episode('ep1', 1, ['放下！', '对不起']);
+    const second = await episode('ep2', 2, ['放下！']);
+    const third = await episode('ep3', 3, ['放下！']);
+    const files = await Promise.all([first, second, third].map(row => readFile(path.join(row.root, 'project.json'))));
+    let active = first;
+    let duringAudition: (() => Promise<void>) | undefined;
+    const session = () => createDesktopAutomationSeries({ userData: path.join(parent, 'app'), projectService: projects,
+      voiceAuditionRenderer: { renderObservationSoundtrack: async (...args) => {
+        await audio.renderObservationSoundtrack(...args);
+        await duringAudition?.();
+      } },
+      readLiveOpeningSnapshot: root => root === active.root ? { project: active.project, openInstanceId: active.scope.openInstanceId,
+        revision: active.scope.revision, dirty: false } : null });
+    let run = session();
+    const base = { name: 'series.continuity', seriesId: 'muse' };
+    const agent = (raw: Record<string, unknown>) => run(DesktopSeriesCommandSchema.parse({ ...base, ...raw }));
+    const studio = (raw: Record<string, unknown>, scope = active.scope) => run(
+      WorkbenchPerformanceCommandSchema.parse({ ...base, episodeId: scope.episodeId, ...raw }), scope);
+    const data = async (promise: ReturnType<typeof run>) => {
+      const result = await promise;
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const row of [first, second, third]) {
+      await data(agent({ action: 'link-episode', episode: row.episode }));
+      await data(agent({ action: 'bind', binding: { kind: 'character', episodeId: row.episode.episodeId,
+        identityId: 'boss', label: '老板', objectId: IDS.character } }));
+    }
+    const review = await data(studio({ action: 'voice-review', identityId: 'boss', samples: first.selections }));
+    const approval = { action: 'voice-approve', recordId: 'original', identityId: 'boss', kind: 'original', version: 'v1',
+      conditions: { kind: 'series', story: { start: 100, end: 400 } }, pronunciation: '“放”用短促四声',
+      speechHabits: '先喊话，低声认错', director: '导演甲', reason: '确认老板原声', samples: first.selections };
+    expect(await agent({ ...approval, episodeId: 'ep1', expectedVersion: '0'.repeat(64) })).toMatchObject({ ok: false });
+    await data(studio({ ...approval, expectedVersion: review.versionHash }));
+    await data(agent({ ...approval, recordId: 'trial', episodeId: 'ep1', kind: 'temporary', director: '导演乙',
+      conditions: { kind: 'episode', episodeId: 'ep2', story: { start: 205, end: 215 } }, expectedVersion: review.versionHash }));
+
+    // The persisted Shot schema rejects editorial fields. Even if a future
+    // owner supplies derived occurrences, this boundary must still refuse them.
+    for (const changedClock of [{ playbackRate: 2 }, { reverse: true }, { sourceEndMs: 450 }]) {
+      const unsupported = createDesktopAutomationSeries({ userData: path.join(parent, 'app'), projectService: {
+        openReadOnly: async root => {
+          const document = await projects.openReadOnly(root);
+          return root !== first.root ? document : { ...document, project: { ...document.project,
+            shots: document.project.shots.map(shot => ({ ...shot,
+              audioClips: shot.audioClips.map(clip => ({ ...clip, ...changedClock })) })) } };
+        },
+      } });
+      expect(await unsupported(DesktopSeriesCommandSchema.parse({ ...base, action: 'voice-review', episodeId: 'ep1',
+        identityId: 'boss', samples: first.selections }))).toMatchObject({ ok: false });
+    }
+
+    run = session(); active = second;
+    const listing = { action: 'voice-list', episodeId: 'ep2', identityId: 'boss' };
+    expect(await data(studio(listing))).toEqual(await data(agent(listing)));
+    expect(await data(studio(listing))).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({
+      recordId: 'original', version: 'v1', director: '导演甲', speechHabits: '先喊话，低声认错', pins: [
+        expect.objectContaining({ dialogueText: '放下！', sourceStartMs: 200, sourceEndMs: 600 }),
+        expect.objectContaining({ dialogueText: '对不起', sourceStartMs: 200, sourceEndMs: 600 }),
+      ],
+    })]) });
+    const { shotId, dialogueId } = second.selections[0]!;
+    const resolve = { action: 'voice-resolve', episodeId: 'ep2', recordId: 'trial', shotId, dialogueId, storyTime: 207, sampleIndex: 0 };
+    expect(await data(studio(resolve))).toEqual(await data(agent(resolve)));
+    expect(await data(studio(resolve))).toMatchObject({ affectsSavedProjects: false, recommendation: {
+      sameText: true, targetStartMs: 100, targetEndMs: 400, auditionSourceEndMs: 500, durationDeltaMs: 100,
+      targetRecording: expect.objectContaining({ assetHash: sha(second.recordings[0]!.bytes) }), sourceProjectId: first.project.id,
+      source: { assetHash: sha(first.recordings[0]!.bytes) } } });
+    expect(await agent({ ...resolve, storyTime: 215 })).toMatchObject({ ok: false });
+    expect(await agent({ ...resolve, episodeId: 'ep3', storyTime: 307, dialogueId: third.selections[0]!.dialogueId }))
+      .toMatchObject({ ok: false });
+    expect(await studio(resolve, first.scope)).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    const trialProof = await data(studio(resolve));
+    const audition = { action: 'voice-audition', recordId: 'trial', sampleIndex: 0, trial: { shotId, dialogueId, storyTime: 207,
+      expectedTrialSignature: trialProof.trialSignature, mode: 'substitute' } };
+    expect(DesktopSeriesCommandSchema.safeParse({ ...base, ...audition, episodeId: 'ep2' }).success).toBe(false);
+    const candidate = await data(studio(audition));
+    const targetAudio = await data(studio({ ...audition, trial: { ...audition.trial, mode: 'target-original' } }));
+    expect(candidate).toMatchObject({ mimeType: 'audio/wav', durationMs: 300 });
+    const candidatePcm = pcm(candidate.bytes as Uint8Array);
+    expect(candidatePcm).toHaveLength(300 * 96);
+    // The archive has a loud sentinel outside [200,600) ms. A bounded output
+    // must not accidentally return samples from the beginning or the tail.
+    const center = candidatePcm.subarray(960, candidatePcm.length - 960);
+    expect(Math.max(...Array.from({ length: center.length / 2 }, (_, index) =>
+      Math.abs(center.readInt16LE(index * 2))))).toBeLessThan(2_000);
+    expect(pcm(targetAudio.bytes as Uint8Array)).toHaveLength(300 * 96);
+    expect(await studio({ ...audition, trial: { ...audition.trial, expectedTrialSignature: '0'.repeat(64) } }))
+      .toMatchObject({ ok: false });
+    duringAudition = async () => { second.scope.revision += 1; };
+    const formerScope = { ...second.scope };
+    expect(await studio(audition, formerScope)).toMatchObject({ ok: false, message: expect.stringContaining('回传前') });
+    duringAudition = undefined;
+    const targetPath = path.join(second.root, 'project.json');
+    duringAudition = async () => {
+      const altered = voices.setTiming(second.project, { shotId, dialogueId, startMs: 100, endMs: 350 });
+      await projects.save(second.root, altered);
+    };
+    expect(await studio(audition)).toMatchObject({ ok: false, message: expect.stringContaining('回传前') });
+    duringAudition = undefined;
+    await writeFile(targetPath, files[1]!);
+    for (const [index, row] of [first, second, third].entries())
+      expect(await readFile(path.join(row.root, 'project.json'))).toEqual(files[index]);
+
+    active = first;
+    await data(studio({ action: 'voice-withdraw', recordId: 'original', director: '导演乙', reason: '停用原声' }));
+    await data(agent({ action: 'voice-withdraw', episodeId: 'ep1', recordId: 'trial', director: '导演甲', reason: '试期结束' }));
+    run = session(); active = second;
+    expect(await studio(audition)).toMatchObject({ ok: false });
+    expect(await agent({ ...resolve, recordId: 'original' })).toMatchObject({ ok: false });
+    expect(await data(agent({ action: 'voice-locate', episodeId: 'ep2', recordId: 'original', sampleIndex: 1 })))
+      .toMatchObject({ withdrawn: true, source: { dialogueText: '对不起' } });
+    const history = await data(studio({ action: 'voice-audition', recordId: 'original', sampleIndex: 1 }));
+    expect(history).toMatchObject({ mimeType: 'audio/wav', durationMs: 400 });
+    expect(pcm(history.bytes as Uint8Array)).toHaveLength(400 * 96);
+    for (const [index, row] of [first, second, third].entries())
+      expect(await readFile(path.join(row.root, 'project.json'))).toEqual(files[index]);
+
+    const replaced = wave(49);
+    await writeFile(path.join(first.root, first.recordings[0]!.relativePath), replaced);
+    const changed = { ...first.project, assets: first.project.assets.map(row => row.id === first.recordings[0]!.id
+      ? { ...row, sha256: sha(replaced) } : row) };
+    await projects.save(first.root, changed);
+    expect(await agent({ action: 'voice-locate', episodeId: 'ep2', recordId: 'original', sampleIndex: 0 }))
+      .toMatchObject({ ok: false, message: expect.stringContaining('同名') });
+    expect(await studio({ action: 'voice-audition', recordId: 'original', sampleIndex: 0 })).toMatchObject({ ok: false });
+    expect(await data(agent({ action: 'voice-locate', episodeId: 'ep2', recordId: 'original', sampleIndex: 1 }))).toMatchObject({ withdrawn: true });
+  } finally { await rm(parent, { recursive: true, force: true }); }
+}, 30_000);

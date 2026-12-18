@@ -563,6 +563,7 @@ async function initialize(): Promise<void> {
     root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'));
   const seriesContinuity = createDesktopAutomationSeries({
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
+    voiceAuditionRenderer: ffmpegAdapter,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,
     readLiveOpeningSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   });

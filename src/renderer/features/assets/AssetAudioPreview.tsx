@@ -5,7 +5,7 @@ import { DecorativeIcon, IconButton } from '../../ui';
 
 type PreviewState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
-export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose }: {
+export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose, readSavedRecording }: {
   projectRoot: string;
   assetId: string;
   sha256: string;
@@ -13,6 +13,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   startMs?: number;
   endMs?: number;
   onClose(): void;
+  readSavedRecording?(): Promise<{ bytes: Uint8Array; mimeType: string }>;
 }): React.JSX.Element {
   const [state, setState] = useState<PreviewState>('idle');
   const [error, setError] = useState('');
@@ -51,16 +52,23 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     loading.current = true;
     setState('loading');
     try {
-      const request = { projectRoot, assetId, sha256 };
-      const info = await window.pandaStage.assets.getAudioInfo(request);
-      if (!isCurrent()) return;
-      if (!info.ok) {
-        fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3，以及大小是否超过 64 MiB。');
-        return;
+      let response: { bytes: Uint8Array; mimeType: string };
+      if (readSavedRecording) {
+        response = await readSavedRecording();
+      } else {
+        const request = { projectRoot, assetId, sha256 };
+        const info = await window.pandaStage.assets.getAudioInfo(request);
+        if (!isCurrent()) return;
+        if (!info.ok) {
+          fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3，以及大小是否超过 64 MiB。');
+          return;
+        }
+        const native = await window.pandaStage.assets.readAudio({ ...request, expectedByteLength: info.byteLength });
+        if (!isCurrent()) return;
+        if (!native.ok) { fail('音频读取失败，请检查源文件后重试。'); return; }
+        response = native;
       }
-      const response = await window.pandaStage.assets.readAudio({ ...request, expectedByteLength: info.byteLength });
       if (!isCurrent()) return;
-      if (!response.ok) { fail('音频读取失败，请检查源文件后重试。'); return; }
       const element = new Audio();
       const url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
       const onPlay = () => { if (isCurrent()) { loading.current = false; setState('playing'); } };
@@ -104,7 +112,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     } catch {
       if (isCurrent()) fail('无法播放此音频，请检查文件后重试。');
     }
-  }, [assetId, endMs, onClose, projectRoot, sha256, startMs, stop]);
+  }, [assetId, endMs, onClose, readSavedRecording, projectRoot, sha256, startMs, stop]);
 
   useEffect(() => {
     let cancelled = false;
