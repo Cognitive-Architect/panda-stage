@@ -382,6 +382,8 @@ describe('ProjectResourceImportService integration', () => {
     actor.expressions = undefined;
     actor.defaultExpressionId = undefined;
     const actionA = randomUUID(), actionB = randomUUID(), disjoint = randomUUID();
+    const disjointPart = randomUUID(), disjointAction = randomUUID();
+    actor.parts.push({ ...actor.parts[0]!, partId: disjointPart, drawOrder: 1, displayName: '无关道具', source: { kind: 'source-instance', sourceId: 'unrelated-prop', sourcePoseFrame: 0, effectiveFrame: 0 } });
     actor.actions = [{
       id: actionA, name: '原演法', kind: 'layered',
       tracks: [{ partId: part, property: 'transform.rotationDeg',
@@ -394,6 +396,10 @@ describe('ProjectResourceImportService integration', () => {
       id: disjoint, name: '另一通道', kind: 'layered',
       tracks: [{ partId: part, property: 'transform.offsetX',
         keys: [{ timeMs: 0, value: 20, interpolationToNext: 'linear' }, { timeMs: 250, value: 20, interpolationToNext: 'linear' }] }],
+    }, {
+      id: disjointAction, name: '无关部件', kind: 'layered',
+      tracks: [{ partId: disjointPart, property: 'transform.scaleX',
+        keys: [0, 250].map(timeMs => ({ timeMs, value: 1, interpolationToNext: 'linear' })) }],
     }];
     const shotProject = new ShotService().create(work.sourceProject, { name: '落脚', durationMs: 1000 });
     const shotId = shotProject.shots[0]!.id;
@@ -488,6 +494,24 @@ describe('ProjectResourceImportService integration', () => {
     expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
       resources: [{ approvalHistory: [{ note: '原认可', outcome: 'source-replaced' }] }],
     });
+    if (kind === 'pivot') {
+      const saved = (await projects.openReadOnly(work.sourceRoot)).project;
+      const overlap = saved.shots[0]!.timelineEvents.find(item => item.type === 'character-action'
+        && item.layerId === layerId && item.actionId === actionB && item.startMs === 125)!;
+      const faded = upsertCharacterActionEvent(saved, shotId, layerId, {
+        eventId: overlap.id, actionId: actionB, startMs: 125, endMs: 375, blend: { priority: 5, fadeInMs: 167 },
+      });
+      await projects.save(work.sourceRoot, faded);
+      await call({ action: 'save-resource', resource });
+      const fadeReview = await review();
+      expect(await approval('带淡入的轴心', fadeReview)).toMatchObject({ ok: true });
+      const fadePose = await visiblePose();
+      await projects.save(work.sourceRoot, apply(faded, disjointAction, layerId, 150, 375));
+      expect(await visiblePose()).toEqual(fadePose);
+      expect((await review()).performanceHash).toBe(fadeReview.performanceHash);
+      expect(await recommendations()).toMatchObject({ recommendations: [{ approval: { note: '带淡入的轴心' } }] });
+      expect(await approval('无关部件不应撤销旧凭证', fadeReview)).toMatchObject({ ok: true });
+    }
   });
 
   it('resumes a single borrowed action by saved ID and records only a real placement', async () => {

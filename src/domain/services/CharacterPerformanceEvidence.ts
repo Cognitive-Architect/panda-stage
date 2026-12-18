@@ -63,19 +63,27 @@ export function collectPerformanceActionMix(project: Project, actor: Character, 
   const selectedParts = [...new Set(authoredSelection.flatMap(({ target, property }) =>
     target.kind === 'character-part' && property.startsWith('transform.') && !protectedParts.has(target.partId)
       ? [target.partId] : []))].sort();
+  const selectedPartIds = new Set(selectedParts);
   const candidates = overlaps.flatMap(event => {
     const source = resolveCharacterActionForLayer(rig, event.actionId, layer.id);
     if (!source || !('kind' in source)) return [];
-    const possible = [...new Set(authoredMix(rig, event, source).map(channelOf).filter(key => selectedChannels.has(key)))];
-    return [{ event, source, possible, projectedBones: new Set(source.boneTracks?.flatMap(track =>
+    const authored = authoredMix(rig, event, source);
+    const possible = [...new Set(authored.map(channelOf).filter(key => selectedChannels.has(key)))];
+    // Even without calibration, an effective rotation/scale writer can suppress
+    // a lower-priority action's contribution. A different Part cannot do so.
+    const pivotRelevant = authored.some(({ target, property }) => target.kind === 'character-part'
+      && selectedPartIds.has(target.partId)
+      && (property === 'transform.rotationDeg' || property === 'transform.scaleX' || property === 'transform.scaleY'));
+    return [{ event, source, possible, pivotRelevant, projectedBones: new Set(source.boneTracks?.flatMap(track =>
       offsetAxes.includes(track.property) && (track.offsetBasis || event.directionSign === -1) ? [track.boneId] : [])) }];
   });
   const participating = candidates.filter(({ possible }) => possible.length > 0);
   // Different properties can jointly move one Part: the formal mixer may
   // take rotation from the selection and pivot calibration from a scale track.
   const baselinePivots = new Map(selectedParts.map(partId => [partId, pivotOffset(action, partId)]));
-  const observePivots = candidates.length > 0 && selectedParts.some(partId =>
-    [action, ...candidates.map(({ source }) => source)].some(source => {
+  const pivotCandidates = candidates.filter(({ pivotRelevant }) => pivotRelevant);
+  const observePivots = pivotCandidates.length > 0 && selectedParts.some(partId =>
+    [action, ...pivotCandidates.map(({ source }) => source)].some(source => {
       const { x, y } = pivotOffset(source, partId);
       return x !== 0 || y !== 0;
     }));
@@ -86,20 +94,40 @@ export function collectPerformanceActionMix(project: Project, actor: Character, 
   const contributing = new Map<string, Set<string>>();
   const pivotSamples = new Map<number, ReadonlyArray<{ partId: string; x: number; y: number }>>();
   const { startMs, endMs } = range;
-  const events = [{ event: selected, source: action }, ...candidates];
-  const boundaries = [...new Set([startMs, endMs, ...events.flatMap(({ event, source }) =>
-    [event.startMs, event.endMs, event.startMs + (event.fadeInMs ?? 0), event.endMs - (event.fadeOutMs ?? 0),
-      ...releaseBoundary(event, source, startMs, endMs)].filter(time => time > startMs && time < endMs))])].sort((a, b) => a - b);
-
-  const observe = (timeMs: number) => {
-    const current = evaluatePreparedShotObjectAtTime(prepared, layer.id, timeMs, { observeActionMix: true })?.layer.layeredCharacterAction;
-    if (observePivots) {
-      pivotSamples.set(timeMs, current ? selectedParts.flatMap(partId => {
-        const { x, y } = pivotOffset(resolveLayeredCharacterPartAction(current, partId), partId);
-        const baseline = baselinePivots.get(partId)!;
-        return x !== baseline.x || y !== baseline.y ? [{ partId, x, y }] : [];
-      }) : []);
+  const at = (timeMs: number) =>
+    evaluatePreparedShotObjectAtTime(prepared, layer.id, timeMs, { observeActionMix: true })?.layer.layeredCharacterAction;
+  const sampleIntervals = (sources: readonly { event: CharacterActionEvent; source: LayeredCharacterAction }[],
+    observe: (time: number) => void, needed: () => boolean, needsBoundaries = false, activeSources = sources) => {
+    const events = [{ event: selected, source: action }, ...sources];
+    const boundaries = [...new Set([startMs, endMs, ...events.flatMap(({ event, source }) =>
+      [event.startMs, event.endMs, event.startMs + (event.fadeInMs ?? 0), event.endMs - (event.fadeOutMs ?? 0),
+        ...releaseBoundary(event, source, startMs, endMs)].filter(time => time > startMs && time < endMs))])].sort((a, b) => a - b);
+    for (let i = 0; i + 1 < boundaries.length && needed(); i++) {
+      const start = boundaries[i]!, end = boundaries[i + 1]!;
+      const active = activeSources.map(({ event }) => event).filter(event => event.startMs < end && event.endMs > start);
+      if (!active.length && !needsBoundaries) continue;
+      observe(start);
+      // Constant-weight cells only need their boundary. For fades also check
+      // the formal clocks, or each integer position in a sub-frame cell.
+      if (!active.length || ![selected, ...active].some(event =>
+        (event.fadeInMs && start < event.startMs + event.fadeInMs) ||
+        (event.fadeOutMs && end > event.endMs - event.fadeOutMs))) continue;
+      if (end - start <= frameDurationMs()) {
+        for (let time = start + 1; time < end && needed(); time++) observe(time);
+        continue;
+      }
+      if (needed()) observe(Math.floor((start + end) / 2));
+      if (needed()) observe(end - 1);
+      for (let frame = exportFrameIndexAtOrAfter(start); needed() && exportFrameTimeMs(frame) < end; frame++) {
+        const exportTime = exportFrameTimeMs(frame), authorTime = frameTimeMs(frame);
+        if (exportTime > start) observe(exportTime);
+        if (authorTime > start && authorTime < end && authorTime !== exportTime) observe(authorTime);
+      }
     }
+  };
+
+  const observeChannels = (timeMs: number) => {
+    const current = at(timeMs);
     for (const mix of current?.channelMix ?? []) {
       const { target, property, contributors } = mix;
       const writing = channelOf(mix);
@@ -119,31 +147,17 @@ export function collectPerformanceActionMix(project: Project, actor: Character, 
     }
   };
   const complete = () => participating.every(({ event, possible }) => possible.every(key => contributing.get(event.id)?.has(key)));
-  const observed = observePivots ? candidates : participating;
-  const needsObservation = () => observePivots || !complete();
-  for (let i = 0; i + 1 < boundaries.length && needsObservation(); i++) {
-    const start = boundaries[i]!, end = boundaries[i + 1]!;
-    const overlapping = observed.map(({ event }) => event).filter(event => event.startMs < end && event.endMs > start);
-    if (!overlapping.length && !observePivots) continue;
-    observe(start);
-    // Contributor weights are constant between ordinary boundaries. Variable
-    // fade intervals additionally cover both playback clocks; a short interval
-    // between display frames can be checked at every formal integer position.
-    if (!needsObservation() || !overlapping.length || ![selected, ...overlapping].some(event =>
-      (event.fadeInMs && start < event.startMs + event.fadeInMs) ||
-      (event.fadeOutMs && end > event.endMs - event.fadeOutMs))) continue;
-    if (end - start <= frameDurationMs()) {
-      for (let time = start + 1; time < end && needsObservation(); time++) observe(time);
-      continue;
-    }
-    observe(Math.floor((start + end) / 2));
-    observe(end - 1);
-    for (let frame = exportFrameIndexAtOrAfter(start); needsObservation() && exportFrameTimeMs(frame) < end; frame++) {
-      const exportTime = exportFrameTimeMs(frame), authorTime = frameTimeMs(frame);
-      if (exportTime > start) observe(exportTime);
-      if (authorTime > start && authorTime < end && authorTime !== exportTime) observe(authorTime);
-    }
-  }
+  if (participating.length) sampleIntervals(candidates, observeChannels, () => !complete(), false, participating);
+  const samplePivot = (timeMs: number) => {
+    const current = at(timeMs);
+    const parts = current ? selectedParts.flatMap(partId => {
+      const { x, y } = pivotOffset(resolveLayeredCharacterPartAction(current, partId), partId);
+      const baseline = baselinePivots.get(partId)!;
+      return x !== baseline.x || y !== baseline.y ? [{ partId, x, y }] : [];
+    }) : [];
+    return { parts, key: JSON.stringify(parts) };
+  };
+  if (observePivots) sampleIntervals(pivotCandidates, timeMs => pivotSamples.set(timeMs, samplePivot(timeMs).parts), () => true, true);
 
   const actionMix = candidates.flatMap(({ event, source }) => {
     const keys = contributing.get(event.id);
@@ -157,13 +171,21 @@ export function collectPerformanceActionMix(project: Project, actor: Character, 
       ...(clock.supported ? { sourceClock: clock.mapping } : {}),
       headAnchorPartId: source.headAnchorPartId }];
   });
-  // An unrelated event introducing a sample must not change the fingerprint.
+  // A fade probe discovers a transition, not its timestamp. Store the first
+  // discrete time of the change, rather than the first probe landing after it.
   let previous = '[]';
+  let previousTime = startMs - 1;
   const pivotMix = [...pivotSamples].sort(([left], [right]) => left - right).flatMap(([timeMs, parts]) => {
     const key = JSON.stringify(parts);
+    let low = previousTime, high = timeMs;
+    previousTime = timeMs;
     if (key === previous) return [];
+    while (high - low > 1) {
+      const mid = low + Math.floor((high - low) / 2);
+      if (samplePivot(mid).key === key) high = mid; else low = mid;
+    }
     previous = key;
-    return [{ timeMs, parts }];
+    return [{ timeMs: high, parts }];
   });
   return { ...(actionMix.length ? { actionMix } : {}), ...(pivotMix.length ? { pivotMix } : {}) };
 }
