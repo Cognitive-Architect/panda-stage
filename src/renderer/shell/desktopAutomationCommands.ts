@@ -1,3 +1,4 @@
+import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -613,6 +614,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { ok: true, data: { ...receipt, status: 'planned', previewed, revision: current.revision } };
       }
       editorProjectStore.updateProject(project, '采纳双人道具交接');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
+    if (command.name === 'character.appearance-turn.plan' || command.name === 'character.appearance-turn.apply') {
+      const plan = planAppearanceTurn(current.project, command.shotId, command.input);
+      if (plan.status === 'missing-angle') return { ok: true, data: { ...plan, revision: current.revision } };
+      const { project, ...receipt } = plan;
+      if (command.name === 'character.appearance-turn.plan') {
+        const previewed = command.previewInEditor ? previewDraft(project, command.shotId, 'shot') : false;
+        return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳转面装配');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.rebound.plan' || command.name === 'prop.rebound.apply') {

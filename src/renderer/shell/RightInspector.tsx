@@ -1,3 +1,4 @@
+import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { DoorGripControl } from '../features/properties/DoorGripControl';
 import { PropHandoffControl } from '../features/properties/PropHandoffControl';
@@ -928,6 +929,8 @@ export function RightInspector({
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}
+      {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
