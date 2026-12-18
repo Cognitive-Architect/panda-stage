@@ -445,6 +445,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 ### 本地角色资源库
 
 `resource.library` 使用当前会话及修订、明确的绝对本地 `libraryDirectory` 和 `operation`。 `browse` 可按搜索词、分类、标签及收藏筛选；`publish` 指定已保存工程中的 `characterId`、分类及标签，返回稳定条目和新版本；`edit` 可改名称、类别、标签和收藏。 `select` 用条目 ID 和可选的版本 ID 返回普通导入来源令牌，继续使用 `resource.preview` 和 `resource.apply`。导入保留来源版本并复制本地依赖，不依赖库目录持续存在。桌面从素材库导入菜单选择目录、发布和预览；改名或移动后重新选择目录即可访问相同版本。
+- 联查可用工作台本地库的「联查素材与实际使用」，或 `resource.library` 的 `operation:{kind:"muse-search",search:{kind:"start",basis,filters}}`。选择已导入的截图及原图圈选、当前镜头内角色的起止片段，以及明确选中的已认可旧作区段；`filters` 分别给 `include/exclude/order`（`text/appearance/rhythm`）。沿用选择时给 `{kind:"continue",searchId,filters}`。搜索仅在当前工程修订和已选库目录有效；可加 `basis.looseFiles:true` 复用所选目录的 `library.search`。粗略外观分数来自已读实际图像的色布局（或同一已核对文件版本）；节拍分数来自正式使用区间中非推测落脚点的间距。两者不用于推断人物、姿势或覆盖用户标签，不能比对时仍保留文字与原定位；同秒拍摄与同色服装不合并。旧作只收已绑定且仍处于许可范围的精确 `shotId/layerId/eventId/startMs/endMs`；已撤回、排除或换版不读。用当前项目跳转或明确核对旧作获准帧（`muse-open-history`），不自动发布、导入或发送任何文件。
 
 ## C02 创作批次与局部作者数据
 

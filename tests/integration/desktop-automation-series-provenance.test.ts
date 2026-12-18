@@ -91,6 +91,12 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await symlink(root, editorAlias, 'junction');
     expect(await series(uiApproval, { ...uiScope, projectRoot: editorAlias })).toMatchObject({ ok: true });
     await rm(editorAlias);
+    const exact = { seriesId: 'series', resourceRecordId: resource.id, ...selection };
+    expect(await series.searchApprovedRange(exact, otherProject, otherRoot)).toBeNull();
+    expect(await series.searchApprovedRange({ ...exact, startMs: 99 }, staged, root)).toBeNull();
+    expect(await series.observeSearchFrame(exact, exact.endMs, randomUUID(), staged, root)).toMatchObject({ ok: false });
+    expect(await series.searchApprovedRange(exact, staged, root)).toMatchObject({ resourceId: actionId, episodeId: 'e1' });
+
     expect(await suggestions()).toMatchObject({ recommendations: [{ resourceRecordId: resource.id,
       sourcePin: { definitionHash: firstPin.definitionHash }, approval: { performance } }], counterexamples: [] });
     const styledApproval = { director: 'Director', scope: { kind: 'style' as const, label: '机器人戏' }, performance,

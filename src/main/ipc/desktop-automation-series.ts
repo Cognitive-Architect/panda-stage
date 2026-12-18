@@ -1,3 +1,4 @@
+import type { MuseHistorySelection } from '../../shared/muse-search-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -385,7 +386,13 @@ export function createDesktopAutomationSeries(options: {
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
   exportUsesJobId?: (jobId: string) => boolean;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
-}): (command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult> {
+}): ((command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
+  observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, project: Project, currentRoot: string): Promise<DesktopAutomationResult>;
+  listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
+  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
+    root: string; project: Project; episodeId: string; resourceId: string; labels: string[];
+  } | null>;
+} {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
@@ -416,7 +423,7 @@ export function createDesktopAutomationSeries(options: {
       live.openInstanceId === scope.openInstanceId ? live : undefined;
   };
 
-  return async (raw, workbench) => {
+  return Object.assign(async (raw: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> => {
     const parsed = DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
@@ -432,7 +439,61 @@ export function createDesktopAutomationSeries(options: {
       ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to update series continuity records.' }));
     tail = run;
     return run;
-  };
+  }, { searchApprovedRange, listSearchRanges, observeSearchFrame });
+
+  async function listSearchRanges(current: Project, currentRoot: string) {
+    await tail;
+    const { series } = await read();
+    return series.flatMap(row => {
+      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, currentRoot));
+      if (!work) return [];
+      const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work.episodeId;
+      return row.resources.flatMap(resource => {
+        if (!resource.sourcePin || resource.recommendationExclusions?.some(scoped)) return [];
+        const episode = row.episodes.find(episode => episode.episodeId === resource.episodeId);
+        if (!episode || episode.projectId === current.id) return [];
+        return approvalsOf(resource).flatMap(approval => {
+          const range = approval.performance;
+          if (!range || !approval.performanceHash || !scoped(approval.scope) || range.usage !== 'example') return [];
+          return [{ label: episode.label + ' · ' + (resource.suitability || approval.note || '已认可表演'),
+            range: { seriesId: row.id, resourceRecordId: resource.id, shotId: range.shotId, layerId: range.layerId,
+              eventId: range.eventId, startMs: range.startMs, endMs: range.endMs } }];
+        });
+      });
+    }).slice(0, 24);
+  }
+
+  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string) {
+    if (frameMs < selection.startMs || frameMs >= selection.endMs) return reject('所选帧不在获准区段。');
+    const allowed = await searchApprovedRange(selection, current, currentRoot);
+    if (!allowed) return reject('旧作范围已不再可核对。');
+    return observeSaved(allowed.episode, { jobId, shotId: selection.shotId, timeMs: frameMs },
+      project => resourceEvidence(project, allowed.resource).status === 'verified' &&
+        performanceEvidence(project, allowed.resource, allowed.confirmed.performance!) === allowed.confirmed.performanceHash);
+  }
+
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string) {
+    await tail;
+    const series = (await read()).series.find(item => item.id === request.seriesId);
+    const resource = series?.resources.find(row => row.id === request.resourceRecordId);
+    const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
+    const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, currentRoot));
+    if (!series || !resource || !episode || !work || !resource.sourcePin) return null;
+    const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work?.episodeId;
+    if (resource.recommendationExclusions?.some(scoped)) return null;
+    const approved = approvalsOf(resource).filter(row => scoped(row.scope) && row.performanceHash && row.performance &&
+      row.performance.usage === 'example' && row.performance.shotId === request.shotId &&
+      row.performance.layerId === request.layerId && row.performance.eventId === request.eventId &&
+      row.performance.startMs <= request.startMs && row.performance.endMs >= request.endMs);
+    // Never open an episode merely because someone supplied its name/path.
+    if (!approved.length) return null;
+    const checked = await verify(episode);
+    if (checked.status !== 'verified' || resourceEvidence(checked.project, resource).status !== 'verified') return null;
+    const confirmed = approved.find(row => performanceEvidence(checked.project, resource, row.performance!) === row.performanceHash);
+    if (!confirmed) return null;
+    return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
+      resourceId: resource.resourceId, labels: [resource.suitability, confirmed.note ?? '', confirmed.performance?.conditions ?? ''].filter(Boolean) };
+  }
 
   async function execute(command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
     const store = await read();

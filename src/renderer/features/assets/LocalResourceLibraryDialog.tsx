@@ -1,3 +1,4 @@
+import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
@@ -357,6 +358,10 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             </form>
           </details>}
         </>}
+        {catalog && <MuseSearchPanel key={catalog.libraryToken} snapshot={snapshot} libraryToken={catalog.libraryToken} scope={scope}
+          close={onClose} inspectLibrary={(entryId, version) => {
+            invalidatePurge(); setSelected(entryId); setVersionId(version); setSearch(''); setCategory(''); setTag(''); setTypeFilter(''); setFavoriteOnly(false);
+          }} />}
         {installed.length > 0 && <details className="animation-key-selection">
           <summary>已安装角色</summary>
           <ul>

@@ -1,3 +1,4 @@
+import type { createMuseResourceSearch } from './muse-resource-search';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
 import { libraryDefinitionDigest, nativeLibraryUpgradeReason } from '../services/NativeLibraryInstallationService';
 import { librarySlotKey, previewResourceLibraryCharacterSync } from '../../domain/services/ResourceLibraryCharacterSync';
@@ -12,6 +13,9 @@ export interface ResourceLibraryAccess {
   library: LocalResourceLibraryService;
   resources: Pick<ProjectResourceImportService, 'selectSourceProject'> & Partial<Pick<ProjectResourceImportService, 'hasActiveLibrarySelection'>>;
   readLibraryProject?: (projectRoot: string) => Promise<AssetImportRevisionSnapshot['project']>;
+  openMuseHistory?(input: Extract<ResourceLibraryOperation, { kind: 'muse-open-history' }>,
+    snapshot: AssetImportRevisionSnapshot & { projectRoot: string }): Promise<void>;
+  museSearch?: ReturnType<typeof createMuseResourceSearch>;
   onPublished?: () => void;
   readSnapshot: (projectRoot: string) => (AssetImportRevisionSnapshot & { projectRoot: string }) | null;
 }
@@ -30,6 +34,19 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   const snapshot = access.readSnapshot(scope.projectRoot);
   if (!snapshot || snapshot.project.id !== scope.project.id || snapshot.revision !== scope.baseRevision ||
       snapshot.openInstanceId !== scope.openInstanceId) throw new Error('工程版本已变化，请重新打开资源库操作。');
+  if (operation.kind === 'muse-open-history') {
+    if (!access.openMuseHistory) throw new Error('当前环境不可查看旧作原帧。');
+    await access.openMuseHistory(operation, snapshot);
+    return { museOpened: true };
+  }
+  if (operation.kind === 'muse-search') {
+    if (!access.museSearch) throw new Error('当前环境不可联查素材。');
+    const museSearch = await access.museSearch(access, directory, snapshot, operation.search);
+    const current = access.readSnapshot(scope.projectRoot);
+    if (current?.openInstanceId !== snapshot.openInstanceId || current?.revision !== snapshot.revision ||
+      current?.project.id !== snapshot.project.id) throw new Error('工程已变化，请重新联查。');
+    return { museSearch };
+  }
   if (operation.kind === 'inspect-installation' || operation.kind === 'sync-installation') {
     const binding = snapshot.project.libraryInstallations?.find(row => row.id === operation.installationId);
     if (!binding) throw new Error('此资源未安装或已被移除。');

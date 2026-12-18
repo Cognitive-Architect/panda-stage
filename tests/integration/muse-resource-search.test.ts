@@ -1,0 +1,128 @@
+import { museSearchJump } from '../../src/renderer/features/assets/museSearchNavigation';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { ProjectSchema } from '../../src/domain/models';
+import { createMuseResourceSearch } from '../../src/main/ipc/muse-resource-search';
+import { runLibraryOperation, type ResourceLibraryAccess } from '../../src/main/ipc/resource-library-access';
+import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { encodeRgbaToPngBuffer, decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
+import { MuseSearchResultSchema, type MuseSearchRequest } from '../../src/shared/muse-search-api';
+import { ResourceLibraryNativeRequestSchema, ResourceLibraryNativeResponseSchema } from '../../src/shared/resource-library-api';
+import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
+
+it('keeps artwork and footfall comparisons separate, retains exact uses and exclusions, and does not merge same-byte sources (#1857)', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-muse-search-'));
+  try {
+    const projects = new ProjectService();
+    const root = path.join(folder, 'work.pandastage'), directory = path.join(folder, 'library');
+    await mkdir(directory);
+    const doc = await projects.create(root, { name: '办公室' });
+    const fixture = buildBoneFixture(2), actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+    const skinId = randomUUID();
+    const actionId = randomUUID(), otherAction = randomUUID(), useA = randomUUID(), useB = randomUUID();
+    const portraitA = randomUUID(), portraitB = randomUUID();
+    const pixel = encodeRgbaToPngBuffer({ width: 4, height: 4, data: new Uint8ClampedArray(Array(16).fill([28, 29, 30, 255]).flat()) });
+    const sha256 = createHash('sha256').update(pixel).digest('hex');
+    const media = (id: string, name: string, filename: string) => ({ id, name, kind: 'image' as const, width: 4, height: 4,
+      relativePath: 'assets/' + filename, mimeType: 'image/png', usage: 'prop' as const, keywords: ['西装', '手工标签'], sha256 });
+    const one = media(portraitA, '老板西装', 'same-a.png'), two = media(portraitB, '老板西装 排除色', 'same-b.png');
+    await Promise.all([one, two].map(asset => writeFile(path.join(root, asset.relativePath), pixel)));
+    const actorPart = fixture.partIds[0]!;
+    const timelineEvent = (id: string, actionId: string, startMs: number, endMs: number) =>
+      ({ id, type: 'character-action' as const, layerId: fixture.layerId, actionId, startMs, endMs });
+    const action = (id: string, name: string) => ({ id, name, kind: 'layered' as const, tracks: [{
+      partId: actorPart, property: 'transform.offsetX' as const, keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+        { timeMs: 500, value: 10, interpolationToNext: 'linear' as const }],
+    }] });
+    const seed = ProjectSchema.parse({ ...fixture.project, id: doc.project.id, assets: [...fixture.project.assets, one, two],
+      characters: fixture.project.characters.map(row => row.id === actor.id
+        ? { ...actor, parts: actor.parts.map(part => part.partId === actorPart ? { ...part, displayName: '西装老板右手',
+          assetId: portraitA, imageMapping: { sourceWidth: 4, sourceHeight: 4, crop: { x: 0, y: 0, width: 4, height: 4 }, exportScale: 1 },
+          visualSource: { kind: 'image', assetId: portraitA, imageMapping: {
+            sourceWidth: 4, sourceHeight: 4, crop: { x: 0, y: 0, width: 4, height: 4 }, exportScale: 1,
+          } } } : part),
+          defaultSkinId: skinId,
+          skins: [{ id: skinId, name: '实际穿着', partImages: { [actorPart]: {
+            kind: 'image', assetId: portraitB, imageMapping: { sourceWidth: 4, sourceHeight: 4,
+              crop: { x: 0, y: 0, width: 4, height: 4 }, exportScale: 1 },
+          } } }],
+          actions: [action(actionId, '西装走路'), action(otherAction, '西装慢步 排除色')] } : row),
+      shots: fixture.project.shots.map(shot => ({ ...shot, timelineEvents: [timelineEvent(useA, actionId, 0, 500), timelineEvent(useB, otherAction, 500, 1000)],
+        timelineMarkers: [100, 200, 600, 850].map((timeMs, index) => ({ id: randomUUID(), name: '原落脚',
+          timeMs, footContact: { layerId: fixture.layerId, side: index % 2 ? 'right' : 'left', occurrence: 1, phase: 'landing',
+            origin: 'manual', source: { version: '手工锚', frame: index, fps: 24 } },
+        })) })),
+    });
+    await projects.save(root, seed);
+    const project = (await projects.openReadOnly(root)).project;
+    const current = { projectRoot: root, project, revision: 2, openInstanceId: 9 };
+    const library = new LocalResourceLibraryService(projects);
+    const published = await library.publishResource({ libraryDirectory: directory, sourceProjectRoot: root, resource: { kind: 'image', id: portraitA }, tags: ['库标签'] });
+    const readImage = async (source: typeof project, sourceRoot: string, assetId: string) => {
+      const asset = source.assets.find(row => row.id === assetId);
+      if (!asset?.sha256) return undefined;
+      try {
+        const pixels = await readFile(path.join(sourceRoot, asset.relativePath));
+        if (createHash('sha256').update(pixels).digest('hex') !== asset.sha256) return undefined;
+        return { verified: true as const, feature: [...decodePngBufferToRgba(pixels).data.slice(0, 3)] };
+      } catch { return undefined; }
+    };
+    const search = createMuseResourceSearch({ appearance: readImage });
+    const access = { library, readSnapshot: () => current, museSearch: search,
+      readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project,
+      resources: { selectSourceProject: async () => { throw new Error('Search must not import or change source'); } } } satisfies ResourceLibraryAccess;
+    const scope = { projectRoot: root, project, openInstanceId: current.openInstanceId, baseRevision: current.revision };
+    const invoke = async (request: MuseSearchRequest) => {
+      const nativeRequest = ResourceLibraryNativeRequestSchema.parse({ kind: 'muse-search', scope,
+        libraryToken: randomUUID(), search: request });
+      if (nativeRequest.kind !== 'muse-search') throw new Error('Expected native library operation');
+      const data = await runLibraryOperation(access, directory, nativeRequest, scope);
+      if (!('museSearch' in data)) throw new Error('Expected search result');
+      expect(ResourceLibraryNativeResponseSchema.parse({ status: 'muse-search', museSearch: data.museSearch }).status).toBe('muse-search');
+      return MuseSearchResultSchema.parse(data.museSearch);
+    };
+    const start = await invoke({ kind: 'start', filters: { include: ['西装'], exclude: [], order: 'rhythm' }, basis: {
+      appearance: { assetId: portraitA, sha256 },
+      rhythm: { shotId: fixture.shotId, layerId: fixture.layerId, startMs: 0, endMs: 500 },
+    } });
+    expect(start.rows[0]).toMatchObject({ name: '西装走路', rhythm: { mode: 'marked-gaps', score: 1 },
+      locator: { uses: [{ eventId: useA, startMs: 0, endMs: 500 }] } });
+    const located = start.rows[0]!.locator;
+    if (located.scope !== 'project') throw new Error('Expected native location');
+    const editor = new EditorProjectStore();
+    editor.open(root, project);
+    const original = editor.getSnapshot()!;
+    const binding = { projectId: project.id, projectRoot: root, revision: original.revision, openInstanceId: editor.getProjectInstanceId()! };
+    expect(museSearchJump(binding, original, editor.getProjectInstanceId(), located, located.uses[0]!)).toMatchObject({
+      shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 0,
+    });
+    expect(museSearchJump(binding, original, editor.getProjectInstanceId(), located, { ...located.uses[0]!, eventId: randomUUID() })).toBeNull();
+    expect(museSearchJump(binding, original, editor.getProjectInstanceId(), located, { ...located.uses[0]!, layerKind: 'asset' })).toBeNull();
+    editor.open(root, project);
+    expect(editor.getSnapshot()?.revision).toBe(binding.revision);
+    expect(museSearchJump(binding, editor.getSnapshot(), editor.getProjectInstanceId(), located, located.uses[0]!)).toBeNull();
+    expect(start.rows.find(row => row.name === '西装慢步 排除色')).toMatchObject({ rhythm: { mode: 'marked-gaps', score: expect.any(Number) } });
+    expect(start.rows.filter(row => row.kind === 'image' && row.appearance.mode === 'same-file-version')).toHaveLength(3);
+    expect(start.rows.filter(row => row.name === '西装老板右手')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ labels: expect.arrayContaining(['老板西装']), locator: expect.objectContaining({ uses: [] }) }),
+      expect.objectContaining({ labels: expect.arrayContaining(['老板西装 排除色']), locator: expect.objectContaining({
+        uses: expect.arrayContaining([expect.objectContaining({ layerId: fixture.layerId, frameMs: 0 })]),
+      }) }),
+    ]));
+    expect(start.rows).toContainEqual(expect.objectContaining({ locator: expect.objectContaining({ scope: 'library', entryId: published.entry.id }) }));
+    const refined = await invoke({ kind: 'continue', searchId: start.searchId, filters: { include: ['西装'],
+      exclude: ['排除色'], order: 'appearance' } });
+    expect(refined.searchId).toBe(start.searchId);
+    expect(refined.rows).toHaveLength(4);
+    expect(refined.rows.every(row => !row.name.includes('排除色'))).toBe(true);
+    expect(refined.rows[0]?.appearance.mode).toBe('same-file-version');
+    expect((await projects.openReadOnly(root)).project.assets.find(row => row.id === portraitA)).toMatchObject({ keywords: ['西装', '手工标签'] });
+    await expect(search(access, directory, { ...current, revision: 3 }, { kind: 'continue', searchId: start.searchId,
+      filters: { include: [], exclude: [], order: 'text' } })).rejects.toThrow(/变更/);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

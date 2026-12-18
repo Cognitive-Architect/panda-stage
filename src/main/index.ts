@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { createMuseResourceSearch } from './ipc/muse-resource-search';
 import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
 import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
@@ -7,6 +9,7 @@ import {
   app,
   dialog,
   ipcMain,
+  nativeImage,
   Menu,
   powerMonitor,
   safeStorage,
@@ -764,6 +767,45 @@ async function initialize(): Promise<void> {
     pathService,
   });
   const resourceLibrary: ResourceLibraryAccess = {
+    openMuseHistory: async ({ range, frameMs }, snapshot) => {
+      if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
+      const jobId = randomUUID();
+      const pending = await seriesContinuity.observeSearchFrame(range, frameMs, jobId, snapshot.project, snapshot.projectRoot);
+      if (!pending.ok) throw new Error(pending.message);
+      await frameObservationJobs.whenSettled(jobId);
+      const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
+      if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
+        active?.project.id !== snapshot.project.id ||
+        !await seriesContinuity.searchApprovedRange(range, snapshot.project, snapshot.projectRoot))
+        throw new Error('工程或旧作许可范围已改变。');
+      const ready = frameObservationJobs.inspect({ name: 'job.status', jobId });
+      const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
+      if (typeof source !== 'string' || await shell.openPath(source)) throw new Error('旧作原帧不可用。');
+    },
+    museSearch: createMuseResourceSearch({
+      history: seriesContinuity.searchApprovedRange,
+      historyChoices: seriesContinuity.listSearchRanges,
+      appearance: async (project, projectRoot, assetId, region) => {
+        const asset = project.assets.find(row => row.id === assetId && row.kind === 'image');
+        if (!asset?.sha256) return undefined;
+        const result = await assetCanvasImageService?.readFromValidatedProject(project, { projectRoot, assetId, sha256: asset.sha256 });
+        if (!result?.ok) return undefined;
+        let decoded = nativeImage.createFromBuffer(Buffer.from(result.bytes));
+        if (decoded.isEmpty()) return { verified: true };
+        if (region) {
+          const { width, height } = decoded.getSize();
+          const x = Math.floor(width * region.x), y = Math.floor(height * region.y);
+          const w = Math.min(width - x, Math.ceil(width * (region.x + region.width)) - x);
+          const h = Math.min(height - y, Math.ceil(height * (region.y + region.height)) - y);
+          if (w < 1 || h < 1) return { verified: true };
+          decoded = decoded.crop({ x, y, width: w, height: h });
+        }
+        const pixels = decoded.resize({ width: 4, height: 4 }).toBitmap();
+        const feature: number[] = [];
+        for (let i = 0; i < pixels.length; i += 4) feature.push(pixels[i]!, pixels[i + 1]!, pixels[i + 2]!);
+        return { verified: true, feature };
+      },
+    }),
     library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
     resources: projectResourceImportService,
     readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,

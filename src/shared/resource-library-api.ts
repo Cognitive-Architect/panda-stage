@@ -1,3 +1,4 @@
+import { MuseHistorySelectionSchema, MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
 import { ResourceLibraryResourceKindSchema, ResourceLibraryModeSchema, NativeResourceLibraryKindSchema } from '../domain/models/importProvenance';
@@ -17,6 +18,9 @@ export const ResourceLibraryFiltersSchema = z.strictObject({
 export const ResourceLibraryPatchSchema = ResourceLibraryEntrySchema.pick({
   name: true, category: true, tags: true, favorite: true, retired: true,
 }).partial();
+const MuseOpenHistory = z.strictObject({ kind: z.literal('muse-open-history'), range: MuseHistorySelectionSchema,
+  frameMs: z.int().nonnegative() }).refine(row => row.frameMs >= row.range.startMs && row.frameMs < row.range.endMs);
+const MuseSearch = z.strictObject({ kind: z.literal('muse-search'), search: MuseSearchRequestSchema });
 const Browse = z.strictObject({ kind: z.literal('browse'), filters: ResourceLibraryFiltersSchema.optional() });
 const Publish = z.strictObject({ kind: z.literal('publish'),
   characterId: z.uuid(), entryId: z.uuid().optional(), category: ResourceLibraryEntrySchema.shape.category.optional(),
@@ -51,12 +55,14 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
   registryAvailable: z.boolean(), activeSelection: z.boolean(), unavailableProjectCount: z.number().int().nonnegative(), canPurge: z.boolean(),
   references: z.array(z.strictObject({ projectName: z.string(), characterName: z.string(), mode: z.enum(['follow', 'frozen']) })),
 });
-export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, PublishResource, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge]);
+export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, PublishResource, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory]);
 const NativeScope = { libraryToken: z.uuid() };
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
   Browse.extend(NativeScope),
+  MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  MuseOpenHistory.safeExtend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PublishResource.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Edit.extend(NativeScope),
@@ -73,6 +79,8 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
     entries: z.array(ResourceLibraryEntrySchema) }),
+  z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),
   z.strictObject({ status: z.literal('entry'), entry: ResourceLibraryEntrySchema }),
   z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema, sync: ResourceLibrarySyncPreviewSchema.optional() }),
   z.strictObject({ status: z.literal('installation'), installation: ResourceLibraryInstallationPreviewSchema }),

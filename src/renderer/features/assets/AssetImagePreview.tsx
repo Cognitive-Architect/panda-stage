@@ -1,16 +1,24 @@
+import type { ActionReferenceRegion } from '../../../domain/models/actionReference';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import type { ImageAsset } from '../../../domain';
 import { DecorativeIcon } from '../../ui';
 
-export function AssetImagePreview({ asset, projectRoot, fallbackUrl, onClose }: {
+export function AssetImagePreview({ asset, projectRoot, fallbackUrl, onClose, onPickRegion }: {
   asset: ImageAsset;
   projectRoot?: string;
   fallbackUrl?: string;
   onClose(): void;
+  onPickRegion?(region: ActionReferenceRegion): void;
 }): React.JSX.Element {
   const [image, setImage] = useState<{ url?: string; error?: string }>({});
+  const pointerOrigin = useRef<{ x: number; y: number; id: number } | undefined>(undefined);
+  const relative = (node: HTMLImageElement, x: number, y: number) => {
+    const rect = node.getBoundingClientRect();
+    const clamp = (value: number) => Math.max(0, Math.min(1, value));
+    return { x: clamp((x - rect.left) / rect.width), y: clamp((y - rect.top) / rect.height) };
+  };
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const { id: assetId, sha256 } = asset;
 
@@ -72,7 +80,21 @@ export function AssetImagePreview({ asset, projectRoot, fallbackUrl, onClose }: 
           <DecorativeIcon icon={X} size={18} />
         </button>
         {projectRoot ? image.error ? <p role="alert">{image.error}</p>
-          : image.url ? <img alt={asset.name} src={image.url}
+          : image.url ? <img alt={asset.name} src={image.url} draggable={!onPickRegion}
+            onPointerDown={event => {
+              if (!onPickRegion || event.button !== 0) return;
+              pointerOrigin.current = { ...relative(event.currentTarget, event.clientX, event.clientY), id: event.pointerId };
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerCancel={() => { pointerOrigin.current = undefined; }}
+            onPointerUp={event => {
+              const original = pointerOrigin.current;
+              pointerOrigin.current = undefined;
+              if (!original || original.id !== event.pointerId || !onPickRegion) return;
+              const last = relative(event.currentTarget, event.clientX, event.clientY);
+              const width = Math.abs(last.x - original.x), height = Math.abs(last.y - original.y);
+              if (width && height) onPickRegion({ x: Math.min(original.x, last.x), y: Math.min(original.y, last.y), width, height });
+            }}
             onError={() => setImage({ error: '无法显示原图。' })} /> : <p role="status">正在读取原图…</p>
           : fallbackUrl && <img alt={asset.name} src={fallbackUrl} />}
       </div>
