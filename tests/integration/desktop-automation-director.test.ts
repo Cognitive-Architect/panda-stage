@@ -189,9 +189,19 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(missingStill).toMatchObject({ observationStatus: 'unavailable' });
     expect(missingStill).not.toHaveProperty('retainedStill');
     expect(trackValue()).toBe(400);
-    const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
-      action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;
-    expect(reversed).toMatchObject({ status: 'reversed', changed: true });
+    const operationId = randomUUID();
+    const reversal = { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'reverse', reviewId: chosen.directorReviewId, operationId } };
+    const unreadable = path.join(reviewRoot, (await readdir(reviewRoot))[0]!, operationId + '.json');
+    await writeFile(unreadable, '{');
+    await expect(run('director.review', reversal)).rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(trackValue()).toBe(400);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(state.revision);
+    await unlink(unreadable);
+    const reversed = (await run('director.review', reversal)).data;
+    expect(reversed).toMatchObject({ status: 'reversed', changed: true, directorReviewId: operationId, directorReviewStatus: 'recorded' });
+    const arrivedAgain = (await run('director.review', reversal)).data;
+    expect(arrivedAgain).toMatchObject({ status: 'reversed', changed: false, directorReviewId: operationId, recovered: true });
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
     expect(current.name).toBe('保留后续手修');
@@ -201,6 +211,14 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.redo()).toBe(true);
     expect(trackValue()).toBe(120);
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const reopened = await getState();
+    expect((await run('director.review', { session: reopened.session, expectedRevision: reopened.revision,
+      action: { kind: 'restore', reviewId: operationId, operationId: randomUUID() } })).data)
+      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'recorded' });
+    expect(trackValue()).toBe(400);
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('保留后续手修');
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

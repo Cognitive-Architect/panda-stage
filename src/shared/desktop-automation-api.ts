@@ -1507,6 +1507,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
 export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopRehearsalSchema,
   DesktopReferenceFootContactSchema,
+  DesktopDirectorCommandSchema.refine(({ action }) =>
+    action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore'),
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
 ]);
 export type DesktopRehearsalWorkbenchCommand = z.infer<typeof DesktopRehearsalWorkbenchCommandSchema>;

@@ -2,6 +2,7 @@ import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
+import { DirectorSelectionHistory } from './DirectorSelectionHistory';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { Shot } from '../../domain/models/shot';
 import type { RehearsalSelector } from '../../domain/models/shotTake';
@@ -486,6 +487,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         <Button variant="secondary" disabled={pending || offset + PAGE_SIZE >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>下一页</Button>
       </div>}
     </section>
+    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
 }

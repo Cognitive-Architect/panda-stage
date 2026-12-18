@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
@@ -114,7 +114,7 @@ export function createDirectorReviewStore(userData: string) {
         try {
           const receipt = await readReceipt(path.join(base, reviewId + '.json'), reviewId);
           return { status: 'recorded', reviewId, title: receipt.title, shotIds: receipt.shotIds,
-            changedProperties: receipt.changes.length, capture: receipt.capture };
+            changedProperties: receipt.changes.length, capture: receipt.capture, ...(receipt.revisionOf && { revisionOf: receipt.revisionOf }) };
         } catch { return { status: 'unavailable', reviewId }; }
       }));
       return { reviews, nextReviewId: ids.length > selected.length ? selected.at(-1) ?? null : null };
@@ -166,11 +166,15 @@ export function createDirectorReviewStore(userData: string) {
       const data = JSON.stringify(receipt);
       if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new Error('Review receipt is too large.');
       await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-      const handle = await open(file, 'wx', 0o600);
+      const temp = file + '.' + randomUUID() + '.tmp';
+      const handle = await open(temp, 'wx', 0o600);
       try {
-        await handle.writeFile(data);
-        await handle.sync();
-      } finally { await handle.close(); }
+        try { await handle.writeFile(data); await handle.sync(); }
+        finally { await handle.close(); }
+        // The review ID is immutable. A failed write never leaves a partial
+        // final file blocking the original operation's receipt recovery.
+        await link(temp, file);
+      } finally { await unlink(temp).catch(() => undefined); }
     },
     async get(projectId: string, root: string, reviewId: string) {
       return readReceipt(await filename(projectId, root, reviewId), reviewId);

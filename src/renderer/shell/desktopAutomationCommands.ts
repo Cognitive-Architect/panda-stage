@@ -42,7 +42,7 @@ import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceL
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorReverseGroups, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -473,29 +473,52 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'director.review') {
       const saved = request.directorReceipt;
-      if (command.action.kind !== 'reverse' || !saved || saved.id !== command.action.reviewId) {
+      const action = command.action;
+      if ((action.kind !== 'reverse' && action.kind !== 'restore') || !saved || saved.id !== action.reviewId ||
+        (action.kind === 'restore' && saved.revisionOf?.kind !== 'reverse')) {
         return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
       }
-      const groups = command.action.groups;
+      const groups = action.kind === 'reverse' ? action.groups : undefined;
+      const selection = action.kind === 'reverse' ? action.selection : undefined;
+      const preserveConflicts = action.kind === 'reverse' ? action.preserveConflicts : undefined;
+      if (selection && !directorSelections(saved).some(source =>
+        source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion)) {
+        return fail('INVALID_REQUEST', 'A requested source selection does not belong to this Director review.');
+      }
       const known = directorReverseGroups(saved);
       if (groups?.some(requested => !known.some(group => group.shotId === requested.shotId && group.kind === requested.kind))) {
         return fail('INVALID_REQUEST', 'A requested reverse group does not belong to this Director review.');
       }
-      const reversed = reverseDirectorReview(current.project, saved, groups);
-      if (command.action.preview) {
+      const reversed = reverseDirectorReview(current.project, saved, groups, selection, preserveConflicts);
+      if (action.preview) {
         const descriptions = (groups ?? known).map(group => {
           const result = reverseDirectorReview(current.project, saved, [group]);
           return { ...group, status: result.conflicts.length ? 'conflict' : result.project === current.project ? 'already-reversed' : 'available',
             conflicts: result.conflicts };
         });
-        return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts });
+        return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
+          ...(selection && { selection }), selections: directorSelections(saved),
+          ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
+          wouldChange: reversed.project !== current.project });
       }
       if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
         conflicts: reversed.conflicts, revision: current.revision } };
+      const title = action.kind === 'restore' ? '恢复指定返工' : '撤回指定返工';
+      let directorRevisionReceipt: ReturnType<typeof prepareDirectorReview> | undefined;
+      const operationId = action.operationId;
       if (reversed.project !== current.project) editorProjectStore.editProject(() => ({
         ...reversed.project, updatedAt: new Date().toISOString(),
-      }), '撤回指定返工');
-      return outcome(current.revision, { status: 'reversed', reviewId: saved.id, ...(groups && { groups }) });
+      }), { label: title, ...(operationId ? { beforeCommit: (before: Project, after: Project) => {
+          // Preflight the exact canonical result, including ordinary effect
+          // follow-through, before any history change or project revision.
+          directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
+            { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
+            { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts } });
+        } } : {}) });
+      return outcome(current.revision, { status: action.kind === 'restore' ? 'restored' : 'reversed', reviewId: saved.id,
+        ...(groups && { groups }), ...(selection && { selection }),
+        ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
+        ...(directorRevisionReceipt && { directorRevisionReceipt }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current, verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation,

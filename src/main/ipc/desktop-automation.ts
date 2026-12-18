@@ -330,6 +330,9 @@ export async function startDesktopAutomation(options: {
   const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
     exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveSeriesSnapshot });
   const directorReviews = createDirectorReviewStore(options.userData);
+  type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
+    late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
+  const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
@@ -339,7 +342,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -369,6 +372,13 @@ export async function startDesktopAutomation(options: {
     const active = pending.get(requestId);
     if (active?.senderId === event.sender.id) { complete(requestId, result, true); return; }
     if (active || (!result.ok && result.outcomeUnknown)) return;
+    for (const revision of directorRevisions.values()) {
+      if (revision.late?.requestId !== requestId || revision.late.senderId !== event.sender.id) continue;
+      const { accept } = revision.late;
+      delete revision.late;
+      accept(result);
+      return;
+    }
     // The original authenticated editor may acknowledge after the request's socket deadline.
     // Retain at most one proof on the existing bounded production receipt, never replay the command.
     for (const job of production.values()) {
@@ -557,7 +567,7 @@ export async function startDesktopAutomation(options: {
 
   // Desktop state establishes the real root; the observation service checks
   // the same revision against its synchronized Main snapshot before reading.
-  function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number,
+  function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number | undefined,
     run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string }) => void) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
@@ -1091,6 +1101,11 @@ export async function startDesktopAutomation(options: {
       sockets.delete(socket);
       if (!activeRequestId) return;
       const request = pending.get(activeRequestId);
+      if (request?.recoverDirector) {
+        complete(activeRequestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+          message: 'Review connection closed. Recheck the same operation ID.' });
+        return;
+      }
       if (request) clearTimeout(request.timer);
       pending.delete(activeRequestId);
     });
@@ -1876,10 +1891,87 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+        const edit = (command.action.kind === 'reverse' || command.action.kind === 'restore') &&
+          !command.action.preview && command.action.operationId ? command.action : undefined;
+        readObservationScope(readyWindow, command.session, edit ? undefined : command.expectedRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           const action = command.action;
+          if (edit?.operationId) {
+            const operationId = edit.operationId;
+            const root = scope.root;
+            const projectId = command.session.projectId;
+            const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts } : {};
+            const revisionOf = { kind: edit.kind, reviewId: edit.reviewId, ...choice };
+            const key = JSON.stringify([projectId, root, operationId]);
+            const signature = JSON.stringify(revisionOf);
+            const prior = directorRevisions.get(key);
+            if (prior) {
+              if (prior.signature !== signature) reply(failure('INVALID_REQUEST', 'This operation ID belongs to another selection.'));
+              else void prior.result.then(settle).then(reply);
+              return;
+            }
+            if (directorRevisions.size >= 128) {
+              reply(failure('UNAVAILABLE', 'The current desktop session has too many pending review operations.'));
+              return;
+            }
+            function settle(result: DesktopAutomationResult): Promise<DesktopAutomationResult> | DesktopAutomationResult {
+              if (!result.ok || !result.data.changed) return result;
+              const { directorRevisionReceipt, ...data } = result.data;
+              const verified = DirectorReceiptSchema.safeParse(directorRevisionReceipt);
+              if (!verified.success || verified.data.id !== operationId || JSON.stringify(verified.data.revisionOf) !== signature) {
+                return { ok: true, data: { ...data, directorReviewStatus: 'unavailable', warning: 'The change was applied without a restorable receipt. Do not repeat the edit.' } };
+              }
+              return directorReviews.save(projectId, root, verified.data)
+                .then((): DesktopAutomationResult => {
+                  directorRevisions.delete(key);
+                  return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                }, async (): Promise<DesktopAutomationResult> => {
+                  const recorded = await directorReviews.get(projectId, root, operationId).catch(() => undefined);
+                  if (recorded && JSON.stringify(recorded) === JSON.stringify(verified.data)) {
+                    directorRevisions.delete(key);
+                    return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                  }
+                  return { ok: true, data: { ...data, directorReviewStatus: 'pending', operationId,
+                    warning: 'The edit was applied. Recheck this operation ID to save its receipt without repeating the edit.' } };
+                });
+            }
+            let entry: DirectorRevisionEntry;
+            const finish = (response: DesktopAutomationResult) => {
+              if ((!response.ok && !response.outcomeUnknown) || (response.ok && !response.data.changed)) directorRevisions.delete(key);
+              return settle(response);
+            };
+            const result = (async (): Promise<DesktopAutomationResult> => {
+              let recorded: DirectorReceipt | undefined;
+              try { recorded = await directorReviews.get(projectId, root, operationId); }
+              catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+                  return failure('UNAVAILABLE', 'This operation ID has an unreadable receipt. Nothing was changed.');
+                }
+              }
+              if (recorded) {
+                if (JSON.stringify(recorded.revisionOf) !== signature) return failure('INVALID_REQUEST', 'This operation ID belongs to another selection.');
+                return { ok: true, data: { status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
+                  directorReviewId: operationId, directorReviewStatus: 'recorded', recovered: true, changed: false } };
+              }
+              const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
+              if (!saved) return failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.');
+              if (socket.destroyed) return failure('UNAVAILABLE', 'No live requester remains.');
+              return new Promise(resolve => dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, response => {
+                resolve(response);
+                return Promise.resolve(undefined);
+              }, undefined, undefined, saved, undefined, undefined, (requestId, senderId) => {
+                entry.late = { requestId, senderId, accept(result) {
+                  entry.result = Promise.resolve(result);
+                  void finish(result);
+                } };
+              }));
+            })();
+            entry = { signature, result };
+            directorRevisions.set(key, entry);
+            void result.then(finish).then(reply);
+            return;
+          }
           if (action.kind === 'list') {
             void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit).then(
               data => reply({ ok: true, data }), () => reply(failure('COMMAND_FAILED', 'The Project review list is unavailable.')),
@@ -1888,7 +1980,7 @@ export async function startDesktopAutomation(options: {
           }
           void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(receipt => {
             if (socket.destroyed) return;
-            if (action.kind === 'reverse') {
+            if (action.kind === 'reverse' || action.kind === 'restore') {
               dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
               return;
             }
@@ -2105,10 +2197,13 @@ export async function startDesktopAutomation(options: {
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
-        rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true): void {
+        rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true,
+        bindLateDirector?: (requestId: string, senderId: number) => void): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
-        const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
+        const timer = setTimeout(() => complete(requestId, bindLateDirector
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
+          : command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
             ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
@@ -2121,6 +2216,7 @@ export async function startDesktopAutomation(options: {
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
+          ...(bindLateDirector && { recoverDirector: true }),
           onComplete: (result, fromRenderer) => {
             if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
             if (!projectResult) { reply(result); return; }
@@ -2129,6 +2225,7 @@ export async function startDesktopAutomation(options: {
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
         dispatched = performance.now();
+        bindLateDirector?.(requestId, target.webContents.id);
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
@@ -2230,7 +2327,14 @@ export async function startDesktopAutomation(options: {
           resolve(result.ok && command.data.name === 'rehearsal' && command.data.action.kind === 'observe'
             ? { ok: true, data: { admitted: true } } : result);
         }
-        catch { resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.')); }
+        catch {
+          const request = command.data;
+          if (request.name === 'director.review' && (request.action.kind === 'reverse' || request.action.kind === 'restore') &&
+            !request.action.preview && request.action.operationId) {
+            resolve({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+              message: 'Review reply could not be decoded. Recheck the original operation ID.' });
+          } else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
+        }
       });
     });
   });

@@ -75,3 +75,78 @@ it('previews and reverses only an explicit independent group from a persisted re
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('restores just the actual selected reversal, never a later manual correction', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-selection-'));
+  const root = path.join(directory, '选版.pandastage');
+  const sessionId = randomUUID();
+  const source = { candidateId: randomUUID(), candidateVersion: 2 };
+  const other = { candidateId: randomUUID(), candidateVersion: 1 };
+  const audioId = randomUUID(), clipId = randomUUID(), dialogueId = randomUUID();
+  const edit = (project: ReturnType<typeof buildProject>, volume: number, text: string, title: string) => ({
+    ...project, shots: project.shots.map(shot => ({ ...shot, name: title,
+      audioClips: shot.audioClips.map(clip => ({ ...clip, volume })),
+      dialogues: shot.dialogues.map(dialogue => ({ ...dialogue, text })),
+    })),
+  });
+  try {
+    const projects = new ProjectService();
+    const { project: opened } = await projects.create(root, { name: '选版' });
+    const initial: ReturnType<typeof buildProject> = { ...buildProject(), id: opened.id };
+    initial.assets.push({ id: audioId, kind: 'audio', name: '配音', relativePath: 'assets/voice.wav',
+      sha256: 'f'.repeat(64), mimeType: 'audio/wav', durationMs: 1000, usage: 'uncategorized', keywords: [] });
+    initial.shots[0]!.audioClips.push({ id: clipId, assetId: audioId, name: '配音', role: 'dialogue',
+      startMs: 0, endMs: 500, offsetMs: 0, volume: 1 });
+    initial.shots[0]!.dialogues.push({ id: dialogueId, speakerType: 'narrator', audioClipId: clipId,
+      subtitleStyleId: IDS.subtitle, startMs: 0, endMs: 500, text: '原版' });
+    const adopted = edit(initial, 0.6, '选中的配音', '另一版改的镜头标题');
+    const original = prepareDirectorReview(initial, adopted, [IDS.shot], '合成版');
+    const receipt = { ...original, changes: original.changes.map(change => ({
+      ...change, sources: [{ ...(change.path[2] && 'field' in change.path[2] && change.path[2].field === 'name' ? other : source), path: change.path }],
+    })) };
+    const later = edit(adopted, 0.6, '后来手改的字幕', adopted.shots[0]!.name);
+    const store = createDirectorReviewStore(directory);
+    await store.save(initial.id, root, receipt);
+    await projects.save(root, later);
+    const run = (action: Record<string, unknown>, directorReceipt: typeof original, revision = editor.getSnapshot()!.revision) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt,
+        command: { name: 'director.review', session: { sessionId, projectId: initial.id, instanceId: editor.getProjectInstanceId() },
+          expectedRevision: revision, action: { reviewId: directorReceipt.id, ...action } },
+      }), () => false);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const archived = await store.get(initial.id, root, original.id);
+    const before = editor.getSnapshot();
+    expect(run({ kind: 'reverse', preview: true, selection: source }, archived)).toMatchObject({
+      ok: true, data: { status: 'preview', changed: false, wouldChange: false, conflicts: [expect.any(Array)] },
+    });
+    expect(editor.getSnapshot()).toBe(before);
+    const operationId = randomUUID();
+    const reversed = run({ kind: 'reverse', selection: source, operationId, preserveConflicts: true }, archived);
+    expect(reversed).toMatchObject({ ok: true, data: { status: 'reversed', changed: true, keptConflicts: [expect.any(Array)] } });
+    if (!reversed.ok) throw Error(reversed.message);
+    const actualReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(reversed.data.directorRevisionReceipt)!;
+    expect(actualReceipt).toMatchObject({ id: operationId, revisionOf: { kind: 'reverse', reviewId: original.id }, changes: [expect.any(Object)] });
+    expect(editor.getSnapshot()!.project.shots[0]).toMatchObject({
+      name: adopted.shots[0]!.name, audioClips: [{ volume: 1 }], dialogues: [{ text: later.shots[0]!.dialogues[0]!.text }],
+    });
+    await store.save(initial.id, root, actualReceipt);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const reversedReceipt = await store.get(initial.id, root, operationId);
+    const restoreId = randomUUID();
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt)).toMatchObject({
+      ok: true, data: { status: 'restored', changed: true },
+    });
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt)).toMatchObject({
+      ok: true, data: { status: 'restored', changed: false },
+    });
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt, 0)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editor.getSnapshot()!.project.shots[0]).toMatchObject({
+      name: adopted.shots[0]!.name, audioClips: [{ volume: 0.6 }], dialogues: [{ text: later.shots[0]!.dialogues[0]!.text }],
+    });
+  } finally {
+    editor.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
