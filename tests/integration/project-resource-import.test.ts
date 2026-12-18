@@ -371,7 +371,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.assets).toEqual(project.assets);
   });
 
-  it('invalidates local performance approval for a contributing overlapping action only', async () => {
+  it.each(['channel', 'pivot'] as const)('invalidates local performance approval for a contributing overlap (%s)', async (kind) => {
     const work = await createSourceFixture(await makeTempDir('panda-mix-scene-'));
     const actor = work.sourceProject.characters[0]!;
     if (actor.mode !== 'adaptive-parts') throw new Error('Expected a Parts character.');
@@ -388,8 +388,8 @@ describe('ProjectResourceImportService integration', () => {
         keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 30, interpolationToNext: 'linear' }] }],
     }, {
       id: actionB, name: '叠加', kind: 'layered',
-      tracks: [{ partId: part, property: 'transform.rotationDeg',
-        keys: [{ timeMs: 0, value: 90, interpolationToNext: 'linear' }, { timeMs: 250, value: 90, interpolationToNext: 'linear' }] }],
+      tracks: [{ partId: part, property: kind === 'pivot' ? 'transform.scaleX' : 'transform.rotationDeg',
+        keys: [0, 250].map(timeMs => ({ timeMs, value: kind === 'pivot' ? 1 : 90, interpolationToNext: 'linear' })) }],
     }, {
       id: disjoint, name: '另一通道', kind: 'layered',
       tracks: [{ partId: part, property: 'transform.offsetX',
@@ -440,16 +440,42 @@ describe('ProjectResourceImportService integration', () => {
     expect((await review()).performanceHash).toBe(reviewed.performanceHash);
     expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
 
-    const visibleRotation = async () => {
+    const visiblePose = async () => {
       const saved = (await projects.openReadOnly(work.sourceRoot)).project;
       const shot = saved.shots[0]!;
       const layer = evaluateShotAtTime(shot, 250, saved).layers.find(item => item.id === layerId)!;
       const matrix = resolveLayerVisualParts(saved, shot, layer, 250).parts[0]!.imageTransform!;
-      return Math.atan2(matrix.b, matrix.a) * 180 / Math.PI;
+      return { rotation: Math.atan2(matrix.b, matrix.a) * 180 / Math.PI, position: [matrix.tx, matrix.ty] };
     };
-    expect(await visibleRotation()).toBeCloseTo(15);
-    await projects.save(work.sourceRoot, apply(unchanged, actionB, layerId, 125, 375));
-    expect(await visibleRotation()).toBeCloseTo(90);
+    const before = await visiblePose();
+    expect(before.rotation).toBeCloseTo(15);
+    if (kind === 'pivot') {
+      // A neutral scaling contributor alone neither moves the Part nor ages the approval.
+      const neutral = apply(unchanged, actionB, layerId, 125, 375);
+      await projects.save(work.sourceRoot, neutral);
+      expect(await visiblePose()).toEqual(before);
+      expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+      expect(await recommendations()).toMatchObject({ recommendations: [{ resourceRecordId: 'heel' }] });
+
+      const withPivot = (base: Project, x: number): Project => ({
+        ...base, characters: base.characters.map(character => character.id !== actor.id || character.mode !== 'adaptive-parts' ? character : {
+          ...character, actions: character.actions?.map(action => action.id !== actionB || !('kind' in action) ? action :
+            { ...action, partPivotOffsets: [{ partId: part, offset: { x, y: 0 } }] }),
+        }),
+      });
+      await projects.save(work.sourceRoot, withPivot(unchanged, 100));
+      expect(await visiblePose()).toEqual(before); // Another layer, outside scope, or excluded by the mask.
+      expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+      await projects.save(work.sourceRoot, withPivot(neutral, 0));
+      expect((await review()).performanceHash).toBe(reviewed.performanceHash);
+      await projects.save(work.sourceRoot, withPivot(neutral, 100));
+      const after = await visiblePose();
+      expect(after.rotation).toBeCloseTo(15);
+      expect(after.position).not.toEqual(before.position);
+    } else {
+      await projects.save(work.sourceRoot, apply(unchanged, actionB, layerId, 125, 375));
+      expect((await visiblePose()).rotation).toBeCloseTo(90);
+    }
     expect((await review()).performanceHash).not.toBe(reviewed.performanceHash);
     expect(await recommendations()).toMatchObject({ recommendations: [] });
     expect(await approval('不应被旧凭证覆盖')).toMatchObject({ ok: false });

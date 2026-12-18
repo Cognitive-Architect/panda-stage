@@ -332,7 +332,7 @@ function performanceEvidence(project: Project, resource: Resource,
     !actor || !action || performance.startMs < event.startMs ||
     performance.endMs > event.endMs) return undefined;
   if (!shot) return undefined;
-  const actionMix = collectPerformanceActionMix(project, actor, shot, layer, event, action, performance);
+  const actionMixEvidence = collectPerformanceActionMix(project, actor, shot, layer, event, action, performance);
   const look = collectPerformanceAppearanceSources(project, actor, shot, layer, performance.startMs, performance.endMs);
   const { assets, animations } = collectProjectResourceClosure(project, [
     { kind: 'character-action', id: event.actionId },
@@ -346,7 +346,7 @@ function performanceEvidence(project: Project, resource: Resource,
   // Pin the selected actor's underlying rig/rest appearance and the layer that
   // evaluates it, without pulling unrelated actors or the actor's other Action definitions.
   return fingerprint({ action, event, performer, occurrence, startMs: performance.startMs, endMs: performance.endMs,
-    animations, appearanceSchedule: look.schedule, ...(actionMix.length > 0 ? { actionMix } : {}), assets: [...look.assets].sort().map(id => ({ id, present: versions.has(id), sha256: versions.get(id) })) });
+    animations, appearanceSchedule: look.schedule, ...actionMixEvidence, assets: [...look.assets].sort().map(id => ({ id, present: versions.has(id), sha256: versions.get(id) })) });
 }
 
 function statusOf(resource: Resource): Resource['status'] {

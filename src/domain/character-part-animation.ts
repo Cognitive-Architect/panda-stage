@@ -118,6 +118,14 @@ export function resolveCharacterActionPartBasis(
     : basis;
 }
 
+/** The same formal pivot driver is used by displayed Parts and approval evidence. */
+export function resolveLayeredCharacterPartAction(
+  layered: { action: LayeredCharacterAction; mixedPartActions?: ReadonlyMap<string, LayeredCharacterAction> },
+  partId: string,
+): LayeredCharacterAction | undefined {
+  return layered.mixedPartActions ? layered.mixedPartActions.get(partId) : layered.action;
+}
+
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
   clip: AdaptiveShotMotion,
@@ -148,8 +156,7 @@ export function resolveLayeredCharacterPartTransforms(
           property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    return resolveCharacterActionPartBasis(basis, layered.mixedPartActions
-      ? layered.mixedPartActions.get(basis.target.partId) : layered.action, protectedParts);
+    return resolveCharacterActionPartBasis(basis, resolveLayeredCharacterPartAction(layered, basis.target.partId), protectedParts);
   }
   const anchorId = layered.mixedHeadAnchorPartId === undefined ? layered.action.headAnchorPartId : layered.mixedHeadAnchorPartId;
   const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === anchorId);
