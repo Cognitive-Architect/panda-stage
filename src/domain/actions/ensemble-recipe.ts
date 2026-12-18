@@ -1,3 +1,4 @@
+import { applyEnsemblePartnerTargets } from './ensemble-reference';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
 import { applyCharacterActionEventSourceMapping } from '../services/CharacterActionCopyService';
 import { applyUniversalMotionRetarget } from '../services/UniversalMotionService';
@@ -80,6 +81,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   if (!shot || !recipe?.ensemble || startMs >= shot.durationMs) throw new Error('请选择镜头内的多人配方和起点。');
   const ensemble = recipe.ensemble;
   const slots = ensemble.roles.map(role => {
+    if (ensemble.reference?.primarySlot && role.id !== ensemble.reference.primarySlot && role.kind === 'actor') return { ...role, layerId: undefined, layerName: undefined };
     const layer = shot.layers.find(row => row.id === options.slotBindings[role.id] && row.id !== shot.backgroundLayerId && !row.locked);
     const resolved = layer && (role.kind === 'actor' ? layer.source.kind === 'character' : layer.source.kind !== 'character' && layer.source.kind !== 'control')
       ? layer : undefined;
@@ -303,5 +305,10 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
       eventIds, audioClipIds, dialogueIds, cameraKeyTimes, parentKeys }).project; }
     catch (error) { warnings.push(`${marker.label}：${error instanceof Error ? error.message : '未绑定联动。'}`); }
   }
-  return { project: applied.length ? draft : project, slots, steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []), warnings, applied: applied.length };
+  const reference = ensemble.reference;
+  const partner = applied.length && reference?.primarySlot && applyEnsemblePartnerTargets(draft, shots(draft, shotId), reference, startMs, project.fps,
+    tempo, spacing, assigned.get(reference.primarySlot)?.layerId, new Map(ensemble.roles.filter(role => role.kind === 'actor').map(role => [role.id, role.label])));
+  return { project: applied.length ? (partner ? partner.project : draft) : project, slots,
+    steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []),
+    warnings: partner ? [...warnings, ...partner.warnings] : warnings, applied: applied.length, ...(partner ? { referenceTargets: partner.targets } : {}) };
 }

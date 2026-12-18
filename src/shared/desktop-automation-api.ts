@@ -1,4 +1,5 @@
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
+import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
 import { MAX_GAIT_STEPS } from '../domain/models/gaitRhythm';
 import { FootContactObservationSchema, MAX_REFERENCE_FOOT_ANCHORS, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
 import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
@@ -1225,10 +1226,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).min(2).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
-    startMs: TimeMsSchema, endMs: TimeMsSchema }),
+    startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional() }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.apply'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).min(2).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
-    startMs: TimeMsSchema, endMs: TimeMsSchema }),
+    startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional() }),
   z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,
     title: NameSchema, recipeId: z.uuid().optional(), ensemble: EnsembleRecipeSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.preview'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),

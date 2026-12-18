@@ -1,3 +1,4 @@
+import { EnsembleReferenceSchema } from './ensembleReference';
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
 import { CHARACTER_ACTION_SOURCE_MIN_RATE, CHARACTER_ACTION_SOURCE_MAX_RATE } from '../constants';
@@ -61,11 +62,22 @@ export const EnsembleRecipeSchema = z.strictObject({
   roles: z.array(EnsembleRoleSchema).min(2).max(8),
   markers: z.array(z.strictObject({ id: EnsembleRoleId, label: NameSchema, offsetMs: z.number().int().nonnegative() })).max(24).default([]),
   steps: z.array(EnsembleRecipeStepSchema).min(1).max(48),
+  reference: EnsembleReferenceSchema.optional(),
 }).superRefine((recipe, context) => {
   const roleIds = new Set(recipe.roles.map(row => row.id)), markerIds = new Set(recipe.markers.map(row => row.id));
   const stepIds = new Set(recipe.steps.map(row => row.id));
   if (roleIds.size !== recipe.roles.length || markerIds.size !== recipe.markers.length || stepIds.size !== recipe.steps.length)
     context.addIssue({ code: 'custom', message: '角色槽、同步点或步骤身份重复。' });
+  if (recipe.reference) {
+    const { primarySlot, subjects, source, handoffFrames } = recipe.reference;
+    const inside = (frame: number) => frame >= source.firstFrame && frame <= source.lastFrame;
+    if (primarySlot && recipe.roles.find(role => role.id === primarySlot)?.kind !== 'actor' ||
+      new Set(subjects.map(subject => subject.slot)).size !== subjects.length ||
+      subjects.length !== roleIds.size || subjects.some(subject => !roleIds.has(subject.slot) ||
+        !inside(subject.regionFrame) || subject.marks.some(mark => !inside(mark.frame))) || handoffFrames.some(frame => !inside(frame))) {
+      context.addIssue({ code: 'custom', message: '多人参考的对象或原帧范围与配方不一致。' });
+    }
+  }
   for (const [index, row] of recipe.steps.entries()) {
     if (!roleIds.has(row.slot) || row.syncId && !markerIds.has(row.syncId) || row.requires?.some(id => id === row.id || !stepIds.has(id)) ||
       row.kind === 'prop' && (row.propSlot === row.slot || recipe.roles.find(role => role.id === row.propSlot)?.kind !== 'prop') ||
