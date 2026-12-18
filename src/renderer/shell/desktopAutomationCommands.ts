@@ -1,3 +1,8 @@
+import { observeFootContacts } from '../../domain/services/FootContactObservationService';
+import { prepareShotCamera } from '../../domain/shot-camera';
+import { cameraLayerTransform } from '../../domain/camera-projection';
+import { prepareShot } from '../../domain/prepared-shot';
+import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
@@ -1221,6 +1226,38 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const evaluated = evaluateShotAtTime(shot, time, current.project).layers.find(row => row.id === layer.id);
       const particles = evaluated ? sampleAttachedParticles(current.project, shot, layer, evaluated, time) : [];
       return outcome(current.revision, { command: command.name, layerId: layer.id, timeMs: command.timeMs, particles });
+    }
+    if (command.name === 'effects.foot-contact.observe') {
+      const project = current.project;
+      const shot = project.shots.find(row => row.id === command.shotId);
+      if (!shot || !shot.layers.some(row => row.id === command.layerId && row.source.kind === 'character')) {
+        return fail('NOT_FOUND', '找不到所选镜头的角色。');
+      }
+      const input = command.input;
+      if (command.camera === 'external-background') return outcome(current.revision, { command: command.name,
+        layerId: command.layerId, ...observeFootContacts(input) });
+      if (input.width !== project.width || input.height !== project.height) {
+        return fail('INVALID_REQUEST', '自有镜头采样必须使用工程画面尺寸。');
+      }
+      const prepared = prepareShot(project, shot);
+      const camera = prepareShotCamera(project, shot, 'static');
+      const frames = input.frames.map(frame => {
+        const timeMs = Math.round(frame.frame * 1000 / input.fps);
+        const layer = timeMs < shot.durationMs ? evaluatePreparedShotObjectAtTime(prepared, command.layerId, timeMs)?.layer : undefined;
+        const transform = layer ? cameraLayerTransform(camera(timeMs), project.width, project.height,
+          layer.effectiveDepth, layer.effectiveCameraSpace) : null;
+        if (!transform) return { ...frame, feet: {} };
+        const a = -transform.rotation * Math.PI / 180;
+        const projectPoint = (point: { x: number; y: number }) => {
+          const x = point.x - transform.x, y = point.y - transform.y;
+          return { x: (x * Math.cos(a) - y * Math.sin(a)) / transform.scaleX + transform.offsetX,
+            y: (x * Math.sin(a) + y * Math.cos(a)) / transform.scaleY + transform.offsetY };
+        };
+        const projectFoot = (foot: typeof frame.feet.left) => foot && { ankle: projectPoint(foot.ankle), confidence: foot.confidence,
+          ...(foot.heel ? { heel: projectPoint(foot.heel) } : {}), ...(foot.forefoot ? { forefoot: projectPoint(foot.forefoot) } : {}) };
+        return { ...frame, feet: { left: projectFoot(frame.feet.left), right: projectFoot(frame.feet.right) } };
+      });
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, ...observeFootContacts({ ...input, frames }, true) });
     }
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);

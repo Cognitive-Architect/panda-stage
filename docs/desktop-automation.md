@@ -37,6 +37,12 @@
 
 先查工程实例、镜头、图层与修订。时间轴选角色后用入点、出点限定范围，「落脚标定」可选左右脚、发生次与阶段，并在画布点鞋跟和前掌。不可见点可留空。播放头移开时可以回原帧继续；移动已有标记要明确选「移到当前帧重标」，再取点或留空。桌面命令 effects.marker.foot-contact 传 session / expectedRevision / shotId，在 edit 内传 layerId / side / occurrence / phase / origin / source / frame / range 及可选 heel / forefoot。帧号和 range.first / last 从零起且包含两端。显式 frame 使用所选播放头；省略时按来源帧率映射到正式时间轴，可用 alignment: {sourceStartFrame,shotStartFrame} 指定对齐起点。参考来源 source: {version,frame,fps} 保留来源帧率；返回来源毫秒与局部重算范围；同侧鞋跟、前掌分别由其前后可靠点限定。传原 markerId 可校正同一次，保留原始来源和身份；同帧省略点位时保留原坐标，明确传 `clearPoints: true` 才清空未重选的点位。更换帧时不会沿用原坐标。effects.inspect 可读回保存重开的标记。本入口记录或校正事件，不直接改腿部动画键。
 
+参考片已正式导入后，可在「落脚标定 → 从参考片找落脚」选取片段，用当前播放头作为参考起帧的对应位置。分析只产生提议；采用一条才写入正式落脚标记，随后照常在画布校正。这段分析不需要联网，不移素材或动作键。
+
+桌面命令 `effects.foot-contact.reference` 读已导入的 `assetId`、角色图层和至多 144 个原片画格（区间两端包含）。沿用本地 MoveNet 读踝点，先用角色外分散背景扣除共同平移。明显切镜时重置；低纹理、遮挡、无法可靠配准会列不确定区间，不补造步子。单帧跳变或拉伸不能独自构成完整落脚。MoveNet 不提供鞋跟和前掌；轮廓清楚时，以独立鞋形证据提出推测抬跟。可提供起帧 `shoeAnchors`，或在明确画格传 `anchors: [{frame,side,points:{ankle,heel,forefoot}}]` 补点；工作台可在同一参考播放器直接点取，补分析附近画格，不替换范围外的提议。失跟即留空，源片点不作为当前工程坐标。需采纳时，沿用 `effects.marker.foot-contact` 的已知时间对齐和实际画布校正；可变帧率暂不转换成固定帧率标记。
+
+有自有镜头画面轨迹时，`effects.foot-contact.observe` 的 `camera: "native-shot"` 用正式相机和图层投影反解到工程坐标；外部已测配对可用 `camera: "external-background"`，逐帧提供角色点、分散背景对应和切镜标记。都只返回提议和不确定范围。不要把动画帧、用户手标或模拟踝点测试当成特定实片的识别验收。
+
 ## 正式画面观察
 
 `observe.frames` 支持最多 12 个样本和可选 `region:{x,y,width,height}`。区域用输出像素坐标，软件先按正式动画、镜头、遮罩和字幕合成，再从完整像素裁切；不会把孤立图层冒充场景。对照已有已完成观察时传 `compareToJobId`，保持同一工程实例、镜头、帧序列、机位模式、输出尺寸及区域；回执配对实际文件和求值状态。旧图已释放就标不可用，当前图不会冒充旧图。对照和区域是观察功能，不改变正式导出。

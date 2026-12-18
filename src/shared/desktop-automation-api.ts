@@ -1,3 +1,4 @@
+import { FootContactObservationSchema, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
 import { ActionReferenceSelectionSchema } from '../domain/models/actionReference';
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
@@ -850,6 +851,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
     emitter: ParticleEmitterSchema.nullable() }),
   z.strictObject({ name: z.literal('effects.emitter.sample'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.foot-contact.observe'), ...GuardedScene, layerId: z.uuid(),
+    camera: z.enum(['external-background', 'native-shot']),
+    input: FootContactObservationSchema }),
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
@@ -1355,6 +1359,9 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   })).min(1).max(6) }),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
+export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.literal('effects.foot-contact.reference'), ...GuardedScene,
+    layerId: z.uuid(), assetId: z.uuid(), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
+    shoeAnchors: ReferenceShoeAnchorsSchema.optional(), anchors: z.array(ReferenceFootAnchorSchema).max(24).optional() });
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
@@ -1377,6 +1384,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,
+  DesktopReferenceFootContactSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,
     operationId: z.uuid(), generation: z.uuid().optional(), operations: z.array(BatchEditSchema).min(1).max(32) }),
@@ -1485,6 +1493,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
 
 export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopRehearsalSchema,
+  DesktopReferenceFootContactSchema,
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
 ]);
 export type DesktopRehearsalWorkbenchCommand = z.infer<typeof DesktopRehearsalWorkbenchCommandSchema>;

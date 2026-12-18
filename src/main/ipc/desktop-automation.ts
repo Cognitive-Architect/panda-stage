@@ -1,3 +1,4 @@
+import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
@@ -315,6 +316,10 @@ export async function startDesktopAutomation(options: {
   readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
+  referenceFootContacts?: {
+    snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
+    analyze: (input: Parameters<typeof analyzeReferenceFootContacts>[0]) => ReturnType<typeof analyzeReferenceFootContacts>;
+  };
   openRehearsalObservation?: (filePath: string) => Promise<string>;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -1608,6 +1613,40 @@ export async function startDesktopAutomation(options: {
       }
       if (!readyWindow) {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+        return;
+      }
+      if (command.name === 'effects.foot-contact.reference') {
+        const service = options.referenceFootContacts;
+        if (!service) reply(failure('UNAVAILABLE', '本地参考动作分析不可用。'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
+          const expected = () => {
+            const snapshot = service.snapshot(root);
+            return snapshot?.openInstanceId === command.session.instanceId && snapshot.project.id === command.session.projectId &&
+              snapshot.revision === command.expectedRevision ? snapshot : undefined;
+          };
+          const snapshot = expected();
+          if (!snapshot) return failure('REVISION_CONFLICT', '重新查询工程修订后再分析。');
+          const shot = snapshot.project.shots.find(row => row.id === command.shotId);
+          const asset = snapshot.project.assets.find(row => row.id === command.assetId);
+          if (!shot?.layers.some(layer => layer.id === command.layerId && layer.source.kind === 'character') || asset?.kind !== 'video') {
+            return failure('NOT_FOUND', '找不到所选角色或已导入的参考视频。');
+          }
+          const controller = new AbortController();
+          const cancel = () => controller.abort();
+          socket.once('close', cancel);
+          const timeout = AbortSignal.timeout(16_000);
+          try {
+            const observed = await service.analyze({ projectRoot: root, asset, firstFrame: command.firstFrame, lastFrame: command.lastFrame, shoeAnchors: command.shoeAnchors, anchors: command.anchors,
+              signal: AbortSignal.any([controller.signal, timeout]) });
+            if (!expected()) return failure('REVISION_CONFLICT', '分析期间工程已变化，未修改工程。');
+            return { ok: true, data: { command: command.name, shotId: shot.id, layerId: command.layerId, ...observed } };
+          } catch (error) {
+            return timeout.aborted ? failure('TIMEOUT', '分析未能及时完成，请缩短参考范围。')
+              : failure('COMMAND_FAILED', error instanceof Error ? error.message : '无法完成本地参考分析。');
+          } finally {
+            socket.removeListener('close', cancel);
+          }
+        });
         return;
       }
       if (command.name === 'export.enqueue' || command.name === 'export.deliver') {

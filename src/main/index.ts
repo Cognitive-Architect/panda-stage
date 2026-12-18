@@ -1,3 +1,5 @@
+import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
+import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
 import { SeriesDeliveryService } from './services/SeriesDeliveryService';
 import { SeriesProductionService } from './services/SeriesProductionService';
 import {
@@ -1176,7 +1178,11 @@ async function initialize(): Promise<void> {
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService);
+    const footReferenceVideo = flaEmbeddedVideoService;
+    const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
+        analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,
       getWindow: () => mainWindow,
       userData: app.getPath('userData'),

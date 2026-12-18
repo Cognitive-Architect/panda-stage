@@ -7,6 +7,7 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 
 type Video = Extract<Asset, { kind: 'video' }>;
 type Image = Extract<Asset, { kind: 'image' }>;
+type PickReferencePoint = (frame: number, point: { x: number; y: number }) => void;
 
 function selectReference(projectRoot: string, selection: ActionReferenceSelection, assets: readonly Asset[]): void {
   const current = editorProjectStore.getSnapshot();
@@ -18,14 +19,14 @@ function selectReference(projectRoot: string, selection: ActionReferenceSelectio
   timelineUiStore.setActionReferenceDraft({ projectInstanceId, selection, hashes });
 }
 
-export function AssetVideoReference({ asset, projectRoot, range, region, canSelect }: {
-  asset: Video; projectRoot: string; range?: readonly [number, number]; region?: ActionReferenceRegion; canSelect?: boolean;
+export function AssetVideoReference({ asset, projectRoot, range, region, canSelect, onPickPoint }: {
+  asset: Video; projectRoot: string; range?: readonly [number, number]; region?: ActionReferenceRegion; canSelect?: boolean; onPickPoint?: PickReferencePoint;
 }) {
   const [sampleIndex, setSampleIndex] = useState(range?.[0] ?? 0);
   const frame = resolveVideoReferenceFrame(asset.videoTiming, { sampleIndex });
   if (!asset.sha256 || !frame) return <p role="status">当前素材没有可读取的参考帧。</p>;
   return <AssetReferenceFrame projectRoot={projectRoot} assetKey={flaVideoFrameAssetKey(asset.id, sampleIndex)}
-    sha={asset.sha256} frame={frame} range={range} onFrame={setSampleIndex} region={region}
+    sha={asset.sha256} frame={frame} range={range} onFrame={setSampleIndex} region={region} onPickPoint={onPickPoint}
     onSelect={canSelect ? region => selectReference(projectRoot,
       { kind: 'video', assetId: asset.id, startMs: frame.sourceTimeMs, sampleIndex: frame.sampleIndex, region }, [asset]) : undefined} />;
 }
@@ -52,10 +53,10 @@ export function AssetSequenceReference({ assets, projectRoot, readback }: {
   </details>;
 }
 
-function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect }: {
+function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint }: {
   projectRoot: string; assetKey: string; sha: string;
   frame: { sampleIndex: number; frameCount: number; sourceTimeMs: number }; onFrame(index: number): void;
-  range?: readonly [number, number]; region?: ActionReferenceRegion; onSelect?(region?: ActionReferenceRegion): void;
+  range?: readonly [number, number]; region?: ActionReferenceRegion; onSelect?(region?: ActionReferenceRegion): void; onPickPoint?: PickReferencePoint;
 }) {
   const key = JSON.stringify([projectRoot, assetKey, sha]);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
@@ -83,6 +84,11 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
   return <div data-testid="asset-reference-frame">
     {image?.key === key && failedKey !== key ? <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%' }}>
       <img src={image.url} alt="参考原帧" draggable={false} style={{ display: 'block', maxWidth: '100%', maxHeight: 250 }}
+        onClick={event => {
+          if (!onPickPoint) return;
+          const uv = point(event.currentTarget, event.clientX, event.clientY);
+          onPickPoint(frame.sampleIndex, { x: uv.x * (event.currentTarget.naturalWidth - 1), y: uv.y * (event.currentTarget.naturalHeight - 1) });
+        }}
         onPointerDown={event => {
           if (!onSelect || event.button !== 0) return;
           start.current = { key, pointerId: event.pointerId, ...point(event.currentTarget, event.clientX, event.clientY) };

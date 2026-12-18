@@ -1,3 +1,4 @@
+import { FootContactReference } from './FootContactReference';
 import { FootContactControls, type RequestFootContactPick } from './FootContactControls';
 import { CreativeIntentEditor, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { TimelineLayerTracks } from './TimelineLayerTracks';
@@ -1318,6 +1319,8 @@ export function TimelineDock({
       {contactMatches && shot && contactTarget && onPickFootContact && <FootContactControls
         key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId}
         suspended={clipGesturesSuspended} onPick={onPickFootContact} onClose={() => { onCancelFootContactPick?.(); setContactTarget(null); }} />}
+      {contactMatches && shot && contactTarget && <FootContactReference
+        key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId} suspended={clipGesturesSuspended} />}
       {intentEditor && shot && snapshot && intentEditor.shotId === shot.id && intentEditor.instance === projectInstance ? (
         <CreativeIntentEditor key={intentEditor.serial} snapshot={snapshot} shot={shot}
           target={intentEditor.target} initialStartMs={intentEditor.startMs} suspended={clipGesturesSuspended}
