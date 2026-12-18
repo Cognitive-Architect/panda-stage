@@ -1,4 +1,5 @@
 import { executeKneeAuditionApply } from './KneeAuditionAutomation';
+import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './desktopAutomationDialogueSplice';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
@@ -103,6 +104,11 @@ export function useDesktopAutomation(state: EditorState): void {
               }
               return result;
             })()
+          : request.command.name === 'dialogue.voice.splice.preview' || request.command.name === 'dialogue.edit' &&
+            (request.command.edit.kind === 'voice.splice' || request.command.edit.kind === 'voice.splice.restore')
+          ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, latest.current.previewDraft)
+          : request.command.name === 'dialogue.voice.splice.analyze'
+          ? analyzeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
           : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'

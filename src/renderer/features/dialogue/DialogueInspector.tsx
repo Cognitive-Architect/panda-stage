@@ -1,3 +1,4 @@
+import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -554,10 +555,13 @@ export function DialogueInspector({
     </label>
   ) : null;
 
-  const mouthPoseDraftControl = snapshot && shot && timed ? <MouthPoseDraftControl
+  const mouthPoseDraftControl = snapshot && shot && timed ? <>
+    {(audioClip || dialogue.voiceSplice) && <DialogueVoiceSpliceControls
+      key={JSON.stringify([shot.id, dialogue.id, snapshot.revision])} snapshot={snapshot} shot={shot} dialogue={dialogue} />}
+    <MouthPoseDraftControl
     key={JSON.stringify([shot.id, dialogue.id, audioClip?.id, audioClip?.assetId,
       audioClip?.startMs ?? dialogue.startMs, audioClip?.endMs ?? dialogue.endMs, audioClip?.offsetMs])}
-    snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
+    snapshot={snapshot} shot={shot} dialogue={dialogue} /></> : null;
   const preparedVoiceControl = !timed && audioAssets.some(isAudioAssetReady) ? (
     <DialoguePreparedAudioPicker assets={audioAssets.filter(isAudioAssetReady)} assetId={dialogue.preparedAudio?.assetId}
       onSelect={(assetId) => report('audio', () => dialogueStore.prepareVoice(dialogue.id, assetId ? { assetId } : null),

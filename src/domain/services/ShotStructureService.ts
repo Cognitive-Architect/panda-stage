@@ -131,6 +131,7 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
     .map(row => ({ sequenceId: sequence.id, title: sequence.name, occurrenceId: row.id, sourceInMs: row.sourceInMs,
       sourceOutMs: row.sourceOutMs, result: row.sourceOutMs <= cutMs ? 'left' : row.sourceInMs >= cutMs ? 'right' : 'both' })));
   const issues: string[] = [];
+  if (source.dialogues.some(line => line.voiceSplice)) issues.push('请先撤回本镜头的局部对白换录，再拆分镜头。');
   if (project.shotSplitReceipts?.some(row => row.id === operationId)) issues.push('该拆分操作已经有记录。');
   if ((project.shotSplitReceipts?.length ?? 0) >= 24) issues.push('请先合并一个已有拆分，释放可恢复记录空间。');
   if (project.shotFinals?.some(record => record.shotId === shotId)) issues.push('镜头已定稿，请先解除定稿。');

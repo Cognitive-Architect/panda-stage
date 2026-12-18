@@ -138,11 +138,12 @@ export function planCompositionSeal(project: Project, shotId: string, selection:
   const eventLayers = new Map(events.map(event => [event.id, event.layerId]));
   const dialogues = new Set(shot.dialogues.filter(line => line.speakerLayerId && picked.has(line.speakerLayerId)).map(line => line.id));
   for (const line of shot.dialogues) {
+    const ownedSounds = line.voiceSplice?.clips.map(clip => clip.id) ?? (line.audioClipId ? [line.audioClipId] : []);
     if (dialogues.has(line.id)) {
       media.dialogues.push({ id: line.id, text: line.text, speakerLayerId: line.speakerLayerId ?? undefined, audioClipId: line.audioClipId ?? undefined });
-      if (line.audioClipId) sounds.add(line.audioClipId);
+      ownedSounds.forEach(id => sounds.add(id));
     }
-    if (line.audioClipId && sounds.has(line.audioClipId) && !dialogues.has(line.id)) {
+    if (ownedSounds.some(id => sounds.has(id)) && !dialogues.has(line.id)) {
       blockers.add('声音仍绑定在外层对白；请连同讲话图层选中，或取消选择该声音。');
     }
   }

@@ -126,6 +126,10 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 ## 系列场记
 
+「对白属性 → 局部换录与原速比较」只使用已导入的本地录音，不调用合成服务。圈定镜头内的半开目标区间、填写字词/呼吸标签，再选替录素材和它自己的源时间区间。Agent 用带会话与工程修订的 `dialogue.voice.splice.plan` 对照同一 `selection {label,selected:{startMs,endMs},replacement:{assetId,startMs,endMs},protectedSilences?}`。固定版不移动句尾，过长则明确提示截尾，较短留下静默；顺延版只调整本句后半与适用的自动字幕时钟，不移动其他对白、镜头、音乐或事件。手动字幕范围、说话对象及口型手修保留。选版若侵入下一句、受保护静默或影响已绑定的开门/音效触发点，就不应用。对画、音乐和音效相对位置的影响以真实原速预览为准，不自动猜词或挪播放点。
+
+选择后通过 `dialogue.edit / voice.splice {selection,mode:"fixed"|"ripple"}` 应用；先用 `dialogue.voice.splice.preview {selection,mode}` 打开原速原生镜头预览，不修改工程。原录音文件不写入，换录区用原生对白音轨播放。用现有的「生成口型」或 `dialogue.voice.splice.analyze {apply?:true}` 分析实录替配段，手修继续优先。保存重开仍能在原对白属性或 `query / dialogues` 的 `voiceSplice` 看到原版来源、音轨成员和区间；`dialogue.edit / voice.splice.restore` 只撤回这条换录，不覆盖之后改变的录音或关联。当前局部换录在复制单条对白或拆镜前须先撤回。
+
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。
 
 「表演场记 → 系列角色身份与装配」与 `series.continuity` 共用同一个系列登记。用 `identity-list {episodeId}` 查已保存的装配、出场和待归属历史；`bind-appearance {episodeId,objectId,identityId,label}` 明确将不同服装、画风或骨架归入同一角色。这里的 `objectId` 是实际保存的角色定义或出场图层 ID，不是素材 ID；不会因外观相似自动合并。误绑时以 `preview-identity-split {episodeId,objectId,fromIdentityId,toIdentityId,toLabel}` 查看影响，再将返回的 `expectedImpact` 随原始参数交给 `apply-identity-split`。只有可重验且归属唯一的保存证据随绑定转移；不明确的项暂不加入任一身份的事实查询。用 `resolve-identity-fact {episodeId,factId,identityId}` 明确处理待选项。若一个身份已无本集装配，仍可由导演明确归还其剧情声明，但不会把它升格为经核证的工程观察。再用 `query` 的 `identityIds` 分开查历史。以上不修改旧片、角色装配、骨架、部件、来源素材和手工编辑。

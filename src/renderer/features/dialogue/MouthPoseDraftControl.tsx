@@ -21,9 +21,11 @@ type Draft = DraftAuthority & { segments: MouthPoseDraftSegment[] };
 export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   snapshot: EditorProjectSnapshot; shot: Shot; dialogue: Dialogue;
 }) {
-  const voice = resolveDialogueVoice(shot, dialogue, (id) => snapshot.project.assets.find((asset) => asset.id === id));
-  const [from, setFrom] = useState(String((voice ?? dialogue).startMs / 1_000));
-  const [to, setTo] = useState(String((voice ?? dialogue).endMs / 1_000));
+  const voice = resolveDialogueVoice(shot, dialogue.voiceSplice ? { audioClipId: dialogue.voiceSplice.replacementClipId } : dialogue, (id) => snapshot.project.assets.find((asset) => asset.id === id));
+  const editableStart = dialogue.voiceSplice && voice ? Math.max(voice.startMs, dialogue.startMs) : (voice ?? dialogue).startMs;
+  const editableEnd = dialogue.voiceSplice && voice ? Math.min(voice.endMs, dialogue.endMs) : (voice ?? dialogue).endMs;
+  const [from, setFrom] = useState(String(editableStart / 1_000));
+  const [to, setTo] = useState(String(editableEnd / 1_000));
   const [pending, setPending] = useState<DraftAuthority>();
   const [draft, setDraft] = useState<Draft>();
   const [error, setError] = useState('');
@@ -124,6 +126,7 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   if (!character) return null;
   return <details className="dialogue-mouth-pose" data-testid="dialogue-mouth-pose">
     <summary>生成口型</summary>
+    {dialogue.voiceSplice && <p>已定位到替配与台词重叠的范围；仅分析这段录音，手修口型保持不变。</p>}
     {dialogue.autoSpeechDisabled ? <p>已关闭自动说话表现。</p> : !character.mouthPoseSet ? <p>请先在角色的「可编辑口型」中配置姿态。</p> : <>
       {!layerId && <p>{speaker?.locked ? '说话实例已锁定。' : '请先在对白属性中绑定具体说话实例。'}</p>}
       <label>开始（秒） <input aria-label="口型分析开始秒数" type="number" min="0" step="0.001" value={from}

@@ -16,7 +16,7 @@ import { isValidFrameTime } from '../timeline/frame-grid';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
-import { resolveDialogueVoice } from '../selectors/dialogue-voice';
+import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
 import { isNarratorDialogue } from '../models/dialogue';
 
 function addIssue(
@@ -1000,6 +1000,19 @@ export function validateProjectReferences(
             'Prepared dialogue voice requires a valid available source range.');
         }
       }
+      if (dialogue.voiceSplice) {
+        const receipt = dialogue.voiceSplice;
+        const original = assets.get(receipt.original.assetId);
+        const material = receipt.clips.map(clip => audioClips.get(clip.id));
+        if (original?.kind !== 'audio' || material.some((clip, index) => !clip || clip.role !== 'dialogue' ||
+          clip.assetId !== receipt.clips[index]!.assetId || clip.startMs !== receipt.clips[index]!.startMs ||
+          clip.endMs !== receipt.clips[index]!.endMs || clip.offsetMs !== receipt.clips[index]!.offsetMs ||
+          shot.dialogues.some(other => other.id !== dialogue.id &&
+            (other.audioClipId === clip.id || other.voiceSplice?.clips.some(part => part.id === clip.id))))) {
+          addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'voiceSplice'],
+            'Native splice clips must remain exact and exclusively owned; restore source before structural audio edits.');
+        }
+      }
       const boundClip = dialogue.audioClipId === undefined
         ? undefined : audioClips.get(dialogue.audioClipId);
       if (boundClip && boundClip.role !== 'dialogue') {
@@ -1144,14 +1157,15 @@ export function validateProjectReferences(
         if (event.dialogueId) {
           const dialogue = shot.dialogues.find((item) => item.id === event.dialogueId);
           const voice = dialogue && event.origin === 'generated'
-            ? resolveDialogueVoice(shot, dialogue, (id) => assets.get(id)) : undefined;
+            ? resolveDialogueVoiceParts(shot, dialogue, id => assets.get(id)) : [];
           const fits = (window: { startMs: number; endMs: number } | undefined) =>
             window !== undefined && window.startMs <= event.startMs && event.endMs <= window.endMs;
           // Older projects could persist generated rest segments anywhere in
           // the Dialogue window. Keep that shape readable; the evaluator only
           // uses generated poses in the effective voice window.
           if (!dialogue || !characterId || dialogue.characterId !== characterId ||
-              (event.origin === 'generated' ? !voice || !(fits(voice) || fits(dialogue)) : !fits(dialogue))) {
+              (event.origin === 'generated' ? !voice.length || !(voice.some(fits) || fits(dialogue) ||
+                dialogue.voiceSplice?.beforeGeneratedMouthPoses?.includes(event.id)) : !fits(dialogue))) {
             addIssue(context, [...path, 'dialogueId'], 'Mouth pose must belong to the same character and fit its voice or dialogue window.');
           }
         }

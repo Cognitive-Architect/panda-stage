@@ -396,6 +396,13 @@ function cloneShotContent(
       ...(typeof dialogue.speakerLayerId === 'string'
         ? { speakerLayerId: layerIds.get(dialogue.speakerLayerId) ?? null }
         : {}),
+      ...(dialogue.voiceSplice ? { voiceSplice: {
+        ...dialogue.voiceSplice,
+        original: cloneAudio(dialogue.voiceSplice.original),
+        clips: dialogue.voiceSplice.clips.map(cloneAudio),
+        replacementClipId: audioClipIds.get(dialogue.voiceSplice.replacementClipId)!,
+        beforeGeneratedMouthPoses: dialogue.voiceSplice.beforeGeneratedMouthPoses?.flatMap(id => eventIds.get(id) ?? []),
+      } } : {}),
       audioClipId:
         dialogue.audioClipId === undefined
           ? undefined

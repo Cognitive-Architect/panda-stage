@@ -1,4 +1,5 @@
 import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
+import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
@@ -431,6 +432,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
   if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
     return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
   if (command.name === 'resource.part-source') return fail('UNAVAILABLE', 'Asset provenance requires the guarded desktop file read.');
@@ -776,6 +778,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       editorProjectStore.editProject(() => project, '映射角色动作');
       return outcome(current.revision, { command: command.name, ...receipt, actionId, eventId });
+    }
+    if (command.name === 'dialogue.voice.splice.plan') {
+      const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
+      return outcome(current.revision, describeDialogueVoiceSplice(plan));
     }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
       const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));

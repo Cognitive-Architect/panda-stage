@@ -1267,6 +1267,8 @@ export class DialogueService {
   }
 
   remove(project: Project, shotId: string, dialogueId: string): Project {
+    if (this.dialogue(this.shot(project, shotId), dialogueId).voiceSplice)
+      throw new Error('请先撤回局部换录，再删除或复制这条对白。');
     const shot = this.shot(project, shotId);
     this.dialogue(shot, dialogueId);
     const detachedShot = this.unbindAndCollectClip(shot, dialogueId);
@@ -1279,6 +1281,8 @@ export class DialogueService {
   }
 
   duplicate(project: Project, shotId: string, dialogueId: string): { project: Project; dialogueId: string } {
+    if (this.dialogue(this.shot(project, shotId), dialogueId).voiceSplice)
+      throw new Error('请先撤回局部换录，再删除或复制这条对白。');
     const shot = this.shot(project, shotId);
     const source = this.dialogue(shot, dialogueId);
     const timing = this.findFirstAvailableTiming(shot.dialogues, source.endMs, this.timedDuration(source), shot.durationMs);
@@ -1403,6 +1407,7 @@ export class DialogueService {
    */
   private unbindAndCollectClip(shot: Shot, dialogueId: string): Shot {
     const dialogue = this.dialogue(shot, dialogueId);
+    if (dialogue.voiceSplice) throw new Error('请先撤回局部换录，再解除这条对白的录音。');
     if (!dialogue.audioClipId) return shot;
 
     const clipId = dialogue.audioClipId;

@@ -594,19 +594,25 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     }
     if (target.kind === 'dialogues') {
       return ok({ ...scope, ...projectPage(shot.dialogues.filter(dialogue => intersects(dialogue, target)), target,
-        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio,
+        dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio, voiceSplice,
           subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow }) =>
           ({ id, startMs, endMs, ...dialoguePreview(text), speakerType: speakerType ?? 'character',
             subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow,
             anchorIds: shot.dialogueAnchors?.filter(link => link.dialogueId === id).map(link => link.id) ?? [],
             characterId: characterId ?? null, ...(speakerLayerId !== undefined ? { speakerLayerId } : {}),
-            audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound' })) });
+            audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound',
+            ...(voiceSplice ? { voiceSplice: { mode: voiceSplice.mode, label: voiceSplice.label,
+              originalAssetId: voiceSplice.original.assetId, originalSha256: voiceSplice.sourceHash,
+              originalStartMs: voiceSplice.original.startMs, originalEndMs: voiceSplice.original.endMs,
+              changedStartMs: voiceSplice.changedStartMs, changedEndMs: voiceSplice.changedEndMs,
+              replacementClipId: voiceSplice.replacementClipId, replacementSha256: voiceSplice.replacementHash,
+              clipIds: voiceSplice.clips.map(clip => clip.id) } } : {}) })) });
     }
     if (target.kind === 'audio-clips') {
       return ok({ ...scope, ...projectPage(shot.audioClips.filter(clip => intersects(clip, target)), target,
         clip => `${clip.name} ${clip.role}`, ({ id, name, assetId, role, startMs, endMs, offsetMs, volume }) =>
           ({ id, name, assetId, role, startMs, endMs, offsetMs, volume,
-            dialogueIds: shot.dialogues.filter(line => line.audioClipId === id).map(line => line.id) })) });
+            dialogueIds: shot.dialogues.filter(line => line.audioClipId === id || line.voiceSplice?.clips.some(part => part.id === id)).map(line => line.id) })) });
     }
     const layerId = target.layerId;
     if (layerId !== undefined && !shot.layers.some(layer => layer.id === layerId)) {

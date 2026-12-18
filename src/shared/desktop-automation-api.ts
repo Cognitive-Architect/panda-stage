@@ -1,4 +1,5 @@
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
+import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
@@ -365,6 +366,9 @@ const GuardedDialogueEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('voice.prepare'), source: DialogueVoiceSourceSchema.nullable() }),
   z.strictObject({ kind: z.literal('voice.bind'), source: DialogueVoiceSourceSchema }),
   z.strictObject({ kind: z.literal('voice.edit'), startMs: TimeMsSchema, sourceStartMs: TimeMsSchema, sourceEndMs: TimeMsSchema }),
+  z.strictObject({ kind: z.literal('voice.splice'), selection: DialogueVoiceSpliceInputSchema.omit({ shotId: true, dialogueId: true }),
+    mode: z.enum(['fixed', 'ripple']) }),
+  z.strictObject({ kind: z.literal('voice.splice.restore') }),
   z.strictObject({ kind: z.literal('voice.fit') }),
   z.strictObject({ kind: z.literal('voice.unbind') }),
   z.strictObject({ kind: z.literal('subtitle'), hidden: z.boolean().optional(),
@@ -789,7 +793,9 @@ const dialogueCreateStep = z.strictObject({ name: z.literal('dialogue.create'), 
     z.strictObject({ kind: z.literal('narrator') }),
     z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
   ]) });
-const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(), edit: GuardedDialogueEditSchema });
+const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(),
+  edit: GuardedDialogueEditSchema.refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
+    'Use the guarded dialogue.voice.splice.preview or dialogue.edit for local voice-splice material.') });
 const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
@@ -1062,6 +1068,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
     ]) }),
   z.strictObject({ name: z.literal('dialogue.edit'), ...GuardedScene, dialogueId: z.uuid(), edit: GuardedDialogueEditSchema }),
+  z.strictObject({ name: z.literal('dialogue.voice.splice.preview'), ...GuardedScene, dialogueId: z.uuid(),
+    selection: DialogueVoiceSpliceInputSchema.omit({ shotId: true, dialogueId: true }), mode: z.enum(['fixed', 'ripple']) }),
+  z.strictObject({ name: z.literal('dialogue.voice.splice.analyze'), ...GuardedScene, dialogueId: z.uuid(), apply: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('dialogue.voice.splice.plan'), ...GuardedScene, dialogueId: z.uuid(),
+    selection: DialogueVoiceSpliceInputSchema.omit({ shotId: true, dialogueId: true }) }),
   z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
     styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
