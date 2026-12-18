@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CharacterService, LayerService, evaluateShotAtTime, type CharacterPart } from '../../../src/domain';
-import { planCharacterGait } from '../../../src/domain/services/CharacterGaitService';
+import { ProjectSchema } from '../../../src/domain/models/project';
+import { planCharacterGait, planCharacterSteps } from '../../../src/domain/services/CharacterGaitService';
 import { graphicFaceProject } from '../../helpers/graphicFaceProject';
 import { IDS } from './testProject';
 
@@ -63,4 +64,45 @@ describe('character gait templates', () => {
     expect(Math.min(...altitude(action.tracks))).toBeLessThan(Math.min(...altitude(walkAction.tracks)));
     expect(() => planCharacterGait(run, { ...input, travel: false, gait: 'walk' })).toThrow();
   });
+});
+
+it('retimes five independently editable steps to borrowed timing and holds the requested stop', () => {
+  const { project, layer, character, parts } = fixture();
+  const input = { shotId: IDS.shot, layerId: layer.id, gait: 'walk' as const, startMs: 0, endMs: 2000,
+    parts, steps: 5, firstSide: 'left' as const, direction: 1 as const, distance: 100, rhythm: [2, 1, 1, 1, 1] };
+  const next = planCharacterSteps(project, input);
+  const shot = next.shots[0]!;
+  const events = shot.timelineEvents.filter(event => event.type === 'character-action');
+  expect(events).toHaveLength(5);
+  expect(events.map(event => event.startMs)).toEqual([0, 667, 1000, 1333, 1667]);
+  expect(new Set(events.map(event => event.actionId)).size).toBe(5);
+  expect(shot.timelineMarkers?.map(marker => [marker.timeMs, marker.footContact?.side, marker.footContact?.occurrence,
+    marker.footContact?.origin, marker.footContact?.source.version])).toEqual(
+    events.map((event, index) => [event.endMs, index % 2 ? 'right' : 'left', Math.floor(index / 2) + 1, 'inferred', event.actionId]));
+  const actor = next.characters.find(row => row.id === character.id)!;
+  expect(actor.actions?.map(action => action.name)).toEqual([
+    '第 1 步 · 左脚', '第 2 步 · 右脚', '第 3 步 · 左脚', '第 4 步 · 右脚', '第 5 步 · 左脚',
+  ]);
+  expect(shot.layers).toEqual(project.shots[0]!.layers);
+  const pose = (time: number, data = next) =>
+    evaluateShotAtTime(data.shots[0]!, time, data).layers.find(row => row.id === layer.id)!;
+  expect(pose(2000).x).toBeCloseTo(layer.x + 100);
+  expect(pose(2500).x).toBeCloseTo(pose(2000).x);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(next)));
+  const revised = ProjectSchema.parse({ ...reopened, characters: reopened.characters.map(row => row.id === actor.id
+    ? { ...row, actions: row.actions?.map(action => 'kind' in action && action.id === events[4]!.actionId
+      ? { ...action, tracks: action.tracks.map(track => ({ ...track, keys: track.keys.map((key, index) =>
+        index === 1 ? { ...key, value: key.value + 3 } : key) })) } : action) }
+    : row) });
+  expect(pose(167, revised).layeredCharacterAction?.action).toEqual(pose(167).layeredCharacterAction?.action);
+  expect(pose(1750, revised).layeredCharacterAction?.action).not.toEqual(pose(1750).layeredCharacterAction?.action);
+  expect(() => planCharacterSteps(next, input)).toThrow('冲突');
+  const occupiedStop = ProjectSchema.parse({ ...project, shots: project.shots.map(row => ({ ...row,
+    timelineEvents: [...row.timelineEvents, { id: crypto.randomUUID(), layerId: layer.id, type: 'move',
+      startMs: 2000, endMs: 2500, from: { x: 800, y: 400 }, to: { x: 900, y: 400 }, easing: 'linear' }],
+  })) });
+  expect(() => planCharacterSteps(occupiedStop, input)).toThrow('停点');
+  expect(() => planCharacterSteps(project, { ...input, distance: 9000 })).toThrow('超出');
+  const mirrored = planCharacterSteps(project, { ...input, direction: -1, firstSide: 'right' });
+  expect(pose(2500, mirrored).x).toBeCloseTo(layer.x - 100);
 });

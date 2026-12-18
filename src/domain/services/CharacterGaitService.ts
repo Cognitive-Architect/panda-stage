@@ -12,12 +12,13 @@ import {
 import { ProjectSchema, type Project } from '../models/project';
 import { frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
+import { setFootContactMarker } from './EffectCueService';
 
 export type CharacterGait = 'walk' | 'run';
 export type GaitLegParts = { thigh: string; shin: string; foot: string; footFollower?: string };
 export type GaitParts = { left: GaitLegParts; right: GaitLegParts };
 
-interface GaitInput {
+export interface GaitInput {
   shotId: string;
   layerId: string;
   gait: CharacterGait;
@@ -27,6 +28,14 @@ interface GaitInput {
   direction: 1 | -1;
   travel: boolean;
   parts: GaitParts;
+}
+
+export interface CharacterStepsInput extends Omit<GaitInput, 'cycles' | 'travel'> {
+  steps: number;
+  firstSide: 'left' | 'right';
+  distance?: number;
+  /** Optional measured step lengths in source-frame units; only ratios are borrowed. */
+  rhythm?: readonly number[];
 }
 
 type Leg = {
@@ -78,7 +87,8 @@ function calibrateLeg(project: Project, character: AdaptivePartsCharacter, clip:
     length: thighLength + shinLength };
 }
 
-function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: GaitInput, frames: number, distance: number):
+function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: GaitInput, frames: number, distance: number,
+  stepClock?: (frame: number) => number, firstSide: 'left' | 'right' = 'right'):
   LayeredCharacterAction['tracks'] {
   const running = input.gait === 'run';
   const duty = running ? 0.38 : 0.58;
@@ -93,8 +103,8 @@ function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: Gait
       if (frame === 0 || frame === frames) return leg.bases.map(() => [0, 0, 0]);
       const transition = Math.min(1, frame / transitionFrames, (frames - frame) / transitionFrames);
       const weight = transition * transition * (3 - 2 * transition);
-      const cycle = frame * input.cycles / frames;
-      const phase = (cycle + legIndex / 2) % 1;
+      const cycle = stepClock?.(frame) ?? frame * input.cycles / frames;
+      const phase = (cycle + (firstSide === 'left' ? 1 - legIndex : legIndex) / 2) % 1;
       const swing = phase >= duty ? (phase - duty) / (1 - duty) : 0;
       const stride = phase < duty ? distance * (duty / 2 - phase) :
         distance * duty * (swing * swing * (3 - 2 * swing) - 0.5);
@@ -201,4 +211,108 @@ export function planCharacterGait(project: Project, input: GaitInput, createId =
     ? { ...candidate, timelineEvents: [...candidate.timelineEvents, {
         id: createId(), type: 'move', layerId: layer.id, startMs, endMs, from, to, easing: 'linear',
       }] } : candidate) });
+}
+
+/** Routes an odd or even count through the same calibrated leg solver as walk/run.
+ * Each editable Action owns one native step, while the final Move endpoint holds the stop. */
+export function planCharacterSteps(project: Project, input: CharacterStepsInput, createId = () => crypto.randomUUID()): Project {
+  const shot = project.shots.find(({ id }) => id === input.shotId);
+  const layer = shot?.layers.find(({ id }) => id === input.layerId);
+  const characterId = layer?.source.kind === 'character' ? layer.source.characterId : null;
+  const character = project.characters.find(({ id }) => id === characterId);
+  if (!shot || !layer || layer.locked || character?.mode !== 'adaptive-parts') throw new Error('分步排演需要可编辑的分件角色。');
+  const { startMs, endMs, steps, firstSide, rhythm, direction } = input;
+  const startFrame = Math.round(startMs * TIMELINE_FPS / 1000);
+  const frames = Math.round(endMs * TIMELINE_FPS / 1000) - startFrame;
+  const minFrames = input.gait === 'walk' ? 6 : 5;
+  if (!isValidFrameTime(startMs) || !isValidFrameTime(endMs) || startMs < 0 || endMs >= shot.durationMs ||
+      !Number.isInteger(steps) || steps < 1 || steps > 24 || frames < steps * minFrames || frames > 288 ||
+      (direction !== 1 && direction !== -1) || (input.gait !== 'walk' && input.gait !== 'run') ||
+      (firstSide !== 'left' && firstSide !== 'right') ||
+      (rhythm && (rhythm.length !== steps || rhythm.some(weight => !Number.isFinite(weight) || weight <= 0 || weight > 10000)))) {
+    throw new Error('请选择有效的步数、节奏和镜头内的停点。');
+  }
+  const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
+  const permitted = new Set(gaitPartOptions(character, clip).map(({ id }) => id));
+  const partIds = [input.parts.left, input.parts.right].flatMap(leg =>
+    [leg.thigh, leg.shin, leg.foot, ...(leg.footFollower ? [leg.footFollower] : [])]);
+  if (new Set(partIds).size !== partIds.length || partIds.some(id => !permitted.has(id))) {
+    throw new Error('请选择不同且可见的大腿、小腿、脚与跟随部件。');
+  }
+  if (clip.tracks.some(track => track.target.kind === 'character-part' && partIds.includes(track.target.partId) &&
+      track.keys.some(({ value }) => value !== (track.property.startsWith('transform.scale') ? 1 : 0)))) {
+    throw new Error('原腿部已有逐键动画。选择空闲实例或先留存原表演。');
+  }
+  if (shot.timelineEvents.some(event => event.layerId === layer.id && event.startMs <= endMs && event.endMs > startMs &&
+    (['move', 'shake', 'scale', 'flip'].includes(event.type) ||
+      (event.type === 'character-action' && character.actions?.some(action => action.id === event.actionId &&
+        (!('kind' in action) || action.tracks.some(track => partIds.includes(track.partId)) || !!action.boneTracks?.length)))))) {
+    throw new Error('步态或停点与现有位移或腿部动作冲突。原表演未改。');
+  }
+  if ((character.actions?.length ?? 0) + steps > 64) throw new Error('角色动作库没有足够空间容纳各步。');
+
+  const legs = [calibrateLeg(project, character, clip, input.parts.left), calibrateLeg(project, character, clip, input.parts.right)];
+  const legLength = Math.min(...legs.map(leg => leg.length));
+  const weights = rhythm ?? Array.from({ length: steps }, () => 1);
+  const totalWeight = weights.reduce((total, value) => total + value, 0);
+  let progress = 0;
+  const cuts = [0, ...weights.map(weight => {
+    progress += weight;
+    return Math.round(frames * progress / totalWeight);
+  })];
+  if (cuts.some((cut, index) => index > 0 && cut - cuts[index - 1]! < minFrames)) throw new Error('某一步太短，无法保持落地。');
+  const pose = evaluateShotAtTime(shot, startMs, project).layers.find(entry => entry.id === layer.id)!;
+  const nominal = legLength * (input.gait === 'walk' ? 0.44 : 0.78);
+  const stageScale = Math.abs(pose.scaleX);
+  const stageDistance = input.distance ?? nominal * steps / 2 * stageScale;
+  if (!Number.isFinite(stageDistance) || stageDistance <= 0 || stageScale <= 0 ||
+      stageDistance / stageScale / (steps / 2) > legLength * 0.95) {
+    throw new Error('停点超出这个角色的可达步幅；请缩短距离或增加步数。');
+  }
+  const clock = (frame: number) => {
+    let index = 0;
+    while (index < steps && frame >= cuts[index + 1]!) index++;
+    return index === steps ? steps / 2 : (index + (frame - cuts[index]!) / (cuts[index + 1]! - cuts[index]!)) / 2;
+  };
+  const tracks = cycleTracks(legs, clip, { ...input, cycles: steps / 2, travel: true }, frames,
+    stageDistance / stageScale / (steps / 2), clock, firstSide);
+  const occupied = new Set(character.actions?.map(action => action.name));
+  const stepSide = (index: number) => index % 2 === 0 ? firstSide : firstSide === 'left' ? 'right' : 'left';
+  const actions = cuts.slice(0, -1).map((start, index) => {
+    const side = stepSide(index);
+    const label = `第 ${index + 1} 步 · ${side === 'left' ? '左' : '右'}脚`;
+    let name = label;
+    for (let suffix = 2; occupied.has(name); suffix++) name = `${label} (${suffix})`;
+    occupied.add(name);
+    return LayeredCharacterActionSchema.parse({ id: createId(), name, kind: 'layered',
+      tracks: tracks.map(track => ({ ...track, keys: track.keys.slice(start, cuts[index + 1]! + 1)
+        .map((key, frame) => ({ ...key, timeMs: frameTimeMs(frame) })) })) });
+  });
+  let planned = ProjectSchema.parse({ ...project, characters: project.characters.map(candidate =>
+    candidate === character ? { ...character, actions: [...(character.actions ?? []), ...actions] } : candidate) });
+  const from = evaluateLayerMotionAtTime(layer, shot.timelineEvents, startMs).mainPosition;
+  const radians = pose.rotationDeg * Math.PI / 180;
+  const signedDistance = direction * (pose.flipX ? -1 : 1) * stageDistance;
+  const position = (n: number) => ({ x: from.x + Math.cos(radians) * signedDistance * n / steps,
+    y: from.y + Math.sin(radians) * signedDistance * n / steps });
+  const moves = actions.map((action, index) => {
+    const time = { startMs: frameTimeMs(startFrame + cuts[index]!), endMs: frameTimeMs(startFrame + cuts[index + 1]!) };
+    planned = upsertCharacterActionEvent(planned, shot.id, layer.id, { actionId: action.id, ...time }, createId);
+    return { id: createId(), type: 'move' as const, layerId: layer.id, ...time, from: position(index),
+      to: position(index + 1), easing: 'linear' as const };
+  });
+  planned = ProjectSchema.parse({ ...planned, shots: planned.shots.map(candidate => candidate.id === shot.id
+    ? { ...candidate, timelineEvents: [...candidate.timelineEvents, ...moves] } : candidate) });
+  const lastOccurrence = (side: 'left' | 'right') => Math.max(0, ...(shot.timelineMarkers ?? []).flatMap(marker =>
+    marker.footContact?.layerId === layer.id && marker.footContact.side === side ? [marker.footContact.occurrence] : []));
+  const occurrence = { left: lastOccurrence('left'), right: lastOccurrence('right') };
+  // Timing is a proposal even when rhythm is borrowed. Leave the shoe points
+  // unset rather than mislabel an ankle or unobserved pixel as a contact.
+  for (const [index, action] of actions.entries()) {
+    const side = stepSide(index), frame = startFrame + cuts[index + 1]!;
+    planned = setFootContactMarker(planned, shot.id, { layerId: layer.id, side, occurrence: ++occurrence[side],
+      phase: 'landing', origin: 'inferred', source: { version: action.id, frame: cuts[index + 1]! - cuts[index]!, fps: TIMELINE_FPS },
+      frame, range: { first: startFrame + cuts[index]!, last: frame } }).project;
+  }
+  return planned;
 }

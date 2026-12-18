@@ -82,6 +82,7 @@ import {
 } from '../../domain';
 import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
+import { planCharacterSteps } from '../../domain/services/CharacterGaitService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -553,6 +554,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return applyDesktopLayerVisual(project, { ...scope, ...operation }).project;
           case 'character.part.keyframe':
             return editPartMotion(project, { ...scope, ...operation });
+          case 'character.steps.apply':
+            return planCharacterSteps(project, operation);
           case 'character.face.keyframe':
             return editFaceMotion(project, { ...scope, ...operation });
           case 'character.bone.keyframe':
@@ -592,6 +595,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'character.steps.apply') {
+      const next = planCharacterSteps(current.project, command);
+      editorProjectStore.updateProject(next, '分步编排');
+      const before = new Set(current.project.shots.find(shot => shot.id === command.shotId)?.timelineEvents.map(event => event.id));
+      const steps = next.shots.find(shot => shot.id === command.shotId)!.timelineEvents.filter(event =>
+        event.type === 'character-action' && !before.has(event.id));
+      return outcome(current.revision, { steps, rhythmBasis: command.rhythm ? 'borrowed-timing' : 'inferred', stopMs: command.endMs });
     }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');

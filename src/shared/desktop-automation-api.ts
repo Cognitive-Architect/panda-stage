@@ -777,12 +777,19 @@ const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operat
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
 const c02SkinStep = z.strictObject({ name: z.literal('c02.skin'), operation: DesktopC02SkinOperationSchema });
 const c02SharedSceneStep = z.strictObject({ name: z.literal('c02.shared-scene'), operation: DesktopC02SharedSceneOperationSchema });
+const gaitLegParts = z.strictObject({ thigh: z.uuid(), shin: z.uuid(), foot: z.uuid(), footFollower: z.uuid().optional() });
+const characterSteps = z.strictObject({ name: z.literal('character.steps.apply'),
+  shotId: z.uuid(), layerId: z.uuid(), gait: z.enum(['walk', 'run']), startMs: TimeMsSchema, endMs: TimeMsSchema,
+  steps: z.number().int().min(1).max(24), firstSide: z.enum(['left', 'right']), direction: z.union([z.literal(-1), z.literal(1)]),
+  distance: z.number().positive().finite().optional(), rhythm: z.array(z.number().positive().max(10000)).min(1).max(24).optional(),
+  parts: z.strictObject({ left: gaitLegParts, right: gaitLegParts }),
+});
 
 export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   ...EditSchema.options, layerKeyframeStep, ShotRenameSchema, audioPlaceStep, audioEditStep, cameraEditStep,
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
-  motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep,
+  motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
   dialogueCreateStep, dialogueEditStep, footContactStep,
   z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
     sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
@@ -795,6 +802,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
+  characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
