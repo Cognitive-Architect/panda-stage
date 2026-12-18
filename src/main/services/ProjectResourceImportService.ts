@@ -125,7 +125,7 @@ export interface ProjectResourceImportOperation {
   compositionResults?: { sourceId: string; targetId: string }[];
   wholeShotResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
-  importedActions?: { sourceId: string; characterId: string; actionId: string }[];
+  importedActions?: { sourceId: string; characterId: string; actionId: string; reused?: true }[];
   importedMotionPresetIds?: string[];
   importedActionRecipeIds?: string[];
   nameConflicts: Array<{
@@ -595,6 +595,7 @@ export class ProjectResourceImportService {
       request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
       (source, candidate) => canShareAssetIdentity(target.project, session.library, source, candidate),
+      !session.library && request.resources.length === 1 && request.resources[0]?.kind === 'character-action',
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
       ok: true,
@@ -887,6 +888,7 @@ export class ProjectResourceImportService {
             reusedAnimations: reusePlan.reusedAnimations,
             reusedCharacters: reusePlan.reusedCharacters,
             selections: selected,
+            trackBorrowedActions: !session.library && selected.length === 1 && selected[0]?.kind === 'character-action',
           });
 
           let syncFiles: Set<string> | undefined;

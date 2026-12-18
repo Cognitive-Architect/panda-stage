@@ -33,7 +33,13 @@ const sourceLocation = z.strictObject({ shotId: id, timeMs: clock });
 const sourcePin = z.strictObject({ projectId: id, definitionHash: z.string().regex(/^[0-9a-f]{64}$/u), projectUpdatedAt: z.string(),
   location: sourceLocation.optional() });
 const useTarget = z.strictObject({ episodeId: id, shotId: id, layerId: id, eventId: id });
-const savedUse = useTarget.extend({ startMs: clock, endMs: clock, projectId: id, actionId: id, definitionHash: z.string().regex(/^[0-9a-f]{64}$/u) });
+const definitionHash = z.string().regex(/^[0-9a-f]{64}$/u);
+const savedUse = useTarget.extend({
+  startMs: clock, endMs: clock, projectId: id, actionId: id, definitionHash,
+  characterId: id.optional(), adaptation: z.enum(['as-imported', 'modified']).optional(),
+  sourceProjectId: id.optional(), sourceCharacterId: id.optional(), sourceActionId: id.optional(),
+  sourceDefinitionHash: definitionHash.optional(), sourceProjectUpdatedAt: z.string().optional(),
+});
 const approval = z.strictObject({ director: label, scope: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('series') }), z.strictObject({ kind: z.literal('work'), episodeId: id }),
   z.strictObject({ kind: z.literal('style'), label }),
@@ -55,7 +61,8 @@ const observeEvidence = z.strictObject({ ...base, action: z.literal('observe-evi
 const observeHistory = z.strictObject({ ...base, action: z.literal('observe-history'),
   episodeId: id, shotId: id, timeMs: clock, jobId: z.uuid(),
 });
-const locateResource = z.strictObject({ ...base, action: z.literal('locate-resource'), resourceRecordId: id });
+const locateResource = z.strictObject({ ...base, action: z.literal('locate-resource'), resourceRecordId: id,
+  target: z.strictObject({ episodeId: id, characterId: id }).optional() });
 const assetReferences = z.strictObject({
   ...base, action: z.literal('asset-references'), episodeId: id,
   assetIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length, 'Use unique asset IDs.'),

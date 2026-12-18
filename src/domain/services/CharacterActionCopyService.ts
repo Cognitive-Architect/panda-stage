@@ -241,6 +241,7 @@ export function duplicateCharacterActionForInstance(
       throw new Error('一个角色最多可保存 64 个动作。');
     }
     const reclone = structuredClone(source);
+    delete reclone.borrowedAction;
     reclone.id = createId();
     reclone.name = instanceCharacterActionCopyName(
       source.name,
@@ -263,6 +264,7 @@ export function duplicateCharacterActionForInstance(
   }
 
   const copy = structuredClone(source);
+  delete copy.borrowedAction;
   copy.id = createId();
   copy.name = instanceCharacterActionCopyName(
     source.name,

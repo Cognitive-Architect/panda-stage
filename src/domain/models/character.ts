@@ -21,7 +21,7 @@ import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
 } from '../constants';
-import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
+import { FiniteNumberSchema, IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { AnimationKeySchema, AnimationPropertySchema, TransformAnimationPropertySchema, validatePartAppearanceKey } from './animationKeys';
 import {
   cloneFlaEditableShapeRegion,
@@ -683,11 +683,21 @@ export const CharacterActionPlacementSchema = z.object({
   scale: FiniteNumberSchema.min(CHARACTER_PART_MIN_SCALE).max(CHARACTER_PART_MAX_SCALE),
 }).strict();
 
+const BorrowedCharacterActionSchema = z.strictObject({
+  sourceProjectId: IdSchema, sourceCharacterId: IdSchema, sourceActionId: IdSchema,
+  sourceProjectUpdatedAt: IsoDateTimeSchema,
+  sourceDefinitionHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  targetProjectId: IdSchema, targetCharacterId: IdSchema, targetActionId: IdSchema,
+  bindingHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  importedContentHash: z.string().regex(/^[0-9a-f]{64}$/u),
+});
+
 export const BakedCharacterActionSchema = z.object({
   id: IdSchema,
   name: NameSchema,
   animationId: IdSchema,
   placement: CharacterActionPlacementSchema,
+  borrowedAction: BorrowedCharacterActionSchema.optional(),
 }).strict();
 
 const ArmPointSchema = z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict();
@@ -757,6 +767,7 @@ export const CharacterActionInstanceScopeSchema = z
   .strict();
 
 export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safeExtend({
+  borrowedAction: BorrowedCharacterActionSchema.optional(),
   partPivotOffsets: z.array(z.object({ partId: IdSchema, offset: ArmPointSchema }).strict()).optional(),
   /** Source shared action this instance copy was cloned from. */
   originActionId: IdSchema.optional(),

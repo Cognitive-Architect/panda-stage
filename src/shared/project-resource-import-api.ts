@@ -251,7 +251,8 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       motionPresetCount: NonNegativeIntSchema.optional(),
       actionRecipeCount: NonNegativeIntSchema.optional(),
       actionPlans: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema,
-        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional() })).optional(),
+        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional(),
+        reusedActionId: IdSchema.optional() })).optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
@@ -363,7 +364,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       wholeShotResults: z.array(z.strictObject({ sourceId: IdSchema, targetId: IdSchema })).max(100).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
       importedMotionPresetIds: z.array(IdSchema).optional(),
-      importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema })).optional(),
+      importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema, reused: z.literal(true).optional() })).optional(),
       importedActionRecipeIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })

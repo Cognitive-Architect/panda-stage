@@ -734,6 +734,11 @@ export function ProjectResourceImportDialog({
                   ? ` · 复用 ${currentPreview.reusedCharacterCount ?? 0} 个角色、${currentPreview.reusedAnimationCount ?? 0} 个 Graphic/动画`
                   : ''}
               </div>
+              {currentPreview.actionPlans?.some(plan => plan.reusedActionId) && (
+                <div>{currentPreview.actionPlans.filter(plan => plan.reusedActionId).map(plan => (
+                  <div key={plan.sourceId}>已借入「{plan.name}」，可在目标角色的时间轴放置，无需再次复制。</div>
+                ))}</div>
+              )}
               {(currentPreview.reusableDefinitions?.length ?? 0) > 0 ? (
                 <div
                   className="project-resource-import-reuse-list"

@@ -1,3 +1,4 @@
+import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from './BorrowedCharacterAction';
 import { ensembleRecipeAssetDependencies } from '../models/actionRecipe';
 import type { CompositionDefinition } from '../models/composition';
 import { actorResourceRequiredSlots, findActorResource, nativeActorResources, planActorResource, remapActorResource,
@@ -18,6 +19,7 @@ import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRig
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
   isFlaGraphicDefinition,
+  CharacterActionSchema,
   ProjectSchema,
   resolveCharacterPartVisualSource,
   type AnimationDefinition,
@@ -204,7 +206,7 @@ export interface BuiltProjectResourceImportCandidate {
   compositionResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
   importedMotionPresetIds?: string[];
-  importedActions?: { sourceId: string; characterId: string; actionId: string }[];
+  importedActions?: { sourceId: string; characterId: string; actionId: string; reused?: true }[];
   importedActionRecipeIds?: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
@@ -1574,9 +1576,9 @@ function actionBones(action: CharacterAction) {
   return 'kind' in action ? [...new Set(action.boneTracks?.map(track => track.boneId) ?? [])] : [];
 }
 
-type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>; name: string };
+type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>; name: string; reusedActionId?: string };
 
-function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[]) {
+function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[], trackBorrowedActions: boolean) {
   const plans: ActionPlan[] = [];
   const issues: string[] = [];
   for (const selection of selections) {
@@ -1604,6 +1606,26 @@ function planActionImports(source: Project, target: Project, selections: readonl
     if (Object.keys(boneMap).length !== requiredBones.length || new Set(mappedBones).size !== requiredBones.length ||
         mappedBones.some(id => !id || !targetBones.has(id))) {
       issues.push(`动作“${action.name}”需要逐一映射到不同的目标骨骼。`);
+      continue;
+    }
+    const sourceOwnerId = source.characters.find(item => item.actions?.includes(action))!.id;
+    const sourceHash = actionDefinitionHash(action);
+    const bindingHash = actionBindingHash(binding.partMap, boneMap);
+    const exactImports = trackBorrowedActions && 'kind' in action ? owner.actions?.filter(candidate => {
+      const stamp = candidate.borrowedAction;
+      return stamp?.sourceProjectId === source.id && stamp.sourceActionId === action.id &&
+        stamp.sourceCharacterId === sourceOwnerId && stamp.sourceDefinitionHash === sourceHash &&
+        stamp.bindingHash === bindingHash &&
+        stamp.targetProjectId === target.id && stamp.targetCharacterId === owner.id && stamp.targetActionId === candidate.id;
+    }) ?? [] : [];
+    if (exactImports.length > 1) {
+      issues.push(`动作“${action.name}”已有多个匹配的借入版本，请先从目标角色选择要放置的动作。`);
+      continue;
+    }
+    if (exactImports.length === 1) {
+      const reused = exactImports[0]!;
+      plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap,
+        name: reused.name, reusedActionId: reused.id });
       continue;
     }
     const prior = plans.filter(plan => plan.characterId === owner.id);
@@ -1647,9 +1669,10 @@ export function buildProjectResourceImportPreview(
   reuseIdenticalAssets = false,
   reuseDefinitions: readonly ProjectResourceReuseSelection[] = [],
   canReuseAsset: (source: Asset, target: Asset) => boolean = () => true,
+  trackBorrowedActions = selections.length === 1 && selections[0]?.kind === 'character-action',
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
-  const actions = planActionImports(sourceProject, targetProject, selections);
+  const actions = planActionImports(sourceProject, targetProject, selections, trackBorrowedActions);
   const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections);
   const reuseAnalysis = analyzeProjectResourceReuse({
     sourceProject,
@@ -1959,8 +1982,10 @@ function remapCharacterActions(
       });
       continue;
     }
+    const { borrowedAction: _borrowedAction, ...definition } = action;
+    void _borrowedAction;
     mapped.push({
-      ...action,
+      ...definition,
       id: nextId,
       animationId: remapAnimation(action.animationId),
       placement: { ...action.placement },
@@ -2090,6 +2115,7 @@ export function buildImportedProjectCandidate(options: {
   reusedCharacters?: ReadonlyMap<string, ProjectResourceReusableDefinition>;
   /** Optional explicit selection list used to avoid creating orphan animations only owned by reused characters. */
   selections?: readonly ProjectResourceImportSelection[];
+  trackBorrowedActions?: boolean;
 }): BuiltProjectResourceImportCandidate {
   const {
     targetProject,
@@ -2101,6 +2127,7 @@ export function buildImportedProjectCandidate(options: {
     reusedAnimations = new Map(),
     reusedCharacters = new Map(),
     selections,
+    trackBorrowedActions = selections?.length === 1 && selections[0]?.kind === 'character-action',
   } = options;
 
   // Template clips/attachments reference their character's internal part,
@@ -3299,17 +3326,30 @@ export function buildImportedProjectCandidate(options: {
     });
   }
 
-  const actionImports = planActionImports(sourceProject, targetProject, selections ?? []);
+  const actionImports = planActionImports(sourceProject, targetProject, selections ?? [], trackBorrowedActions);
   const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections ?? []);
   const actorIssues = [...actionImports.issues, ...actorResources.issues];
   if (actorIssues.length) throw new Error(actorIssues.join('；'));
   const importedActions: NonNullable<BuiltProjectResourceImportCandidate['importedActions']> = [];
   const targetCharacters = targetProject.characters.map(owner => {
-    const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).map(plan => {
+    const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).flatMap(plan => {
+      if (plan.reusedActionId) {
+        importedActions.push({ sourceId: plan.sourceId, characterId: owner.id, actionId: plan.reusedActionId, reused: true });
+        return [];
+      }
       const source = sharedAction(sourceProject, plan.sourceId)!;
       const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId, undefined, id => plan.boneMap[id]!).actions![0]!;
-      importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
-      return { ...mapped, name: plan.name };
+      const sourceOwner = sourceProject.characters.find(item => item.actions?.includes(source))!;
+      const action = CharacterActionSchema.parse({ ...mapped, name: plan.name });
+      importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: action.id });
+      if (!trackBorrowedActions) return [action];
+      return [{ ...action, borrowedAction: {
+        sourceProjectId: sourceProject.id, sourceCharacterId: sourceOwner.id, sourceActionId: source.id,
+        sourceProjectUpdatedAt: sourceProject.updatedAt, sourceDefinitionHash: actionDefinitionHash(source),
+        targetProjectId: targetProject.id, targetCharacterId: owner.id, targetActionId: action.id,
+        bindingHash: actionBindingHash(plan.partMap, plan.boneMap),
+        importedContentHash: borrowedActionContentHash(action),
+      } }];
     });
     additions.push(...importedPrivateActions.get(owner.id) ?? []);
     const resources = actorResources.plans.filter(plan => plan.binding.characterId === owner.id).map(plan =>
@@ -3320,7 +3360,7 @@ export function buildImportedProjectCandidate(options: {
       ...(owner.mode === 'adaptive-parts' && poses.length ? { bodyPoses: [...(owner.bodyPoses ?? []), ...poses] } : {}),
       ...(owner.mode !== 'composite' && skins.length ? { skins: [...(owner.skins ?? []), ...skins] } : {}) };
   });
-  const hasChanges = importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.length > 0 ||
+  const hasChanges = importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.some(item => !item.reused) ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||

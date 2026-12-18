@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import type { Project } from '../../domain/models';
+import type { CharacterAction, Project } from '../../domain/models';
+import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
 import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
@@ -196,7 +197,50 @@ function resourceEvidence(project: Project, resource: Resource) {
     (resource.sourcePin.location && (!shot || resource.sourcePin.location.timeMs >= shot.durationMs)))) return { status: 'stale' as const };
   return { status: 'verified' as const, resource: found };
 }
-function savedActionUse(project: Project, source: Pick<Project, 'id' | 'characters'>, resource: Resource,
+function matchingBorrow(project: Project, characterId: string, action: CharacterAction, source: Pick<Project, 'id'>,
+  sourceOwnerId: string, resource: Resource, currentSource: CharacterAction) {
+  const stamp = action.borrowedAction;
+  if (!stamp || stamp.targetProjectId !== project.id || stamp.targetCharacterId !== characterId ||
+    stamp.targetActionId !== action.id || stamp.sourceProjectId !== source.id ||
+    stamp.sourceCharacterId !== sourceOwnerId || stamp.sourceActionId !== resource.resourceId ||
+    stamp.sourceDefinitionHash !== (resource.sourcePin?.definitionHash ?? fingerprint(currentSource))) return undefined;
+  return stamp;
+}
+
+function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource) {
+  if (resource.kind !== 'character-action') return { status: 'not-an-action' };
+  const owner = project.characters.find(character => character.id === characterId);
+  if (!owner) return { status: 'missing-target' };
+  const sourceOwner = source.characters.find(character => character.actions?.some(action => action.id === resource.resourceId));
+  const sourceAction = sourceOwner?.actions?.find(action => action.id === resource.resourceId);
+  if (!sourceOwner || !sourceAction) return { status: 'source-unavailable' };
+  const owned = new Map((owner.actions ?? []).map(action => [action.id, action]));
+  const actions = (owner.actions ?? []).flatMap(action => {
+    const stamp = matchingBorrow(project, characterId, action, source, sourceOwner.id, resource, sourceAction);
+    if (!stamp) return [];
+    const placements = [];
+    for (const shot of project.shots) {
+      const matchingLayers = new Set(shot.layers.filter(layer => layer.source.kind === 'character' &&
+        layer.source.characterId === characterId).map(layer => layer.id));
+      for (const event of shot.timelineEvents) {
+        if (event.type !== 'character-action' || !matchingLayers.has(event.layerId)) continue;
+        const used = owned.get(event.actionId);
+        const derivative = used && 'kind' in used && used.originActionId === action.id &&
+          used.instanceScope?.layerId === event.layerId;
+        if (event.actionId === action.id || derivative) placements.push({ shotId: shot.id, layerId: event.layerId,
+          eventId: event.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
+          ...(derivative ? { adaptation: 'modified' } : {}) });
+      }
+    }
+    return [{ actionId: action.id, characterId, sourceProjectUpdatedAt: stamp.sourceProjectUpdatedAt,
+      sourceDefinitionHash: stamp.sourceDefinitionHash, placements,
+      adaptation: borrowedActionContentHash(action) === stamp.importedContentHash ? 'as-imported' : 'modified' }];
+  });
+  return { status: actions.some(action => action.placements.length) ? 'placed' :
+    actions.length ? 'imported-not-placed' : 'not-imported', actions };
+}
+
+function savedActionUse(project: Project, source: Project, resource: Resource,
   target: Extract<DesktopSeriesCommand, { action: 'record-resource-use' }>['use']) {
   if (resource.kind !== 'character-action') return undefined;
   const sourceOwners = source.characters.filter(character => character.actions?.some(action => action.id === resource.resourceId));
@@ -208,14 +252,27 @@ function savedActionUse(project: Project, source: Pick<Project, 'id' | 'characte
   const actor = project.characters.find(item => item.id === characterId);
   const event = shot?.timelineEvents.find(item => item.id === target.eventId);
   if (!actor || event?.type !== 'character-action' || event.layerId !== layer.id) return undefined;
+  const action = actor.actions?.find(item => item.id === event.actionId);
+  if (!action) return undefined;
+  const sourceOwner = sourceOwners[0]!;
+  const sourceAction = sourceOwner.actions!.find(item => item.id === resource.resourceId)!;
+  const scopedOriginId = 'kind' in action && action.instanceScope?.layerId === layer.id ? action.originActionId : undefined;
+  const origin = scopedOriginId && actor.actions?.find(item => item.id === scopedOriginId);
+  const stamp = matchingBorrow(project, actor.id, origin || action, source, sourceOwner.id, resource, sourceAction);
+  const persisted = { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs,
+    endMs: event.endMs, definitionHash: fingerprint({ action, event }) };
+  if (stamp) return { ...persisted, characterId: actor.id,
+    adaptation: !origin && borrowedActionContentHash(action) === stamp.importedContentHash ? 'as-imported' as const : 'modified' as const,
+    sourceProjectId: stamp.sourceProjectId, sourceCharacterId: stamp.sourceCharacterId, sourceActionId: stamp.sourceActionId,
+    sourceDefinitionHash: stamp.sourceDefinitionHash, sourceProjectUpdatedAt: stamp.sourceProjectUpdatedAt,
+    // Cross-project transfers do not carry a trusted snapshot of the mutable series location.
+  };
   const provenance = actor.importProvenance;
   const expectedActionId = source.id === project.id ? actor.id === sourceOwners[0]!.id ? resource.resourceId : undefined :
     provenance?.sourceProjectId === source.id && provenance.sourceDefinitionId === sourceOwners[0]!.id
       ? provenance.actionIdMap?.[resource.resourceId] : undefined;
-  const action = actor.actions?.find(item => item.id === event.actionId);
-  if (!action || !expectedActionId || event.actionId !== expectedActionId) return undefined;
-  return { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs, endMs: event.endMs,
-    definitionHash: fingerprint({ action, event }) };
+  if (!expectedActionId || event.actionId !== expectedActionId) return undefined;
+  return persisted;
 }
 function statusOf(resource: Resource): Resource['status'] {
   return resource.approval || resource.status === 'director-approved' ? 'director-approved' :
@@ -375,7 +432,13 @@ export function createDesktopAutomationSeries(options: {
       const verified = await verify(episode);
       if (verified.status !== 'verified') return ok({ evidenceStatus: verified.status });
       if (resourceEvidence(verified.project, resource).status !== 'verified') return ok({ evidenceStatus: 'stale' });
+      const targetEpisode = command.target && series.episodes.find(item => item.episodeId === command.target!.episodeId);
+      const targetCheck = targetEpisode && (targetEpisode === episode ? verified : await verify(targetEpisode));
+      const target = command.target && (targetCheck && targetCheck.status === 'verified'
+        ? borrowedTarget(targetCheck.project, command.target.characterId, verified.project, resource)
+        : { status: targetCheck?.status ?? 'unavailable' });
       return ok({ evidenceStatus: 'verified', projectId: episode.projectId,
+        ...(target ? { target } : {}),
         source: { name: 'resource.source', sourceRoot: verified.root },
         resources: [{ kind: resource.kind === 'recipe' ? 'action-recipe' : resource.kind, id: resource.resourceId }],
         historicalUseSource: { seriesId: command.seriesId, sourceProjectId: episode.projectId, sourceRoot: verified.root,

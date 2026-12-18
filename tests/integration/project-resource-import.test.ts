@@ -1,4 +1,7 @@
-import { duplicateCharacterActionForInstance } from '../../src/domain/services/CharacterActionCopyService';
+import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
+import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
+import type { DesktopSeriesCommand } from '../../src/shared/desktop-automation-series-api';
+import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEdit, writeCharacterActionInstanceValues } from '../../src/domain/services/CharacterActionCopyService';
 import { planCharacterBodyPose } from '../../src/domain/services/CharacterBodyPoseService';
 import { setResourceLibraryCharacterMode } from '../../src/domain/services/ResourceLibraryCharacterSync';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
@@ -366,6 +369,152 @@ describe('ProjectResourceImportService integration', () => {
     expect(reopened.characters).toHaveLength(1);
     expect(reopened.characters[0]!.actions![1]).toMatchObject({ ...action(copied.actionId, targetPart, targetBone), name: 'Wave (2)' });
     expect(reopened.assets).toEqual(project.assets);
+  });
+
+  it('resumes a single borrowed action by saved ID and records only a real placement', async () => {
+    const source = await createSourceFixture(await makeTempDir('panda-borrow-source-'));
+    const target = await createSourceFixture(await makeTempDir('panda-borrow-target-'));
+    const sourceActor = source.sourceProject.characters[0]!;
+    const targetActor = target.sourceProject.characters[0]!;
+    if (sourceActor.mode !== 'adaptive-parts' || targetActor.mode !== 'adaptive-parts') throw new Error('Expected part characters');
+    const sourcePart = sourceActor.parts[0]!.partId, targetPart = targetActor.parts[0]!.partId;
+    const actionId = randomUUID();
+    sourceActor.actions = [{
+      id: actionId, name: '抬跟', kind: 'layered',
+      tracks: [{ partId: sourcePart, property: 'transform.rotationDeg',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 45, interpolationToNext: 'linear' }] }],
+    }];
+    for (const item of [source, target]) {
+      const draft = new ShotService().create(item.sourceProject, { name: '落脚', durationMs: 1000 });
+      item.sourceProject = new LayerService().createFromAdaptiveCharacter(draft, draft.shots[0]!.id,
+        item.sourceProject.characters[0]!.id, { x: 400, y: 300 }).project;
+      await writeFile(path.join(item.sourceRoot, 'project.json'), JSON.stringify(ProjectSchema.parse(item.sourceProject)));
+    }
+    const projects = new ProjectService(), userData = await makeTempDir('panda-borrow-app-');
+    let series = createDesktopAutomationSeries({ userData });
+    type Command = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
+    const call = async (command: Command) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'muse', ...command });
+      if (!result.ok) throw new Error(result.message);
+      return result.data;
+    };
+    for (const [index, work] of [source, target].entries()) {
+      await call({ action: 'link-episode', episode: { episodeId: 'episode-' + index, projectId: work.sourceProject.id,
+        projectRoot: work.sourceRoot, label: 'Episode ' + index, productionOrder: index,
+        story: { start: index * 1000, end: (index + 1) * 1000 } } });
+    }
+    const sourceShot = source.sourceProject.shots[0]!;
+    const resource = { id: 'heel', episodeId: 'episode-0', resourceId: actionId, kind: 'character-action' as const,
+      status: 'unused-candidate' as const, recordedBy: 'Director', suitability: '先抬跟' };
+    await call({ action: 'save-resource', sourceLocation: { shotId: sourceShot.id, timeMs: 0 }, resource });
+    const locate = () => call({ action: 'locate-resource', resourceRecordId: 'heel',
+      target: { episodeId: 'episode-1', characterId: targetActor.id } });
+    expect(await locate()).toMatchObject({ target: { status: 'not-imported' } });
+    const projectRoot = target.sourceRoot;
+    const { project } = await projects.openReadOnly(projectRoot);
+    const scope = { projectRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService: projects,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const chosen = await importer.selectSourceProject(scope, source.sourceRoot, true);
+    if (chosen.status !== 'selected') throw new Error('Expected source selection');
+    const imported = await importer.importResources({ ...scope, sourceToken: chosen.sourceToken,
+      resources: [{ kind: 'character-action', id: actionId,
+        actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] });
+    const targetId = imported.importedActions![0]!.actionId;
+    series = createDesktopAutomationSeries({ userData });
+    expect(await locate()).toMatchObject({ target: { status: 'imported-not-placed',
+      actions: [{ actionId: targetId, characterId: targetActor.id, adaptation: 'as-imported', placements: [] }] } });
+    const importedProject = (await projects.openReadOnly(projectRoot)).project;
+    const shot = importedProject.shots[0]!;
+    const layer = shot.layers.find(item => item.source.kind === 'character' && item.source.characterId === targetActor.id)!;
+    const placed = upsertCharacterActionEvent(importedProject, shot.id, layer.id, { actionId: targetId, startMs: 0, endMs: 500 });
+    await projects.save(projectRoot, placed);
+    const event = placed.shots[0]!.timelineEvents.find(item => item.type === 'character-action' && item.actionId === targetId)!;
+    const use = { episodeId: 'episode-1', shotId: shot.id, layerId: layer.id, eventId: event.id };
+    expect(await locate()).toMatchObject({ target: { status: 'placed',
+      actions: [{ actionId: targetId, placements: [{ shotId: shot.id, layerId: layer.id, eventId: event.id }] }] } });
+    // Updating the present-day location cannot retroactively relabel the imported version.
+    await call({ action: 'save-resource', sourceLocation: { shotId: sourceShot.id, timeMs: 250 }, resource });
+    const recorded = await call({ action: 'record-resource-use', resourceRecordId: 'heel', use });
+    expect(recorded).toMatchObject({
+      status: 'recorded', use: { actionId: targetId, characterId: targetActor.id, adaptation: 'as-imported', sourceActionId: actionId },
+    });
+    expect(recorded.use).not.toHaveProperty('sourceLocation');
+    expect(await call({ action: 'record-resource-use', resourceRecordId: 'heel', use })).toMatchObject({ status: 'already-recorded' });
+    expect(await call({ action: 'query', resourceStatus: 'used' })).toMatchObject({
+      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'verified' }] }],
+    });
+
+    const reloaded = (await projects.openReadOnly(projectRoot)).project;
+    const retryScope = { ...scope, project: reloaded, baseRevision: 1 };
+    const retry = new ProjectResourceImportService({ projectService: projects,
+      getCurrentProjectSnapshot: () => ({ project: reloaded, revision: 1, openInstanceId: 8 }) });
+    const secondSource = await retry.selectSourceProject(retryScope, source.sourceRoot, true);
+    if (secondSource.status !== 'selected') throw new Error('Expected source selection');
+    const retryRequest = { ...retryScope, sourceToken: secondSource.sourceToken,
+      resources: [{ kind: 'character-action' as const, id: actionId,
+        actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
+    const savedPath = path.join(projectRoot, 'project.json');
+    const beforeRetry = await readFile(savedPath, 'utf8');
+    expect(retry.previewImport(retryRequest)).toMatchObject({ actionPlans: [{ reusedActionId: targetId }] });
+    expect(await retry.importResources(retryRequest)).toMatchObject({
+      savedRevision: retryScope.baseRevision, importedActions: [{ actionId: targetId, reused: true }],
+    });
+    expect(await readFile(savedPath, 'utf8')).toBe(beforeRetry);
+
+    const duplicate = duplicateCharacterActionForInstance(reloaded, use);
+    const edit = resolveCharacterActionInstanceEdit(duplicate.project, shot.id, layer.id, 250);
+    if (!edit) throw new Error('Expected an editable borrowed action copy');
+    await projects.save(projectRoot, writeCharacterActionInstanceValues(duplicate.project, edit, targetPart,
+      { 'transform.rotationDeg': 60 }));
+    expect(await locate()).toMatchObject({ target: { status: 'placed', actions: [{ actionId: targetId,
+      placements: [{ eventId: event.id, actionId: duplicate.actionId, adaptation: 'modified' }] }] } });
+    expect(await call({ action: 'query', resourceStatus: 'used' })).toMatchObject({
+      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'stale' }] }],
+    });
+
+    // Same ID and name, edited track: a new version is not an interrupted import.
+    const sourceSave = (await projects.openReadOnly(source.sourceRoot)).project;
+    const revised = ProjectSchema.parse({ ...sourceSave, characters: sourceSave.characters.map(actor =>
+      actor.id !== sourceActor.id ? actor : { ...actor, actions: actor.actions?.map(action =>
+        action.id !== actionId || !('kind' in action) ? action : { ...action, tracks: action.tracks.map(track =>
+          ({ ...track, keys: track.keys.map(key => ({ ...key, value: key.value + 5 })) })) }) }) });
+    await projects.save(source.sourceRoot, revised);
+    const newest = (await projects.openReadOnly(projectRoot)).project;
+    const newestScope = { ...retryScope, project: newest, baseRevision: 2 };
+    const newestImport = new ProjectResourceImportService({ projectService: projects,
+      getCurrentProjectSnapshot: () => ({ project: newest, revision: 2, openInstanceId: 8 }) });
+    const thirdSource = await newestImport.selectSourceProject(newestScope, source.sourceRoot, true);
+    if (thirdSource.status !== 'selected') throw new Error('Expected updated source selection');
+    const versionRequest = { ...retryRequest, ...newestScope, sourceToken: thirdSource.sourceToken };
+    expect(newestImport.previewImport(versionRequest).actionPlans?.[0]?.reusedActionId).toBeUndefined();
+    const newVersion = await newestImport.importResources(versionRequest);
+    const nextId = newVersion.importedActions![0]!.actionId;
+    expect(nextId).not.toBe(targetId);
+    const afterVersion = (await projects.openReadOnly(projectRoot)).project;
+    expect(afterVersion.characters.find(item => item.id === targetActor.id)?.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: targetId, name: '抬跟' }),
+      expect.objectContaining({ id: nextId, name: '抬跟 (2)', tracks: [expect.objectContaining({
+        keys: [expect.objectContaining({ value: 5 }), expect.objectContaining({ value: 50 })],
+      })] }),
+    ]));
+    expect(await locate()).toMatchObject({ evidenceStatus: 'stale' });
+
+    // Adding another selection preserves the standard copy semantics for mixed imports.
+    const mixedScope = { ...retryScope, project: afterVersion, baseRevision: 3 };
+    const mixedImporter = new ProjectResourceImportService({ projectService: projects,
+      getCurrentProjectSnapshot: () => ({ project: afterVersion, revision: 3, openInstanceId: 8 }) });
+    const mixedSource = await mixedImporter.selectSourceProject(mixedScope, source.sourceRoot, true);
+    if (mixedSource.status !== 'selected') throw new Error('Expected mixed source selection');
+    const image = mixedSource.items.find(item => item.kind === 'image' && item.supported)!;
+    const mixedRequest = { ...mixedScope, sourceToken: mixedSource.sourceToken,
+      resources: [...retryRequest.resources, { kind: 'image' as const, id: image.id }] };
+    expect(mixedImporter.previewImport(mixedRequest).actionPlans?.[0]?.reusedActionId).toBeUndefined();
+    const mixed = await mixedImporter.importResources(mixedRequest);
+    const mixedId = mixed.importedActions![0]!.actionId;
+    expect(mixedId).not.toBe(nextId);
+    expect(mixed.project.characters.find(item => item.id === targetActor.id)?.actions?.find(item => item.id === mixedId))
+      .not.toHaveProperty('borrowedAction');
   });
 
   it('publishes native body poses and skins and attaches each to a corresponding part on the target rig', async () => {
