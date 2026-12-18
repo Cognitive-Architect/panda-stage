@@ -75,7 +75,11 @@ export function useDesktopAutomation(state: EditorState): void {
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
         const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
-        if (request.productionOperationId && (!genesisScript || request.command.name !== 'script.apply')) {
+        // Main can dispatch native revise units or Genesis scripts under a
+        // production operation. Only scripts depend on the Genesis controller;
+        // the synchronous director executor checks the live session and revision.
+        const name = request.command.name;
+        if (request.productionOperationId && name !== 'director.unit.apply' && (name !== 'script.apply' || !genesisScript)) {
           bridge?.respond({ requestId: request.requestId, result: { ok: false,
             code: 'UNAVAILABLE', message: 'Formal Genesis production is not available.' } });
           continue;
@@ -85,7 +89,6 @@ export function useDesktopAutomation(state: EditorState): void {
             result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
           continue;
         }
-        const name = request.command.name;
         // Main freezes the committed revision for observeAfter. Publish the editor
         // snapshot before replying, without turning a sync failure into a failed edit.
         const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
