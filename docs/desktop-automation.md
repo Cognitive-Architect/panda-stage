@@ -71,6 +71,9 @@ Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，�
 
 连续画格用 `continuous: {startFrame, endFrame}` 代替 `samples`，帧编号从 0 起，包含两端（最多两批共 24 帧）。工作台选段、缺帧提示和播放窗口沿用时间轴的 F 编号（例如 F20–F38）。可将 `setId` 作为一个候选编号观察未编辑原版。连续观察不传固定 `region`；可传 `continuous.follow`，给出同尺度的 `width/height`，以及已校准的 `targets`（`layerId`、可选 `boneId`、局部 `offsetX/offsetY`）或各版 `tracks`（同一输出像素坐标的 `candidateId/frames/frameIndex/points`）。已给定的画格校准优先；目标遗失或无法同框则保留原景。回执带 `frameIndexes`、实际画格、每帧框位置与缺失范围。检查实际缺帧范围后可在相同完整请求中给出 `continuous.retryOf` 和新 jobId，保留同一镜头、候选、版本、范围及输出设置，只补缺失画格并生成新的对照结果。已核验画格与同期声直接沿用；媒体不能证明与原观察一致时不补取该段，可明确发起新的完整观察。可用的 `playbackPath` 是临时本地同步画格对照，支持原速、慢放、循环与单帧。同期声由该版冻结的正式混音计算，只播放选中版，声音准备失败时分版返回 `audioError`，画格仍可查看。
 
+
+连续对照可传 `continuous.alignFootContactLayerId` 选择有落脚标注的角色，以请求列表首版为参照，按同侧、同次、同阶段对齐；只在相邻可信配对之间换算，不猜测缺步或延长尾段。播放器保留「真实时间／落脚对齐」两档，未配对仍可看原时钟画格。若该角色的已捕获动作绑定了可验证的导入参考，或已有按原素材摘要核实的落脚标记，同时显示参考原帧；参考按媒体自身时钟播放，不使用动作实例变速替代原速。素材变更、参考范围或帧不可用时不换用同名素材。对齐不拉伸同期声，切回真实时间可继续听选中版。回执每版的 `alignment` 包含原始镜头时间、参考帧及帧率、未配对事件、可核对的动作实例／可编辑源帧、声音及运镜位置。用 `navigate` 的 `shotId / layerId / timeMs` 返回当前工程的正式时间轴；工作台回跳会检查目标还在当前版本，不会把候选专属差异当作已采纳的键。
+
 ## 系列场记
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。

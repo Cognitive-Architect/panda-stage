@@ -379,6 +379,7 @@ async function initialize(): Promise<void> {
     () => !exportService?.reservesFrameRenderer(),
     signal => exportService!.acquireForegroundRenderer(signal),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
+    (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

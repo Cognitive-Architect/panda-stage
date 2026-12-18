@@ -37,15 +37,24 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
   for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
   const audioId = randomUUID();
+  const landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
+  const timelineMarkers = [{ id: landingId, name: '左脚 1', timeMs: frameTimeMs(20), footContact: {
+    layerId: IDS.layerChar, side: 'left', occurrence: 1, phase: 'landing', origin: 'observed',
+    source: { version: referenceHash, frame: 25, fps: 30 },
+  } }];
   const project = ProjectSchema.parse({
     ...source,
     characters: [{ ...source.characters[0], baseAssetId: IDS.assetBg,
       expressions: [{ ...source.characters[0]!.expressions?.[0], assetId: IDS.assetBg }] }],
     assets: [{ ...source.assets[0], relativePath: 'assets/prop.png',
       width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') },
+      { id: referenceId, kind: 'video', name: 'Reference test clip', relativePath: 'assets/reference.mp4',
+        mimeType: 'video/mp4', width: 2, height: 2, sha256: referenceHash,
+        videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 30 }, startTick: 0, endTick: 90,
+          presentationTicks: Array.from({ length: 90 }, (_, i) => i), hasAudio: false } },
       ...(testAudio ? [{ id: audioId, kind: 'audio', name: 'SFX', relativePath: 'assets/sfx.wav',
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') }] : [])],
-    shots: [{ ...source.shots[0], backgroundLayerId: null, ...(testAudio && { audioClips: [
+    shots: [{ ...source.shots[0], backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
       { id: randomUUID(), name: 'SFX', assetId: audioId, role: 'sfx', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1 },
     ] }), layers: [{ ...source.shots[0]!.layers[2], depth: 0 }] }],
   });
@@ -113,7 +122,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   }, candidateRoot => {
     const current = editorProjectStore.getSnapshot();
     return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
-  }, dir);
+  }, dir, undefined, undefined, undefined, async (_snapshot, request) => {
+    const image = request as { assetId: string; sha256: string };
+    expect(image.assetId).toMatch(new RegExp('^' + referenceId + '#frame:[0-9]+$'));
+    expect(image.sha256).toBe(referenceHash);
+    return { ok: true, status: 'ready', assetId: image.assetId, mimeType: 'image/png', width: 2, height: 2,
+      byteLength: png.length, bytes: Uint8Array.from(png) };
+  });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
     frameObservation: observation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   const jobId = randomUUID();
@@ -187,7 +202,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const continuousCandidates = [started.setId, ...candidateIds.slice(0, 4)];
     const continuousAction = {
       ...action, jobId: continuousId, candidateIds: continuousCandidates, samples: undefined,
-      continuous: { startFrame: 20, endFrame: 38, follow: { width: 2, height: 2,
+      continuous: { startFrame: 20, endFrame: 38, alignFootContactLayerId: IDS.layerChar, follow: { width: 2, height: 2,
         tracks: [{ candidateId: started.setId, frames: [{ frameIndex: 20, points: [{ x: 1, y: 1 }] }] }],
       } },
     };
@@ -198,6 +213,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       reusedFrozenImageReads: testAudio ? 14 : 9 });
     expect(loads).toHaveLength(count + 10);
     expect(continuous.candidates[0].label).toBe('原版');
+    expect(continuous.candidates[1].alignment).toMatchObject({
+      contacts: [{ markerId: landingId, shotId: IDS.shot, layerId: IDS.layerChar, source: { frame: 25, fps: 30 } }],
+      alignedFrames: [{ frameIndex: 20, timeMs: frameTimeMs(20), deltaMs: 0 }, ...Array(18).fill(null)],
+      unmatchedReference: [], unmatchedCandidate: [],
+    });
     for (const [index, candidate] of continuous.candidates.entries()) {
       expect(candidate.id).toBe(continuousCandidates[index]);
       expect(candidate.frames.map((frame: { frameIndex: number }) => frame.frameIndex)).toEqual(Array.from({ length: 19 }, (_, i) => 20 + i));
@@ -210,7 +230,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     }
     expect(continuous.candidates[0].frames[0].region).toEqual({ x: 0, y: 0, width: 2, height: 2 });
     expect(continuous.candidates[0].frames[1].region).toBeNull();
-    expect(await readFile(continuous.playbackPath, 'utf8')).toContain('连续排练对照');
+    const playback = await readFile(continuous.playbackPath, 'utf8');
+    expect(playback).toContain('连续排练对照');
+    expect(playback).toContain('<option value="aligned">落脚对齐</option>');
+    expect(playback).toContain('参考原片');
+    expect(playback).toMatch(/comparison-reference-[a-f0-9-]+\.png/u);
+    expect(continuous.reference.aligned[0]).toMatchObject({ frame: 25, sourceTimeMs: 1000 * 25 / 30, deltaMs: 0 });
+    expect(playback).toContain('对齐不拉伸同期声');
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(observation.controls(continuousId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 'open')).toMatchObject({ ok: false });
     expect(observation.controls(continuousId, root, session, revision, 'open')).toMatchObject({ ok: true, data: { playbackPath: continuous.playbackPath } });

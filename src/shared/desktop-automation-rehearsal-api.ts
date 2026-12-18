@@ -129,6 +129,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
+    alignFootContactLayerId: z.uuid().optional(),
     // Optional explicitly calibrated shoe anchors in composed output pixels.
     follow: z.strictObject({
       width: z.int().min(2).max(8192), height: z.int().min(2).max(8192),

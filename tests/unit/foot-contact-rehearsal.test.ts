@@ -34,7 +34,7 @@ function fixture() {
     { actionId: sourceAction, startMs: 0, endMs: times(35) });
   const targetShot = withAction.shots.find(row => row.id === fixture.shotId)!;
   const sourceEvent = targetShot.timelineEvents.find(row => row.type === 'character-action' && row.actionId === sourceAction)!;
-  const mat = (project: Project, frame: number, boneId = leftFoot) => {
+  const mat = (project: Project, frame: number, boneId: string = leftFoot) => {
     const shot = project.shots.find(row => row.id === fixture.shotId)!;
     const layer = evaluateShotAtTime(shot, times(frame), project).layers.find(row => row.id === fixture.layerId)!;
     const bone = layer.characterBonePose!.find(row => row.boneId === boneId)!;

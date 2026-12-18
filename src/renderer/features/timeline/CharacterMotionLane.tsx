@@ -81,7 +81,7 @@ import {
   type MotionKeyRetimeDetail,
 } from './MotionKeyLaneControl';
 import { PositionLaneErrorNotice } from './PositionLane';
-import { timelineUiStore } from './timelineUiStore';
+import { timelineUiStore, type MotionSourceKeyJump } from './timelineUiStore';
 
 export interface CharacterMotionLaneProps {
   project: Project;
@@ -554,6 +554,8 @@ export function CharacterMotionLane({
     timelineUiStore.subscribe,
     () => timelineUiStore.getSnapshot().characterMotionRevealNonce,
   );
+  const sourceJump = useSyncExternalStore(timelineUiStore.subscribe, () => timelineUiStore.getSnapshot().motionSourceKeyJump);
+  const applySourceJump = useRef<((request: MotionSourceKeyJump) => void) | undefined>(undefined);
   const [groupExpanded, setGroupExpanded] = useState(true);
   const [selectedKey, setSelectedKey] = useState<MotionKeySelection | null>(null);
   const [dragPreview, setDragPreview] = useState<MotionKeyDragPreview | null>(null);
@@ -708,6 +710,15 @@ export function CharacterMotionLane({
     lastFocusedKeyRef.current = focusKey;
     focusSelectedPartRow(selectedRowRef.current);
   }, [groupExpanded, layer, nodeId, revealNonce, selectedBoneId, shot.id]);
+
+  useLayoutEffect(() => {
+    if (!sourceJump || !layer || !view?.nodes.length || sourceJump.layerId !== layer.id || sourceJump.shotId !== shot.id ||
+      sourceJump.instanceId !== instanceId || sourceJump.projectId !== project.id) return;
+    if (authoringSuspended || productPreviewOpen || playbackActive) return;
+    if (snapshot?.revision === sourceJump.revision) applySourceJump.current?.(sourceJump);
+    timelineUiStore.requestMotionSourceKeyJump(undefined);
+  }, [sourceJump, layer, view?.nodes.length, shot.id, instanceId, project.id, snapshot?.revision,
+    authoringSuspended, playbackActive, productPreviewOpen]);
 
   if (!layer || !view?.nodes.length) return null;
 
@@ -1093,11 +1104,11 @@ export function CharacterMotionLane({
     adapterForTarget(targetKey).select(targetKey);
   };
 
-  const activateKey = (targetKey: string, timeMs: number, shiftKey = false): void => {
+  const activateKey = (targetKey: string, timeMs: number, shiftKey = false, preferredSource?: CharacterActionInstanceKeyRef): void => {
     setError(null);
     selectionStore.selectRootKeys([]);
     selectTarget(targetKey);
-    const instanceRef = resolveInstanceRefAt(targetKey, timeMs);
+    const instanceRef = preferredSource ?? resolveInstanceRefAt(targetKey, timeMs);
     if (instanceRef) {
       if (explicitAction) selectionStore.selectCharacterAction(instanceRef.eventId);
       // #1507 G1: capture the complete source identity, not just a part + time.
@@ -1158,6 +1169,17 @@ export function CharacterMotionLane({
       return nextTimes.length > 0 ? { targetId: targetKey, timesMs: nextTimes } : null;
     });
   };
+  applySourceJump.current = request => {
+    const targetKey = 'partId' in request.target ? request.target.partId : boneTargetKey(request.target.boneId);
+    const refs = instanceKeyRefsFor(targetKey);
+    const source = refs?.find(ref => ref.eventId === request.eventId && ref.actionId === request.actionId &&
+      ref.loopIndex === request.loopIndex && ref.sourceFrameTimeMs === request.sourceFrameTimeMs);
+    if (source) {
+      setGroupExpanded(true);
+      activateKey(targetKey, source.shotTimeMs, false, source);
+    }
+  };
+
 
   const copySelectedPose = (): void => {
     if (!activeTarget || singleSelectedKeyTime === null) return;

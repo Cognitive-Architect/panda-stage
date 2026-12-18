@@ -15,15 +15,16 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const submit = vi.fn(async () => ({
     ok: true as const,
-    data: { status: 'partial', playbackAvailable: true,
+    data: { revision: 4, status: 'partial', playbackAvailable: true,
       candidates: [{ id: candidateId, label: '版本 A', completedFrames: 18, totalFrames: 19,
         missing: [{ startFrame: 23, endFrame: 23 }] }] },
   }));
   try {
-    await act(async () => root.render(createElement(RehearsalObservationControls, {
-      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '版本 A' }],
+    const render = (revision: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision, session, candidates: [{ id: candidateId, label: '版本 A' }],
       currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
     })));
+    await render(4);
     const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
     expect([start?.value, end?.value, start?.min, end?.max]).toEqual(['20', '38', '0', '43']);
     const button = [...host.querySelectorAll('button')].find(row => row.textContent === '连续对照');
@@ -41,6 +42,9 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
     });
     expect(start?.value).toBe('');
     expect(button?.disabled).toBe(true);
+    await render(5);
+    expect(host.textContent).not.toContain('缺 F23');
+    expect(host.textContent).not.toContain('播放对照');
   } finally {
     await act(async () => root.unmount());
     host.remove();

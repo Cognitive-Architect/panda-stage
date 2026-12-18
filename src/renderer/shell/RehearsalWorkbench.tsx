@@ -1,15 +1,22 @@
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
-import { RehearsalObservationControls } from './RehearsalObservationControls';
+import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { Shot } from '../../domain/models/shot';
 import type { RehearsalSelector } from '../../domain/models/shotTake';
 import type { Project } from '../../domain/models/project';
-import { useTimelineUi } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
 import type { DesktopRehearsalSchema, DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
 import { Button, useConfirmDialog } from '../ui';
 import './rehearsal-workbench.css';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { selectionStore } from '../stores/selectionStore';
+import { audioClipSelectionStore } from '../stores/audioClipSelectionStore';
+import { dialogueSelectionStore } from '../stores/dialogueSelectionStore';
+import { shotStore } from '../stores/shotStore';
+import { selectCameraTimelineTarget } from '../features/timeline/cameraTimelineSelection';
+import { footContactObservation } from '../../domain/services/FootContactAlignment';
 
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
@@ -158,6 +165,63 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
     return () => { active = false; };
   }, [revision, session, offset]);
+
+  function jumpToContact(target: ObservedContactTarget, jump: ContactJump, receiptRevision: number) {
+    const current = editorProjectStore.getEditingSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== revision || receiptRevision !== revision ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== target.shotId) {
+      setError('工程或镜头已变更，请重新观察。');
+      return;
+    }
+    const currentShot = current.project.shots.find(row => row.id === target.shotId);
+    if (!currentShot) { setError('所选镜头已不存在。'); return; }
+    const actual = footContactObservation(current.project, currentShot, target.layerId, target.timeMs, target.timeMs)
+      .find(contact => contact.markerId === target.markerId && contact.side === target.side &&
+        contact.occurrence === target.occurrence && contact.phase === target.phase);
+    if (!actual) { setError('此落脚只在该候选中，请保留或采纳后重新定位。'); return; }
+    if (jump.kind === 'action') {
+      const expected = target.placements.find(row => row.eventId === jump.eventId);
+      const placement = actual.placements.find(row => row.eventId === jump.eventId);
+      if (!expected || !placement || JSON.stringify(placement) !== JSON.stringify(expected)) {
+        setError('这个候选的动作来源与当前时间轴不同，请先保留或采纳。');
+        return;
+      }
+      audioClipSelectionStore.clear();
+      dialogueSelectionStore.clear();
+      selectionStore.select(actual.layerId);
+      selectionStore.selectCharacterAction(placement.eventId);
+      timelineUiStore.seek(actual.timeMs, currentShot.durationMs);
+      if (placement.instanceEditable && placement.keyedPartIds.length + placement.keyedBoneIds.length === 1) {
+        const keyTarget = placement.keyedPartIds.length ? { partId: placement.keyedPartIds[0]! } : { boneId: placement.keyedBoneIds[0]! };
+        if ('partId' in keyTarget) selectionStore.selectCharacterPart(keyTarget.partId!);
+        else selectionStore.selectBone(keyTarget.boneId);
+        timelineUiStore.requestMotionSourceKeyJump({ projectId: session.projectId, instanceId: session.instanceId,
+          revision: receiptRevision, shotId: actual.shotId, layerId: actual.layerId,
+          eventId: placement.eventId, actionId: placement.actionId, loopIndex: placement.loopIndex,
+          sourceFrameTimeMs: placement.sourceFrameTimeMs, target: keyTarget });
+        timelineUiStore.setExpanded(true);
+        timelineUiStore.revealCharacterMotionPart();
+      }
+    } else if (jump.kind === 'audio') {
+      const clip = actual.audio.find(row => row.id === jump.id);
+      if (!clip || clip.timeMs !== target.audio.find(row => row.id === jump.id)?.timeMs) {
+        setError('当前时间轴没有同一联动声音位置。'); return;
+      }
+      selectionStore.clear();
+      dialogueSelectionStore.clear();
+      audioClipSelectionStore.select(clip.id);
+      timelineUiStore.seek(clip.timeMs, currentShot.durationMs);
+    } else if (jump.kind === 'camera') {
+      if (!actual.camera.includes(jump.timeMs)) { setError('当前时间轴没有同一联动运镜键。'); return; }
+      selectCameraTimelineTarget(currentShot, jump.timeMs);
+    } else {
+      audioClipSelectionStore.clear();
+      dialogueSelectionStore.clear();
+      selectionStore.select(actual.layerId);
+      timelineUiStore.seek(actual.timeMs, currentShot.durationMs);
+    }
+    onClose();
+  }
 
   function handle(task: (run: Run) => Promise<void>, showConflicts = false) {
     if (!session || pending) return;
@@ -385,6 +449,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       <RehearsalObservationControls key={setId} setId={setId} shotId={shot.id} revision={revision}
         session={session} candidates={candidates} currentFrame={currentFrame} frameCount={frameCount}
         output={{ width: 960, height: 540 }} followTargets={followTargets}
+        contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
+          shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
+        jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {
           const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
