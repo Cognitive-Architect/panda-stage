@@ -12,6 +12,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ProjectIpcHandlerDependencies {
+  seriesContinuity?: ReturnType<typeof import('./desktop-automation-series').createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
@@ -229,6 +230,15 @@ export function registerProjectIpcHandlers(
       }
     },
   );
+
+  ipc.handle(projectInvoke.seriesPerformance, async (event, rawRequest: unknown) => {
+    const contract = projectInvoke.seriesPerformance;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const { command, editor } = contract.request.parse(rawRequest);
+    const response = dependencies.seriesContinuity ? await dependencies.seriesContinuity(command, editor) :
+      { ok: false, code: 'UNAVAILABLE', message: '当前设备没有场记服务。' };
+    return contract.response.parse(response);
+  });
 
   ipc.handle(
     projectInvoke.seriesProduction,

@@ -18,6 +18,7 @@ import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
+import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
@@ -553,7 +554,14 @@ async function initialize(): Promise<void> {
   });
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
     root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
+  const seriesContinuity = createDesktopAutomationSeries({
+    userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
+    exportUsesJobId: id => desktopExportJobs?.has(id) === true,
+    readLiveOpeningSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+  });
+  let desktopExportJobs: ReturnType<typeof createDesktopExportJobs> | undefined;
   removeProjectIpcHandlers = registerProjectIpcHandlers({
+    seriesContinuity,
     seriesProduction,
     getMainWindow: () => mainWindow,
     projectService,
@@ -1165,6 +1173,8 @@ async function initialize(): Promise<void> {
     );
 
   try {
+    desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
+      projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService);
     stopDesktopAutomation = await startDesktopAutomation({
       ipcMain,
       getWindow: () => mainWindow,
@@ -1176,6 +1186,7 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
+      seriesContinuity,
       seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
@@ -1186,8 +1197,7 @@ async function initialize(): Promise<void> {
       frameObservation: frameObservationJobs ?? undefined,
       idleRenderer: idleRendering,
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
-      exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
+      exportJobs: desktopExportJobs,
       resourceLibrary: async (root, command) => {
         const target = resourceLibrary.readSnapshot(root);
         if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||

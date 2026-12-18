@@ -304,6 +304,7 @@ export async function startDesktopAutomation(options: {
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
   seriesDelivery?: import('../services/SeriesDeliveryService').SeriesDeliveryService;
+  seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -317,7 +318,7 @@ export async function startDesktopAutomation(options: {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
-  const seriesContinuity = createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
+  const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
     exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveSeriesSnapshot });
   const directorReviews = createDirectorReviewStore(options.userData);
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
