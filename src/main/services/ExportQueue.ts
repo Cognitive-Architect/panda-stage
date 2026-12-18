@@ -595,8 +595,9 @@ export class ExportQueue {
         entry.completedAt = new Date().toISOString();
         if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
         if (record?.exportStats) {
-          const { elapsedMs, renderedFrames, encoderInputFrames, encodedReuseFrames, route } = record.exportStats;
-          entry.stats = { elapsedMs, renderedFrames, encoderInputFrames, encodedReuseFrames, route };
+          const { intervals, renderedByShot, ...summary } = record.exportStats;
+          void intervals; void renderedByShot;
+          entry.stats = summary;
         }
       });
       if (!input.candidate.pngSequence) this.onCompleted?.(outputPath);

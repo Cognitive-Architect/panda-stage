@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
 import type { FrozenExportInput, TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
-import type { FullProbeExportResult } from '../../src/main/services/ExportService';
+import type { ExportJobRecord, FullProbeExportResult } from '../../src/main/services/ExportService';
 import { QueueIndexSchema, QueuePageSchema, QueueReceiptSchema, type QueueIndex, type QueueSubmission } from '../../src/shared/export-queue';
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -36,6 +36,7 @@ function queueHarness() {
   const started: string[] = [];
   let busy = false;
   let canCancel = true;
+  let stats: ExportJobRecord['exportStats'];
   let process: { done: () => void; cancel: () => void } | undefined;
   const startFormalExport = ({ candidate }: FrozenExportInput) => {
     if (process) throw new Error('Concurrent renderer');
@@ -47,11 +48,11 @@ function queueHarness() {
       };
     }) };
   };
-  const exporter = { getJob: () => null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: startFormalExport,
+  const exporter = { getJob: () => stats ? { exportStats: stats, totalFrames: 72, completedFrames: 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: startFormalExport,
     interruptIdle: async () => undefined, cancelJob: () => { if (canCancel) process?.cancel(); return canCancel; } };
   const make = () => new ExportQueue(store, exporter, () => busy);
   let queue = make();
-  return { store, started, errors, snapshot, setBusy: (value: boolean) => { busy = value; },
+  return { store, started, errors, snapshot, setStats: (value: ExportJobRecord['exportStats']) => { stats = value; }, setBusy: (value: boolean) => { busy = value; },
     finishing: () => { canCancel = false; }, finish: () => process!.done(),
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
@@ -168,4 +169,22 @@ it('keeps a changed target for review, bounds temporary failures and delivers th
   q.finish();
   await tick();
   expect((await q.page()).counts).toEqual({ completed: 2, failed: 1 });
+});
+
+it('keeps distinct picture reuse, mux and fallback measurements in the reopened formal queue', async () => {
+  const q = queueHarness(), request = order();
+  await q.reopen();
+  q.setStats({ elapsedMs: 812, intervals: { muxMs: 155 }, renderedFrames: 0, discardedCaptures: 2,
+    visualReuseFrames: 0, checkpointFrames: 0, encodedReuseFrames: 72, repeatedSegmentFrames: 0, encoderInputFrames: 0,
+    encoderInputBytes: 0, route: 'track', soundtrack: 'mixed', avMux: 'performed', checkpoint: 'available', fallbacks: ['edition-verification'] });
+  await q.submit(request);
+  await tick();
+  expect(q.started).toEqual([request.jobId]);
+  q.finish();
+  await tick();
+  await q.reopen();
+  expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
+    renderedFrames: 0, visualReuseFrames: 0, checkpointFrames: 0, encoderInputFrames: 0,
+    encodedReuseFrames: 72, soundtrack: 'mixed', avMux: 'performed', fallbacks: ['edition-verification'],
+  } });
 });

@@ -46,7 +46,14 @@ export const QueueItemSchema = z.strictObject({
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
-    encodedReuseFrames: z.number(), route: z.string() }).optional(),
+    encodedReuseFrames: z.number(), route: z.string(),
+    visualReuseFrames: z.number().int().nonnegative().optional(), checkpointFrames: z.number().int().nonnegative().optional(),
+    encodedSegmentsReused: z.number().int().nonnegative().optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
+    discardedCaptures: z.number().int().nonnegative().optional(), encoderInputBytes: z.number().nonnegative().optional(),
+    soundtrack: z.enum(['reused', 'mixed']).optional(),
+    avMux: z.enum(['performed', 'unchanged-edition', 'not-needed']).optional(),
+    checkpoint: z.string().optional(), fallbacks: z.array(z.string()).optional(),
+  }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
 export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });

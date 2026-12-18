@@ -37,6 +37,36 @@ function ReviewDetails({ report }: { report: ReviewResult }) {
   </section>;
 }
 
+const pipelineFallbacks: Record<string, string> = {
+  segments: '独立片段不能安全拼接，改用普通编码',
+  hardware: '设备编码未通过，改用软件',
+  rgba: 'RGBA 输入失败，改用 PNG',
+  'png-stream': 'PNG 流失败，改用帧序列',
+  soundtrack: '已留存的声轨未通过核对，重新混音',
+  'edition-verification': '留存成片未通过核对，重新封装',
+  'picture-track-verification': '留存画轨未通过核对，重新检查可用帧和片段',
+};
+
+function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> }) {
+  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: '帧序列编码' };
+  return <details>
+    <summary>复用与重做</summary>
+    <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
+    <div>复用已编码画面 {stats.encodedReuseFrames} 帧
+      {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
+    {(stats.visualReuseFrames !== undefined || stats.checkpointFrames !== undefined) && <div>
+      {stats.visualReuseFrames !== undefined && `单帧复用 ${stats.visualReuseFrames} 帧`}
+      {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
+    </div>}
+    {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
+    {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
+      stats.avMux === 'unchanged-edition' ? '沿用原成片' : '无需合并独立声轨'}</div>}
+    {!!stats.discardedCaptures && <div>回退前丢弃 {stats.discardedCaptures} 次绘制</div>}
+    {!!stats.fallbacks?.length && <ul>{stats.fallbacks.map((fallback, index) =>
+      <li key={fallback + index}>{pipelineFallbacks[fallback] ?? '此路径未通过核对，改用兼容路径'}</li>)}</ul>}
+  </details>;
+}
+
 export type DeliveryDraftLocator = { projectId: string; shotId: string; draftId: string };
 type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => void };
 
@@ -213,6 +243,7 @@ export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openIm
             </span>}
             {item.media?.warnings.length ? <span className="export-queue-reason">请复核音画起点和时长</span> : null}
             {item.review?.excerpts?.length === 0 && <span>未生成对照片</span>}
+            {item.stats && <PipelineDetails stats={item.stats} />}
             {item.reason && <span className="export-queue-reason">{!item.snapshotId && !item.sourceJobId && retry ? '请核对素材和位置后重新提交。' : queueProblem(item.reason)}</span>}
           </div>
           <div className="export-queue-progress">

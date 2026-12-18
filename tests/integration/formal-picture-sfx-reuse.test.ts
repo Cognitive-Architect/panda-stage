@@ -1,0 +1,133 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema, type Project } from '../../src/domain';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import type { ExportScope } from '../../src/shared/export-preparation-types';
+import { buildProject } from '../unit/domain/testProject';
+
+const run = promisify(execFile);
+const onWindows = process.platform === 'win32';
+const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after independent Foley changes in a formal %s', async kind => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-verified-foley-picture-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const ffmpegPath = path.isAbsolute(executable) ? executable : (await run('which', [executable], { timeout: 5000 })).stdout.trim();
+    const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const [audioId, shotA, shotB, sequenceId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const inputAsset = { id: audioId, kind: 'audio' as const, name: '碰撞', relativePath: 'assets/impact.wav',
+      mimeType: 'audio/wav', durationMs: 250 };
+    const base = buildProject();
+    const original = base.shots[0]!;
+    const shots = [shotA, shotB].map((id, i) => ({
+      ...original, id, name: 'Cut ' + i, durationMs: 1250, dialogues: [], timelineEvents: [],
+      layers: original.layers.filter(layer => layer.source.kind === 'asset'),
+      audioClips: i === 0 ? [{ id: randomUUID(), name: '碰撞', assetId: audioId, role: 'sfx' as const,
+        startMs: 250, endMs: 500, offsetMs: 0, volume: 1 }] : [],
+    }));
+    const scope: ExportScope = kind === 'sequence' ? { kind, sequenceId } : { kind, shotId: shotA };
+    const project = ProjectSchema.parse({ ...base, shots, assets: [...base.assets, inputAsset], activeEditorialSequenceId: kind === 'sequence' ? sequenceId : undefined,
+      editorialSequences: kind === 'sequence' ? [{ id: sequenceId, name: '全片', occurrences: shots.map(shot => ({
+        id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
+      })) }] : [] });
+    const image = encodeRgbaPng({ width: 16, height: 16, data: Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : 18) });
+    const pictures: FrozenExportInput['media'] = [...new Set(shots[0]!.layers.flatMap(layer =>
+      layer.source.kind === 'asset' ? [layer.source.assetId] : []))].map(assetId => ({
+      assetId, kind: 'image', mimeType: 'image/png', bytes: image,
+    }));
+    const generateTone = async (frequency: number) => {
+      const target = path.join(root, frequency + '.wav');
+      await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i', 'sine=frequency=' + frequency + ':duration=0.25', target]);
+      return Uint8Array.from(await readFile(target));
+    };
+    const [impact1, impact2, portraitImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710)]);
+    const capture = vi.fn();
+    const startRenderer = vi.fn(async () => {});
+    let dimensions = { width: 24, height: 16 };
+    const renderer: FrameRenderer = {
+      prepareJob: startRenderer, loadProbe: async () => { throw new Error('formal only'); },
+      loadFormal: async request => { dimensions = request.renderSettings!; return { jobId: request.jobId, acknowledged: true }; },
+      renderFrame: async request => {
+        capture(request.frameIndex, request.shotId);
+        const { width, height } = dimensions;
+        const data = Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : (i + 7 * request.frameIndex) % 256);
+        return { ...request, width, height, pngBytes: encodeRgbaPng({ width, height, data }) };
+      },
+      cancelJob: () => false,
+    };
+    const deliver = async (name: string, edit: Project, sound: Uint8Array | undefined, vertical = false) => {
+      capture.mockClear(); startRenderer.mockClear();
+      const outputPath = path.join(root, name + '.mp4');
+      const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: audioId, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+      const result = await service.startFormalExport({ media, candidate: {
+        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope,
+        mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+          width: vertical ? 16 : 24, height: vertical ? 24 : 16, fps: 24, audio: true }, 'mp4'),
+        outputIntent: { targetPath: outputPath, overwriteApproved: false },
+      } } as unknown as FrozenExportInput, async () => {}).completion;
+      return { outputPath, result, captures: capture.mock.calls.length, launches: startRenderer.mock.calls.length };
+    };
+    const checkTrack = async (file: string, selector: 'v:0' | 'a:0') => {
+      const { stdout } = await run(ffprobePath, ['-v', 'error', '-select_streams', selector, '-show_packets',
+        '-show_entries', 'packet=pts,dts,duration,data_hash', '-show_data_hash', 'sha256', '-of', 'json', file]);
+      return JSON.parse(stdout).packets as unknown[];
+    };
+
+    const first = await deliver('first', project, impact1);
+    const replacement = await deliver('changed-sfx', project, impact2);
+    const total = kind === 'shot' ? 30 : 60;
+    expect(first.result.probe).toMatchObject({ frameCount: total, hasAudio: true });
+    expect(replacement).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {
+      route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed',
+    } } });
+    const firstTrack = await checkTrack(first.outputPath, 'v:0');
+    expect(firstTrack).toHaveLength(total);
+    expect(await checkTrack(replacement.outputPath, 'v:0')).toEqual(firstTrack);
+    expect(await checkTrack(replacement.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+
+    const withoutSound = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot, audioClips: [] })) });
+    const removed = await deliver('removed-last-sfx', withoutSound, undefined);
+    expect(removed).toMatchObject({ captures: 0, launches: 0, result: { probe: { hasAudio: false, frameCount: total },
+      exportStats: { route: 'track', renderedFrames: 0, encodedReuseFrames: total, avMux: 'not-needed' } } });
+    expect(await checkTrack(removed.outputPath, 'v:0')).toEqual(firstTrack);
+    const vertical = await deliver('portrait-first-silent', withoutSound, undefined, true);
+    expect(vertical.captures).toBeGreaterThan(0);
+    expect(vertical.result.probe).toMatchObject({ width: 16, height: 24, frameCount: total, hasAudio: false });
+    const verticalAdded = await deliver('portrait-add-first-sfx', project, portraitImpact, true);
+    expect(verticalAdded).toMatchObject({ captures: 0, launches: 0, result: { probe: { hasAudio: true },
+      exportStats: { route: 'track', encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed' } } });
+    expect(await checkTrack(verticalAdded.outputPath, 'v:0')).toEqual(await checkTrack(vertical.outputPath, 'v:0'));
+    if (kind === 'sequence') {
+      const recut = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences?.map(item => ({
+        ...item, occurrences: item.occurrences.map((occurrence, index) => index
+          ? { ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 125 } } : { ...occurrence, rate: 2 }),
+      })) });
+      const changed = await deliver('recut', recut, impact2);
+      expect(changed.captures).toBeGreaterThan(0);
+      expect(changed.result).toMatchObject({ probe: { frameCount: 42, hasAudio: true }, exportStats: { encodedReuseFrames: 0 } });
+      const stable = await deliver('same-recut', recut, impact1);
+      expect(stable).toMatchObject({ captures: 0, result: { exportStats: { route: 'track', encodedReuseFrames: 42, avMux: 'performed' } } });
+      expect(await checkTrack(stable.outputPath, 'v:0')).toEqual(await checkTrack(changed.outputPath, 'v:0'));
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 45000);
