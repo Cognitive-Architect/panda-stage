@@ -1936,7 +1936,6 @@ export async function startDesktopAutomation(options: {
                     warning: 'The edit was applied. Recheck this operation ID to save its receipt without repeating the edit.' } };
                 });
             }
-            let entry: DirectorRevisionEntry;
             const finish = (response: DesktopAutomationResult) => {
               if ((!response.ok && !response.outcomeUnknown) || (response.ok && !response.data.changed)) directorRevisions.delete(key);
               return settle(response);
@@ -1967,7 +1966,7 @@ export async function startDesktopAutomation(options: {
                 } };
               }));
             })();
-            entry = { signature, result };
+            const entry: DirectorRevisionEntry = { signature, result };
             directorRevisions.set(key, entry);
             void result.then(finish).then(reply);
             return;
