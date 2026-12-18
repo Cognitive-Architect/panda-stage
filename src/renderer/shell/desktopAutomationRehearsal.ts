@@ -1,5 +1,6 @@
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import type { RepairScope } from '../../shared/rehearsal-repair-api';
+import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
@@ -38,6 +39,7 @@ type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
+  castingOnly?: true;
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
   repair?: { scope: RepairScope; started: number; attempts: number; observedCurves: Map<string, true>;
@@ -264,8 +266,77 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const tier = sets.get(setId)?.repair?.scope.tier;
         return { setId, result: tier !== 'continuous'
           ? { ok: false, code: 'INVALID_REQUEST', message: '连续批量试修需要该项的连续授权。' }
-          : executeDesktopRehearsal({ session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
+          : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
       }) });
+    }
+    if (action.kind === 'casting-audition') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '镜头已修改，请重新试镜。' };
+      const { input } = action;
+      const project = editor.current.project, shot = project.shots.find(row => row.id === input.shotId);
+      const actorLayer = shot?.layers.find(row => row.id === input.actorLayerId);
+      if (!shot || !actorLayer || actorLayer.source.kind !== 'character' || actorLayer.locked)
+        throw new Error('请选择一个未锁定的角色图层。');
+      const ordered = [...input.requiredBeats].sort((a, b) => a.startMs - b.startMs);
+      if (ordered.some((beat, index) => beat.endMs > shot.durationMs || (ordered[index + 1]?.startMs ?? Infinity) < beat.endMs))
+        throw new Error('试镜动作须在镜头内，且每个关键戏段不能重叠。');
+      const context = auditionReferenceContext(project, shot, input);
+      const set: Set = { id: crypto.randomUUID(), base: project, revision: editor.current.revision, goal: '同场试镜',
+        shotIds: [shot.id], scopeOptions: {}, candidates: new Map(), castingOnly: true };
+      const original = makeCandidate(set, 'A · 原场', project, []);
+      const receipt = input.candidates.map((candidate, index) => {
+        const actor = project.characters.find(row => row.id === candidate.characterId);
+        try {
+          if (!actor || actor.appearanceStatus === 'placeholder') throw new Error('这个角色尚无可试镜的正式外观。');
+          if (candidate.try.some(trial => !input.requiredBeats.some(beat => beat.kind === trial.kind))) throw new Error('动作必须属于已选关键戏。');
+          const neutral = actorLayer.source.kind === 'character' && actorLayer.source.characterId === candidate.characterId ? project
+            : editor.edit(project, { name: 'c02.skin', operation: { kind: 'replace-character', shotId: shot.id,
+              layerId: actorLayer.id, targetCharacterId: candidate.characterId, migrateDialogues: true } });
+          let trial = neutral;
+          const attempts = new Map<(typeof input.requiredBeats)[number]['kind'], { eventId?: string; why?: string }>();
+          for (const beat of input.requiredBeats) {
+            const attempt = candidate.try.find(row => row.kind === beat.kind);
+            if (!attempt) continue;
+            try {
+              const before = new Set(trial.shots.find(row => row.id === shot.id)!.timelineEvents.map(row => row.id));
+              const staged = editor.edit(trial, { name: 'action.edit', shotId: shot.id, layerId: actorLayer.id, edit: {
+                kind: 'place', actionId: attempt.actionId, startMs: beat.startMs, endMs: beat.endMs,
+              } });
+              const event = staged.shots.find(row => row.id === shot.id)?.timelineEvents.find(row =>
+                !before.has(row.id) && row.layerId === actorLayer.id && row.type === 'character-action' && row.actionId === attempt.actionId);
+              if (!event) throw new Error('没有生成此戏段的独立动作。');
+              trial = staged;
+              attempts.set(beat.kind, { eventId: event.id });
+            } catch (error) {
+              attempts.set(beat.kind, { why: error instanceof Error ? error.message : '所选动作不能放入此角色图层。' });
+            }
+          }
+          const outcome = trial.shots.find(row => row.id === shot.id)!;
+          const excludeActor = (source: Project['shots'][number]) => ({ ...source,
+            layers: source.layers.filter(layer => layer.id !== actorLayer.id),
+            timelineEvents: source.timelineEvents.filter(event => event.layerId !== actorLayer.id),
+            dialogues: source.dialogues.map(dialogue => dialogue.speakerLayerId === actorLayer.id
+              ? { ...dialogue, characterId: undefined, voiceProfileId: undefined } : dialogue),
+          });
+          // Some substitutions touch related props/attachments. That would no
+          // longer be a controlled same-scene comparison; keep the base intact.
+          if (JSON.stringify(excludeActor(shot)) !== JSON.stringify(excludeActor(outcome)) ||
+            JSON.stringify(project.assets) !== JSON.stringify(trial.assets) ||
+            JSON.stringify(project.characters) !== JSON.stringify(trial.characters) ||
+            JSON.stringify(project.shots.filter(row => row.id !== shot.id)) !== JSON.stringify(trial.shots.filter(row => row.id !== shot.id)))
+            throw new Error('换角需要同时改动别的对象；保留原场，请选独立候选或先解开关联。');
+          const evidence = assessCastingAudition(trial, neutral, outcome, input, candidate, attempts);
+          // Observer starts from declared formal action ranges rather than an
+          // isolated stripped scene; candidate playback includes the original sound.
+          const row = makeCandidate(set, `${String.fromCharCode(66 + index)} · ${actor.name}`.slice(0, 120), trial, [original]);
+          return { candidateId: row.id, characterId: actor.id, name: actor.name, styleNote: candidate.styleNote, evidence };
+        } catch (error) {
+          return { characterId: candidate.characterId, name: actor?.name, unavailable: error instanceof Error ? error.message : '未能在原场试镜。' };
+        }
+      });
+      sets.set(set.id, set);
+      return result({ setId: set.id, revision: set.revision, roleLayerId: actorLayer.id, stylePreference: input.stylePreference,
+        context, audition: receipt, observationTimesMs: input.requiredBeats.map(beat => beat.contactMs), candidates: [...set.candidates.values()].map(candidate => ({ ...summary(candidate, project), castingOnly: true })),
+        readOnly: true, artisticApproval: false, framePixelsVerified: false });
     }
     if (action.kind === 'combine-reference-phases') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新选择阶段。' };
@@ -421,6 +492,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (set.castingOnly && action.kind !== 'compare' && action.kind !== 'observe' && action.kind !== 'preview' && action.kind !== 'release')
+      return { ok: false, code: 'INVALID_REQUEST', message: '试镜只读；通过正式换角工作流再采用。' };
+    if (set.castingOnly && set.revision !== editor.current.revision && action.kind !== 'release')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '原场已修改，请重新试镜。' };
     const find = (id: string) => {
       const candidate = set.candidates.get(id);
       if (!candidate) throw new Error('Candidate not found in this rehearsal.');

@@ -285,7 +285,7 @@ it('separates five scoped permissions and retains a reverted repair across forma
     const receipt = DirectorReceiptSchema.parse(confirmed.directorReceipt);
     editorProjectStore.editProject(project => ({ ...project, name: '后续独立手修' }), '独立手修');
     const reopened = await saveAndReopenProject(editorProjectStore.getSnapshot()!.project);
-    const reversed = reverseDirectorReview(reopened, { ...receipt, projectId: reopened.id });
+    const reversed = reverseDirectorReview(reopened, receipt);
     expect(reversed.project.name).toBe('后续独立手修');
     expect(reversed.project.shots).toEqual(base.shots);
     expect(reversed.project.characters).toEqual(base.characters);

@@ -63,6 +63,7 @@ export function PropHandoffControl({ snapshot, shot, layer, suspended, onPreview
     try { setPlan({ snapshot, start: frameTimeMs(at), result: planPropHandoff(snapshot.project, shot.id, input) }); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备交接。'); }
   };
+  const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = plan?.snapshot === snapshot && plan.start === frameTimeMs(frameIndexForTimeMs(currentTimeMs)) ? plan : undefined;
   return <details className="animation-curve-fields">
     <summary>双人道具争抢与交接</summary>
@@ -76,14 +77,16 @@ export function PropHandoffControl({ snapshot, shot, layer, suspended, onPreview
           const picked = event.currentTarget.value;
           change({ marks: settings.marks.map((item, i) => index === i ? picked : item) });
         }}>{marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}</select></label>
-        <NumericField label={index ? '接手者松手间隔帧' : '起手者松手间隔帧'} value={String(settings.release[index])}
+        <NumericField label={index ? '接手者松手间隔帧' : '起手者松手间隔帧'}
+          scrubLabel={index ? '拖动调节接手者松手间隔帧' : '拖动调节起手者松手间隔帧'} scope={controlScope + ':release:' + index} value={String(settings.release[index])}
           min={2} max={120} step={1} onCommit={value => change({ release: settings.release.map((item, i) => i === index ? Math.round(value) : item) })} />
       </div>)}
       {([['switchLead', '争抢中由接手者主导'], ['inherit', '随主导者改变前后关系'], ['cut', '核对下一镜飞出衔接'], ['split', '在交接处新建独立镜头切点']] as const).map(([key, label]) =>
         <label key={key}><input type="checkbox" checked={settings[key]} onChange={event => change({ [key]: event.currentTarget.checked })} />{label}</label>)}
       {settings.cut && <label><input type="checkbox" checked={settings.carry}
         onChange={event => change({ carry: event.currentTarget.checked })} />在下一镜未编排的同道具写入飞出接续</label>}
-      {(['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'} value={String(settings.push[axis])}
+      {(['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'}
+        scrubLabel={axis === 'x' ? '拖动调节横向推出' : '拖动调节纵向推出'} scope={controlScope + ':push:' + axis} value={String(settings.push[axis])}
         min={-100} max={100} step={1} onCommit={value => change({ push: { ...settings.push, [axis]: value } })} />)}
       <Button variant="secondary" onClick={prepare}>从播放头检查握持与脱手</Button>
       {result && <>
