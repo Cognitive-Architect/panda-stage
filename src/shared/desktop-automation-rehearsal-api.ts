@@ -1,3 +1,4 @@
+import { RehearsalObservationAuditSchema } from './rehearsal-observation-audit';
 import { z } from 'zod';
 import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
@@ -130,6 +131,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   continuous: z.strictObject({
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
     alignFootContactLayerId: z.uuid().optional(),
+    audit: RehearsalObservationAuditSchema.optional(),
     // Optional explicitly calibrated shoe anchors in composed output pixels.
     follow: z.strictObject({
       width: z.int().min(2).max(8192), height: z.int().min(2).max(8192),
@@ -145,7 +147,10 @@ const ObserveRehearsalActionSchema = z.strictObject({
         })).max(24),
       })).max(5).optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES,
+  }).refine(({ startFrame, endFrame, audit }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+    [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&
+      rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
+    (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
     'Continuous observation requires up to two batches of consecutive frames.').optional(),
   perCandidateSamples: z.array(z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
@@ -160,6 +165,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     : per ? !samples && per.length === candidateIds.length && candidateIds.every(id => per.some(row => row.candidateId === id)) : !!samples,
 'Choose continuous frames, common samples or one sample plan for each candidate.')
   .refine(a => !a.continuous || (a.delivery !== 'geometry' && !a.region &&
+    (a.continuous.audit?.notes?.every(note => a.candidateIds.includes(note.candidateId)) ?? true) &&
     new Set(a.continuous.follow?.tracks?.map(track => track.candidateId)).size === (a.continuous.follow?.tracks?.length ?? 0) &&
     (a.continuous.follow?.tracks?.every(track => a.candidateIds.includes(track.candidateId) &&
       new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&

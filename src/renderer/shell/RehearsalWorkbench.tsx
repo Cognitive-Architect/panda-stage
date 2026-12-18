@@ -1,3 +1,4 @@
+import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
@@ -168,6 +169,26 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
     return () => { active = false; };
   }, [revision, session, offset]);
+
+  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number) {
+    const current = editorProjectStore.getEditingSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
+        current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
+      setError('工程或镜头已变更，请重新观察。'); return;
+    }
+    const target = current.project.shots.find(item => item.id === shotId);
+    if (!target || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
+        (finding.clipId && !target.audioClips.some(clip => clip.id === finding.clipId))) {
+      setError('当前时间轴没有同一位置或对象。'); return;
+    }
+    selectionStore.clear();
+    audioClipSelectionStore.clear();
+    dialogueSelectionStore.clear();
+    if (finding.clipId) audioClipSelectionStore.select(finding.clipId);
+    else if (finding.layerIds[0]) selectionStore.select(finding.layerIds[0]);
+    timelineUiStore.seek(finding.timeMs, target.durationMs);
+    onClose();
+  }
 
   function jumpToContact(target: ObservedContactTarget, jump: ContactJump, receiptRevision: number) {
     const current = editorProjectStore.getEditingSnapshot();
@@ -480,6 +501,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         output={{ width: 960, height: 540 }} followTargets={followTargets}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
+        soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
+          const clip = shot.audioClips.find(item => item.id === clipId && !item.muted && item.volume > 0);
+          return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
+        })).slice(0, 128)}
+        jumpToAudit={jumpToAudit}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {

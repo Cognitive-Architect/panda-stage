@@ -82,6 +82,7 @@ Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，�
 
 
 连续对照可传 `continuous.alignFootContactLayerId` 选择有落脚标注的角色，以请求列表首版为参照，按同侧、同次、同阶段对齐；只在相邻可信配对之间换算，不猜测缺步或延长尾段。播放器保留「真实时间／落脚对齐」两档，未配对仍可看原时钟画格。若该角色的已捕获动作绑定了可验证的导入参考，或已有按原素材摘要核实的落脚标记，同时显示参考原帧；参考按媒体自身时钟播放，不使用动作实例变速替代原速。素材变更、参考范围或帧不可用时不换用同名素材。对齐不拉伸同期声，切回真实时间可继续听选中版。回执每版的 `alignment` 包含原始镜头时间、参考帧及帧率、未配对事件、可核对的动作实例／可编辑源帧、声音及运镜位置。用 `navigate` 的 `shotId / layerId / timeMs` 返回当前工程的正式时间轴；工作台回跳会检查目标还在当前版本，不会把候选专属差异当作已采纳的键。
+连续审片在 `continuous.audit` 传可选规则（空对象只取求值疑点）。`fixedSupport:{layerId,boneId,startFrame,endFrame,tolerance?}` 明确约定此段是固定地面的骨点，再以舞台世界坐标找窗口内第一次偏移；纯运镜不是滑步。用 `intentionalSlide:{layerId,startFrame,endFrame}` 排除此对象的有意滑行，素材、版本或规则变化后重新观察。移动支撑面和没有校准的鞋底不由固定地面规则判定。`contactSound:{cueId,clipId,expectedOffsetMs,toleranceMs?}` 按真实标记、事件或对白驱动时钟核对该声的排程；不是回听结论。可用 `notes:[{candidateId,category,frame,text,layerId?,region?}]` 记录人工发现的露缝、穿入、遮挡跳变、道具断接、构图切镜、字幕、口型和错拍；区域为最终输出像素，不代表系统分析了这些像素。回执每版 `audit` 区分实际留档、缺失、窗口以外、求值提示、排程证据和人工记录。回跳前应核对镜头／项目修订。正式编辑只定位原版，候选版可在同步播放器点疑点定位原始帧，不把候选当作正式键。
 
 ## 系列场记
 

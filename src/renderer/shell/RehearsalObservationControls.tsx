@@ -1,3 +1,4 @@
+import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, RehearsalAuditReportSchema, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -26,9 +27,43 @@ const ObservationReceipt = z.object({
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
     error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
+    version: z.int().positive().optional(), audit: RehearsalAuditReportSchema.optional(),
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+
+const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
+  'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
+  'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'contact-sound-clock': '接触声时序偏移',
+};
+function AuditReadout({ report, jump }: { report: RehearsalAuditReport; jump?: (finding: RehearsalAuditLocator) => void }) {
+  const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
+    startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
+  return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length} 项</summary>
+    <p>留有画格：{format(report.retainedFrames) || '无'}。成像、遮挡和听感未自动检查。</p>
+    {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
+    {report.geometryIncomplete && <p>部分求值缺帧或对象不全，首个疑点仅代表现有证据。</p>}
+    {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
+    {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，跳过固定支撑检查。</p>}
+    {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
+    {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
+    <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.clipId].join(':')}>
+      {finding.firstCertainInRange ? '窗口首见 ' : '留档首见 '}F{finding.frame} · {AUDIT_LABEL[finding.code]}
+      {finding.distance !== undefined && ' · 舞台位移 ' + finding.distance.toFixed(1) + ' px'}
+      {finding.actualOffsetMs !== undefined && ' · 排程偏移 ' + finding.actualOffsetMs + ' ms，预期 ' + finding.expectedOffsetMs + ' ms'}
+      {jump && <Button variant="secondary" onClick={() => jump(finding)}>回跳</Button>}
+    </li>)}</ul>
+    {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
+      人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
+      {!note.retainedFrame && ' · 本次对应画格缺失'}
+      {note.region && ' · 原景区域 ' + note.region.x + ',' + note.region.y + ' / ' + note.region.width + '×' + note.region.height}
+      {jump && note.retainedFrame && note.timeMs !== undefined && <Button variant="secondary" onClick={() => jump({
+        timeMs: note.timeMs!, layerIds: note.layerId ? [note.layerId] : [],
+      })}>回到记录</Button>}
+    </li>)}</ul>}
+    {report.omittedFindings > 0 && <p>另有 {report.omittedFindings} 项超出本页。</p>}
+  </details>;
+}
 
 type AdjacentShot = { id: string; label: string; frameCount: number };
 export interface RehearsalObservationControlsProps {
@@ -43,12 +78,14 @@ export interface RehearsalObservationControlsProps {
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
   contactLayers?: readonly { id: string; label: string }[];
+  soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
+  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output, followTargets, adjacentShots, contactLayers, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output, followTargets, adjacentShots, contactLayers, soundChecks, jumpToAudit, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -59,7 +96,19 @@ export function RehearsalObservationControls({
   const [acceptedAction, setAcceptedAction] = useState<ObserveRehearsalAction>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [supportKey, setSupportKey] = useState('');
+  const [intentionalSlide, setIntentionalSlide] = useState(false);
+  const [soundKey, setSoundKey] = useState('');
+  const [expectedOffset, setExpectedOffset] = useState(0);
+  const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
+  const [note, setNote] = useState('');
+  const [noteFrame, setNoteFrame] = useState(currentFrame);
+  const [noteCandidate, setNoteCandidate] = useState('');
   const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
+  const noteInvalid = !!note.trim() && (!Number.isInteger(noteFrame) || noteFrame < first || noteFrame > last ||
+    (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
+  const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
+  const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const { sessionId, projectId, instanceId } = session;
   const receipt = storedReceipt?.revision === revision && acceptedAction?.setId === setId ? storedReceipt : undefined;
   const running = receipt?.status === 'running';
@@ -106,15 +155,21 @@ export function RehearsalObservationControls({
     finally { setBusy(false); }
   }
 
-  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }) {
-    if (!context && (!chosen.length || invalid)) return;
+  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false) {
+    if (!context && (invalid || (!audit && !chosen.length))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
     if (to < from) return;
+    const rules = audit ? {
+      ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
+        ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, startFrame: from, endFrame: to } } : {}) } : {}),
+      ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
+      ...(note.trim() ? { notes: [{ candidateId: noteCandidate || setId, frame: noteFrame, category: noteCategory, text: note.trim() }] } : {}),
+    } : undefined;
     return perform({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: context ? [setId] : [setId, ...chosen.map(candidate => candidate.id)],
-      continuous: { startFrame: from, endFrame: to,
+      continuous: { startFrame: from, endFrame: to, ...(rules && { audit: rules }),
         ...(!context && contactLayers?.some(layer => layer.id === contactLayerId) ? { alignFootContactLayerId: contactLayerId } : {}), ...(!context && followTargets?.length ? {
         follow: { width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)), targets: followTargets },
       } : {}) }, output,
@@ -158,6 +213,37 @@ export function RehearsalObservationControls({
       {adjacentShots?.next && <Button disabled={busy || running}
         onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
     </div>
+    <details><summary>审片疑点</summary>
+      {!!followTargets?.some(target => target.boneId) && <label>本段固定骨点
+        <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy || running}>
+          <option value="">不查固定支撑</option>{followTargets.map((target, index) => target.boneId &&
+            <option key={target.layerId + ':' + target.boneId} value={target.layerId + ':' + target.boneId}>跟拍骨点 {index + 1}</option>)}
+        </select></label>}
+      {support && <label><input type="checkbox" disabled={busy || running} checked={intentionalSlide}
+        onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
+      {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy || running}
+        onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
+        {soundChecks.map(({ cueId, clipId, label }) =>
+          <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
+      </select></label>}
+      {sound && <label>预期声画偏移（毫秒） <input type="number" min={-20000} max={20000} disabled={busy || running}
+        value={Number.isNaN(expectedOffset) ? '' : expectedOffset} onChange={event => setExpectedOffset(event.target.valueAsNumber)} /></label>}
+      <details><summary>记下已看片的疑点</summary>
+        <label>版本 <select value={noteCandidate} onChange={event => setNoteCandidate(event.target.value)} disabled={busy || running}>
+          <option value="">原版</option>{chosen.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.label}</option>)}
+        </select></label>
+        <label>问题<select value={noteCategory} onChange={event => setNoteCategory(AuthoredReviewIssueSchema.parse(event.target.value))}
+          disabled={busy || running}>
+          {Object.entries(AuthoredReviewIssueLabels).map(([category, label]) => <option value={category} key={category}>{label}</option>)}
+        </select></label>
+        <label>原景帧 <input type="number" min={firstValid ? first : 0} max={last} value={Number.isNaN(noteFrame) ? '' : noteFrame}
+          onChange={event => setNoteFrame(event.target.valueAsNumber)} disabled={busy || running} /></label>
+        <label>观察记录 <input maxLength={180} value={note} onChange={event => setNote(event.target.value)} disabled={busy || running} /></label>
+      </details>
+      <Button variant="secondary" disabled={busy || running || invalid || noteInvalid ||
+        (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
+        onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
+    </details>
     <div className="rehearsal-continuous-controls" aria-label="观察的候选">
       <span>原版</span>
       {candidates.map(candidate => <label key={candidate.id}><input type="checkbox"
@@ -174,6 +260,8 @@ export function RehearsalObservationControls({
         {row.error ? ' · ' + row.error : ''}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
+        {!running && row.audit && <AuditReadout report={row.audit} jump={row.id === setId && jumpToAudit ? finding =>
+          jumpToAudit(row.audit!.shotId, finding, receipt.revision) : undefined} />}
         {!running && row.alignment && <details><summary>落脚与关联位置</summary>
           <ul>{row.alignment.contacts.map(contact => <li key={contact.markerId}>
             {contact.side === 'left' ? '左脚' : '右脚'} {contact.occurrence} · {footContactPhaseLabel[contact.phase]} · {contact.timeMs} ms

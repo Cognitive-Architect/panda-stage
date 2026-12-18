@@ -1,0 +1,51 @@
+import { z } from 'zod';
+import { ExportObservationRegionSchema } from './desktop-frame-observation';
+
+const Frame = z.int().nonnegative();
+const Range = z.strictObject({ startFrame: Frame, endFrame: Frame });
+
+export const AuthoredReviewIssueSchema = z.enum(['seam', 'penetration', 'occlusion-jump', 'prop-gap', 'framing-cut', 'subtitle', 'lip-sync', 'sound']);
+export const AuthoredReviewIssueLabels: Record<z.infer<typeof AuthoredReviewIssueSchema>, string> = {
+  seam: '露缝', penetration: '穿入', 'occlusion-jump': '遮挡跳变', 'prop-gap': '道具断接', 'framing-cut': '构图或切镜',
+  subtitle: '字幕', 'lip-sync': '口型', sound: '听到的错拍',
+};
+const Note = z.strictObject({ candidateId: z.uuid(), category: AuthoredReviewIssueSchema, frame: Frame,
+  text: z.string().trim().min(1).max(180), layerId: z.uuid().optional(), region: ExportObservationRegionSchema.optional() });
+
+export const RehearsalObservationAuditSchema = z.strictObject({
+  // Explicit fixed ground contract. A moving prop or intentional slide is
+  // not automatically treated as stationary, even when a contact is inferred.
+  fixedSupport: z.strictObject({
+    layerId: z.uuid(), boneId: z.uuid(), ...Range.shape,
+    tolerance: z.number().finite().positive().max(100).optional(),
+  }).optional(),
+  intentionalSlide: z.strictObject({ layerId: z.uuid(), ...Range.shape }).optional(),
+  contactSound: z.strictObject({
+    cueId: z.uuid(), clipId: z.uuid(), expectedOffsetMs: z.int().min(-20_000).max(20_000),
+    toleranceMs: z.int().nonnegative().max(2000).optional(),
+  }).optional(),
+  notes: z.array(Note).max(16).optional(),
+});
+export type RehearsalObservationAudit = z.infer<typeof RehearsalObservationAuditSchema>;
+
+export const RehearsalAuditFindingSchema = z.strictObject({
+  code: z.enum(['off-canvas', 'invisible-layer', 'missing-asset', 'parent-fallback', 'layer-overlap', 'support-drift', 'contact-sound-clock']),
+  evidence: z.enum(['geometry', 'world-support', 'authored-clock']),
+  frame: Frame, timeMs: z.int().nonnegative(), layerIds: z.array(z.uuid()).max(2),
+  clipId: z.uuid().optional(), message: z.string(), firstCertainInRange: z.boolean(),
+  distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
+});
+export type RehearsalAuditFinding = z.infer<typeof RehearsalAuditFindingSchema>;
+export type RehearsalAuditLocator = Pick<RehearsalAuditFinding, 'timeMs' | 'layerIds' | 'clipId'>;
+
+export const RehearsalAuditReportSchema = z.strictObject({
+  shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
+  missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
+  supportUnchecked: z.array(Range).max(24), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  pictureReview: z.literal('not-inspected'),
+  soundReview: z.enum(['available-not-listened', 'not-captured']),
+  soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
+  findings: z.array(RehearsalAuditFindingSchema).max(32), omittedFindings: z.int().nonnegative(),
+  authoredNotes: z.array(Note.extend({ retainedFrame: z.boolean(), timeMs: z.int().nonnegative().optional() })).max(16),
+});
+export type RehearsalAuditReport = z.infer<typeof RehearsalAuditReportSchema>;

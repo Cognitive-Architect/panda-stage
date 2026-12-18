@@ -1,0 +1,95 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { CharacterBoneService, CharacterEndEffectorLockService, evaluatedLayerWorldMatrix } from '../../../src/domain';
+import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
+import { multiplyAffineMatrices } from '../../../src/shared/affine-matrix';
+import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
+import { readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
+import { RehearsalAuditReportSchema } from '../../../src/shared/rehearsal-observation-audit';
+import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { buildProject, IDS } from './testProject';
+
+it('reports the first exact retained hint across chunks without converting camera motion or intentional slides to support drift', () => {
+  const frames = Array.from({ length: 19 }, (_, i) => 20 + i);
+  const layerId = IDS.layerChar, boneId = randomUUID();
+  const sample = (frame: number): AuditSample => ({
+    frameIndex: frame, shotTimeMs: frameTimeMs(frame),
+    anomalies: frame === 32 ? [{ code: 'off-canvas', severity: 'info', message: 'Camera anchor projects out of the frame.', layerIds: [layerId] }] : [],
+    layerIds: [layerId], truncated: false,
+    // Camera projection can change while this point stays fixed in stage world.
+    support: { x: frame >= 32 ? 350 : 100, y: 900 },
+  });
+  const samples = frames.map(sample);
+  const audit = (input = samples, ignored = false) => RehearsalAuditReportSchema.parse(rehearsalAuditReport({
+    shotId: IDS.shot, requestedFrames: frames, finalShotFrame: 99, samples: input,
+    rules: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 },
+      ...(ignored && { intentionalSlide: { layerId, startFrame: 32, endFrame: 33 } }) }, soundtrack: false,
+  }));
+  // Chunk arrival / frame reuse isn't necessarily in presentation order.
+  expect(audit([...samples].reverse())).toMatchObject({
+    pictureReview: 'not-inspected', soundReview: 'not-captured', geometryIncomplete: false,
+    outsideSelection: [{ startFrame: 0, endFrame: 19 }, { startFrame: 39, endFrame: 99 }],
+    findings: [
+      { code: 'off-canvas', frame: 32, evidence: 'geometry', firstCertainInRange: true },
+      { code: 'support-drift', frame: 32, evidence: 'world-support', distance: 250, firstCertainInRange: true },
+    ],
+  });
+  expect(audit(samples.map(row => ({ ...row, support: { x: 100, y: 900 } })))).toMatchObject({
+    findings: [{ code: 'off-canvas', frame: 32 }],
+  });
+  expect(audit(samples, true)).toMatchObject({ findings: [{ code: 'off-canvas', frame: 32 }],
+    intentionalSlide: { layerId, startFrame: 32, endFrame: 33 } });
+  expect(audit(samples.filter(row => row.frameIndex !== 31))).toMatchObject({
+    missingFrames: [{ startFrame: 31, endFrame: 31 }], supportUnchecked: [{ startFrame: 31, endFrame: 31 }],
+    findings: [{ frame: 32, firstCertainInRange: false }, { frame: 32, firstCertainInRange: false }],
+  });
+});
+
+it('checks a selected clip’s real authored offset without treating it as heard audio', () => {
+  const cueId = randomUUID(), markerId = randomUUID(), clipId = randomUUID();
+  const base = buildProject().shots[0]!;
+  const shot = { ...base, timelineMarkers: [{ id: markerId, name: '落脚', timeMs: 500 }],
+    audioClips: [{ id: clipId, assetId: IDS.assetBg, name: '落脚声', role: 'sfx' as const, startMs: 750, endMs: 900, offsetMs: 0, volume: 1 }],
+    effectCues: [{ id: cueId, name: '脚步', driver: { kind: 'marker' as const, id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+  };
+  const contactSound = { cueId, clipId, expectedOffsetMs: 40, toleranceMs: 20 };
+  const clock = readAuditAudioClock(shot, 24, contactSound);
+  expect(clock).toMatchObject({ kind: 'checked', actualOffsetMs: 250, frame: 12 });
+  expect(rehearsalAuditReport({ shotId: shot.id, requestedFrames: [11, 12, 13], finalShotFrame: 100, samples: [],
+    rules: { contactSound }, audioClock: clock, soundtrack: false })).toMatchObject({
+    missingFrames: [{ startFrame: 11, endFrame: 13 }], soundReview: 'not-captured', soundClock: 'checked',
+    findings: [{ code: 'contact-sound-clock', frame: 12, timeMs: 500, clipId, evidence: 'authored-clock',
+      actualOffsetMs: 250, expectedOffsetMs: 40 }],
+  });
+  expect(readAuditAudioClock({ ...shot, audioClips: [] }, 24, contactSound)).toEqual({ kind: 'unavailable' });
+});
+
+it('does not report a genuinely planted adaptive foot as drifting when the actor rotates and scales', () => {
+  const rig = buildLegPairFixture();
+  expect(Math.hypot(rig.clipCenter.x, rig.clipCenter.y)).toBeGreaterThan(1);
+  const { leftFoot, leftThigh, leftShin } = LEG_PAIR_BONE_IDS;
+  const address = { shotId: rig.shotId, layerId: rig.layerId, timeMs: 0 };
+  const bones = new CharacterBoneService();
+  const bent = bones.applyBonePose(
+    bones.applyBonePose(rig.project, { ...address, boneId: leftThigh, autoKey: false }, { 'transform.rotationDeg': 25 }),
+    { ...address, boneId: leftShin, autoKey: false }, { 'transform.rotationDeg': -50 },
+  );
+  const pinned = new CharacterEndEffectorLockService().pinFromCurrentPose(bent, address, { boneId: leftFoot, space: 'stage' });
+  const moved = structuredClone(pinned.project);
+  const actor = moved.shots.find(shot => shot.id === rig.shotId)!.layers.find(layer => layer.id === rig.layerId)!;
+  Object.assign(actor, { rotationDeg: 2, scaleX: 1.025, scaleY: 1.06 });
+  const input = { layerId: rig.layerId, boneId: leftFoot, startFrame: 0, endFrame: 1 };
+  const rawPoints = [pinned.project, moved].map((project, frame) => {
+    const shot = project.shots.find(row => row.id === rig.shotId)!;
+    const { layers } = evaluateExportShotAtTime(project, shot, frameTimeMs(frame, project.fps));
+    const measured = readAuditSupportPoint(project, shot, layers, input);
+    expect(measured).toBeDefined();
+    expect(Math.hypot(measured!.x - pinned.lock.target.x, measured!.y - pinned.lock.target.y)).toBeLessThan(0.75);
+    const evaluated = layers.find(row => row.id === actor.id)!;
+    expect(readAuditSupportPoint(project, shot, [{ ...evaluated, parentSpaceUnavailable: true }], input)).toBeUndefined();
+    const pose = evaluated.characterBonePose!.find(row => row.boneId === leftFoot)!;
+    return multiplyAffineMatrices(evaluatedLayerWorldMatrix(evaluated), pose.world);
+  });
+  expect(Math.hypot(rawPoints[0]!.tx - rawPoints[1]!.tx, rawPoints[0]!.ty - rawPoints[1]!.ty)).toBeGreaterThan(2);
+});
