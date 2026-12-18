@@ -1,29 +1,49 @@
-import { frameIndexForTimeMs } from '../timeline/frame-grid';
+import { TIMELINE_FPS, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { resolveCharacterActionForLayer } from '../character-part-animation';
-import { resolveCharacterActionSourceSample } from '../character-action-source-time';
+import { characterActionSourceExtentMs, resolveCharacterActionSourceSample } from '../character-action-source-time';
+import type { FootContact } from '../models/effectCue';
 import { isCharacterActionInstanceCopyForLayer } from './CharacterActionCopyService';
 import type { Project, Shot } from '../models';
 
-type Scope = Pick<Project, 'characters'>;
-function editableContact(project: Scope, shot: Shot, layerId: string, timeMs: number) {
+type Scope = Pick<Project, 'characters' | 'assets'>;
+function editableContact(project: Scope, shot: Shot, contact: FootContact, timeMs: number) {
+  const { layerId, source } = contact;
   const layer = shot.layers.find(row => row.id === layerId);
-  if (layer?.source.kind !== 'character') return undefined;
+  if (layer?.source.kind !== 'character') return [];
   const characterId = layer.source.characterId;
   const actor = project.characters.find(row => row.id === characterId);
-  if (!actor) return undefined;
+  if (!actor) return [];
+  // New gait markers explicitly identify their source. Older gait markers used
+  // the owning action ID; a UUID alone is not proof (reference versions are opaque).
+  const sourceBelongsToActor = actor.actions?.some(action => 'kind' in action &&
+    (action.id === source.version && (!action.instanceScope || action.instanceScope.layerId === layerId) ||
+      isCharacterActionInstanceCopyForLayer(action, layerId) && action.originActionId === source.version));
+  const gaitLanding = source.kind === 'gait-action' || (
+    contact.phase === 'landing' && (contact.origin === 'inferred' || contact.origin === 'manual') &&
+    source.fps === TIMELINE_FPS && sourceBelongsToActor && !project.assets.some(asset => asset.id === source.version)
+  );
+  if (gaitLanding && (contact.phase !== 'landing' || source.fps !== TIMELINE_FPS)) return [];
   const placements = shot.timelineEvents.flatMap(event => {
-    if (event.type !== 'character-action' || event.layerId !== layerId || event.startMs > timeMs || event.endMs <= timeMs) return [];
+    if (event.type !== 'character-action' || event.layerId !== layerId || event.startMs > timeMs ||
+      (gaitLanding ? event.endMs !== timeMs : event.endMs <= timeMs)) return [];
     const action = resolveCharacterActionForLayer(actor, event.actionId, layerId);
-    const sample = action && 'kind' in action ? resolveCharacterActionSourceSample(event, action, timeMs) : undefined;
-    if (!sample || sample.released || !action || !('kind' in action)) return [];
+    if (!action || !('kind' in action)) return [];
+    const instanceEditable = isCharacterActionInstanceCopyForLayer(action, layerId);
+    if (gaitLanding && (event.actionId !== action.id ||
+      (action.id !== source.version && !(instanceEditable && action.originActionId === source.version)))) return [];
+    const sample = resolveCharacterActionSourceSample(event, action, timeMs);
+    if (!sample || sample.released) return [];
+    if (gaitLanding && (sample.mapping.loop || sample.mapping.reverse || !sample.holding ||
+      sample.sourceFrameIndex !== source.frame || characterActionSourceExtentMs(action) !== frameTimeMs(source.frame))) return [];
     const partIds = action.tracks.filter(track => track.keys.some(key => key.timeMs === sample.sourceFrameTimeMs)).map(track => track.partId);
     const boneIds = (action.boneTracks ?? []).filter(track => track.keys.some(key => key.timeMs === sample.sourceFrameTimeMs)).map(track => track.boneId);
     return [{ eventId: event.id, actionId: action.id, sourceFrameIndex: sample.sourceFrameIndex,
       sourceFrameTimeMs: sample.sourceFrameTimeMs, loopIndex: sample.loopIndex,
-      instanceEditable: isCharacterActionInstanceCopyForLayer(action, layerId),
+      instanceEditable, ...(gaitLanding ? { atLandingEndpoint: true as const } : {}),
       keyedPartIds: [...new Set(partIds)], keyedBoneIds: [...new Set(boneIds)] }];
   });
-  return placements;
+  // Never guess between co-located edits carrying the same source identity.
+  return gaitLanding && placements.length !== 1 ? [] : placements;
 }
 
 export function footContactObservation(project: Scope, shot: Shot, layerId: string, fromMs: number, throughMs: number) {
@@ -33,7 +53,7 @@ export function footContactObservation(project: Scope, shot: Shot, layerId: stri
     const cues = (shot.effectCues ?? []).filter(cue => cue.driver.kind === 'marker' && cue.driver.id === marker.id);
     return [{ markerId: marker.id, timeMs: marker.timeMs, layerId, shotId: shot.id,
       side: contact.side, occurrence: contact.occurrence, phase: contact.phase, origin: contact.origin, source: contact.source,
-      placements: editableContact(project, shot, layerId, marker.timeMs) ?? [],
+      placements: editableContact(project, shot, contact, marker.timeMs),
       audio: shot.audioClips.filter(clip => cues.some(cue => cue.audioClipIds.includes(clip.id))).map(({ id, startMs }) => ({ id, timeMs: startMs })),
       camera: (shot.camera?.keys ?? []).filter(key => cues.some(cue => cue.cameraKeyTimes?.includes(key.timeMs))).map(key => key.timeMs) }];
   }).sort((a, b) => a.timeMs - b.timeMs || a.markerId.localeCompare(b.markerId));

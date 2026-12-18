@@ -311,7 +311,7 @@ export function planCharacterSteps(project: Project, input: CharacterStepsInput,
   for (const [index, action] of actions.entries()) {
     const side = stepSide(index), frame = startFrame + cuts[index + 1]!;
     planned = setFootContactMarker(planned, shot.id, { layerId: layer.id, side, occurrence: ++occurrence[side],
-      phase: 'landing', origin: 'inferred', source: { version: action.id, frame: cuts[index + 1]! - cuts[index]!, fps: TIMELINE_FPS },
+      phase: 'landing', origin: 'inferred', source: { kind: 'gait-action', version: action.id, frame: cuts[index + 1]! - cuts[index]!, fps: TIMELINE_FPS },
       frame, range: { first: startFrame + cuts[index]!, last: frame } }).project;
   }
   return planned;

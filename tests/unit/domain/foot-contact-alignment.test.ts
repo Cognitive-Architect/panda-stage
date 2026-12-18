@@ -76,6 +76,26 @@ test('maps each placed gait to its own occurrence and original key clock with me
   expect(referenceContactPlayback({ ...imported, assets: imported.assets.map(asset =>
     asset.id === videoId ? { ...asset, sha256: 'b'.repeat(64) } : asset) }, currentShot, IDS.layerChar, [], [0])).toBeUndefined();
 
+
+  // Legacy reference video detection uses the asset UUID when there is no
+  // content hash. Its inferred 24 fps contact is not a gait action endpoint.
+  const legacy = { ...imported, assets: imported.assets.map(asset =>
+    asset.id === videoId ? { ...asset, sha256: undefined } : asset) };
+  const legacyShot = { ...currentShot, timelineMarkers: [{
+    ...markers[1]!, footContact: { ...markers[1]!.footContact, origin: 'inferred' as const,
+      source: { version: videoId, frame: 3, fps: 24 } },
+  }] };
+  expect(footContactObservation(legacy, legacyShot, IDS.layerChar, 542, 542)).toMatchObject([{
+    placements: [{ eventId: fast, actionId, sourceFrameTimeMs: 167 }],
+  }]);
+
+  const opaqueShot = { ...legacyShot, timelineMarkers: legacyShot.timelineMarkers.map(marker => ({
+    ...marker, footContact: { ...marker.footContact, source: { ...marker.footContact.source, version: randomUUID() } },
+  })) };
+  expect(footContactObservation(legacy, opaqueShot, IDS.layerChar, 542, 542)).toMatchObject([{
+    placements: [{ eventId: fast, actionId, sourceFrameTimeMs: 167 }],
+  }]);
+
 });
 
 test('aligns genuine contact deltas but does not hide a missing step or stretch unpaired ends', () => {

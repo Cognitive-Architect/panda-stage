@@ -12,7 +12,7 @@ const ObservedContact = z.object({
   side: z.enum(['left', 'right']), occurrence: z.int().positive(), phase: FootContactPhaseSchema, origin: z.string(),
   source: z.object({ version: z.string(), frame: z.int().nonnegative(), fps: z.number().positive() }),
   placements: z.array(z.object({ eventId: z.uuid(), actionId: z.uuid(), sourceFrameIndex: z.int(), sourceFrameTimeMs: z.int(),
-    loopIndex: z.int(), instanceEditable: z.boolean(), keyedPartIds: z.array(z.uuid()), keyedBoneIds: z.array(z.uuid()) })),
+    loopIndex: z.int(), instanceEditable: z.boolean(), atLandingEndpoint: z.literal(true).optional(), keyedPartIds: z.array(z.uuid()), keyedBoneIds: z.array(z.uuid()) })),
   audio: z.array(z.object({ id: z.uuid(), timeMs: z.int().nonnegative() })), camera: z.array(z.int().nonnegative()),
 });
 export type ObservedContactTarget = z.infer<typeof ObservedContact>;
@@ -182,7 +182,7 @@ export function RehearsalObservationControls({
             <Button variant="secondary" onClick={() => jumpToContact?.(contact, { kind: 'contact' }, receipt.revision)}>回跳</Button>
             {contact.placements.map(placement => <Button key={placement.eventId} variant="secondary"
               onClick={() => jumpToContact?.(contact, { kind: 'action', eventId: placement.eventId }, receipt.revision)}>
-              {placement.instanceEditable && placement.keyedPartIds.length + placement.keyedBoneIds.length === 1 ? '源键' : '动作位置'} F{placement.sourceFrameIndex}
+              {!placement.atLandingEndpoint && placement.instanceEditable && placement.keyedPartIds.length + placement.keyedBoneIds.length === 1 ? '源键' : '动作位置'} F{placement.sourceFrameIndex}
             </Button>)}
             {contact.audio.map(clip => <Button key={clip.id} variant="secondary"
               onClick={() => jumpToContact?.(contact, { kind: 'audio', id: clip.id }, receipt.revision)}>声音 {clip.timeMs} ms</Button>)}

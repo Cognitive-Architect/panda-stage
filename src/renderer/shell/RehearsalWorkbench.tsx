@@ -193,7 +193,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
       selectionStore.select(actual.layerId);
       selectionStore.selectCharacterAction(placement.eventId);
       timelineUiStore.seek(actual.timeMs, currentShot.durationMs);
-      if (placement.instanceEditable && placement.keyedPartIds.length + placement.keyedBoneIds.length === 1) {
+      if (!placement.atLandingEndpoint && placement.instanceEditable && placement.keyedPartIds.length + placement.keyedBoneIds.length === 1) {
         const keyTarget = placement.keyedPartIds.length ? { partId: placement.keyedPartIds[0]! } : { boneId: placement.keyedBoneIds[0]! };
         if ('partId' in keyTarget) selectionStore.selectCharacterPart(keyTarget.partId!);
         else selectionStore.selectBone(keyTarget.boneId);

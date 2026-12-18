@@ -19,7 +19,10 @@ export const FootContactSchema = z.strictObject({
   layerId: IdSchema, side: z.enum(['left', 'right']), occurrence: ms.min(1),
   phase: FootContactPhaseSchema,
   origin: z.enum(['observed', 'inferred', 'borrowed', 'manual']),
-  source: z.strictObject({ version: NameSchema, frame: ms, fps: z.number().positive().finite() }),
+  source: z.strictObject({
+    version: NameSchema, frame: ms, fps: z.number().positive().finite(),
+    kind: z.literal('gait-action').optional(),
+  }),
   heel: contactPoint.optional(), forefoot: contactPoint.optional(),
 });
 export const FootContactEditSchema = FootContactSchema.extend({

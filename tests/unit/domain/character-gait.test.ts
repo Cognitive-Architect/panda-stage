@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { CharacterService, LayerService, evaluateShotAtTime, type CharacterPart } from '../../../src/domain';
 import { ProjectSchema } from '../../../src/domain/models/project';
 import { planCharacterGait, planCharacterSteps } from '../../../src/domain/services/CharacterGaitService';
+import { duplicateCharacterActionForInstance } from '../../../src/domain/services/CharacterActionCopyService';
+import { footContactObservation } from '../../../src/domain/services/FootContactAlignment';
 import { graphicFaceProject } from '../../helpers/graphicFaceProject';
 import { IDS } from './testProject';
 
@@ -105,4 +108,59 @@ it('retimes five independently editable steps to borrowed timing and holds the r
   expect(() => planCharacterSteps(project, { ...input, distance: 9000 })).toThrow('超出');
   const mirrored = planCharacterSteps(project, { ...input, direction: -1, firstSide: 'right' });
   expect(pose(2500, mirrored).x).toBeCloseTo(layer.x - 100);
+});
+
+it('locates each generated landing at its own action endpoint, including the reopened private fifth step', () => {
+  const { project, layer, parts } = fixture();
+  const planned = planCharacterSteps(project, { shotId: IDS.shot, layerId: layer.id, gait: 'walk',
+    startMs: 0, endMs: 2000, parts, steps: 5, firstSide: 'left', direction: 1, distance: 100,
+    rhythm: [2, 1, 1, 1, 1] });
+  const shot = planned.shots[0]!;
+  const events = shot.timelineEvents.filter(event => event.type === 'character-action');
+  const fifth = events[4]!;
+  const readings = footContactObservation(planned, shot, layer.id, 0, 2000);
+  expect(readings.map(({ timeMs, source, placements }) => [
+    timeMs, source.frame, placements.map(({ eventId, actionId, sourceFrameIndex, atLandingEndpoint }) =>
+      [eventId, actionId, sourceFrameIndex, atLandingEndpoint]),
+  ])).toEqual([16, 8, 8, 8, 8].map((frame, index) => {
+    const event = events[index]!;
+    return [event.endMs, frame, [[event.id, event.actionId, frame, true]]];
+  }));
+  const copied = duplicateCharacterActionForInstance(planned, { shotId: shot.id, layerId: layer.id, eventId: fifth.id });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(copied.project)));
+  const reopenedShot = reopened.shots[0]!;
+  expect(footContactObservation(reopened, reopenedShot, layer.id, 0, 2000).slice(0, 4)).toEqual(readings.slice(0, 4));
+  expect(footContactObservation(reopened, reopenedShot, layer.id, 2000, 2000)).toMatchObject([{
+    markerId: readings[4]!.markerId, source: { kind: 'gait-action', version: fifth.actionId, frame: 8 },
+    placements: [{ eventId: fifth.id, actionId: copied.actionId, sourceFrameIndex: 8,
+      sourceFrameTimeMs: 333, instanceEditable: true, atLandingEndpoint: true }],
+  }]);
+  expect(evaluateShotAtTime(shot, 667, planned).layers.find(row => row.id === layer.id)?.layeredCharacterAction?.action.id)
+    .toBe(events[1]!.actionId); // The next action still plays on the half-open boundary.
+  expect(evaluateShotAtTime(reopenedShot, 2000, reopened).layers.find(row => row.id === layer.id)?.layeredCharacterAction)
+    .toBeUndefined();
+
+  const legacy = { ...reopenedShot, timelineMarkers: reopenedShot.timelineMarkers?.map(marker =>
+    marker.footContact ? { ...marker, footContact: { ...marker.footContact, source: {
+      ...marker.footContact.source, kind: undefined,
+    } } } : marker) };
+  expect(footContactObservation(reopened, legacy, layer.id, 2000, 2000)[0]?.placements).toMatchObject([
+    { eventId: fifth.id, actionId: copied.actionId, atLandingEndpoint: true },
+  ]);
+
+  const movedMarker = { ...legacy, timelineMarkers: legacy.timelineMarkers?.map(marker =>
+    marker.id === readings[0]!.markerId ? { ...marker, timeMs: 700 } : marker) };
+  expect(footContactObservation(reopened, movedMarker, layer.id, 700, 700)[0]?.placements).toEqual([]);
+  const first = events[0]!;
+  const removed = ProjectSchema.parse({ ...reopened,
+    characters: reopened.characters.map(actor => ({ ...actor, actions: actor.actions?.filter(action => action.id !== first.actionId) })),
+    shots: [{ ...reopenedShot, timelineEvents: reopenedShot.timelineEvents.filter(event => event.id !== first.id) }],
+  });
+  expect(footContactObservation(removed, removed.shots[0]!, layer.id, 667, 667)[0]?.placements).toEqual([]);
+
+  const copiedEvent = reopenedShot.timelineEvents.find(event => event.id === fifth.id)!;
+  const ambiguous = { ...reopenedShot, timelineEvents: [...reopenedShot.timelineEvents, {
+    ...copiedEvent, id: randomUUID(),
+  }] };
+  expect(footContactObservation(reopened, ambiguous, layer.id, 2000, 2000)[0]?.placements).toEqual([]);
 });
