@@ -1,3 +1,4 @@
+import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
@@ -828,7 +829,15 @@ export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('edito
     z.strictObject({ kind: z.literal('apply'), source: CameraBorrowSourceSchema, target: CameraBorrowTargetSchema,
       expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
   ]) });
+const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial.reveal'), ...Scene,
+  expectedRevision: TimeMsSchema, sequenceId: z.uuid(), action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('list') }),
+    z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional() }),
+    z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
+    z.strictObject({ kind: z.literal('move'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema, standaloneSoundClipId: z.uuid().optional() }),
+  ]) });
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
+  DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
   DesktopRehearsalSchema,
   characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),

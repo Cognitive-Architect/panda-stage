@@ -564,3 +564,11 @@ Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`for
 Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three.plan` request 为 `sourceSequenceId/occurrenceId/name/angles/variants`，可传 `preview:true`。angles 是已存在的 `{angle:"wide"|"reaction"|"hand",takeId?}`；variants 各含 `mood:"comedy"|"suspense"|"action"`、`firstAngle`、`cuts:[{sourceTimeMs,angle}]` 及可选 `soundNotes:[{kind:"sound-first"|"picture-first"|"hold",sourceTimeMs,note}]`。正好三版，各类型一次。 `three.apply` 带同一 request 和当前工程/会话/修订的 `expectedDigest`；未采纳的计划不写工程。
 
 `inspect` 传 `sequenceId`，可传共同钟 `atMs` 和 `preview:true`；回执包括原长度、每版原画格与共同钟的切点、现有声画说明及准确的可写位置。`cut.apply` 的 request 是 `{sequenceId,occurrenceId,atMs,angle,replaceSourceTimeMs?}`，可用已确认的原切点时刻做回调。保留共用的录音与过渡时钟；自动回调只写所选切点，不会覆盖已手修或被其他序列复用的摄影片段；原批准机位变化后拒绝回调，须重新核对或使用正式相机键；方案当前是原位演法时，用正式相机键改当前镜头。
+
+### 线索知情／揭晓（M35）
+
+`editorial.reveal` 使用同一工程的 `session`、`expectedRevision`、`sequenceId` 与 `action`。支持 `list`，`save { clue }`，`inspect { clueId, audition?: "earliest" | "target" }`，以及 `move { clueId, audienceTargetMs, standaloneSoundClipId? }`。工作台入口在「作品序列 → 线索：人物知情与观众揭晓」。
+
+线索包含 `id/name/happens/audienceTargetMs/knowledge/evidence/reactions`。原点可引用 `{kind:"frame",occurrenceId,shotId,sourceTimeMs}`，时间轴标记/事件 `{kind:"driver",occurrenceId,shotId,driver}`，原生镜头录音 `{kind:"audio",occurrenceId,shotId,clipId}`，或跨镜头混音 `{kind:"mix-audio",clipId}`。人物记录是 `{kind:"character",characterId,state,at,note?}`（`saw/heard/misread/pretends/unaware`），叙述者为独立的 `{kind:"narrator",at,note?}`。观众依据为 `{id,at,note,disposition:"review"|"intentional-early"}`。依赖反应/镜头为 `{id,at,note,characterId?}`，只提示这些已登记依赖。
+
+默认只移动导演的作品时间计划，不改原表演、知情、音频或剪辑。显式指定仅供观众的独立作品音效，可以同时移动该原生混音片段；不移动对白、源镜头录音、共享的知情与反应依据、或视觉镜头，不裁短。最早疑似泄底仅按人工标记和正式镜头/音频时钟排序，不推断画面含义或实际可闻性。失效的镜头引用、剪掉的点或无法按 ID 核对的音频保持不可核对，不换成同一镜头的另一重复出镜。试听使用正式序列预览，从指定点前 600ms 开始；混音存在的调度记录不等于已听到内容。

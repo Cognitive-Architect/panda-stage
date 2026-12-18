@@ -1,5 +1,6 @@
 import { VerticalCutPanel } from './VerticalCutPanel';
 import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
+import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
@@ -126,6 +127,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
           saveProfile={profile => catchEdit(model => saveSequencePresentation(model, active.id, profile), '保存交付包装')} />
         <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
           save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
+        <EditorialRevealPanel key={`reveal:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <p>作品时长 {clock.durationMs}ms{active.range && ` · 选区 ${active.range.startMs}–${active.range.endMs}ms`}</p>
         <label>作品时间（毫秒）<input type="number" min={0} max={clock.durationMs} value={position} onChange={event => setPosition(event.target.value)} /></label>
         <button type="button" disabled={!active.occurrences.length} onClick={() => {

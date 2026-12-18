@@ -1,3 +1,4 @@
+import { EditorialRevealSchema } from './editorialReveal';
 import { CameraBorrowReceiptSchema } from './cameraBorrow';
 import { VerticalCutReceiptSchema } from './verticalCut';
 import { SceneCutReceiptSchema } from './editorialCameraCut';
@@ -35,6 +36,7 @@ export const EditorialSequenceSchema = z.strictObject({
   id: IdSchema, name: NameSchema,
   occurrences: z.array(EditorialOccurrenceSchema).max(2048),
   markers: z.array(EditorialMarkerSchema).max(512).optional(),
+  reveals: z.array(EditorialRevealSchema).max(48).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),

@@ -1,0 +1,148 @@
+import { useContext, useState } from 'react';
+import type { EditorialReveal, RevealPoint } from '../../../domain/models/editorialReveal';
+import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { GenesisScriptContext } from './GenesisScriptContext';
+
+const KNOWLEDGE = { saw: '看见', heard: '听见', misread: '误会', pretends: '装不知', unaware: '不知情（此处）' } as const;
+type CharacterState = keyof typeof KNOWLEDGE;
+const orderLabel: Record<string, string> = { 'audience-earlier': '观众先知', simultaneous: '同时', 'audience-later': '观众后知' };
+
+export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: EditorProjectSnapshot; sequenceId: string }) {
+  const { project } = snapshot;
+  const view = editorialView(project, sequenceId), clock = editorialClock(view);
+  const sequence = project.editorialSequences?.find(row => row.id === sequenceId);
+  const preview = useContext(GenesisScriptContext);
+  const [selected, setSelected] = useState('');
+  const [name, setName] = useState('');
+  const [targetText, setTarget] = useState('');
+  const [occurrenceId, setOccurrence] = useState('');
+  const [sourceTime, setSourceTime] = useState('');
+  const [source, setSource] = useState('frame');
+  const [actor, setActor] = useState('');
+  const [state, setState] = useState<CharacterState>('saw');
+  const [note, setNote] = useState('');
+  const [intentional, setIntentional] = useState(false);
+  const [message, setMessage] = useState('');
+  const span = clock.spans.find(row => row.occurrence?.id === occurrenceId && !row.occurrence.exchange?.gap);
+  const clue = sequence?.reveals?.find(row => row.id === selected);
+  const report = clue ? inspectEditorialReveal(project, sequenceId, clue.id) : undefined;
+  const inputInteger = (value: string) => value.trim() ? Number(value) : NaN;
+  const point = (): RevealPoint => {
+    const [kind, id] = source.split(':');
+    if (kind === 'mix' && id) return { kind: 'mix-audio', clipId: id };
+    if (!span?.occurrence) throw new Error('请选择具体的镜头引用。');
+    const pin = { occurrenceId: span.occurrence.id, shotId: span.occurrence.shotId };
+    if (id && kind === 'marker') return { ...pin, kind: 'driver', driver: { kind: 'marker', id } };
+    if (id && kind === 'audio') return { ...pin, kind: 'audio', clipId: id };
+    return { ...pin, kind: 'frame', sourceTimeMs: inputInteger(sourceTime) };
+  };
+  const edit = (update: () => typeof project, result: string) => {
+    try {
+      if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变，请重试。');
+      const next = update();
+      if (next !== project) editorProjectStore.updateProject(next, '编辑观众揭晓与人物知情');
+      setMessage(result);
+    } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  const save = (update: () => EditorialReveal, result: string) => edit(() => saveEditorialReveal(project, sequenceId, update()), result);
+  const play = (position: RevealLocation | undefined, leadIn: number) => {
+    if (!position || !preview?.preview(view, position.shotId, 'project', { width: project.width, height: project.height,
+      fit: 'contain', startTimeMs: Math.max(0, position.atMs - leadIn) })) setMessage('无法打开该位置，请关闭现有试播后重试。');
+  };
+  const locate = (resolution: { status: 'located'; location: RevealLocation } | { status: 'unresolved'; reason: string }) =>
+    resolution.status === 'located' ? <button type="button" disabled={!preview} onClick={() => play(resolution.location, 0)}>
+      跳到作品 {resolution.location.atMs}ms
+    </button> : <span>无法核对：{resolution.reason}</span>;
+  return <details>
+    <summary>线索：人物知情与观众揭晓</summary>
+    <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。调整的是揭晓计划，不会移动镜头、录音或表情。</p>
+    <label>线索<select value={clue?.id ?? ''} onChange={event => {
+      const match = sequence?.reveals?.find(row => row.id === event.target.value);
+      setSelected(event.target.value); setName(match?.name ?? ''); setTarget(match ? String(match.audienceTargetMs) : ''); setMessage('');
+    }}><option value="">新线索</option>{sequence?.reveals?.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+    <label>线索名称<input value={name} onChange={event => setName(event.target.value)} maxLength={160} /></label>
+    <label>观众计划揭晓（作品毫秒）<input type="number" min={0} max={clock.durationMs - 1} value={targetText}
+      onChange={event => setTarget(event.target.value)} /></label>
+    <label>标记的镜头引用<select value={occurrenceId} onChange={event => { setOccurrence(event.target.value); setSource('frame'); }}>
+      <option value="">选择引用</option>
+      {clock.spans.map((row, i) => row.occurrence && !row.occurrence.exchange?.gap &&
+        <option key={row.occurrence.id} value={row.occurrence.id}>{i + 1}. {row.shot.name} · {row.startMs}ms</option>)}
+    </select></label>
+    <label>依据<select value={source} onChange={event => setSource(event.target.value)}>
+      <option value="frame">人工标明源时刻</option>
+      {span?.shot.timelineMarkers?.map(row => <option key={row.id} value={`marker:${row.id}`}>时间轴标记：{row.name}</option>)}
+      {span?.shot.audioClips.map(row => <option key={row.id} value={`audio:${row.id}`}>镜头录音：{row.name}</option>)}
+      {sequence?.audioMix?.clips?.map(row => <option key={row.id} value={`mix:${row.id}`}>作品混音：{row.name}</option>)}
+    </select></label>
+    {source === 'frame' && <label>源镜头时刻（毫秒）<input type="number" min={0} value={sourceTime}
+      onChange={event => setSourceTime(event.target.value)} /></label>}
+    {!clue ? <button type="button" disabled={!name.trim()} onClick={() => {
+      const id = crypto.randomUUID();
+      edit(() => {
+        const next = saveEditorialReveal(project, sequenceId, { id, name: name.trim(), audienceTargetMs: inputInteger(targetText),
+          happens: point(), knowledge: [], evidence: [], reactions: [] });
+        setSelected(id);
+        return next;
+      }, '线索及事件发生点已保存。');
+    }}>建立线索并记录事件发生</button> : <>
+      <button type="button" disabled={!name.trim() || name.trim() === clue.name}
+        onClick={() => save(() => ({ ...clue, name: name.trim() }), '名称已更新。')}>更新名称</button>
+      <button type="button" onClick={() => save(() => ({ ...clue, happens: point() }), '事件发生点已更新。')}>更新事件发生点</button>
+      <button type="button" disabled={inputInteger(targetText) === clue.audienceTargetMs} onClick={() => {
+        try {
+          const result = moveEditorialReveal(project, sequenceId, clue.id, inputInteger(targetText));
+          edit(() => result.project, `揭晓计划已更新，需复看 ${result.affected.length} 个已登记依赖；人物知情与源演法未改。`);
+        } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
+      }}>移动观众揭晓计划</button>
+      {source.startsWith('mix:') && <button type="button" onClick={() => {
+        try {
+          const result = moveEditorialRevealSound(project, sequenceId, clue.id, source.slice(4), inputInteger(targetText));
+          edit(() => result.project, `独立音效与揭晓计划已更新，需复看 ${result.affected.length} 个已登记依赖。`);
+        } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
+      }}>移动所选独立揭晓音效和计划</button>}
+      <label>人物<select value={actor} onChange={event => setActor(event.target.value)}>
+        <option value="">叙述者／无指定人物</option>
+        {project.characters.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      </select></label>
+      {actor && <label>知情状态<select value={state} onChange={event => setState(event.target.value as CharacterState)}>
+        {Object.entries(KNOWLEDGE).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select></label>}
+      <label>依据／反应说明<input maxLength={240} value={note} onChange={event => setNote(event.target.value)} /></label>
+      <button type="button" onClick={() => save(() => ({ ...clue, knowledge: [...clue.knowledge,
+        actor ? { kind: 'character', characterId: actor, state, at: point(), note: note.trim() || undefined }
+          : { kind: 'narrator', at: point(), note: note.trim() || undefined }] }), '知情记录已添加。')}>添加人物／叙述者记录</button>
+      <label><input type="checkbox" checked={intentional} onChange={event => setIntentional(event.target.checked)} />刻意让观众提前知道</label>
+      <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, evidence: [...clue.evidence, {
+        id: crypto.randomUUID(), at: point(), note: note.trim(), disposition: intentional ? 'intentional-early' : 'review',
+      }] }), '观众依据已添加。')}>添加观众依据</button>
+      <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, reactions: [...clue.reactions, {
+        id: crypto.randomUUID(), at: point(), note: note.trim(), characterId: actor || undefined,
+      }] }), '只登记这处依赖，不修改演法。')}>添加依赖反应／镜头</button>
+    </>}
+    {report && <>
+      <p>事件发生：{locate(report.happens)} <button type="button" disabled={!preview || !report.target}
+        onClick={() => play(report.target, 600)}>从揭晓计划前试听</button></p>
+      {report.earliest ? <p>已标最早疑似泄底：{report.earliest.note} · {report.earliest.atMs}ms
+        <button type="button" disabled={!preview} onClick={() => play(report.earliest, 0)}>跳到最早泄底</button>
+        <button type="button" disabled={!preview} onClick={() => play(report.earliest, 600)}>从泄底之前试听</button></p> :
+        <p>未在已标依据中找到提前泄底，不代表尚未检查的素材没有泄底。</p>}
+      <ul>{report.knowledge.map((row, index) => <li key={index}>
+        {row.kind === 'narrator' ? '叙述者独立知情' : `${row.characterName ?? '原人物缺失'}：${KNOWLEDGE[row.state]}`}
+        {row.note && ` · ${row.note}`}{row.audienceOrder && ` · ${orderLabel[row.audienceOrder]}`} {locate(row.resolution)}
+        <button type="button" onClick={() => save(() => ({ ...report.clue, knowledge: report.clue.knowledge.filter((_, i) => i !== index) }),
+          '知情记录已移除。')}>移除知情记录</button></li>)}</ul>
+      <ul>{report.evidence.map(row => <li key={row.id}>{row.note}
+        {row.disposition === 'intentional-early' ? ' · 刻意提前' : row.finding === 'possible-spoiler' ? ' · 疑似泄底' : ''}
+        {row.resolution.status === 'located' && row.resolution.basis === 'scheduled-audio' ? ' · 作品音频调度（请试听）' : ''}
+        {locate(row.resolution)}
+        <button type="button" onClick={() => save(() => ({ ...report.clue, evidence: report.clue.evidence.filter(item => item.id !== row.id) }),
+          '观众依据已移除。')}>移除观众依据</button></li>)}</ul>
+      <ul>{report.reactions.map(row => <li key={row.id}>依赖：{row.note} {locate(row.resolution)}
+        <button type="button" onClick={() => save(() => ({ ...report.clue, reactions: report.clue.reactions.filter(item => item.id !== row.id) }),
+          '依赖已移除，未修改原演法。')}>移除依赖</button></li>)}</ul>
+    </>}
+    {message && <p role="status">{message}</p>}
+  </details>;
+}

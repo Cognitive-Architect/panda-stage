@@ -1,3 +1,4 @@
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
@@ -600,6 +601,29 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return editorProjectStore.getSnapshot()!.revision;
       },
     });
+    if (command.name === 'editorial.reveal') {
+      const { action, sequenceId } = command;
+      const sequence = current.project.editorialSequences?.find(row => row.id === sequenceId);
+      if (!sequence) return fail('NOT_FOUND', '找不到线索的作品序列。');
+      if (action.kind === 'list') return { ok: true, data: { clues: (sequence.reveals ?? []).map(row => ({
+        id: row.id, name: row.name, audienceTargetMs: row.audienceTargetMs })), revision: current.revision } };
+      if (action.kind === 'inspect') {
+        const data = inspectEditorialReveal(current.project, sequenceId, action.clueId);
+        const point = action.audition === 'earliest' ? data.earliest : action.audition === 'target' ? data.target : undefined;
+        const previewed = !!point && previewDraft({ ...current.project, activeEditorialSequenceId: sequenceId }, point.shotId, 'project',
+          { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: Math.max(0, point.atMs - 600) });
+        return { ok: true, data: { ...data, previewed, revision: current.revision } };
+      }
+      if (action.kind === 'save') {
+        editorProjectStore.updateProject(saveEditorialReveal(current.project, sequenceId, action.clue), '记录线索知情与揭晓');
+        return outcome(current.revision, { clueId: action.clue.id });
+      }
+      const moved = action.standaloneSoundClipId
+        ? moveEditorialRevealSound(current.project, sequenceId, action.clueId, action.standaloneSoundClipId, action.audienceTargetMs)
+        : moveEditorialReveal(current.project, sequenceId, action.clueId, action.audienceTargetMs);
+      if (moved.project !== current.project) editorProjectStore.updateProject(moved.project, '调整观众揭晓计划');
+      return outcome(current.revision, { clueId: action.clueId, affected: moved.affected });
+    }
     if (command.name === 'editorial.camera-borrow') {
       const { action } = command;
       if (action.kind === 'inspect') {
