@@ -2693,17 +2693,17 @@ export function EditorShell(): React.JSX.Element {
     setDynamicToolGuide(undefined);
     setCurveMotionStageDraft(null);
   };
-  const requestStagePick: RequestStagePick = (kind, apply) => {
+  const requestStagePick = (...[kind, apply, timelineLayerId]: [...Parameters<RequestStagePick>, string?]) => {
     const scope = currentActionScope();
     if (!scope) return;
-    const targets = creativeTool ? [creativeTool.layerId] : builtinActionDraft?.layerIds ?? [];
+    const targets = timelineLayerId ? [timelineLayerId] : creativeTool ? [creativeTool.layerId] : builtinActionDraft?.layerIds ?? [];
     const hasLiveTarget = () => hasEditableCreativeTarget(
       editorProjectStore.getSnapshot()?.project.shots.find(({ id }) => id === scope.shotId), targets,
     );
     if (!hasLiveTarget()) return;
     workbench.current?.show('stage');
     const token = ++pickSerial.current;
-    setCreativeStagePick({ kind, accept: (hit) => {
+    setCreativeStagePick({ kind, timelineTarget: timelineLayerId ? { ...scope, layerId: timelineLayerId } : undefined, accept: (hit) => {
       const now = currentActionScope();
       if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId ||
         !hasLiveTarget()) return;
@@ -2811,8 +2811,12 @@ export function EditorShell(): React.JSX.Element {
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
   }, [builtinActionDraft, creativeStagePick, creativeTool]);
-  const canUseCreativeStagePick = !creativeToolSuspended &&
-    (creativeTool ? hasEditableCreativeTarget(creativeToolShot, [creativeTool.layerId])
+  const timelinePick = creativeStagePick?.timelineTarget;
+  const canUseCreativeStagePick = timelinePick
+    ? !editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode &&
+      panelVisibility.timeline !== false && selectionStore.getSelectedLayerId() === timelinePick.layerId && timelinePick.shotId === currentShotId && timelinePick.instanceId === openInstanceId &&
+      hasEditableCreativeTarget(projectSnapshot?.project.shots.find(row => row.id === currentShotId), [timelinePick.layerId])
+    : !creativeToolSuspended && (creativeTool ? hasEditableCreativeTarget(creativeToolShot, [creativeTool.layerId])
       : hasEditableCreativeTarget(builtinDraftShot, builtinActionDraft?.layerIds ?? []));
   useEffect(() => {
     if (!creativeStagePick || canUseCreativeStagePick) return;
@@ -4209,6 +4213,8 @@ export function EditorShell(): React.JSX.Element {
                         playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
                         onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                         onPreviewCreativeIntent={openDraftPreview}
+                        onPickFootContact={(layerId, apply) => requestStagePick('point', apply, layerId)}
+                        onCancelFootContactPick={timelinePick ? clearCreativeStagePick : undefined}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,

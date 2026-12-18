@@ -401,9 +401,12 @@ function cloneShotContent(
           ? undefined
           : audioClipIds.get(dialogue.audioClipId),
     })),
-    ...(content.timelineMarkers?.length ? { timelineMarkers: content.timelineMarkers.map(marker => ({
-      ...marker, id: markerIds.get(marker.id)!,
-    })) } : {}),
+    ...(content.timelineMarkers?.length ? { timelineMarkers: content.timelineMarkers.map(marker => {
+      const footContact = marker.footContact;
+      const layerId = footContact && layerIds.get(footContact.layerId);
+      return { ...marker, id: markerIds.get(marker.id)!,
+        ...(footContact ? { footContact: layerId ? { ...footContact, layerId } : undefined } : {}) };
+    }) } : {}),
     ...(content.effectCues?.length ? { effectCues: content.effectCues.flatMap(cue => {
       const ids = { event: eventIds, audio: audioClipIds, dialogue: dialogueIds, 'dialogue-anchor': anchorIds, marker: markerIds };
       const id = ids[cue.driver.kind].get(cue.driver.id);

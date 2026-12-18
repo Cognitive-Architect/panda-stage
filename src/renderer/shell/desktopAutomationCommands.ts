@@ -24,7 +24,7 @@ import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
-import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -1226,6 +1226,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
       return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
         markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [] });
+    }
+    if (command.name === 'effects.marker.foot-contact') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const { project: updated, ...value } = setFootContactMarker(project, command.shotId, command.edit);
+        return { project: updated, value };
+      }, '标定一次落脚');
+      return outcome(current.revision, { command: command.name, ...result.value });
     }
     if (command.name === 'effects.marker.set') {
       const result = editorProjectStore.editProjectWithResult(project => {

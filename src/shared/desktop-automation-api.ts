@@ -17,7 +17,7 @@ import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
-import { EffectDriverSchema } from '../domain/models/effectCue';
+import { EffectDriverSchema, FootContactEditSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
 import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
@@ -850,6 +850,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
     title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
     eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),

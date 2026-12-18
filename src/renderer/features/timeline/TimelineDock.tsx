@@ -1,3 +1,4 @@
+import { FootContactControls, type RequestFootContactPick } from './FootContactControls';
 import { CreativeIntentEditor, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { TimelineGraphEditor } from './TimelineGraphEditor';
@@ -126,6 +127,8 @@ function desktopLabelWidth(width: number): number {
 export interface TimelineDockProps {
   productPreviewOpen?: boolean;
   onOpenCurve?(): void;
+  onPickFootContact?: RequestFootContactPick;
+  onCancelFootContactPick?: () => void;
   onOpenInspector?(): void;
   playbackStatus?: 'idle' | 'preparing' | 'playing';
   playbackWarning?: string | null;
@@ -169,6 +172,8 @@ export function bindTimelineRulerScroll(
 export function TimelineDock({
   productPreviewOpen = false,
   onOpenCurve,
+  onPickFootContact,
+  onCancelFootContactPick,
   onOpenInspector,
   playbackStatus = 'idle',
   playbackWarning,
@@ -232,6 +237,10 @@ export function TimelineDock({
   const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
   const projectInstance = editorProjectStore.getProjectInstanceId();
   const intentEditorSerial = useRef(0);
+  const [contactTarget, setContactTarget] = useState<{ instance: typeof projectInstance; shotId: string; layerId: string } | null>(null);
+  const canMarkContact = !!shot?.layers.some(layer => layer.id === selectedLayerId && layer.source.kind === 'character' && !layer.locked);
+  const contactOpen = !!contactTarget && contactTarget.instance === projectInstance && contactTarget.shotId === shot?.id
+    && contactTarget.layerId === selectedLayerId && !clipGesturesSuspended && canMarkContact;
   const [intentEditor, setIntentEditor] = useState<{
     instance: number | null; shotId: string; target: CreativeIntentTarget; startMs: number; serial: number;
   } | null>(null);
@@ -1265,6 +1274,12 @@ export function TimelineDock({
             displayName={audioClipName(selectedAudioClip.assetId, selectedAudioClip.name)}
           />
         ) : null}
+        {onPickFootContact && canMarkContact && !clipGesturesSuspended && <button type="button"
+          className="timeline-selection-btn" aria-pressed={contactOpen} title="用入点与出点选范围，再于播放头标定这一脚"
+          onClick={() => {
+            onCancelFootContactPick?.();
+            setContactTarget(contactOpen || !shot || !selectedLayerId ? null : { instance: projectInstance, shotId: shot.id, layerId: selectedLayerId });
+          }}>落脚标定</button>}
         <div className="timeline-zoom">
           {<button type="button" aria-label="适合时间轴视图" title="适合时间轴视图" disabled={!hasShot}
             onClick={() => timelineUiStore.setZoom(1, 0)}><Frame aria-hidden="true" size={16} /></button>}
@@ -1296,6 +1311,9 @@ export function TimelineDock({
           </button>
         </div>
       </header>
+      {contactOpen && shot && contactTarget && onPickFootContact && <FootContactControls
+        key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId}
+        onPick={onPickFootContact} onClose={() => { onCancelFootContactPick?.(); setContactTarget(null); }} />}
       {intentEditor && shot && snapshot && intentEditor.shotId === shot.id && intentEditor.instance === projectInstance ? (
         <CreativeIntentEditor key={intentEditor.serial} snapshot={snapshot} shot={shot}
           target={intentEditor.target} initialStartMs={intentEditor.startMs} suspended={clipGesturesSuspended}

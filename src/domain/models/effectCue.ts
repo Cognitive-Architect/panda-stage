@@ -13,7 +13,23 @@ export const EffectDriverSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('audio'), id: IdSchema, edge }),
 ]);
 export type EffectDriver = z.infer<typeof EffectDriverSchema>;
-export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms });
+const contactPoint = z.strictObject({ x: z.number().finite(), y: z.number().finite() });
+export const FootContactPhaseSchema = z.enum(['support', 'heel-lift', 'lift-off', 'passing', 'landing', 'pause']);
+export const FootContactSchema = z.strictObject({
+  layerId: IdSchema, side: z.enum(['left', 'right']), occurrence: ms.min(1),
+  phase: FootContactPhaseSchema,
+  origin: z.enum(['observed', 'inferred', 'borrowed', 'manual']),
+  source: z.strictObject({ version: NameSchema, frame: ms, fps: z.number().positive().finite() }),
+  heel: contactPoint.optional(), forefoot: contactPoint.optional(),
+});
+export const FootContactEditSchema = FootContactSchema.extend({
+  markerId: IdSchema.optional(), frame: ms.optional(),
+  alignment: z.strictObject({ sourceStartFrame: ms, shotStartFrame: ms }).optional(),
+  range: z.strictObject({ first: ms, last: ms }),
+});
+export type FootContactEdit = z.infer<typeof FootContactEditSchema>;
+export type FootContact = z.infer<typeof FootContactSchema>;
+export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms, footContact: FootContactSchema.optional() });
 export const EffectCueSchema = z.strictObject({
   id: IdSchema,
   name: NameSchema,

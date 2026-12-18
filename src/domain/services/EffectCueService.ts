@@ -1,7 +1,7 @@
 import { evaluateManualCamera, setShotCameraKey } from '../shot-camera';
 import type { Project, Shot } from '../models';
 import { ProjectSchema } from '../models/project';
-import { effectDriverTime, normalizeEffectCues, type EffectCue, type EffectDriver } from '../models/effectCue';
+import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type FootContact, type FootContactEdit, type EffectCue, type EffectDriver } from '../models/effectCue';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { LayerService, type RadialBurstInput } from './LayerService';
@@ -20,9 +20,95 @@ const available = (shot: Shot, timeMs: number) => {
 
 export function setEffectMarker(project: Project, shotId: string, input: { id?: string; name: string; timeMs: number }) {
   const shot = findShot(project, shotId);
-  const marker = { ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
+  const prior = shot.timelineMarkers?.find(row => row.id === input.id);
+  const marker = { ...prior, ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
   if (input.id && !shot.timelineMarkers?.some(row => row.id === input.id)) throw new Error('时间标记已找不到。');
   return { marker, project: update(project, { ...shot, timelineMarkers: [...(shot.timelineMarkers ?? []).filter(row => row.id !== marker.id), marker] }) };
+}
+
+export const footContactPhaseLabel = {
+  support: '承重', 'heel-lift': '抬跟', 'lift-off': '离地', passing: '经过', landing: '落脚', pause: '停顿',
+} as const;
+
+export function setFootContactMarker(project: Project, shotId: string, input: FootContactEdit) {
+  const { frame: requestedFrame, alignment, range, markerId, ...requestedContact } = FootContactEditSchema.parse(input);
+  const { frame: sourceFrame, fps } = requestedContact.source;
+  const elapsedSourceMs = ((sourceFrame - (alignment?.sourceStartFrame ?? 0)) / fps) * 1000;
+  if (!Number.isFinite(elapsedSourceMs) || (requestedFrame === undefined && elapsedSourceMs < 0)) {
+    throw new Error('参考帧无法按已知时间对齐。');
+  }
+  const aligned = (alignment?.shotStartFrame ?? 0) + frameIndexForTimeMs(elapsedSourceMs);
+  const sourceAlignedFrame = elapsedSourceMs >= 0 && Number.isSafeInteger(aligned) ? aligned : null;
+  const frame = requestedFrame ?? sourceAlignedFrame;
+  if (frame === null || !Number.isSafeInteger(frame)) throw new Error('参考帧超出可编辑时间范围。');
+  const shot = findShot(project, shotId);
+  const layer = shot.layers.find(row => row.id === requestedContact.layerId);
+  if (!layer || layer.source.kind !== 'character' || layer.locked) throw new Error('请选择可编辑的角色图层。');
+  if (range.first > frame || frame > range.last || frameTimeMs(range.last) >= shot.durationMs) {
+    throw new Error('落脚帧不在所选镜头范围内。');
+  }
+  const markers = shot.timelineMarkers ?? [];
+  const old = markers.find(row => row.id === markerId);
+  if (markerId && (!old?.footContact || old.footContact.layerId !== requestedContact.layerId
+      || old.footContact.occurrence !== requestedContact.occurrence)) throw new Error('所选落脚已失效。');
+  const contact = { ...requestedContact, source: old?.footContact?.source ?? requestedContact.source };
+  if (markers.some(row => row.id !== markerId && row.footContact?.layerId === contact.layerId
+      && row.footContact.side === contact.side && row.footContact.occurrence === contact.occurrence
+      && row.footContact.phase === contact.phase)) throw new Error('此脚的该次动作阶段已有标记。');
+  const timeMs = frameTimeMs(frame);
+  const oldFrame = old ? frameIndexForTimeMs(old.timeMs) : frame;
+  if (oldFrame < range.first || oldFrame > range.last) throw new Error('原落脚帧不在所选范围内。');
+  const marker = { id: markerId ?? crypto.randomUUID(),
+    name: `${contact.side === 'left' ? '左' : '右'}脚 ${contact.occurrence} · ${footContactPhaseLabel[contact.phase]}`,
+    timeMs, footContact: contact };
+  let first = range.first, last = range.last;
+  for (const row of markers) {
+    const foot = row.footContact;
+    if (!foot || row.id === markerId || foot.layerId !== contact.layerId || foot.occurrence !== contact.occurrence || foot.source.version !== contact.source.version
+        || (foot.side !== old?.footContact?.side && foot.side !== contact.side)
+        || (foot.origin !== 'observed' && foot.origin !== 'manual')) continue;
+    const neighbor = frameIndexForTimeMs(row.timeMs);
+    if (neighbor < Math.min(frame, oldFrame)) first = Math.max(first, neighbor);
+    if (neighbor > Math.max(frame, oldFrame)) last = Math.min(last, neighbor);
+  }
+  const nextMarkers = old ? markers.map(row => row.id === old.id ? marker : row) : [...markers, marker];
+  // Only an observation estimate bracketed by known points can be refreshed.
+  // Unseen points stay absent; this does not solve or edit the actor's leg keys.
+  let refreshedEstimateCount = 0;
+  const recomputed = !old ? nextMarkers : nextMarkers.map(row => {
+    const foot = row.footContact;
+    if (row.id === marker.id || !foot || foot.origin !== 'inferred' ||
+        foot.layerId !== contact.layerId || foot.occurrence !== contact.occurrence || foot.source.version !== contact.source.version || foot.side !== contact.side ||
+        row.timeMs <= frameTimeMs(first) || row.timeMs >= frameTimeMs(last)) return row;
+    const updates: Partial<Pick<FootContact, 'heel' | 'forefoot'>> = {};
+    for (const point of ['heel', 'forefoot'] as const) {
+      if (!foot[point]) continue;
+      let from: { timeMs: number; value: NonNullable<FootContact[typeof point]> } | undefined;
+      let to: typeof from;
+      for (const anchor of nextMarkers) {
+        const reliable = anchor.footContact;
+        if (!reliable || reliable.side !== contact.side || reliable.layerId !== contact.layerId ||
+            reliable.occurrence !== contact.occurrence || reliable.source.version !== contact.source.version || (reliable.origin !== 'manual' && reliable.origin !== 'observed') ||
+            anchor.timeMs < frameTimeMs(first) || anchor.timeMs > frameTimeMs(last) || !reliable[point]) continue;
+        const value = reliable[point];
+        if (anchor.timeMs < row.timeMs && (!from || anchor.timeMs > from.timeMs)) from = { timeMs: anchor.timeMs, value };
+        if (anchor.timeMs > row.timeMs && (!to || anchor.timeMs < to.timeMs)) to = { timeMs: anchor.timeMs, value };
+      }
+      if (!from || !to || (from.timeMs !== timeMs && to.timeMs !== timeMs)) continue;
+      const ratio = (row.timeMs - from.timeMs) / (to.timeMs - from.timeMs);
+      const estimate = { x: (1 - ratio) * from.value.x + ratio * to.value.x, y: (1 - ratio) * from.value.y + ratio * to.value.y };
+      if (estimate.x !== foot[point]?.x || estimate.y !== foot[point]?.y) updates[point] = estimate;
+    }
+    if (!Object.keys(updates).length) return row;
+    refreshedEstimateCount++;
+    return { ...row, footContact: { ...foot, ...updates } };
+  });
+  return {
+    marker, authoringFrame: frame, sourceAlignedFrame, range: { first, last, count: last - first + 1 },
+    sourceTimeMs: (contact.source.frame / contact.source.fps) * 1000, refreshedEstimateCount,
+    project: old && JSON.stringify(old) === JSON.stringify(marker) && !refreshedEstimateCount
+      ? project : update(project, { ...shot, timelineMarkers: recomputed }),
+  };
 }
 
 const driverEventId = (shot: Shot, driver: EffectDriver) => {

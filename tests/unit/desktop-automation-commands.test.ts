@@ -476,3 +476,28 @@ it('inspects, imports once and exports editable SVG through Animator with live r
     vi.unstubAllGlobals();
   }
 });
+
+it('corrects a saved foot contact from the desktop contract without claiming another occurrence', () => {
+  editorProjectStore.open('C:/tmp/cli-landing.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const session = state.data.session;
+  const before = editorProjectStore.getSnapshot()!;
+  const edit = {
+    layerId: IDS.layerChar, side: 'left', occurrence: 2, phase: 'landing', origin: 'inferred',
+    source: { version: 'reference-a', frame: 20, fps: 30 }, frame: 38, range: { first: 20, last: 38 },
+  };
+  const create = { name: 'effects.marker.foot-contact', session, shotId: IDS.shot, expectedRevision: before.revision, edit };
+  expect(command(create)).toMatchObject({ ok: true, data: { range: { first: 20, last: 38, count: 19 } } });
+  const written = editorProjectStore.getSnapshot()!;
+  const marker = written.project.shots[0]!.timelineMarkers![0]!;
+  const correct = { ...create, edit: { ...edit, markerId: marker.id, side: 'right', origin: 'manual' } };
+  expect(command(correct)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(command({ ...correct, expectedRevision: written.revision })).toMatchObject({
+    ok: true, data: { marker: { id: marker.id, footContact: { side: 'right', occurrence: 2,
+      origin: 'manual', source: edit.source } } },
+  });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});

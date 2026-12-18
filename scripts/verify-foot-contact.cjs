@@ -1,0 +1,108 @@
+// Focused Electron verification of the Timeline/stage and authenticated desktop entry.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { promisify } = require('node:util');
+const { execFile } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { app, BrowserWindow, Menu } = require('electron');
+
+const root = path.resolve(__dirname, '..');
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'panda-foot-contact-'));
+const projectRoot = path.join(scratch, 'foot.pandastage');
+const profile = path.join(scratch, 'profile');
+process.env.VITE_DEV_SERVER_URL = '';
+app.setPath('userData', profile);
+const { migrateProject } = require('../dist-electron/domain/index.js');
+const project = migrateProject(require('../demo-project/project-v1.example.json'));
+project.assets = project.assets.map(asset => ({ ...asset, sha256: createHash('sha256')
+  .update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex') }));
+fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
+const file = path.join(projectRoot, 'project.json');
+fs.writeFileSync(file, JSON.stringify(project));
+const { id: shotId, layers } = project.shots[0];
+const layerId = layers.find(layer => layer.source.kind === 'character').id;
+app.whenReady().then(() => Menu.setApplicationMenu(null));
+require('../dist-electron/main/index.js');
+
+const cli = async (name, args = {}) => {
+  const { stdout } = await promisify(execFile)(process.execPath, [path.join(__dirname, 'panda-live.cjs'),
+    '--session-dir', profile, name, JSON.stringify(args)], { timeout: 10000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+  const result = JSON.parse(stdout);
+  assert(result.ok, `${name}: ${JSON.stringify(result)}`);
+  return result.data;
+};
+const pause = () => new Promise(resolve => setTimeout(resolve, 80));
+let win;
+async function wait(read, label) {
+  for (let tries = 0; tries < 120; tries++) {
+    try { const value = await read(); if (value) return value; } catch { /* startup navigation */ }
+    await pause();
+  }
+  throw new Error(`Wait expired: ${label}`);
+}
+const js = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, true);
+const click = selector => js(s => { const button = document.querySelector(s); if (!button) return false; button.click(); return true; }, selector);
+const button = label => js(text => {
+  const target = [...document.querySelectorAll('button')].find(item => item.textContent.trim() === text);
+  if (!target || target.disabled) return false;
+  target.click(); return true;
+}, label);
+const marker = () => cli('state').then(({ session }) => cli('effects.inspect', { session, shotId }));
+const lifecycle = ({ session, project: { revision } }) => ({ sessionId: session.sessionId,
+  expected: { projectId: session.projectId, instanceId: session.instanceId, revision } });
+async function run() {
+  await app.whenReady();
+  win = await wait(() => BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.getTitle() === 'Panda Stage'), 'main window');
+  const sessions = await wait(async () => {
+    const result = await cli('sessions');
+    return result.sessions.length === 1 && result.sessions;
+  }, 'authenticated desktop session');
+  process.stdout.write('Desktop session ready; opening disposable fixture\n');
+  await cli('project.open', { sessionId: sessions[0].sessionId, expected: null, projectRoot });
+  await wait(() => js(() => Boolean(document.querySelector('[data-testid="project-canvas-stage"]'))), 'editor ready');
+  process.stdout.write('Editor ready; setting range and picking points\n');
+  const { session } = await cli('state');
+  await cli('navigate', { session, shotId, layerId, timeMs: 833 });
+  assert(await click('[data-testid="timeline-loop-in"]'));
+  await cli('navigate', { session, shotId, layerId, timeMs: 1583 });
+  assert(await click('[data-testid="timeline-loop-out"]'));
+  await wait(() => button('落脚标定'), 'timeline marker editor');
+  for (const [label, offset] of [['点鞋跟', 0.35], ['点前掌', 0.38]]) {
+    assert(await button(label));
+    await wait(() => js(() => !!document.querySelector('.canvas-stage-pick-hint')), 'stage picker ready');
+    await js(x => {
+      const stage = document.querySelector('[data-testid="project-canvas-stage"]');
+      const r = stage.getBoundingClientRect();
+      stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: r.left + r.width * x,
+        clientY: r.top + r.height * 0.6 }));
+    }, offset);
+  }
+  assert(await button('保存标定'));
+  const ui = (await marker()).markers[0];
+  assert.equal(ui.timeMs, 1583);
+  assert.equal(ui.footContact.side, 'left');
+  assert(ui.footContact.heel.x < ui.footContact.forefoot.x);
+  process.stdout.write('Canvas points saved; testing desktop correction and reopen\n');
+  const current = await cli('state');
+  await cli('effects.marker.foot-contact', { session, expectedRevision: current.project.revision, shotId,
+    edit: { ...ui.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id } });
+  await cli('project.save', lifecycle(await cli('state')));
+  await cli('project.close', lifecycle(await cli('state')));
+  const closed = await cli('sessions');
+  await cli('project.open', { sessionId: closed.sessions[0]?.sessionId ?? session.sessionId, expected: null, projectRoot });
+  await wait(async () => (await marker()).markers.length, 'marker on reopened project');
+  const reopened = (await marker()).markers[0];
+  assert.equal(reopened.id, ui.id);
+  assert.equal(reopened.footContact.side, 'right');
+  assert.deepEqual(reopened.footContact.source, ui.footContact.source);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(saved.shots[0].timelineEvents, project.shots[0].timelineEvents);
+  process.stdout.write('PASS Timeline canvas points, authenticated correction, save/reopen and untouched action keys\n');
+}
+const watchdog = setTimeout(() => { console.error('Foot-contact desktop check timed out.'); app.exit(1); }, 65_000);
+run().then(() => { clearTimeout(watchdog); app.exit(0); }, error => {
+  clearTimeout(watchdog); console.error(error); app.exit(1);
+});

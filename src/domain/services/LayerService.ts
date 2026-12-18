@@ -3977,6 +3977,14 @@ export class LayerService {
       ...(shot.creativeIntents?.some(intent => intent.kind === 'action' && intent.layerId === layerId) ? {
         creativeIntents: shot.creativeIntents.filter(intent => intent.kind !== 'action' || intent.layerId !== layerId),
       } : {}),
+      ...(shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layerId) ? {
+        timelineMarkers: shot.timelineMarkers.map(marker => {
+          if (marker.footContact?.layerId !== layerId) return marker;
+          const retainedMarker = { ...marker };
+          delete retainedMarker.footContact;
+          return retainedMarker;
+        }),
+      } : {}),
       layers: remaining,
       dialogues: shot.dialogues.map((dialogue) => dialogue.speakerLayerId === layerId
         ? { ...dialogue, speakerLayerId: null }
