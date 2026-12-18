@@ -1,3 +1,4 @@
+import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import type { RepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
@@ -40,6 +41,7 @@ type Set = {
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
   castingOnly?: true;
+  voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
   repair?: { scope: RepairScope; started: number; attempts: number; observedCurves: Map<string, true>;
@@ -51,6 +53,7 @@ type Editor = {
   current: { project: Project; revision: number };
   verifiedDraft?: RehearsalDraft;
   prepareConfirmation?: true;
+  voiceLevelVerified?: true;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview) => boolean;
   commit: (project: Project, label?: string) => number;
@@ -268,6 +271,26 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ? { ok: false, code: 'INVALID_REQUEST', message: '连续批量试修需要该项的连续授权。' }
           : executeDesktopRehearsal({ name: 'rehearsal', session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
       }) });
+    }
+    if (action.kind === 'voice-sample-search' || action.kind === 'voice-audition') {
+      const { project, revision } = editor.current;
+      if (action.expectedRevision !== revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择试音。' };
+      if (action.kind === 'voice-sample-search') return result({ status: 'voice-samples', revision,
+        ...findVoiceSamples(project, action.search) });
+      if (action.input.level === 'match' && !editor.voiceLevelVerified)
+        return { ok: false, code: 'UNAVAILABLE', message: '音量匹配需要正式的本地解码。' };
+      const set: Set = { id: crypto.randomUUID(), base: project, revision, goal: '本地对白盲听',
+        shotIds: [action.input.shotId], scopeOptions: {}, candidates: new Map(), castingOnly: true,
+        voiceAudition: { level: action.input.level === 'match' ? 'matched-copy' : 'manual-copy', evidence: new Map(), previewed: new globalThis.Set() } };
+      const trials = buildVoiceAudition(project, action.input, () => crypto.randomUUID())
+        .map(trial => ({ trial, shuffleKey: crypto.randomUUID() })).sort((a, b) => a.shuffleKey.localeCompare(b.shuffleKey));
+      const candidates = trials.map(({ trial }, index) => {
+        const row = makeCandidate(set, '盲听 ' + String.fromCharCode(65 + index), ProjectSchema.parse(trial.project), []);
+        set.voiceAudition!.evidence.set(row.id, trial.evidence);
+        return { id: row.id, label: row.label, version: row.version };
+      });
+      sets.set(set.id, set);
+      return result({ status: 'voice-audition-ready', setId: set.id, revision, candidates, readOnly: true });
     }
     if (action.kind === 'casting-audition') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '镜头已修改，请重新试镜。' };
@@ -492,6 +515,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (set.voiceAudition && action.kind !== 'preview' && action.kind !== 'release' && action.kind !== 'voice-audition-reveal')
+      return { ok: false, code: 'INVALID_REQUEST', message: '盲听不公开候选差异，不写入工程。' };
+    if (action.kind === 'voice-audition-reveal') {
+      if (set.revision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '原场已修改，请重新试音。' };
+      const selected = set.voiceAudition?.previewed.has(action.candidateId) && set.voiceAudition.evidence.get(action.candidateId);
+      if (!selected) return { ok: false, code: 'INVALID_REQUEST', message: '请选择已预览的试音组合。' };
+      return result({ status: 'voice-audition-revealed', candidateId: action.candidateId, evidence: selected,
+        level: set.voiceAudition?.level, applied: false, artisticApproval: false });
+    }
     if (set.castingOnly && action.kind !== 'compare' && action.kind !== 'observe' && action.kind !== 'preview' && action.kind !== 'release')
       return { ok: false, code: 'INVALID_REQUEST', message: '试镜只读；通过正式换角工作流再采用。' };
     if (set.castingOnly && set.revision !== editor.current.revision && action.kind !== 'release')
@@ -1047,6 +1079,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
+        set.voiceAudition?.previewed.add(candidate.id);
         if (repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }

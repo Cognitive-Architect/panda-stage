@@ -1,3 +1,5 @@
+import { VoiceAuditionControls } from './VoiceAuditionControls';
+import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -497,6 +499,26 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         const proposal = await run({ kind: 'casting-audition', input, expectedRevision: revision });
         setAudition({ audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
+      })} />
+    <VoiceAuditionControls key={shot.id + ':' + revision} shot={shot} shots={shots}
+      projectRoot={editorProjectStore.getSnapshot()?.projectRoot} disabled={!session || pending || !visible}
+      search={(search, receive) => handle(async run => {
+        const data = await run({ kind: 'voice-sample-search', expectedRevision: revision, search });
+        if (data.status === 'voice-samples') receive(data as ReturnType<typeof findVoiceSamples>);
+      })}
+      start={(input, receive, previous) => handle(async run => {
+        const data = await run({ kind: 'voice-audition', expectedRevision: revision, input });
+        if (data.status !== 'voice-audition-ready') throw Error('未创建试听组合。');
+        receive({ id: String(data.setId), candidates: data.candidates as { id: string; label: string }[] });
+        if (previous) await run({ kind: 'release', setId: previous });
+      })}
+      preview={(setId, candidateId, done) => handle(async run => {
+        const data = await run({ kind: 'preview', shotId: shot.id, setId, candidateId });
+        if (data.status === 'previewed') done();
+      })}
+      reveal={(setId, candidateId, done) => handle(async run => {
+        const data = await run({ kind: 'voice-audition-reveal', setId, candidateId });
+        if (data.status === 'voice-audition-revealed') done(data.evidence as ReturnType<typeof buildVoiceAudition>[number]['evidence']);
       })} />
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
