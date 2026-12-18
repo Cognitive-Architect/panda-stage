@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Project, Shot } from '../../../domain';
+import type { VideoAsset } from '../../../domain/models/asset';
 import type { ActionReferenceRegion } from '../../../domain/models/actionReference';
 import { replaceEnsembleReferenceMark, type EnsembleReference, type EnsembleReferenceInput } from '../../../domain/models/ensembleReference';
 import { AssetVideoReference } from '../assets/AssetVideoReference';
@@ -29,7 +30,7 @@ export function EnsembleReferencePanel({ project, projectRoot, shot, picked, dra
   const [active, setActive] = useState('');
   const [frame, setFrame] = useState(0);
   const [tool, setTool] = useState<'region' | 'point'>('region');
-  const videos = project.assets.filter(asset => asset.kind === 'video' && asset.sha256);
+  const videos = project.assets.filter((asset): asset is VideoAsset => asset.kind === 'video' && Boolean(asset.sha256));
   const subjects = shot.layers.filter(layer => picked.includes(layer.id));
   const selected = subjects.find(layer => layer.id === active) ?? subjects[0];
   const video = videos.find(asset => asset.id === draft?.assetId);

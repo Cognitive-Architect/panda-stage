@@ -22,6 +22,14 @@ export const SeriesFactContextSchema = z.strictObject({
 export const SeriesEvidenceSchema = z.strictObject({ shotId: id, layerId: id, timeMs: clock });
 const link = z.strictObject({ ...base, action: z.literal('link-episode'), episode: SeriesEpisodeSchema });
 const bind = z.strictObject({ ...base, action: z.literal('bind'), binding: SeriesBindingSchema });
+const identityList = z.strictObject({ ...base, action: z.literal('identity-list'), episodeId: id });
+const bindAppearance = z.strictObject({ ...base, action: z.literal('bind-appearance'), episodeId: id,
+  identityId: id, label, objectId: id });
+const correction = { ...base, episodeId: id, objectId: id, fromIdentityId: id, toIdentityId: id, toLabel: label };
+const previewIdentitySplit = z.strictObject({ ...correction, action: z.literal('preview-identity-split') });
+const applyIdentitySplit = z.strictObject({ ...correction, action: z.literal('apply-identity-split'), expectedImpact: z.string().regex(/^[0-9a-f]{64}$/u) });
+const resolveIdentityFact = z.strictObject({ ...base, action: z.literal('resolve-identity-fact'), episodeId: id, factId: id, identityId: id });
+
 const record = z.strictObject({
   ...base, action: z.literal('record'), factId: id, context: SeriesFactContextSchema,
   kind: z.enum(['story-declaration', 'creative-inference']),
@@ -116,12 +124,13 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
 const workbenchQuery = z.strictObject({ ...base, action: z.literal('query'), episodeId: id,
   resourceRecordId: id.optional(), recommendResources: z.literal(true), recommendationStyle: label.optional(),
+  identityIds: z.array(id).max(32).optional(), offset: clock.optional(),
 });
 const workbenchSave = z.strictObject({ ...base, action: z.literal('save-resource'),
   resource: z.strictObject({ id, episodeId: id, resourceId: id, kind: z.literal('character-action'),
@@ -131,7 +140,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
   scope: z.strictObject({ kind: z.literal('work'), episodeId: id }), excluded: z.boolean(),
 });
 export const WorkbenchPerformanceCommandSchema = z.union([
-  projectContext, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
+  projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
   previewRemoval, clearPerformance, workbenchQuery,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({
