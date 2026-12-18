@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { VideoAssetSchema } from '../../src/domain/models/asset';
+import type { ReadVideoSampleFrameResult } from '../../src/main/services/FlaEmbeddedVideoService';
 import { analyzeReferenceFootContacts } from '../../src/main/services/ReferenceFootContactService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 
@@ -10,6 +11,9 @@ const asset = VideoAssetSchema.parse({ id: assetId, name: 'Synthetic texture fix
   relativePath: 'assets/synthetic.mp4', mimeType: 'video/mp4', width, height, durationMs: 300,
   videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 30 },
     startTick: 0, endTick: 9, presentationTicks: ticks, hasAudio: false },
+});
+const decoded = (sampleIndex: number, bytes: Uint8Array): ReadVideoSampleFrameResult => ({
+  ok: true, mimeType: 'image/png', fromCache: false, assetId, sampleIndex, bytes,
 });
 const texture = (x: number, y: number) => {
   let value = Math.imul(x + 67, 0x9e3779b1) ^ Math.imul(y + 13, 0x7f4a7c15);
@@ -28,9 +32,8 @@ function sampleFrame(index: number, lowTexture: boolean) {
 
 it('feeds decoded reference frames to pose analysis and measures camera-separated timing', async () => {
   const analyze = (heights: number[], lowTexture = false) => {
-    const readSampleFrame = vi.fn(async ({ sampleIndex }: { sampleIndex: number }) => ({
-      ok: true as const, assetId, sampleIndex, bytes: sampleFrame(sampleIndex, lowTexture),
-    }));
+    const readSampleFrame = vi.fn(async ({ sampleIndex }: { sampleIndex: number }) =>
+      decoded(sampleIndex, sampleFrame(sampleIndex, lowTexture)));
     let cursor = 0;
     const estimatePoseKeypoints = vi.fn(async () => {
       const frame = cursor++;
@@ -67,7 +70,7 @@ it('proposes an inferred heel lift from an unseeded visible shoe profile', async
   };
   let cursor = 0;
   const result = await analyzeReferenceFootContacts({ projectRoot: 'fixture', asset, firstFrame: 0, lastFrame: 8 },
-    { readSampleFrame: async ({ sampleIndex }) => ({ ok: true, assetId, sampleIndex, bytes: createShoe(sampleIndex) }) },
+    { readSampleFrame: async ({ sampleIndex }) => decoded(sampleIndex, createShoe(sampleIndex)) },
     { estimatePoseKeypoints: async () => {
       const index = cursor++;
       return { left_ankle: { x: 80 - index * 2, y: 78 - lifted[index]!, confidence: 0.98 },
@@ -79,9 +82,8 @@ it('proposes an inferred heel lift from an unseeded visible shoe profile', async
 
 it('resets at an external hard cut and only decodes the requested local correction range', async () => {
   let cursor = 2;
-  const readSampleFrame = vi.fn(async ({ sampleIndex }: { sampleIndex: number }) => ({
-    ok: true as const, assetId, sampleIndex, bytes: sampleIndex < 5 ? sampleFrame(sampleIndex, false) : sampleFrame(sampleIndex, true),
-  }));
+  const readSampleFrame = vi.fn(async ({ sampleIndex }: { sampleIndex: number }) =>
+    decoded(sampleIndex, sampleFrame(sampleIndex, sampleIndex >= 5)));
   const result = await analyzeReferenceFootContacts({ projectRoot: 'fixture', asset, firstFrame: 2, lastFrame: 7,
     anchors: [{ frame: 6, side: 'left', points: { ankle: { x: 70, y: 84 } } }] }, { readSampleFrame },
     { estimatePoseKeypoints: async () => {

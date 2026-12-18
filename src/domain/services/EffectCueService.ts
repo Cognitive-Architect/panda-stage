@@ -2,7 +2,7 @@ import { evaluateManualCamera, setShotCameraKey } from '../shot-camera';
 import type { Project, Shot } from '../models';
 import { ProjectSchema } from '../models/project';
 import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type FootContact, type FootContactEdit, type EffectCue, type EffectDriver } from '../models/effectCue';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { LayerService, type RadialBurstInput } from './LayerService';
 
@@ -21,6 +21,7 @@ const available = (shot: Shot, timeMs: number) => {
 export function setEffectMarker(project: Project, shotId: string, input: { id?: string; name: string; timeMs: number }) {
   const shot = findShot(project, shotId);
   const prior = shot.timelineMarkers?.find(row => row.id === input.id);
+  if (prior?.footContact) throw new Error('请用落脚标定来移动或修正此标记。');
   const marker = { ...prior, ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
   if (input.id && !shot.timelineMarkers?.some(row => row.id === input.id)) throw new Error('时间标记已找不到。');
   return { marker, project: update(project, { ...shot, timelineMarkers: [...(shot.timelineMarkers ?? []).filter(row => row.id !== marker.id), marker] }) };
@@ -182,6 +183,22 @@ export function unbindEffectCue(project: Project, shotId: string, cueId: string)
   return update(project, { ...shot, effectCues: shot.effectCues.filter(row => row.id !== cueId) });
 }
 
+export function setEffectCueAudioTiming(project: Project, shotId: string, cueId: string, clipId: string,
+  mode: 'lock' | 'follow' | 'detach'): Project {
+  const shot = findShot(project, shotId);
+  const cue = shot.effectCues?.find(row => row.id === cueId);
+  if (!cue?.audioClipIds.includes(clipId) || !shot.audioClips.some(clip => clip.id === clipId)) {
+    throw new Error('这段声音已不属于当前关联。');
+  }
+  const locked = new Set(cue.lockedAudioClipIds);
+  if (mode === 'lock' && locked.has(clipId) || mode === 'follow' && !locked.has(clipId)) return project;
+  if (mode === 'lock') locked.add(clipId);
+  else locked.delete(clipId);
+  const next = { ...cue, lockedAudioClipIds: locked.size ? [...locked] : undefined,
+    audioClipIds: mode === 'detach' ? cue.audioClipIds.filter(id => id !== clipId) : cue.audioClipIds };
+  return update(project, normalizeEffectCues({ ...shot, effectCues: shot.effectCues!.map(row => row.id === cueId ? next : row) }));
+}
+
 export function effectDrivers(shot: Shot): { driver: EffectDriver; label: string; timeMs: number }[] {
   return [
     ...shot.timelineEvents.filter(row => row.type === 'character-action' || row.type === 'move').map(row => ({
@@ -213,7 +230,9 @@ export function followEffectCues(previous: Project, edited: Project): Project {
     const cues = (shot.effectCues ?? []).map(cue => {
       const prior = oldCues.get(cue.id);
       const now = effectDriverTime(shot, cue.driver);
-      if (!prior || now === undefined || now === prior.lastDriverMs) return cue;
+      // A rehearsed/reversed candidate may already include the settled driver and followers.
+      // Never apply its shift again when the formal transaction commits the same values.
+      if (!prior || now === undefined || now === prior.lastDriverMs || now === cue.lastDriverMs) return cue;
       const delta = now - prior.lastDriverMs;
       const frames = frameIndexForTimeMs(now) - frameIndexForTimeMs(prior.lastDriverMs);
       const shift = (value: number, before?: number, onGrid = false) => {
@@ -227,13 +246,8 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds), audioIds = new Set(cue.audioClipIds);
       const dialogueIds = new Set(cue.dialogueIds ?? []);
       for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
-      const updatedParents = cue.parentKeys?.map(ref => ({ ...ref, timeMs: keep(ref.timeMs) }));
-      shot = { ...shot, layers: shot.layers.map(original => {
-        const refs = cue.parentKeys?.filter(ref => ref.layerId === original.id) ?? [];
-        const keys = refs.length ? original.parentKeys?.map(key => refs.some(ref => ref.timeMs === key.timeMs)
-          ? { ...key, timeMs: keep(key.timeMs) } : key).sort((a, b) => a.timeMs - b.timeMs) : undefined;
-        if (keys && new Set(keys.map(key => key.timeMs)).size !== keys.length) throw new Error('道具交接与现有父子切换关键帧冲突。');
-        const layer = keys ? { ...original, parentKeys: keys } : original;
+      for (const clipId of cue.lockedAudioClipIds ?? []) audioIds.delete(clipId);
+      shot = { ...shot, layers: shot.layers.map(layer => {
         if (!layerIds.has(layer.id)) return layer;
         const oldLayer = old.layers.find(row => row.id === layer.id);
         const launch = old.timelineEvents.find(row => eventIds.has(row.id) && row.layerId === layer.id &&
@@ -262,6 +276,19 @@ export function followEffectCues(previous: Project, edited: Project): Project {
         const oldClip = old.audioClips.find(row => row.id === clip.id);
         return { ...clip, startMs: shift(clip.startMs, oldClip?.startMs), endMs: shift(clip.endMs, oldClip?.endMs) };
       }) };
+      const parentKeys = cue.parentKeys?.map(ref => ({
+        ...ref, targetTimeMs: resolveTimelineFrameTime(keep(ref.timeMs), shot.durationMs),
+      }));
+      if (parentKeys?.length) {
+        // Move later keys first when shifting right (and vice versa) so an
+        // adjacent key in this same group does not create a false collision.
+        const layerService = new LayerService();
+        const ordered = [...parentKeys].sort((left, right) => delta > 0 ? right.timeMs - left.timeMs : left.timeMs - right.timeMs);
+        for (const { layerId, timeMs, targetTimeMs } of ordered) {
+          shot = layerService.planParentKeyMove(edited, shot, layerId, timeMs, targetTimeMs);
+        }
+      }
+      const updatedParents = parentKeys?.map(({ layerId, targetTimeMs }) => ({ layerId, timeMs: targetTimeMs }));
       let cameraKeyTimes = cue.cameraKeyTimes;
       if (cameraKeyTimes?.length && shot.camera) {
         const active = new Set(cameraKeyTimes);

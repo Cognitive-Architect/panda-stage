@@ -423,7 +423,7 @@ export class ProductPreviewAudioTransport {
         stop();
         const context = this.context;
         if (!context || signal.aborted || this.disposed ||
-          !isAudioClipActiveAtTime(clip, shotTimeMs) || audioClipGain(clip.volume) === 0) return;
+          !isAudioClipActiveAtTime(clip, shotTimeMs) || clip.muted || audioClipGain(clip.volume) === 0) return;
         const intent = generation;
         if (context.state === 'suspended') await context.resume();
         if (signal.aborted || this.disposed || intent !== generation || context.state !== 'running') return;

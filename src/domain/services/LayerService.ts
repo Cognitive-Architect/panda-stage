@@ -3795,17 +3795,23 @@ export class LayerService {
     requestedToTimeMs: number,
   ): Project {
     const shot = this.shot(project, shotId);
+    const moved = this.planParentKeyMove(project, shot, childId, fromTimeMs, requestedToTimeMs);
+    return moved === shot ? project : this.replaceShot(project, moved);
+  }
+
+  /** The same handoff placement also serves a marker move before its transaction commits. */
+  planParentKeyMove(project: Project, shot: Shot, childId: string, fromTimeMs: number, requestedToTimeMs: number): Shot {
     const child = shot.layers[this.layerIndex(shot, childId)]!;
     this.assertContentLayer(shot, child);
     this.assertEditable(shot, child);
     const existingKeys = child.parentKeys ?? [];
     const moving = existingKeys.find((key) => key.timeMs === fromTimeMs);
-    if (!moving) return project;
+    if (!moving) return shot;
     if (!Number.isFinite(requestedToTimeMs) || requestedToTimeMs < 0 || requestedToTimeMs > shot.durationMs) {
       throw new Error('请输入镜头时长范围内的交接时间。');
     }
     const toTimeMs = resolveTimelineFrameTime(requestedToTimeMs, shot.durationMs);
-    if (toTimeMs === fromTimeMs) return project;
+    if (toTimeMs === fromTimeMs) return shot;
     const others = existingKeys.filter((key) => key.timeMs !== fromTimeMs);
     if (others.some((key) => key.timeMs === toTimeMs)) {
       throw new Error('目标帧已存在父级切换关键帧。');
@@ -3833,10 +3839,10 @@ export class LayerService {
       { target: moving.parentAttachment?.target, depthMode: moving.depthMode },
     );
     const parentKeys = candidateKeys.map((key) => key.timeMs === toTimeMs ? movedKey : key);
-    return this.replaceShot(project, {
+    return {
       ...shot,
       layers: shot.layers.map((layer) => (layer.id === childId ? { ...layer, parentKeys } : layer)),
-    });
+    };
   }
 
   removeParentKey(

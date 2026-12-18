@@ -2,7 +2,7 @@ import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
-import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { Shot } from '../../domain/models/shot';
 import type { RehearsalSelector } from '../../domain/models/shotTake';
 import type { Project } from '../../domain/models/project';
@@ -13,7 +13,10 @@ import './rehearsal-workbench.css';
 
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
-type Candidate = { id: string; label: string; version: number; changed: number; historicalOnly?: true; alreadyPresent?: true; sharedImpact?: { affectedShotIds: string[] } };
+type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
+type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; historicalOnly?: true; alreadyPresent?: true; sharedImpact?: { affectedShotIds: string[] } };
+const impactLabel = ({ label, beforeMs, afterMs }: ImpactItem) =>
+  beforeMs !== undefined && afterMs !== undefined && beforeMs !== afterMs ? `${label} ${beforeMs} → ${afterMs} ms` : label;
 type PickDetail = {
   path: RehearsalSelector[];
   before?: unknown; current?: unknown; after?: unknown;
@@ -71,6 +74,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [dialogueId, setDialogueId] = useState(shot.dialogues[0]?.id ?? '');
   const selectedDialogue = shot.dialogues.find(row => row.id === dialogueId);
   const selectedPart = parts.find(row => row.key === dialogueId);
+  const contacts = shot.timelineMarkers?.filter(marker => marker.footContact) ?? [];
+  const selectedContact = contacts.find(row => row.id === dialogueId);
   const [text, setText] = useState(selectedDialogue?.text ?? shot.name);
   const [label, setLabel] = useState('');
   const [error, setError] = useState('');
@@ -86,7 +91,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     currentScope.current = { revision, session, visible,
       visibilityEpoch: previous.visibilityEpoch + (visible === previous.visible ? 0 : 1) };
   }, [revision, session, visible]);
-  const validInput = Boolean(text.trim()) && (!selectedPart || Number.isFinite(Number(text)));
+  const inputNumber = Number(text);
+  const validInput = Boolean(text.trim()) &&
+    (!selectedPart || Number.isFinite(inputNumber)) &&
+    (!selectedContact || Number.isSafeInteger(inputNumber) && inputNumber >= 0 && frameTimeMs(inputNumber) < shot.durationMs);
   const footBones = shot.layers.flatMap(layer => {
     if (layer.source.kind !== 'character') return [];
     const { characterId } = layer.source;
@@ -103,6 +111,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     .map(({ layerId, boneId }) => ({ layerId, boneId }));
   const frameCount = exportFrameIndexAtOrAfter(shot.durationMs);
   const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
+  const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
   const shotIndex = shots.findIndex(item => item.id === shot.id);
   const adjacentShot = (neighbor: Shot | undefined) => neighbor && ({
     id: neighbor.id, label: neighbor.name, frameCount: exportFrameIndexAtOrAfter(neighbor.durationMs),
@@ -188,12 +197,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   }
   function derive(run: Run, parent?: Candidate, sameBase = false) {
     return (async () => {
-      const operation: z.infer<typeof DesktopRehearsalOperationSchema> = selectedPart
-        ? { name: 'character.part.keyframe', shotId: shot.id, layerId: selectedPart.layerId, partId: selectedPart.partId,
-          edit: { kind: 'upsert', timeMs: Math.trunc(currentTimeMs), values: { 'transform.rotationDeg': Number(text) } } }
-        : selectedDialogue
-          ? { name: 'dialogue.update', shotId: shot.id, dialogueId: selectedDialogue.id, text }
-          : { name: 'shot.rename', shotId: shot.id, title: text };
+      const operation: z.infer<typeof DesktopRehearsalOperationSchema> = selectedContact?.footContact
+        ? { name: 'effects.marker.foot-contact', shotId: shot.id, edit: {
+          ...selectedContact.footContact, heel: undefined, forefoot: undefined,
+          markerId: selectedContact.id, frame: inputNumber,
+          range: { first: 0, last: maximumContactFrame },
+        } }
+        : selectedPart
+          ? { name: 'character.part.keyframe', shotId: shot.id, layerId: selectedPart.layerId, partId: selectedPart.partId,
+            edit: { kind: 'upsert', timeMs: Math.trunc(currentTimeMs), values: { 'transform.rotationDeg': Number(text) } } }
+          : selectedDialogue
+            ? { name: 'dialogue.update', shotId: shot.id, dialogueId: selectedDialogue.id, text }
+            : { name: 'shot.rename', shotId: shot.id, title: text };
       const variant = { label: label.trim() || '临时试演', operations: [operation] };
       const data = (parent || sameBase) && setId
         ? await run({ kind: 'derive', setId, variant, ...(parent ? { candidateId: parent.id } : {}) })
@@ -275,12 +290,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     <div className="rehearsal-workbench-edit">
       <label>试演对象 <select value={dialogueId} onChange={e => {
         setDialogueId(e.target.value);
-        setText(parts.some(part => part.key === e.target.value) ? '0' : shot.dialogues.find(row => row.id === e.target.value)?.text ?? shot.name);
+        const contact = contacts.find(row => row.id === e.target.value);
+        setText(contact ? String(frameIndexForTimeMs(contact.timeMs)) : parts.some(part => part.key === e.target.value)
+          ? '0' : shot.dialogues.find(row => row.id === e.target.value)?.text ?? shot.name);
       }}><option value="">镜头标题</option>{shot.dialogues.map((row, index) =>
         <option key={row.id} value={row.id}>{index + 1} · {row.text.slice(0, 36)}</option>)}{parts.map(part =>
-        <option key={part.key} value={part.key}>{part.label}</option>)}</select></label>
-      <label>{selectedPart ? '为当前帧设转角（度）' : selectedDialogue ? '候选对白' : '候选标题'}
-        <input type={selectedPart ? 'number' : 'text'} step={selectedPart ? 'any' : undefined} maxLength={selectedDialogue ? 8000 : 120}
+        <option key={part.key} value={part.key}>{part.label}</option>)}{contacts.map(contact =>
+        <option key={contact.id} value={contact.id}>{contact.name}</option>)}</select></label>
+      <label>{selectedContact ? '候选落脚帧' : selectedPart ? '为当前帧设转角（度）' : selectedDialogue ? '候选对白' : '候选标题'}
+        <input type={selectedPart || selectedContact ? 'number' : 'text'} step={selectedPart ? 'any' : selectedContact ? 1 : undefined} maxLength={selectedDialogue ? 8000 : 120}
         value={text} onChange={e => setText(e.target.value)} /></label>
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
@@ -302,6 +320,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
+        {!!candidate.followingEffects?.length && <details>
+          <summary>直接修改与联动</summary>
+          <div>直接修改：{candidate.directEdits?.map(impactLabel).join('；') || '无'}</div>
+          <div>联动：{candidate.followingEffects.map(impactLabel).join('；')}</div>
+        </details>}
         <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
           await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
         })}>预览</Button>

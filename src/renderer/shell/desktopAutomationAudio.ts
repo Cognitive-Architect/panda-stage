@@ -25,7 +25,7 @@ function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioClip[]) {
 
 function audioReceipt(clip: AudioClip) {
   return { clipId: clip.id, assetId: clip.assetId, title: clip.name, role: clip.role,
-    startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs, volume: clip.volume };
+    startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs, volume: clip.volume, ...(clip.muted ? { muted: true } : {}) };
 }
 
 function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { name: 'dialogue.edit' }>,
@@ -166,6 +166,15 @@ export function applyDesktopSoundEdit(project: Project, command: SoundCommand,
       case 'volume':
         next = clips.setVolume(project, { ...target, volume: command.edit.volume });
         label = '调整音频音量';
+        break;
+      case 'mute':
+        next = clips.setMuted(project, { ...target, muted: command.edit.muted });
+        label = command.edit.muted ? '静音音频片段' : '取消静音音频片段';
+        break;
+      case 'replace-source':
+        assertAssetAvailable(command.edit.assetId);
+        next = clips.replaceSource(project, { ...target, assetId: command.edit.assetId });
+        label = '替换音频片段素材';
         break;
       case 'duplicate':
         next = clips.duplicate(project, { ...target, startMs: command.edit.startMs });

@@ -17,6 +17,7 @@ export const AudioClipSchema = z
     endMs: MillisecondsSchema,
     offsetMs: MillisecondsSchema.default(0),
     volume: FiniteNumberSchema.min(0).max(2).default(1),
+    muted: z.literal(true).optional(),
     role: AudioClipRoleSchema,
   })
   .strict()

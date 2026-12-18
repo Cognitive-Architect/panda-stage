@@ -657,6 +657,8 @@ const audioEditStep = z.strictObject({ name: z.literal('audio.edit'), shotId: z.
     z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
+    z.strictObject({ kind: z.literal('mute'), muted: z.boolean() }),
+    z.strictObject({ kind: z.literal('replace-source'), assetId: z.uuid() }),
     z.strictObject({ kind: z.literal('duplicate'), startMs: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('split'), atMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('remove') }),
@@ -769,6 +771,7 @@ const dialogueCreateStep = z.strictObject({ name: z.literal('dialogue.create'), 
     z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
   ]) });
 const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(), edit: GuardedDialogueEditSchema });
+const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
@@ -780,7 +783,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep,
-  dialogueCreateStep, dialogueEditStep,
+  dialogueCreateStep, dialogueEditStep, footContactStep,
   z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
     sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
     delayFrames: z.number().int().min(0).max(92), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
@@ -865,6 +868,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
     title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
     eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
+  z.strictObject({ name: z.literal('effects.audio.timing'), ...GuardedScene, cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) }),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,

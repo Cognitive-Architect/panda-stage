@@ -7,6 +7,7 @@ import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-dire
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { Project } from '../../domain/models/project';
+import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
   applyRehearsalChanges,
@@ -27,7 +28,9 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
-type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number; retained?: RehearsalDraft; combined?: true };
+type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
+  followingPaths: RehearsalSelector[][]; cost: number; retained?: RehearsalDraft; combined?: true };
+
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -75,12 +78,63 @@ function restoreRetainedImageBindings(base: Project, projection: Project, source
 }
 
 const result = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
-function summary(candidate: Candidate, projectForImpact?: Project) {
-  const impact = projectForImpact ? analyzeRehearsalSharedImpact(projectForImpact, candidate.project) : undefined;
+const pathKey = (path: RehearsalSelector[]) => JSON.stringify(path);
+const pathKeys = (paths: RehearsalSelector[][]) => new Set(paths.map(pathKey));
+const changeKeys = (changes: RehearsalChange[]) => pathKeys(changes.map(change => change.path));
+
+function candidateImpact(before: Project, after: Project, changes: RehearsalChange[], inherited: RehearsalSelector[][]) {
+  const chosen = pathKeys(inherited);
+  const followingPaths = changes.flatMap(change => chosen.has(pathKey(change.path)) ? [change.path] : []);
+  const directPaths = changes.flatMap(change => chosen.has(pathKey(change.path)) ? [] : [change.path]);
+  const ids = new Map(before.shots.map(shot => [shot.id, shot]));
+  const result = new Map(after.shots.map(shot => [shot.id, shot]));
+  const labels = (paths: RehearsalSelector[][]) => {
+    const rows = new Map<string, { label: string; beforeMs?: number; afterMs?: number; clipId?: string; shotId: string }>();
+    for (const path of paths) {
+      const [, owner, collection, member, property] = path;
+      if (!owner || !('id' in owner) || !collection || !('field' in collection)) continue;
+      const shotId = owner.id, group = collection.field;
+      const memberId = member && 'id' in member ? member.id : undefined;
+      const field = property && 'field' in property ? property.field : undefined;
+      const previous = ids.get(shotId), final = result.get(shotId);
+      const key = [shotId, group, memberId, group === 'layers' && field === 'parentKeys'].join(':');
+      if (rows.has(key) || !previous || !final || group === 'effectCues') continue;
+      if (group === 'audioClips') {
+        const oldClip = previous.audioClips.find(clip => clip.id === memberId);
+        const clip = final.audioClips.find(clip => clip.id === memberId);
+        if (oldClip && clip) rows.set(key, { label: clip.name, beforeMs: oldClip.startMs, afterMs: clip.startMs, clipId: clip.id, shotId });
+      } else if (group === 'timelineMarkers') {
+        const oldMarker = previous.timelineMarkers?.find(marker => marker.id === memberId);
+        const marker = final.timelineMarkers?.find(marker => marker.id === memberId);
+        if (marker) rows.set(key, { label: marker.name, beforeMs: oldMarker?.timeMs, afterMs: marker.timeMs, shotId });
+      } else if (group === 'layers') {
+        const layer = final.layers.find(row => row.id === memberId);
+        if (layer) rows.set(key, { label: field === 'parentKeys' ? `道具交接 · ${layer.name}` : `效果 · ${layer.name}`, shotId });
+      } else if (group === 'timelineEvents') {
+        const event = final.timelineEvents.find(row => row.id === memberId);
+        const oldEvent = previous.timelineEvents.find(row => row.id === memberId);
+        if (event) rows.set(key, { label: '动作或效果 · ' + (final.layers.find(layer => layer.id === event.layerId)?.name ?? '镜头'),
+          beforeMs: oldEvent?.startMs, afterMs: event.startMs, shotId });
+      } else if (group === 'dialogues') {
+        const line = final.dialogues.find(row => row.id === memberId);
+        if (line) rows.set(key, { label: '对白 · ' + line.text.slice(0, 24), shotId });
+      } else if (group === 'camera') rows.set(key, { label: '运镜关键帧', shotId });
+      else if (group === 'name') rows.set(key, { label: '镜头标题', shotId });
+    }
+    return [...rows.values()];
+  };
+  const followingEffects = labels(followingPaths);
+  return { directPaths, followingPaths, directEdits: labels(directPaths), followingEffects,
+    linkedSoundChanges: followingEffects.filter(row => row.clipId !== undefined && row.beforeMs !== row.afterMs) };
+}
+
+function summary(candidate: Candidate, projectForImpact: Project) {
+  const impact = analyzeRehearsalSharedImpact(projectForImpact, candidate.project);
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
-    ...(impact?.hasSharedChanges ? { sharedImpact: impact } : {}),
+    ...(candidate.followingPaths.length ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
+    ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
   };
 }
 
@@ -123,14 +177,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [],
-    combined = false) {
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>()) {
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
-    const cost = JSON.stringify(changes).length * 2 + 256;
+    const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
+    const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
     const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
     const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
-      parentIds: parents.map(parent => parent.id), project, changes, cost,
+      parentIds: parents.map(parent => parent.id), project, changes, followingPaths, cost,
       retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
     set.candidates.set(candidate.id, candidate);
     return candidate;
@@ -166,8 +220,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512);
   }
   function build(set: Set, variant: Variant, parent?: Candidate) {
-    const project = variant.operations.reduce((next, operation) => editor.edit(next, operation), parent?.project ?? set.base);
-    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined);
+    const base = parent?.project ?? set.base;
+    const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
+    const project = followEffectCues(base, direct);
+    if (project === direct && !parent?.followingPaths.length) {
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined);
+    }
+    const explicit = changeKeys(rehearsalChanges(base, direct, set.shotIds, set.scopeOptions));
+    const inherited = pathKeys(parent?.followingPaths ?? []);
+    for (const key of explicit) inherited.delete(key);
+    for (const change of project === direct ? [] : rehearsalChanges(direct, project, set.shotIds, set.scopeOptions)) {
+      const key = pathKey(change.path);
+      if (!explicit.has(key)) inherited.add(key);
+    }
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited);
   }
 
   try {
@@ -274,7 +340,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ...(draft.unfrozenMedia ?? []).filter(asset => asset.kind === 'audio').map(asset => asset.id),
         ]),
         candidates: new Map() };
-      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources));
+      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources), pathKeys(draft.followingPaths ?? []));
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
       sets.set(set.id, set);
@@ -347,12 +413,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // source references can still be retained, but historical rebuilding
       // across conflicts then needs a smaller retained range.
       const keepBaseline = JSON.stringify(baselineShots).length * 4 <= MAX_REHEARSAL_DRAFT_BYTES / 2;
+      const classified = pathKeys(candidate.followingPaths);
       return RehearsalDraftSchema.parse({
         version: 1, id: draftId, projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion,
         goal: set.goal, label: candidate.label, shotIds: set.shotIds,
         ...(set.scopeOptions.allowSharedDefinitions ? { allowSharedDefinitions: true } : {}),
         ...(set.scopeOptions.allowSharedScenes ? { allowSharedScenes: true } : {}),
         changes, source: { candidateId: candidate.id, candidateVersion: candidate.version },
+        ...(candidate.followingPaths.length ? {
+          followingPaths: changes.filter(change => classified.has(pathKey(change.path))).map(change => change.path),
+        } : {}),
         ...(keepBaseline ? { baselineShots } : {}),
         ...(images.length ? { images } : {}),
         ...(audio.length ? { audio } : {}),
@@ -430,6 +500,47 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             if (!matched.length) throw new Error('No candidate changes matched the requested combine scope.');
           } else {
             throw new Error('Each pick requires paths or a scope selector.');
+          }
+          // A settled stamp certifies the complete follow result. A split
+          // pick must not carry that stamp while dropping the linked effects.
+          // Picking only the directly edited driver is safe: the formal
+          // planner recomputes its followers once on the composed result.
+          const followed = pathKeys(parent.followingPaths);
+          const selectedKeys = changeKeys(matched);
+          const partialFollowShots = new Set(matched.flatMap(change => {
+            if (!followed.has(pathKey(change.path))) return [];
+            const shot = change.path[1];
+            if (!shot || !('id' in shot)) return [];
+            const isInShot = (path: RehearsalSelector[]) => {
+              const owner = path[1];
+              return owner && 'id' in owner && owner.id === shot.id;
+            };
+            const fullFollow = parent.followingPaths.every(path => !isInShot(path) || selectedKeys.has(pathKey(path)));
+            const directInShot = matched.filter(entry => isInShot(entry.path) && !followed.has(pathKey(entry.path)));
+            const before = set.base.shots.find(row => row.id === shot.id);
+            const after = parent.project.shots.find(row => row.id === shot.id);
+            const markers = (after?.effectCues ?? []).flatMap(cue => {
+              const prior = before?.effectCues?.find(row => row.id === cue.id);
+              return cue.driver.kind === 'marker' && prior && cue.lastDriverMs !== prior.lastDriverMs ? [cue.driver.id] : [];
+            });
+            const hasDriver = markers.length ? markers.every(id => directInShot.some(({ path }) => {
+              const collection = path[2], member = path[3];
+              return collection && 'field' in collection && collection.field === 'timelineMarkers' &&
+                (!member || ('id' in member && member.id === id));
+            })) : directInShot.some(({ path }) => {
+              const collection = path[2];
+              return collection && 'field' in collection &&
+                ['timelineMarkers', 'timelineEvents', 'dialogues', 'dialogueAnchors', 'audioClips'].includes(collection.field);
+            });
+            return !fullFollow || !hasDriver ? [shot.id] : [];
+          }));
+          if (partialFollowShots.size) {
+            matched = matched.filter(change => {
+              const owner = change.path[1];
+              if (!owner || !('id' in owner) || !partialFollowShots.has(owner.id) || !followed.has(pathKey(change.path))) return true;
+              retimeConflicts.push(change.path);
+              return false;
+            });
           }
           const selected = new Set(matched);
           const partialBundles = new Set<string>();
@@ -663,7 +774,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             .flatMap(peer => peer.change.sources ?? []);
           return { ...change, sources: [...new Map(sources.map(source => [JSON.stringify(source), source])).values()].slice(0, 32) };
         });
-        const created = makeCandidate(set, action.label, validated, parents, attributed, true);
+        const followedByParent = new Map(parents.map(parent => [parent.id, pathKeys(parent.followingPaths)]));
+        const inherited = new Set<string>();
+        for (const change of resolvedChanges) {
+          const key = pathKey(change.path);
+          const entries = byPath.get(key) ?? [];
+          const sources = entries.filter(entry => JSON.stringify(entry.change.after) === JSON.stringify(change.after));
+          if (sources.length && sources.every(entry => followedByParent.get(entry.candidateId)?.has(key))) inherited.add(key);
+        }
+        const settled = followEffectCues(set.base, validated);
+        for (const change of rehearsalChanges(validated, settled, set.shotIds, set.scopeOptions)) inherited.add(pathKey(change.path));
+        const created = makeCandidate(set, action.label, settled, parents, attributed, true, inherited);
         // A resumed set can still combine and retain a historical performance.
         // Keep that view unmodified, but tell clients when it cannot be adopted.
         const active = set.retainedOrigin && applyRehearsalChanges(live, created.changes, set.scopeOptions);
@@ -790,6 +911,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+          ...(candidate.followingPaths.length ? candidateImpact(current, rebased.project,
+            rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),
         });

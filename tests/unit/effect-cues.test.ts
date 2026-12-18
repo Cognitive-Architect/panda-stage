@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
-import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../src/domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setFootContactMarker, unbindEffectCue, setEffectCueAudioTiming } from '../../src/domain/services/EffectCueService';
 import { TimelineEventBatchService } from '../../src/domain/services/TimelineEventBatchService';
+import { LayerService } from '../../src/domain/services/LayerService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -99,4 +100,58 @@ it('retimes a manually editable flash with a saved marker and refuses a recursiv
   expect(shot.timelineEvents.find(row => row.id === fixture.legacyFlash)?.startMs).toBe(250);
   expect(() => bindEffectCue(fixture.project, IDS.shot, { name: 'Cycle', driver: { kind: 'audio', id: fixture.sound, edge: 'start' },
     layerIds: [], eventIds: [], audioClipIds: [fixture.sound] })).toThrow(/循环/);
+});
+
+
+it('locks one landing sound without detaching, then resumes from its manual offset and can detach only that sound', () => {
+  const fixture = makeFixture();
+  const second = randomUUID();
+  const sourceShot = fixture.project.shots[0]!;
+  const base = ProjectSchema.parse({ ...fixture.project, shots: [{ ...sourceShot, audioClips: [
+    sourceShot.audioClips[0]!, { ...sourceShot.audioClips[0]!, id: second, startMs: fixture.at + 15, endMs: fixture.at + 165 },
+  ] }] });
+  const contact = { layerId: IDS.layerChar, side: 'right' as const, occurrence: 2, phase: 'landing' as const,
+    origin: 'manual' as const, source: { version: 'steps', frame: 12, fps: 24 }, frame: 12, range: { first: 10, last: 22 } };
+  const placed = setFootContactMarker(base, IDS.shot, contact);
+  const bound = bindEffectCue(placed.project, IDS.shot, { name: 'Landing',
+    driver: { kind: 'marker', id: placed.marker.id }, layerIds: [], eventIds: [], audioClipIds: [fixture.sound, second] });
+  const editor = new EditorProjectStore();
+  editor.open('effect-footsteps', bound.project);
+  const edit = (frame: number) => editor.editProject(project =>
+    setFootContactMarker(project, IDS.shot, { ...contact, markerId: placed.marker.id, frame }).project);
+  const starts = () => editor.getSnapshot()!.project.shots[0]!.audioClips.map(clip => clip.startMs);
+  const timing = (change: Parameters<typeof setEffectCueAudioTiming>[4]) => editor.editProject(project =>
+    setEffectCueAudioTiming(project, IDS.shot, bound.cue.id, second, change));
+  timing('lock');
+  edit(14);
+  expect(starts()).toEqual([frameTimeMs(14), fixture.at + 15]);
+  timing('follow');
+  edit(16);
+  expect(starts()).toEqual([frameTimeMs(16), fixture.at + 15 + frameTimeMs(16) - frameTimeMs(14)]);
+  timing('detach');
+  const detached = starts()[1];
+  edit(18);
+  expect(starts()).toEqual([frameTimeMs(18), detached]);
+  expect(editor.getSnapshot()!.project.shots[0]!.effectCues?.[0]?.audioClipIds).toEqual([fixture.sound]);
+  expect(editor.undo()).toBe(true);
+  expect(starts()).toEqual([frameTimeMs(16), detached]);
+});
+
+it('moves a linked handoff through the same world-position compensation as a direct timeline move', () => {
+  const fixture = makeFixture();
+  const placed = setEffectMarker(fixture.project, IDS.shot, { name: 'Give prop', timeMs: fixture.at });
+  const service = new LayerService();
+  const parented = service.setParentKey(placed.project, IDS.shot, IDS.layerAsset, fixture.at, IDS.layerChar);
+  const bound = bindEffectCue(parented, IDS.shot, { name: 'Handoff', driver: { kind: 'marker', id: placed.marker.id },
+    layerIds: [], eventIds: [], audioClipIds: [], parentKeys: [{ layerId: IDS.layerAsset, timeMs: fixture.at }] });
+  const editor = new EditorProjectStore();
+  editor.open('effect-handoff', bound.project);
+  const toTime = frameTimeMs(14);
+  editor.editProject(project => setEffectMarker(project, IDS.shot, { ...placed.marker, timeMs: toTime }).project);
+  const moved = editor.getSnapshot()!.project;
+  const expected = service.moveParentKey(parented, IDS.shot, IDS.layerAsset, fixture.at, toTime);
+  const key = (project: Project) => project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.parentKeys?.[0];
+  expect(key(moved)).toMatchObject({ timeMs: toTime, parentLayerId: IDS.layerChar });
+  expect(key(moved)?.parentSpaceOffset).not.toEqual(key(parented)?.parentSpaceOffset);
+  expect(key(moved)).toEqual(key(expected));
 });

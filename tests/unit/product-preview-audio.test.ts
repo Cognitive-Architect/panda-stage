@@ -162,6 +162,13 @@ it('auditions only the latest selected-clip seek and clips playback at the trimm
   expect(context.sources[1]!.start).toHaveBeenCalledWith(10, 0.3, 0.12);
   abort.abort();
   expect(context.sources[1]!.stop).toHaveBeenCalledOnce();
+  const muted = new AbortController();
+  const mutedSamples = await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project },
+    { ...clip, muted: true }, muted.signal);
+  expect(mutedSamples?.buffer).toBeDefined();
+  await mutedSamples?.audition(700);
+  expect(context.sources).toHaveLength(2);
+  muted.abort();
   const next = new AbortController();
   const nextClip = project.shots[0]!.audioClips[1]!;
   await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project }, nextClip, next.signal);

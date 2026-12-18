@@ -414,6 +414,7 @@ function cloneShotContent(
       const remap = (items: string[], map: ReadonlyMap<string, string>) => items.flatMap(id => map.get(id) ?? []);
       return [{ ...cue, id: instanceId('effect', cue.id), driver: { ...cue.driver, id },
         layerIds: remap(cue.layerIds, layerIds), eventIds: remap(cue.eventIds, eventIds), audioClipIds: remap(cue.audioClipIds, audioClipIds),
+        ...(cue.lockedAudioClipIds ? { lockedAudioClipIds: remap(cue.lockedAudioClipIds, audioClipIds) } : {}),
         ...(cue.sourceLayerId ? { sourceLayerId: layerIds.get(cue.sourceLayerId) } : {}),
         ...(cue.anchorLayerId ? { anchorLayerId: layerIds.get(cue.anchorLayerId) } : {}),
         ...(cue.dialogueIds ? { dialogueIds: remap(cue.dialogueIds, dialogueIds) } : {}),

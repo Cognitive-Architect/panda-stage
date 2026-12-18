@@ -7,6 +7,10 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { buildProject, IDS } from '../unit/domain/testProject';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { resolveProductPreviewAudios } from '../../src/renderer/shell/productPreviewAudio';
+import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
+import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 
 it('compares five isolated variants, derives and combines edits, then commits exactly one undoable edit', () => {
   const project = buildProject();
@@ -420,4 +424,106 @@ it('attributes only the picked members of a shared collection rebased across unr
       sources: [{ candidateId: a!.id, candidateVersion: 1, label: '候选 A', path: [{ field: 'subtitleStyles' }] }] },
   ] } });
   expect(editorProjectStore.getSnapshot()!.project.subtitleStyles).toEqual(expect.arrayContaining([styleB]));
+});
+
+it('auditions the two-frame landing follow before commit, refuses a stale lock, and restores the same clip on undo', () => {
+  const base = buildProject();
+  base.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  const audioId = randomUUID(), spareAudioId = randomUUID(), clipId = randomUUID();
+  const source = { id: audioId, name: '木面轻步', sha256: 'a'.repeat(64), kind: 'audio' as const, relativePath: 'step.wav', durationMs: 400,
+    mimeType: 'audio/wav' as const, metadata: { status: 'ready' as const, warnings: [] } };
+  const start = frameTimeMs(12) + 17;
+  const fixture = ProjectSchema.parse({ ...base, assets: [...base.assets, source,
+    { ...source, id: spareAudioId, name: '地砖重步', sha256: 'b'.repeat(64), relativePath: 'tile.wav' }],
+    shots: base.shots.map(shot => ({ ...shot,
+      audioClips: [{ id: clipId, name: '右脚', role: 'sfx', assetId: audioId,
+        offsetMs: 10, startMs: start, endMs: start + 100, volume: 0.7 }],
+    })) });
+  editorProjectStore.open('footstep-rehearsal.pandastage', fixture);
+  const session = { sessionId: randomUUID(), projectId: fixture.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  let draft: Project | undefined;
+  const snap = () => editorProjectStore.getSnapshot()!;
+  const run = (command: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5000, appVersion: 'test', command: { session, ...(command as object) } });
+    const answer = executeDesktopAutomation(request, project => { draft = project; return true; });
+    if (!answer.ok) throw Error(answer.message);
+    return answer.data;
+  };
+  const change = (name: string, args: object) => run({ name, shotId: IDS.shot, expectedRevision: snap().revision, ...args });
+  const edit = { layerId: IDS.layerChar, side: 'right', occurrence: 2, phase: 'landing', origin: 'manual',
+    source: { version: '脚步样例', fps: 24, frame: 12 }, frame: 12, range: { first: 10, last: 20 } };
+  const marker = change('effects.marker.foot-contact', { edit }).marker as { id: string };
+  const cue = change('effects.bind', { driver: { kind: 'marker', id: marker.id }, title: '脚步', audioClipIds: [clipId] }).cue as { id: string };
+  const action = (fields: object) => run({ name: 'rehearsal', action: fields });
+  const plan = () => {
+    const planned = action({ kind: 'start', expectedRevision: snap().revision, shotIds: [IDS.shot], goal: '原位试听',
+      variants: [{ label: '改腿不改落地', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
+        edit: { kind: 'upsert', timeMs: 250, values: { 'transform.offsetY': 10 } } }] },
+      { label: '落地延后两帧', operations: [{ name: 'effects.marker.foot-contact', shotId: IDS.shot,
+        edit: { ...edit, markerId: marker.id, frame: 14 } }] }],
+    });
+    return { setId: planned.setId as string, candidates: planned.candidates as { id: string }[] };
+  };
+  const before = snap();
+  const first = plan();
+  expect(first.candidates[0]).not.toHaveProperty('linkedSoundChanges');
+  const address = (entry: typeof first, index = 1) => ({ setId: entry.setId, candidateId: entry.candidates[index]!.id });
+  action({ kind: 'preview', ...address(first, 0), shotId: IDS.shot });
+  expect(draft!.shots[0]!.audioClips[0]!.startMs).toBe(start);
+  const shifted = frameTimeMs(14) + 17;
+  const landing = first.candidates[1] as { id: string; paths: Array<Array<{ field?: string }>> };
+  const markPath = landing.paths.find(path => path[2]?.field === 'timelineMarkers')!;
+  const stamp = landing.paths.find(path => path[2]?.field === 'effectCues')!;
+  expect(action({ kind: 'combine', setId: first.setId, label: '不能只带联动戳',
+    picks: [{ candidateId: landing.id, paths: [markPath, stamp] }] })).toMatchObject({ status: 'conflict' });
+  expect(action({ kind: 'combine', setId: first.setId, label: '落脚重新计算声音',
+    picks: [{ candidateId: landing.id, paths: [markPath] }] }).candidate).toMatchObject({
+      linkedSoundChanges: [{ clipId, beforeMs: start, afterMs: shifted }],
+    });
+  expect(first.candidates[1]).toMatchObject({ linkedSoundChanges: [{ clipId, beforeMs: start, afterMs: shifted }] });
+  const derived = action({ kind: 'derive', ...address(first), variant: { label: '补一个标题',
+    operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '带脚步试听' }] } }).candidate as { id: string; paths: unknown[][] };
+  expect(derived).toMatchObject({ directEdits: expect.arrayContaining([{ label: '镜头标题', shotId: IDS.shot }]),
+    linkedSoundChanges: [{ clipId, beforeMs: start, afterMs: shifted }] });
+  const combined = action({ kind: 'combine', setId: first.setId, label: '保留原联动',
+    picks: [{ candidateId: derived.id, paths: derived.paths }] }).candidate;
+  expect(combined).toMatchObject({ linkedSoundChanges: [{ clipId, beforeMs: start, afterMs: shifted }] });
+  const explicit = action({ kind: 'derive', setId: first.setId, candidateId: derived.id, variant: { label: '声音单独再偏移',
+    operations: [{ name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'move', startMs: shifted + 10 } }] } }).candidate;
+  expect(explicit).toMatchObject({ linkedSoundChanges: [],
+    directEdits: expect.arrayContaining([{ clipId, label: '右脚', beforeMs: start, afterMs: shifted + 10, shotId: IDS.shot }]) });
+  action({ kind: 'preview', ...address(first), shotId: IDS.shot });
+  const audible = (project: Project, time: number) => resolveProductPreviewAudios(project, project.shots[0]!, time);
+  expect(audible(draft!, shifted - 1)).toEqual([]);
+  expect(audible(draft!, shifted)[0]?.clip).toMatchObject({ id: clipId, startMs: shifted, offsetMs: 10 });
+  action({ kind: 'release', setId: first.setId });
+  expect(snap()).toBe(before);
+
+  const stale = plan();
+  change('effects.audio.timing', { cueId: cue.id, clipId, mode: 'lock' });
+  expect(action({ kind: 'confirm', ...address(stale), expectedRevision: snap().revision })).toMatchObject({ status: 'conflict' });
+  expect(snap().project.shots[0]!.audioClips[0]!.startMs).toBe(start);
+  change('effects.audio.timing', { cueId: cue.id, clipId, mode: 'follow' });
+  const clean = plan();
+  expect(action({ kind: 'confirm', ...address(clean), expectedRevision: snap().revision })).toMatchObject({ status: 'confirmed',
+    linkedSoundChanges: [{ clipId, beforeMs: start, afterMs: shifted }] });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(snap().project)));
+  const shot = saved.shots[0]!;
+  const exportPlan = buildFormalExportAudioMixPlan(shot.durationMs, resolveCompositionAudioClips(saved, shot).map(clip => ({
+    clipId: clip.id, assetId: clip.assetId, sourcePath: 'step.wav', role: clip.role,
+    startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs, volume: clip.volume,
+  })));
+  expect(exportPlan.clips).toMatchObject([{ clipId, startMs: shifted, endMs: shifted + 100, sourceOffsetMs: 10 }]);
+  expect(audible(saved, shifted)[0]?.clip).toMatchObject({ id: clipId, startMs: exportPlan.clips[0]!.startMs });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snap().project.shots[0]!.audioClips[0]!.startMs).toBe(start);
+  expect(snap().project.shots[0]!.timelineMarkers?.[0]?.timeMs).toBe(frameTimeMs(12));
+
+  change('audio.edit', { clipId, edit: { kind: 'mute', muted: true } });
+  change('audio.edit', { clipId, edit: { kind: 'replace-source', assetId: spareAudioId } });
+  expect(audible(snap().project, start)[0]?.clip).toMatchObject({ assetId: spareAudioId, volume: 0 });
+  change('audio.edit', { clipId, edit: { kind: 'mute', muted: false } });
+  expect(audible(snap().project, start)[0]?.clip).toMatchObject({ assetId: spareAudioId, volume: 0.7 });
+  expect(snap().project.shots[0]!.effectCues?.[0]?.audioClipIds).toEqual([clipId]);
 });

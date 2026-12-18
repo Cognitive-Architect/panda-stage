@@ -1,6 +1,5 @@
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
-import { prepareShotCamera } from '../../domain/shot-camera';
-import { cameraLayerTransform } from '../../domain/camera-projection';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { prepareShot } from '../../domain/prepared-shot';
 import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
 
@@ -32,7 +31,7 @@ import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
-import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -515,6 +514,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'camera.edit':
             if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
             return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+          case 'effects.marker.foot-contact':
+            return setFootContactMarker(project, operation.shotId, operation.edit).project;
           case 'audio.place':
           case 'audio.edit':
           case 'dialogue.create':
@@ -1248,8 +1249,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const frames = input.frames.map(frame => {
         const timeMs = Math.round(frame.frame * 1000 / input.fps);
         const layer = timeMs < shot.durationMs ? evaluatePreparedShotObjectAtTime(prepared, command.layerId, timeMs)?.layer : undefined;
-        const transform = layer ? cameraLayerTransform(camera(timeMs), project.width, project.height,
-          layer.effectiveDepth, layer.effectiveCameraSpace) : null;
+        const transform = layer ? resolveLayerCameraTransform(layer, camera(timeMs), project.width, project.height) : null;
         if (!transform) return { ...frame, feet: {} };
         const a = -transform.rotation * Math.PI / 180;
         const projectPoint = (point: { x: number; y: number }) => {
@@ -1292,6 +1292,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'effects.audio.timing') {
+      editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');
+      return outcome(current.revision, { command: command.name, cueId: command.cueId, clipId: command.clipId, mode: command.mode });
     }
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');

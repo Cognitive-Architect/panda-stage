@@ -131,6 +131,12 @@ export class AudioClipService {
     });
   }
 
+  setMuted(project: Project, input: AudioClipTarget & { muted: boolean }): Project {
+    const { shot, clip } = this.target(project, input);
+    if ((clip.muted ?? false) === input.muted) return project;
+    return this.replace(project, shot, clip, { ...clip, muted: input.muted ? true : undefined });
+  }
+
   rename(project: Project, input: AudioClipTarget & { name: string }): Project {
     const { shot, clip } = this.target(project, input);
     const trimmed = input.name.trim();
