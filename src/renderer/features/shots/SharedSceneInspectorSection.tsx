@@ -18,6 +18,7 @@ import { Button } from '../../ui';
 const shotService = new ShotService();
 
 const OVERRIDE_GROUP_LABELS: Record<SharedSceneOverrideGroup, string> = {
+  contacts: '接触标记',
   transform: '变换',
   appearance: '外观',
   layout: '层级/景深',

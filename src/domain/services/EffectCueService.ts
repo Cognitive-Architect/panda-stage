@@ -1,8 +1,8 @@
 import { evaluateManualCamera, setShotCameraKey } from '../shot-camera';
 import type { Project, Shot } from '../models';
 import { ProjectSchema } from '../models/project';
-import { effectDriverTime, normalizeEffectCues, type EffectCue, type EffectDriver } from '../models/effectCue';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type FootContact, type FootContactEdit, type EffectCue, type EffectDriver } from '../models/effectCue';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { LayerService, type RadialBurstInput } from './LayerService';
 
@@ -20,9 +20,124 @@ const available = (shot: Shot, timeMs: number) => {
 
 export function setEffectMarker(project: Project, shotId: string, input: { id?: string; name: string; timeMs: number }) {
   const shot = findShot(project, shotId);
-  const marker = { ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
+  const prior = shot.timelineMarkers?.find(row => row.id === input.id);
+  if (prior?.footContact) throw new Error('请用落脚标定来移动或修正此标记。');
+  const marker = { ...prior, ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
   if (input.id && !shot.timelineMarkers?.some(row => row.id === input.id)) throw new Error('时间标记已找不到。');
   return { marker, project: update(project, { ...shot, timelineMarkers: [...(shot.timelineMarkers ?? []).filter(row => row.id !== marker.id), marker] }) };
+}
+
+export const footContactPhaseLabel = {
+  support: '承重', 'heel-lift': '抬跟', 'lift-off': '离地', passing: '经过', landing: '落脚', pause: '停顿',
+} as const;
+
+export function setFootContactMarker(project: Project, shotId: string, input: FootContactEdit) {
+  const { frame: requestedFrame, alignment, range, markerId, clearPoints, ...requestedContact } = FootContactEditSchema.parse(input);
+  const { frame: sourceFrame, fps } = requestedContact.source;
+  const elapsedSourceMs = ((sourceFrame - (alignment?.sourceStartFrame ?? 0)) / fps) * 1000;
+  if (!Number.isFinite(elapsedSourceMs) || (requestedFrame === undefined && elapsedSourceMs < 0)) {
+    throw new Error('参考帧无法按已知时间对齐。');
+  }
+  const aligned = (alignment?.shotStartFrame ?? 0) + frameIndexForTimeMs(elapsedSourceMs);
+  const sourceAlignedFrame = elapsedSourceMs >= 0 && Number.isSafeInteger(aligned) ? aligned : null;
+  const frame = requestedFrame ?? sourceAlignedFrame;
+  if (frame === null || !Number.isSafeInteger(frame)) throw new Error('参考帧超出可编辑时间范围。');
+  const shot = findShot(project, shotId);
+  const layer = shot.layers.find(row => row.id === requestedContact.layerId);
+  if (!layer || layer.source.kind !== 'character' || layer.locked) throw new Error('请选择可编辑的角色图层。');
+  if (range.first > frame || frame > range.last || frameTimeMs(range.last) >= shot.durationMs) {
+    throw new Error('落脚帧不在所选镜头范围内。');
+  }
+  const markers = shot.timelineMarkers ?? [];
+  const old = markers.find(row => row.id === markerId);
+  if (markerId && (!old?.footContact || old.footContact.layerId !== requestedContact.layerId
+      || old.footContact.occurrence !== requestedContact.occurrence)) throw new Error('所选落脚已失效。');
+  const oldFrame = old ? frameIndexForTimeMs(old.timeMs) : frame;
+  const priorPoints = oldFrame === frame ? old?.footContact : undefined;
+  const contact: FootContact = {
+    ...requestedContact,
+    source: old?.footContact?.source ?? requestedContact.source,
+    heel: requestedContact.heel ?? (clearPoints ? undefined : priorPoints?.heel),
+    forefoot: requestedContact.forefoot ?? (clearPoints ? undefined : priorPoints?.forefoot),
+  };
+  if (markers.some(row => row.id !== markerId && row.footContact?.layerId === contact.layerId
+      && row.footContact.side === contact.side && row.footContact.occurrence === contact.occurrence
+      && row.footContact.phase === contact.phase)) throw new Error('此脚的该次动作阶段已有标记。');
+  const timeMs = frameTimeMs(frame);
+  if (oldFrame < range.first || oldFrame > range.last) throw new Error('原落脚帧不在所选范围内。');
+  const marker = { id: markerId ?? crypto.randomUUID(),
+    name: `${contact.side === 'left' ? '左' : '右'}脚 ${contact.occurrence} · ${footContactPhaseLabel[contact.phase]}`,
+    timeMs, footContact: contact };
+  const isSameCycle = (foot: FootContact) => foot.layerId === contact.layerId &&
+    foot.occurrence === contact.occurrence && foot.source.version === contact.source.version;
+  const isReliable = (foot: FootContact) => foot.origin === 'manual' || foot.origin === 'observed';
+  const points = ['heel', 'forefoot'] as const;
+  const pointRange = (side: FootContact['side'], point: typeof points[number], from: number, to: number) => {
+    let { first, last } = range;
+    for (const row of markers) {
+      const foot = row.footContact;
+      if (!foot?.[point] || row.id === markerId || foot.side !== side || !isSameCycle(foot) || !isReliable(foot)) continue;
+      const neighbor = frameIndexForTimeMs(row.timeMs);
+      if (neighbor < from) first = Math.max(first, neighbor);
+      if (neighbor > to) last = Math.min(last, neighbor);
+    }
+    return { first, last };
+  };
+  const prior = old?.footContact;
+  const sameSide = prior?.side === contact.side;
+  const pointWindows = points.map(point => {
+    const corrected = contact[point] || (sameSide && prior?.[point])
+      ? pointRange(contact.side, point, sameSide ? Math.min(frame, oldFrame) : frame, sameSide ? Math.max(frame, oldFrame) : frame)
+      : undefined;
+    const former = prior && !sameSide && prior[point] && isReliable(prior) ? pointRange(prior.side, point, oldFrame, oldFrame) : undefined;
+    return { point, corrected, former };
+  });
+  const windows = pointWindows.flatMap(({ corrected, former }) => [corrected, former].filter(window => window !== undefined));
+  const first = windows.length ? Math.min(...windows.map(window => window.first)) : range.first;
+  const last = windows.length ? Math.max(...windows.map(window => window.last)) : range.last;
+  const nextMarkers = old ? markers.map(row => row.id === old.id ? marker : row) : [...markers, marker];
+  // Only an observation estimate bracketed by known points can be refreshed.
+  // Unseen points stay absent; this does not solve or edit the actor's leg keys.
+  let refreshedEstimateCount = 0;
+  const recomputed = !old ? nextMarkers : nextMarkers.map(row => {
+    const foot = row.footContact;
+    if (row.id === marker.id || !foot || foot.origin !== 'inferred' || !isSameCycle(foot)) return row;
+    const updates: Partial<Pick<FootContact, 'heel' | 'forefoot'>> = {};
+    for (const { point, corrected, former } of pointWindows) {
+      const window = foot.side === contact.side ? corrected : former;
+      if (!foot[point] || !window) continue;
+      const start = frameTimeMs(window.first);
+      const end = frameTimeMs(window.last);
+      if (row.timeMs <= start || row.timeMs >= end) continue;
+      let from: { id: string; timeMs: number; value: NonNullable<FootContact[typeof point]> } | undefined;
+      let to: typeof from;
+      for (const anchor of nextMarkers) {
+        const reliable = anchor.footContact;
+        if (!reliable || (reliable.side !== foot.side || !isSameCycle(reliable)) || !isReliable(reliable) ||
+            anchor.timeMs < start || anchor.timeMs > end || !reliable[point]) continue;
+        const value = reliable[point];
+        if (anchor.timeMs < row.timeMs && (!from || anchor.timeMs > from.timeMs)) from = { id: anchor.id, timeMs: anchor.timeMs, value };
+        if (anchor.timeMs > row.timeMs && (!to || anchor.timeMs < to.timeMs)) to = { id: anchor.id, timeMs: anchor.timeMs, value };
+      }
+      if (!from || !to) continue;
+      const usesNewPoint = from.id === marker.id || to.id === marker.id;
+      const lostOldPoint = prior && foot.side === prior.side && isReliable(prior) && prior[point] &&
+        from.timeMs < old.timeMs && old.timeMs < to.timeMs;
+      if (!usesNewPoint && !lostOldPoint) continue;
+      const ratio = (row.timeMs - from.timeMs) / (to.timeMs - from.timeMs);
+      const estimate = { x: (1 - ratio) * from.value.x + ratio * to.value.x, y: (1 - ratio) * from.value.y + ratio * to.value.y };
+      if (estimate.x !== foot[point]?.x || estimate.y !== foot[point]?.y) updates[point] = estimate;
+    }
+    if (!Object.keys(updates).length) return row;
+    refreshedEstimateCount++;
+    return { ...row, footContact: { ...foot, ...updates } };
+  });
+  return {
+    marker, authoringFrame: frame, sourceAlignedFrame, range: { first, last, count: last - first + 1 },
+    sourceTimeMs: (contact.source.frame / contact.source.fps) * 1000, refreshedEstimateCount,
+    project: old && JSON.stringify(old) === JSON.stringify(marker) && !refreshedEstimateCount
+      ? project : update(project, { ...shot, timelineMarkers: recomputed }),
+  };
 }
 
 const driverEventId = (shot: Shot, driver: EffectDriver) => {
@@ -68,6 +183,22 @@ export function unbindEffectCue(project: Project, shotId: string, cueId: string)
   return update(project, { ...shot, effectCues: shot.effectCues.filter(row => row.id !== cueId) });
 }
 
+export function setEffectCueAudioTiming(project: Project, shotId: string, cueId: string, clipId: string,
+  mode: 'lock' | 'follow' | 'detach'): Project {
+  const shot = findShot(project, shotId);
+  const cue = shot.effectCues?.find(row => row.id === cueId);
+  if (!cue?.audioClipIds.includes(clipId) || !shot.audioClips.some(clip => clip.id === clipId)) {
+    throw new Error('这段声音已不属于当前关联。');
+  }
+  const locked = new Set(cue.lockedAudioClipIds);
+  if (mode === 'lock' && locked.has(clipId) || mode === 'follow' && !locked.has(clipId)) return project;
+  if (mode === 'lock') locked.add(clipId);
+  else locked.delete(clipId);
+  const next = { ...cue, lockedAudioClipIds: locked.size ? [...locked] : undefined,
+    audioClipIds: mode === 'detach' ? cue.audioClipIds.filter(id => id !== clipId) : cue.audioClipIds };
+  return update(project, normalizeEffectCues({ ...shot, effectCues: shot.effectCues!.map(row => row.id === cueId ? next : row) }));
+}
+
 export function effectDrivers(shot: Shot): { driver: EffectDriver; label: string; timeMs: number }[] {
   return [
     ...shot.timelineEvents.filter(row => row.type === 'character-action' || row.type === 'move').map(row => ({
@@ -87,6 +218,14 @@ export function effectDrivers(shot: Shot): { driver: EffectDriver; label: string
   ].sort((a, b) => a.timeMs - b.timeMs);
 }
 
+export function effectCueFollowingAudioIds(shot: Shot, cue: EffectCue): ReadonlySet<string> {
+  const audioIds = new Set(cue.audioClipIds);
+  const dialogueIds = new Set(cue.dialogueIds ?? []);
+  for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
+  for (const clipId of cue.lockedAudioClipIds ?? []) audioIds.delete(clipId);
+  return audioIds;
+}
+
 /** Move the same ordinary editable tracks in the originating editor transaction. */
 export function followEffectCues(previous: Project, edited: Project): Project {
   let changed = false;
@@ -99,7 +238,9 @@ export function followEffectCues(previous: Project, edited: Project): Project {
     const cues = (shot.effectCues ?? []).map(cue => {
       const prior = oldCues.get(cue.id);
       const now = effectDriverTime(shot, cue.driver);
-      if (!prior || now === undefined || now === prior.lastDriverMs) return cue;
+      // A rehearsed/reversed candidate may already include the settled driver and followers.
+      // Never apply its shift again when the formal transaction commits the same values.
+      if (!prior || now === undefined || now === prior.lastDriverMs || now === cue.lastDriverMs) return cue;
       const delta = now - prior.lastDriverMs;
       const frames = frameIndexForTimeMs(now) - frameIndexForTimeMs(prior.lastDriverMs);
       const shift = (value: number, before?: number, onGrid = false) => {
@@ -110,16 +251,9 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       };
       const keep = (value: number, oldValue?: number) =>
         shift(value, oldValue, frameTimeMs(frameIndexForTimeMs(value)) === value);
-      const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds), audioIds = new Set(cue.audioClipIds);
-      const dialogueIds = new Set(cue.dialogueIds ?? []);
-      for (const line of shot.dialogues) if (dialogueIds.has(line.id) && line.audioClipId) audioIds.add(line.audioClipId);
-      const updatedParents = cue.parentKeys?.map(ref => ({ ...ref, timeMs: keep(ref.timeMs) }));
-      shot = { ...shot, layers: shot.layers.map(original => {
-        const refs = cue.parentKeys?.filter(ref => ref.layerId === original.id) ?? [];
-        const keys = refs.length ? original.parentKeys?.map(key => refs.some(ref => ref.timeMs === key.timeMs)
-          ? { ...key, timeMs: keep(key.timeMs) } : key).sort((a, b) => a.timeMs - b.timeMs) : undefined;
-        if (keys && new Set(keys.map(key => key.timeMs)).size !== keys.length) throw new Error('道具交接与现有父子切换关键帧冲突。');
-        const layer = keys ? { ...original, parentKeys: keys } : original;
+      const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds);
+      const dialogueIds = new Set(cue.dialogueIds ?? []), audioIds = effectCueFollowingAudioIds(shot, cue);
+      shot = { ...shot, layers: shot.layers.map(layer => {
         if (!layerIds.has(layer.id)) return layer;
         const oldLayer = old.layers.find(row => row.id === layer.id);
         const launch = old.timelineEvents.find(row => eventIds.has(row.id) && row.layerId === layer.id &&
@@ -148,6 +282,19 @@ export function followEffectCues(previous: Project, edited: Project): Project {
         const oldClip = old.audioClips.find(row => row.id === clip.id);
         return { ...clip, startMs: shift(clip.startMs, oldClip?.startMs), endMs: shift(clip.endMs, oldClip?.endMs) };
       }) };
+      const parentKeys = cue.parentKeys?.map(ref => ({
+        ...ref, targetTimeMs: resolveTimelineFrameTime(keep(ref.timeMs), shot.durationMs),
+      }));
+      if (parentKeys?.length) {
+        // Move later keys first when shifting right (and vice versa) so an
+        // adjacent key in this same group does not create a false collision.
+        const layerService = new LayerService();
+        const ordered = [...parentKeys].sort((left, right) => delta > 0 ? right.timeMs - left.timeMs : left.timeMs - right.timeMs);
+        for (const { layerId, timeMs, targetTimeMs } of ordered) {
+          shot = layerService.planParentKeyMove(edited, shot, layerId, timeMs, targetTimeMs);
+        }
+      }
+      const updatedParents = parentKeys?.map(({ layerId, targetTimeMs }) => ({ layerId, timeMs: targetTimeMs }));
       let cameraKeyTimes = cue.cameraKeyTimes;
       if (cameraKeyTimes?.length && shot.camera) {
         const active = new Set(cameraKeyTimes);

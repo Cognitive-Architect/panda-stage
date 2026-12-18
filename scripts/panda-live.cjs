@@ -124,7 +124,7 @@ function writeResult(output, result) {
   });
 }
 
-const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'observe']);
+const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe']);
 
 function withBoundProject(request, bound) {
   if (!bound || 'session' in request || 'expectedRevision' in request || 'snapshot' in request ||

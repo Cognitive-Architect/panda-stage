@@ -3,11 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { LayerService, ShotService } from '../../src/domain';
+import { LayerService, ProjectSchema, ShotService } from '../../src/domain';
+import { followEffectCues } from '../../src/domain/services/EffectCueService';
 import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { prepareDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { directorSelections, prepareDirectorReview, recordDirectorSourceSelections, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -75,3 +76,276 @@ it('previews and reverses only an explicit independent group from a persisted re
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('restores just the actual selected reversal, never a later manual correction', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-selection-'));
+  const root = path.join(directory, '选版.pandastage');
+  const sessionId = randomUUID();
+  const source = { candidateId: randomUUID(), candidateVersion: 2 };
+  const other = { candidateId: randomUUID(), candidateVersion: 1 };
+  const audioId = randomUUID(), clipId = randomUUID(), dialogueId = randomUUID();
+  const edit = (project: ReturnType<typeof buildProject>, volume: number, text: string, title: string) => ({
+    ...project, shots: project.shots.map(shot => ({ ...shot, name: title,
+      audioClips: shot.audioClips.map(clip => ({ ...clip, volume })),
+      dialogues: shot.dialogues.map(dialogue => ({ ...dialogue, text })),
+    })),
+  });
+  try {
+    const projects = new ProjectService();
+    const { project: opened } = await projects.create(root, { name: '选版' });
+    const initial: ReturnType<typeof buildProject> = { ...buildProject(), id: opened.id };
+    initial.assets.push({ id: audioId, kind: 'audio', name: '配音', relativePath: 'assets/voice.wav',
+      sha256: 'f'.repeat(64), mimeType: 'audio/wav', durationMs: 1000, usage: 'uncategorized', keywords: [] });
+    initial.shots[0]!.audioClips.push({ id: clipId, assetId: audioId, name: '配音', role: 'dialogue',
+      startMs: 0, endMs: 500, offsetMs: 0, volume: 1 });
+    initial.shots[0]!.dialogues.push({ id: dialogueId, speakerType: 'narrator', audioClipId: clipId,
+      subtitleStyleId: IDS.subtitle, startMs: 0, endMs: 500, text: '原版' });
+    const adopted = edit(initial, 0.6, '选中的配音', '另一版改的镜头标题');
+    const original = prepareDirectorReview(initial, adopted, [IDS.shot], '合成版');
+    const receipt = { ...original, changes: original.changes.map(change => ({
+      ...change, sources: [{ ...(change.path[2] && 'field' in change.path[2] && change.path[2].field === 'name' ? other : source), path: change.path }],
+    })) };
+    const later = edit(adopted, 0.6, '后来手改的字幕', adopted.shots[0]!.name);
+    const store = createDirectorReviewStore(directory);
+    await store.save(initial.id, root, receipt);
+    await projects.save(root, later);
+    const run = (action: Record<string, unknown>, directorReceipt: typeof original, revision = editor.getSnapshot()!.revision) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt,
+        command: { name: 'director.review', session: { sessionId, projectId: initial.id, instanceId: editor.getProjectInstanceId() },
+          expectedRevision: revision, action: { reviewId: directorReceipt.id, ...action } },
+      }), () => false);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const archived = await store.get(initial.id, root, original.id);
+    const before = editor.getSnapshot();
+    expect(run({ kind: 'reverse', preview: true, selection: source }, archived)).toMatchObject({
+      ok: true, data: { status: 'preview', changed: false, wouldChange: false, conflicts: [expect.any(Array)] },
+    });
+    expect(editor.getSnapshot()).toBe(before);
+    const operationId = randomUUID();
+    const reversed = run({ kind: 'reverse', selection: source, operationId, preserveConflicts: true }, archived);
+    expect(reversed).toMatchObject({ ok: true, data: { status: 'reversed', changed: true, keptConflicts: [expect.any(Array)] } });
+    if (!reversed.ok) throw Error(reversed.message);
+    const actualReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(reversed.data.directorRevisionReceipt)!;
+    expect(actualReceipt).toMatchObject({ id: operationId, revisionOf: { kind: 'reverse', reviewId: original.id }, changes: [expect.any(Object)] });
+    expect(editor.getSnapshot()!.project.shots[0]).toMatchObject({
+      name: adopted.shots[0]!.name, audioClips: [{ volume: 1 }], dialogues: [{ text: later.shots[0]!.dialogues[0]!.text }],
+    });
+    await store.save(initial.id, root, actualReceipt);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const reversedReceipt = await store.get(initial.id, root, operationId);
+    const restoreId = randomUUID();
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt)).toMatchObject({
+      ok: true, data: { status: 'restored', changed: true },
+    });
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt)).toMatchObject({
+      ok: true, data: { status: 'restored', changed: false },
+    });
+    expect(run({ kind: 'restore', operationId: restoreId }, reversedReceipt, 0)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editor.getSnapshot()!.project.shots[0]).toMatchObject({
+      name: adopted.shots[0]!.name, audioClips: [{ volume: 0.6 }], dialogues: [{ text: later.shots[0]!.dialogues[0]!.text }],
+    });
+  } finally {
+    editor.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it.each(['unchanged-camera', 'edited-camera', 'edited-motion', 'shared-camera-rebind'] as const)(
+  'reopens and reverses native overdub selections with %s', async variant => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-two-selections-'));
+  const root = path.join(directory, '两段配音.pandastage');
+  const sessionId = randomUUID();
+  const source = { candidateId: randomUUID(), candidateVersion: 1, label: '配音 B' };
+  try {
+    const projects = new ProjectService();
+    const { project: opened } = await projects.create(root, { name: '两段配音' });
+    const fixture = { ...buildProject(), id: opened.id };
+    const audioId = randomUUID();
+    fixture.assets.push({ id: audioId, kind: 'audio', name: '配音', relativePath: 'assets/voice.wav',
+      sha256: 'a'.repeat(64), mimeType: 'audio/wav', durationMs: 1000, usage: 'uncategorized', keywords: [] });
+    const first = fixture.shots[0]!;
+    const motion = variant === 'edited-motion';
+    const shared = variant === 'shared-camera-rebind';
+    const [introAnchor, outroAnchor] = [randomUUID(), randomUUID()];
+    const cameraKey = (timeMs: number, dialogueAnchorId?: string) => ({
+      timeMs, dialogueAnchorId, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const,
+    });
+    for (const [index, name] of ['片头', '片尾'].entries()) {
+      const clipId = randomUUID();
+      const startMs = 500 * index;
+      first.audioClips.push({ id: clipId, assetId: audioId, name, role: 'dialogue',
+        startMs, endMs: startMs + 400, offsetMs: 0, volume: 1 });
+      first.dialogues.push({ id: randomUUID(), speakerType: 'narrator', audioClipId: clipId,
+        subtitleStyleId: IDS.subtitle, startMs, endMs: startMs + 400, text: name });
+    }
+    first.dialogueAnchors = first.dialogues.map((line, index) => ({
+      id: index === 0 ? introAnchor : outroAnchor, dialogueId: line.id, edge: 'start', offsetMs: 500,
+      target: motion ? { kind: 'motion', layerId: IDS.layerAsset, keyCount: 1 }
+        : { kind: 'camera', keyCount: shared && index === 0 ? 2 : 1 },
+    }));
+    if (motion) {
+      first.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion = { tracks: [{
+        target: { kind: 'layer', layerId: IDS.layerAsset }, property: 'transform.offsetX', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+          { timeMs: 500, value: 5, interpolationToNext: 'linear', dialogueAnchorId: introAnchor },
+          { timeMs: 1000, value: 10, interpolationToNext: 'linear', dialogueAnchorId: outroAnchor },
+        ],
+      }] };
+    } else first.camera = { mode: 'manual', keys: [cameraKey(0), cameraKey(500, introAnchor),
+      ...(shared ? [cameraKey(750, introAnchor)] : []), cameraKey(1000, outroAnchor)] };
+    const initial = ProjectSchema.parse(fixture);
+    expect(initial.shots[0]!.dialogueAnchors).toHaveLength(2);
+    const adopted = ProjectSchema.parse({ ...initial, shots: initial.shots.map(shot => ({
+      ...shot,
+      audioClips: shot.audioClips.map(clip => ({ ...clip, volume: clip.name === '片头' ? 0.8 : 0.6 })),
+      dialogues: shot.dialogues.map(line => ({ ...line, text: line.text + '采用' })),
+      ...(shot.camera && { camera: { ...shot.camera, keys: shot.camera.keys.map(key => {
+        if (shared && key.timeMs === 750) return { ...key, dialogueAnchorId: outroAnchor };
+        if (variant === 'edited-camera' && key.dialogueAnchorId) return { ...key, zoom: key.timeMs === 500 ? 1.25 : 1.5 };
+        return key;
+      }) } }),
+      ...(shared && { dialogueAnchors: shot.dialogueAnchors!.map(anchor => ({
+        ...anchor, target: { kind: 'camera', keyCount: anchor.id === introAnchor ? 1 : 2 },
+      })) }),
+      ...(motion && { layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
+        ...layer, shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track, keys: track.keys.map(key =>
+          key.dialogueAnchorId ? { ...key, value: key.timeMs === 500 ? 15 : 20 } : key) })) },
+      }) }),
+    })) });
+    expect(adopted.shots[0]!.dialogueAnchors).toHaveLength(2);
+    const review = prepareDirectorReview(initial, adopted, [IDS.shot], '两处同版本采纳');
+    const recorded = recordDirectorSourceSelections({ ...review, changes: review.changes.map(change => ({
+      ...change, sources: [{ ...source, path: change.path }],
+    })) }, initial, adopted);
+    const store = createDirectorReviewStore(directory);
+    await store.save(initial.id, root, recorded);
+    await projects.save(root, adopted);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const reopenedReader = createDirectorReviewStore(directory);
+    const reopened = await reopenedReader.get(initial.id, root, review.id);
+    expect(reopened.sourceSelectionIds).toEqual(recorded.sourceSelectionIds);
+    const run = (receipt: typeof review, action: Record<string, unknown>) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt: receipt,
+        command: { name: 'director.review', session: {
+          sessionId, projectId: initial.id, instanceId: editor.getProjectInstanceId(),
+        }, expectedRevision: editor.getSnapshot()!.revision, action: { reviewId: receipt.id, ...action } },
+      }), () => false);
+    const preview = run(reopened, { kind: 'reverse', preview: true });
+    if (!preview.ok) throw Error(preview.message);
+    const selections = preview.data.selections as Array<typeof source & { selectionId: string }>;
+    expect(selections).toHaveLength(shared ? 1 : 2);
+    expect(selections.every(item => item.candidateId === source.candidateId && item.candidateVersion === 1)).toBe(true);
+    if (variant === 'unchanged-camera') {
+      // A legacy coalesced receipt has no recoverable split decision. Keep
+      // its actual archived ID and label the combined scope honestly.
+      const oldId = randomUUID(), oldSelectionId = randomUUID();
+      await store.save(initial.id, root, { ...recorded, id: oldId, sourceSelectionIds: recorded.changes.map(() => oldSelectionId) });
+      const oldPreview = run(await reopenedReader.get(initial.id, root, oldId), { kind: 'reverse', preview: true });
+      expect(oldPreview).toMatchObject({ ok: true, data: { selections: [{
+        label: '配音 B · 合并范围（2 项声音/对白）', selectionId: oldSelectionId,
+      }] } });
+    }
+    if (shared) expect(selections[0]!.label).toContain('合并范围');
+    const outro = (shared ? selections[0] : selections.find(item => item.label.includes('片尾')))!;
+    const selection = { candidateId: source.candidateId, candidateVersion: source.candidateVersion, selectionId: outro.selectionId };
+    expect(run(reopened, { kind: 'reverse', preview: true, selection: { ...selection, selectionId: randomUUID() } }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(run(reopened, { kind: 'reverse', preview: true, selection }))
+      .toMatchObject({ ok: true, data: { status: 'preview', wouldChange: true, changed: false, conflicts: [] } });
+    const operationId = randomUUID();
+    const reverted = run(reopened, { kind: 'reverse', selection, operationId });
+    if (!reverted.ok) throw Error(reverted.message);
+    expect(reverted.data).toMatchObject({ status: 'reversed', changed: true });
+    const reversal = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(reverted.data.directorRevisionReceipt)!;
+    await store.save(initial.id, root, reversal);
+    const assertShot = (restored: boolean) => {
+      const shot = editor.getSnapshot()!.project.shots[0]!;
+      expect(shot.audioClips.map(clip => clip.volume)).toEqual(restored ? [0.8, 0.6] : [shared ? 1 : 0.8, 1]);
+      expect(shot.dialogues.map(line => line.text)).toEqual(restored ? ['片头采用', '片尾采用'] : [shared ? '片头' : '片头采用', '片尾']);
+      if (motion) {
+        const keys = shot.layers.find(layer => layer.id === IDS.layerAsset)!.shotMotion!.tracks[0]!.keys;
+        expect(keys.map(key => key.value)).toEqual([0, 15, restored ? 20 : 10]);
+        expect(keys.map(key => key.dialogueAnchorId)).toEqual([undefined, introAnchor, outroAnchor]);
+      } else {
+        const keys = shot.camera!.keys;
+        if (variant === 'edited-camera') expect(keys.map(key => key.zoom)).toEqual([1, 1.25, restored ? 1.5 : 1]);
+        else expect(keys).toEqual((!shared || restored ? adopted : initial).shots[0]!.camera!.keys);
+        expect(shot.dialogueAnchors).toEqual((!shared || restored ? adopted : initial).shots[0]!.dialogueAnchors);
+      }
+    };
+    assertShot(false);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    expect(run(await reopenedReader.get(initial.id, root, operationId), { kind: 'restore', operationId: randomUUID() }))
+      .toMatchObject({ ok: true, data: { status: 'restored', changed: true } });
+    assertShot(true);
+  } finally {
+    editor.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
+  'keeps independent clip gain out of effect-cue timing scope (%s)', variant => {
+    const fixture = buildProject();
+    const shot = fixture.shots[0]!;
+    const assetId = randomUUID(), cueId = randomUUID(), markerId = randomUUID();
+    const following = randomUUID(), independent = randomUUID(), dialogueId = randomUUID();
+    const renameOnly = variant === 'unlocked-mix';
+    fixture.assets.push({ id: assetId, kind: 'audio', name: '配音', relativePath: 'assets/voice.wav',
+      sha256: 'a'.repeat(64), mimeType: 'audio/wav', durationMs: 1000, usage: 'uncategorized', keywords: [] });
+    shot.audioClips = [{ id: following, assetId, role: 'sfx', name: '跟随声', startMs: 500, endMs: 900, offsetMs: 0, volume: 1 },
+      { id: independent, assetId, role: 'dialogue', name: '配音混音', startMs: 1000, endMs: 1500, offsetMs: 0, volume: 1 }];
+    shot.timelineMarkers = [{ id: markerId, timeMs: 500, name: '原拍点' }];
+    if (variant === 'dialogue-lock') shot.dialogues.push({
+      id: dialogueId, speakerType: 'narrator', audioClipId: independent, subtitleStyleId: IDS.subtitle,
+      startMs: 1000, endMs: 1500, text: '锁住配音时钟',
+    });
+    shot.effectCues = [{
+      id: cueId, name: '效果关联', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [following, independent],
+      ...(variant === 'dialogue-lock' && { dialogueIds: [dialogueId] }),
+      ...(!renameOnly && { lockedAudioClipIds: [independent] }),
+    }];
+    const initial = ProjectSchema.parse(fixture);
+    const raw = ProjectSchema.parse({ ...initial, shots: initial.shots.map(row => ({ ...row,
+      audioClips: row.audioClips.map(clip => clip.id === independent ? { ...clip, volume: 0.6 } : clip),
+      timelineMarkers: row.timelineMarkers!.map(marker => ({ ...marker, timeMs: renameOnly ? 500 : 625 })),
+      effectCues: row.effectCues!.map(cue => ({ ...cue, name: renameOnly ? '改名的关联' : cue.name })),
+    })) });
+    const adopted = followEffectCues(initial, raw);
+    const adoptedShot = adopted.shots[0]!;
+    expect(adoptedShot.audioClips.map(clip => clip.startMs)).toEqual([renameOnly ? 500 : 625, 1000]);
+    if (variant === 'dialogue-lock') expect(adoptedShot.dialogues[0]!.startMs).toBe(1125);
+    const review = prepareDirectorReview(initial, adopted, [IDS.shot], '两个来源');
+    const cueSource = { candidateId: randomUUID(), candidateVersion: 1, label: '特效' };
+    const mixSource = { candidateId: randomUUID(), candidateVersion: 1, label: '混音' };
+    const recorded = recordDirectorSourceSelections({ ...review, changes: review.changes.map(change => {
+      const clip = change.path[3];
+      return { ...change, sources: [{
+        ...(clip && 'id' in clip && clip.id === independent ? mixSource : cueSource), path: change.path,
+      }] };
+    }) }, initial, adopted);
+    const selections = directorSelections(recorded, adopted);
+    expect(selections).toHaveLength(2);
+    const mix = selections.find(selection => selection.candidateId === mixSource.candidateId)!;
+    const timing = selections.find(selection => selection.candidateId === cueSource.candidateId)!;
+    const unmixed = reverseDirectorReview(adopted, recorded, undefined, mix);
+    expect(unmixed.conflicts).toEqual([]);
+    const reverted = unmixed.project.shots[0]!;
+    expect(reverted.timelineMarkers).toEqual(adoptedShot.timelineMarkers);
+    expect(reverted.effectCues).toEqual(adoptedShot.effectCues);
+    expect(reverted.dialogues).toEqual(adoptedShot.dialogues);
+    expect(reverted.audioClips).toEqual([adoptedShot.audioClips[0], { ...adoptedShot.audioClips[1], volume: 1 }]);
+
+    const untimed = reverseDirectorReview(adopted, recorded, undefined, timing);
+    expect(untimed.conflicts).toEqual([]);
+    const timingUndone = untimed.project.shots[0]!;
+    expect(timingUndone.timelineMarkers).toEqual(initial.shots[0]!.timelineMarkers);
+    expect(timingUndone.effectCues).toEqual(initial.shots[0]!.effectCues);
+    expect(timingUndone.dialogues).toEqual(initial.shots[0]!.dialogues);
+    expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
+  });

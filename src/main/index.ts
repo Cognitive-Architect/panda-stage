@@ -1,3 +1,5 @@
+import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
+import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
 import { SeriesDeliveryService } from './services/SeriesDeliveryService';
 import { SeriesProductionService } from './services/SeriesProductionService';
 import {
@@ -18,6 +20,7 @@ import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
+import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
@@ -376,6 +379,7 @@ async function initialize(): Promise<void> {
     () => !exportService?.reservesFrameRenderer(),
     signal => exportService!.acquireForegroundRenderer(signal),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
+    (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
   );
   exportService.subscribe((update) => {
     const window = mainWindow;
@@ -553,7 +557,14 @@ async function initialize(): Promise<void> {
   });
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
     root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
+  const seriesContinuity = createDesktopAutomationSeries({
+    userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
+    exportUsesJobId: id => desktopExportJobs?.has(id) === true,
+    readLiveOpeningSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+  });
+  let desktopExportJobs: ReturnType<typeof createDesktopExportJobs> | undefined;
   removeProjectIpcHandlers = registerProjectIpcHandlers({
+    seriesContinuity,
     seriesProduction,
     getMainWindow: () => mainWindow,
     projectService,
@@ -735,6 +746,7 @@ async function initialize(): Promise<void> {
   const assetImportService = new AssetImportService({
     projectService,
     audioProbe: ffmpegAdapter,
+    videoProbe: ffmpegAdapter,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
   });
@@ -801,7 +813,7 @@ async function initialize(): Promise<void> {
         filters: [
           {
             name: 'PNG / JPG / WebP / SVG / MP3 / WAV',
-            extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'mp3', 'wav'],
+            extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'mp3', 'wav', 'mp4', 'mov', 'webm', 'gif'],
           },
         ],
       });
@@ -1165,7 +1177,13 @@ async function initialize(): Promise<void> {
     );
 
   try {
+    desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
+      projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService);
+    const footReferenceVideo = flaEmbeddedVideoService;
+    const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
+        analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,
       getWindow: () => mainWindow,
       userData: app.getPath('userData'),
@@ -1176,6 +1194,7 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
+      seriesContinuity,
       seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
       readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
@@ -1184,10 +1203,10 @@ async function initialize(): Promise<void> {
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: frameObservationJobs ?? undefined,
+      openRehearsalObservation: file => shell.openPath(file),
       idleRenderer: idleRendering,
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
-      exportJobs: createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, projectService),
+      exportJobs: desktopExportJobs,
       resourceLibrary: async (root, command) => {
         const target = resourceLibrary.readSnapshot(root);
         if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||

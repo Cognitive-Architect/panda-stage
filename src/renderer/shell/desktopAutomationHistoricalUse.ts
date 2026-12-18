@@ -56,7 +56,7 @@ export function finishHistoricalUse(request: DesktopAutomationRendererRequest, c
       appliedRevision: importRevision, durable: true, importedResourceId: created[0]!.targetId };
   }
   const list = (key: string) => receipt[key] as string[] | undefined;
-  const action = (receipt.importedActions as { sourceId: string; characterId: string; actionId: string }[] | undefined)
+  const action = (receipt.importedActions as { sourceId: string; characterId: string; actionId: string; reused?: true }[] | undefined)
     ?.find(item => item.sourceId === resource.id && item.characterId === resource.actionTarget?.characterId);
   const importedResourceId = placement.kind === 'segment' ? list('importedAnimationSegmentIds')?.[0]
     : placement.kind === 'motion-preset' ? list('importedMotionPresetIds')?.[0]
@@ -71,6 +71,28 @@ export function finishHistoricalUse(request: DesktopAutomationRendererRequest, c
   }
   const invalid = validateHistoricalUse(snapshot.project, resource, placement);
   if (invalid) return notApplied(invalid, importedResourceId);
+  // The imported Action can be reused even when a prior placement was later edited.
+  // Only an unmodified playback arrangement can acknowledge the original request.
+  if (action?.reused && placement.kind === 'character-action') {
+    const inRange = snapshot.project.shots.find(shot => shot.id === placement.shotId)?.timelineEvents.filter(event =>
+      event.type === 'character-action' && event.layerId === placement.layerId && event.actionId === importedResourceId &&
+      event.startMs === placement.startMs && event.endMs === placement.endMs) ?? [];
+    const event = inRange.length === 1 ? inRange[0] : undefined;
+    if (event?.type === 'character-action') {
+      const { id, type, layerId, actionId, startMs, endMs, name, playbackRate = 1,
+        sourceStartMs = 0, loop = false, reverse = false, sourceEndBehavior = 'hold',
+        amplitudeScale = 1, directionSign = 1, priority = 0, weight = 1, blendMode = 'override',
+        fadeInMs = 0, fadeOutMs = 0, ...other } = event;
+      void id; void type; void layerId; void actionId; void startMs; void endMs; void name;
+      const exact = playbackRate === (placement.playbackRate ?? 1) && sourceStartMs === 0 &&
+        !loop && !reverse && sourceEndBehavior === 'hold' && amplitudeScale === 1 &&
+        directionSign === 1 && priority === 0 && weight === 1 && blendMode === 'override' &&
+        fadeInMs === 0 && fadeOutMs === 0 && Object.values(other).every(value => value === undefined);
+      if (exact) return { status: 'no-change', source, target, importRevision, importedResourceId,
+        appliedRevision: snapshot.revision, durable: !snapshot.dirty, placementReceipt: { eventId: event.id, changed: false } };
+    }
+    if (inRange.length) return notApplied('The existing Action placement differs from the requested playback; inspect it before replacing it.', importedResourceId);
+  }
   const common = { session: command.session, expectedRevision: importRevision, shotId: placement.shotId };
   const followUp: DesktopAutomationRendererRequest['command'] = placement.kind === 'segment'
     ? { ...common, name: 'animation-segment.place', segmentId: importedResourceId, startTimeMs: placement.startMs }

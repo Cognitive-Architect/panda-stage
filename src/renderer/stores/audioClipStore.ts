@@ -38,6 +38,10 @@ export class AudioClipStore {
     this.editShot((project, shotId) => this.service.trimEnd(project, { shotId, clipId, endMs }), 'Trim standalone audio end');
   }
 
+  setMuted(clipId: string, muted: boolean): void {
+    this.editShot((project, shotId) => this.service.setMuted(project, { shotId, clipId, muted }), 'Set standalone audio mute');
+  }
+
   setVolume(clipId: string, volume: number): void {
     this.editShot((project, shotId) => this.service.setVolume(project, { shotId, clipId, volume }), 'Change standalone audio gain');
   }

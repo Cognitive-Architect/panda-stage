@@ -30,8 +30,12 @@ export function applyDesktopBodyPose(project: Project, command: PoseEdit) {
   if (command.name === 'character.body-pose.action') {
     const actionId = crypto.randomUUID();
     const source = command.source.kind === 'pose' ? { ...command.source, placement: command.source } : command.source;
-    return { project: saveCharacterBodyPoseAsAction(project, address, source, command.title, () => actionId),
-      value: { ...address, actionId, mode: source.kind } };
+    const next = saveCharacterBodyPoseAsAction(project, address, source, command.title, () => actionId);
+    const layer = next.shots.find(shot => shot.id === shotId)?.layers.find(item => item.id === layerId);
+    const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+    const action = next.characters.find(item => item.id === characterId)?.actions?.find(item => item.id === actionId);
+    return { project: next, value: { ...address, actionId, mode: source.kind,
+      ...(action && 'captureSource' in action && action.captureSource ? { captureSource: action.captureSource } : {}) } };
   }
   const poseId = crypto.randomUUID();
   const partIds = [...new Set(command.partIds ?? [])];

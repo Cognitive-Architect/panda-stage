@@ -1016,11 +1016,11 @@ export function evaluatePreparedShotAtTime(
 /** Query one object and the exact active parent/lock component. Unknown
  * topology uses the full solve; mask projection always uses the full graph. */
 export function evaluatePreparedShotObjectAtTime(
-  prepared: PreparedShot, layerId: string, requestedTimeMs: number,
+  prepared: PreparedShot, layerId: string, requestedTimeMs: number, options?: ShotEvaluationOptions,
 ): { timeMs: number; layer: EvaluatedLayer } | undefined {
   const authored = prepared.layersById.get(layerId);
   if (!authored) return undefined;
-  const output = evaluatePreparedShot(prepared, requestedTimeMs, undefined, authored);
+  const output = evaluatePreparedShot(prepared, requestedTimeMs, options, authored);
   const layer = output.layers.find(entry => entry.id === layerId);
   return layer ? { timeMs: output.timeMs, layer } : undefined;
 }

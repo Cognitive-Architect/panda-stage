@@ -36,6 +36,7 @@ interface WorkbenchCommandBarProps {
   onFolder(): void;
   onImport(kind: 'files' | 'fla' | 'project'): void;
   onPreview(): void;
+  onRehearsal?(): void;
   playbackStatus?: 'idle' | 'preparing' | 'playing';
   playbackAvailable?: boolean;
   onPlaybackToggle?(): void;
@@ -43,6 +44,7 @@ interface WorkbenchCommandBarProps {
   onExport(): void;
   onExportSettings(): void;
   onExportQueue?(): void;
+  onOpenPerformanceNotes?(): void;
   onCanvasView(mode: 'fit' | 'actual'): void;
   onOpenTool?(tool: CreativeToolId): void;
 }
@@ -74,7 +76,7 @@ export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onSaveCopy, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
-  onExportSettings, onExportQueue, onCanvasView, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
+  onExportSettings, onExportQueue, onOpenPerformanceNotes, onCanvasView, onRehearsal, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
   const navigationDisabled = blocked || navigationBlocked;
@@ -167,6 +169,9 @@ export function WorkbenchCommandBar({
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('fit')}>画布适合窗口</Menu.Item>
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('actual')}>画布实际大小</Menu.Item>
         <Menu.Item disabled={previewDisabled} onSelect={onPreview} data-testid="quick-action-preview">成片预览…</Menu.Item>
+        {onOpenPerformanceNotes && <Menu.Item disabled={blocked || playbackStatus !== 'idle'}
+          onSelect={onOpenPerformanceNotes} data-testid="workbench-performance-notes">表演场记…</Menu.Item>}
+        {onRehearsal && <Menu.Item disabled={previewDisabled} onSelect={onRehearsal}>排练…</Menu.Item>}
       </CommandMenu>
       {onOpenTool && <CommandMenu label="工具" testId="workbench-tool-menu">
         {CREATIVE_TOOL_GROUPS.map(({ label, tools }) => <Menu.Group key={label}>

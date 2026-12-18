@@ -69,7 +69,18 @@ export function rehearsalSemanticContext(project: Project, path: readonly Rehear
   const eventTiming = collection === 'timelineEvents' && (property === undefined || property === 'startMs' || property === 'endMs' || property === 'layerId');
   const audioTiming = collection === 'audioClips' && (property === undefined ||
     ['assetId', 'startMs', 'endMs', 'offsetMs', 'sourceDurationMs'].includes(property));
-  if (!usesCoordinates && !anchors && !layerOwnerChange && !audioTiming) return undefined;
+  const markerContact = collection === 'timelineMarkers' && shot.timelineMarkers?.find(row => row.id === memberId)?.footContact;
+  const contactOwner = markerContact && shot.layers.find(item => item.id === markerContact.layerId);
+  const contactBindings = (collection === 'timelineMarkers' || audioTiming) ? (shot.effectCues ?? []).flatMap(cue => {
+    if (!(collection === 'timelineMarkers' && cue.driver.kind === 'marker' &&
+      (memberId === undefined || cue.driver.id === memberId) ||
+      audioTiming && cue.audioClipIds.some(clipId => memberId === undefined || clipId === memberId))) return [];
+    // Clock positions are authored diff fields, not interpretation. Guard the
+    // identity and lock of the actual relationship against later hand edits.
+    return [{ id: cue.id, driver: cue.driver, audioClipIds: cue.audioClipIds, locks: cue.lockedAudioClipIds,
+      layerIds: cue.layerIds, eventIds: cue.eventIds, dialogueIds: cue.dialogueIds }];
+  }).sort((left, right) => left.id.localeCompare(right.id)) : [];
+  if (!usesCoordinates && !anchors && !layerOwnerChange && !audioTiming && !markerContact && !contactBindings.length) return undefined;
   const cue = audioTiming && memberId ? shot.audioClips.find(clip => clip.id === memberId) : undefined;
   const boundAudio = audioTiming ? shot.dialogues.flatMap(dialogue =>
     dialogue.audioClipId && (memberId === undefined || dialogue.audioClipId === memberId) ?
@@ -93,5 +104,7 @@ export function rehearsalSemanticContext(project: Project, path: readonly Rehear
     ...(anchors ? { anchors: anchorContext(shot, collection, memberId, path.map(time).find(value => value !== undefined)) } : {}),
     ...(dependentLayers ? { dependentLayers } : {}),
     ...(boundAudio ? { cue: cue && { assetId: cue.assetId, role: cue.role }, boundAudio } : {}),
+    ...(markerContact ? { contactOwner: contactOwner && { id: contactOwner.id, source: contactOwner.source, locked: contactOwner.locked } } : {}),
+    ...(contactBindings.length ? { contactBindings } : {}),
   });
 }

@@ -1,0 +1,17 @@
+.performance-notes-dialog {
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: min(78vh, 42rem);
+  padding: var(--ui-space-4);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-overlay);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-large);
+}
+.performance-notes-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.performance-notes-dialog :is(header, .performance-note-row) { display: flex; flex-wrap: wrap; gap: var(--ui-space-3); align-items: end; }
+.performance-notes-dialog header { justify-content: space-between; align-items: center; }
+.performance-notes-dialog :is(h2, h3) { margin: var(--ui-space-2) 0; }
+.performance-notes-dialog .performance-note-row { margin-block: var(--ui-space-3); }
+.performance-notes-dialog label { display: inline-grid; gap: var(--ui-space-1); max-width: 100%; }
+.performance-notes-dialog input[type='number'] { width: 7rem; }
+.performance-notes-dialog [role='alert'] { color: var(--ui-color-error-text); }

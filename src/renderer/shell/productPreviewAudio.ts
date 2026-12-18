@@ -85,6 +85,28 @@ export interface ProductPreviewAudioTransportOptions {
   onWarning?: (message: string | null) => void;
 }
 
+export type ProductPreviewAudioSource = Required<Pick<ProductPreviewAudioTransportOptions, 'readAudio' | 'getAudioInfo'>>;
+
+/** Unlisted audio must not silently borrow bytes from the live project. */
+export function createRetainedProductPreviewAudioSource(options: {
+  historicalAudioIds: ReadonlySet<string>;
+  liveAudioIds: ReadonlySet<string>;
+  readHistorical: ProductPreviewAudioSource['readAudio'];
+  live: ProductPreviewAudioSource;
+}): ProductPreviewAudioSource {
+  const { historicalAudioIds, liveAudioIds, readHistorical, live } = options;
+  const isLive = (id: string) => liveAudioIds.has(id) && !historicalAudioIds.has(id);
+  return {
+    getAudioInfo: request => isLive(request.assetId) ? live.getAudioInfo(request) : Promise.resolve(null),
+    readAudio: request => {
+      if (historicalAudioIds.has(request.assetId)) return readHistorical(request);
+      if (isLive(request.assetId)) return live.readAudio(request);
+      return Promise.resolve({ ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED',
+        assetId: request.assetId, message: '该历史音频未留存。' } });
+    },
+  };
+}
+
 export interface ProductPreviewAudioSyncInput {
   projectRoot: string;
   project: Project;
@@ -401,7 +423,7 @@ export class ProductPreviewAudioTransport {
         stop();
         const context = this.context;
         if (!context || signal.aborted || this.disposed ||
-          !isAudioClipActiveAtTime(clip, shotTimeMs) || audioClipGain(clip.volume) === 0) return;
+          !isAudioClipActiveAtTime(clip, shotTimeMs) || clip.muted || audioClipGain(clip.volume) === 0) return;
         const intent = generation;
         if (context.state === 'suspended') await context.resume();
         if (signal.aborted || this.disposed || intent !== generation || context.state !== 'running') return;
@@ -2174,18 +2196,18 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
   useEffect(() => {
-    const transport = new ProductPreviewAudioTransport({ onWarning: setWarning });
+    const transport = new ProductPreviewAudioTransport({ ...source, onWarning: setWarning });
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
-  }, []);
+  }, [source]);
   useEffect(() => {
     if (input) transportRef.current?.sync(input);
     else transportRef.current?.cancelPlaybackImmediately();
-  }, [input]);
+  }, [input, source]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
     if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);

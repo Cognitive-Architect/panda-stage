@@ -1,3 +1,7 @@
+import { PerformanceNotesDialog } from './PerformanceNotesDialog';
+import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalWorkbench } from './RehearsalWorkbench';
+import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
@@ -145,7 +149,8 @@ import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
 import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
-import { ProductPreviewOverlay } from './ProductPreviewOverlay';
+import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
+import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
@@ -905,6 +910,7 @@ export function EditorShell(): React.JSX.Element {
     editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();
+  const directorReceiptChecks = useMemo(() => createDirectorReceiptChecks(openInstanceId), [openInstanceId]);
   const { dialogueSilence, captureForExport: captureDialogueSilence } =
     useDialogueSilence(
       projectSnapshot?.project,
@@ -1085,6 +1091,35 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectNameTouched, setNewProjectNameTouched] = useState(false);
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
+  const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
+  const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
+    if (!retainedRehearsalPreview) return undefined;
+    const { draftId, revision, session, imageIds, unlistedImagesUnavailable,
+      historicalAudioIds, liveAudioIds, historicalAudioUnavailable, historicalVideoUnavailable } = retainedRehearsalPreview;
+    return {
+      audio: createRetainedProductPreviewAudioSource({
+        historicalAudioIds, liveAudioIds,
+        readHistorical: ({ assetId, sha256 }) =>
+          window.pandaStage.desktopAutomation.readRehearsalAudio({ draftId, revision, session, assetId, sha256 }),
+        live: {
+          getAudioInfo: request => window.pandaStage.assets.getAudioInfo(request),
+          readAudio: request => window.pandaStage.assets.readAudio(request),
+        },
+      }),
+      image: async request => {
+        const { assetId, sha256 } = request;
+        if (imageIds.has(assetId)) {
+          return window.pandaStage.desktopAutomation.readRehearsalImage({ draftId, revision, session, assetId, sha256 });
+        }
+        if (unlistedImagesUnavailable) return {
+          ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING', assetId, message: '该历史图片未留存。' },
+        };
+        return window.pandaStage.assets.readCanvasImage(request);
+      },
+      missingAudioOrVideo: historicalAudioUnavailable || historicalVideoUnavailable,
+    };
+  }, [retainedRehearsalPreview]);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
@@ -1146,6 +1181,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    setRetainedRehearsalPreview(undefined);
     genesisPreviewShotRef.current = null;
   };
   useEffect(
@@ -1172,6 +1208,7 @@ export function EditorShell(): React.JSX.Element {
   const exportTaskRef = useRef(exportTask);
   const [exportSurfaceOpen, setExportSurfaceOpen] = useState(false);
   const [exportQueueOpen, setExportQueueOpen] = useState(false);
+  const [performanceNotesOpen, setPerformanceNotesOpen] = useState(false);
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false);
   const [exportFromPreview, setExportFromPreview] = useState<'project' | 'shot'>('project');
   const [recentExportPreferences, setRecentExportPreferences] = useState(exportFormatPreference.read);
@@ -2570,7 +2607,7 @@ export function EditorShell(): React.JSX.Element {
 
   const timelineAuditionStop = useRef<(() => void) | null>(null);
   const editorPlaybackAvailable = !productPreviewOpen && !busy && !assemblyActive && !characterFloatMode &&
-    !closeConfirmOpen && !newProjectDialogOpen && !exportQueueOpen && !exportOptionsOpen &&
+    !closeConfirmOpen && !newProjectDialogOpen && !exportQueueOpen && !performanceNotesOpen && !exportOptionsOpen &&
     (panelVisibility.stage !== false || panelVisibility.timeline !== false);
   const editorPlayback = useEditorPlayback(projectSnapshot,
     projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
@@ -2693,17 +2730,17 @@ export function EditorShell(): React.JSX.Element {
     setDynamicToolGuide(undefined);
     setCurveMotionStageDraft(null);
   };
-  const requestStagePick: RequestStagePick = (kind, apply) => {
+  const requestStagePick = (...[kind, apply, timelineLayerId]: [...Parameters<RequestStagePick>, string?]) => {
     const scope = currentActionScope();
     if (!scope) return;
-    const targets = creativeTool ? [creativeTool.layerId] : builtinActionDraft?.layerIds ?? [];
+    const targets = timelineLayerId ? [timelineLayerId] : creativeTool ? [creativeTool.layerId] : builtinActionDraft?.layerIds ?? [];
     const hasLiveTarget = () => hasEditableCreativeTarget(
       editorProjectStore.getSnapshot()?.project.shots.find(({ id }) => id === scope.shotId), targets,
     );
     if (!hasLiveTarget()) return;
     workbench.current?.show('stage');
     const token = ++pickSerial.current;
-    setCreativeStagePick({ kind, accept: (hit) => {
+    setCreativeStagePick({ kind, timelineTarget: timelineLayerId ? { ...scope, layerId: timelineLayerId } : undefined, accept: (hit) => {
       const now = currentActionScope();
       if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId ||
         !hasLiveTarget()) return;
@@ -2811,8 +2848,12 @@ export function EditorShell(): React.JSX.Element {
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
   }, [builtinActionDraft, creativeStagePick, creativeTool]);
-  const canUseCreativeStagePick = !creativeToolSuspended &&
-    (creativeTool ? hasEditableCreativeTarget(creativeToolShot, [creativeTool.layerId])
+  const timelinePick = creativeStagePick?.timelineTarget;
+  const canUseCreativeStagePick = timelinePick
+    ? !editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode &&
+      panelVisibility.timeline !== false && selectionStore.getSelectedLayerId() === timelinePick.layerId && timelinePick.shotId === currentShotId && timelinePick.instanceId === openInstanceId &&
+      hasEditableCreativeTarget(projectSnapshot?.project.shots.find(row => row.id === currentShotId), [timelinePick.layerId])
+    : !creativeToolSuspended && (creativeTool ? hasEditableCreativeTarget(creativeToolShot, [creativeTool.layerId])
       : hasEditableCreativeTarget(builtinDraftShot, builtinActionDraft?.layerIds ?? []));
   useEffect(() => {
     if (!creativeStagePick || canUseCreativeStagePick) return;
@@ -3491,6 +3532,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    setRetainedRehearsalPreview(undefined);
     genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
@@ -3884,7 +3926,7 @@ export function EditorShell(): React.JSX.Element {
       if (result && !result.ok) throw new Error(result.error.message);
     },
     canNavigate: () => !editorPlaybackActive && !productPreviewOpenRef.current && !assemblyActive && !characterFloatMode &&
-      !newProjectDialogOpen && !exportQueueOpen && !exportOptionsOpen,
+      !newProjectDialogOpen && !exportQueueOpen && !performanceNotesOpen && !exportOptionsOpen,
     lifecycle: {
       save: saveWithActivity,
       begin: () => { setBusy(true); return () => setBusy(false); },
@@ -3909,9 +3951,10 @@ export function EditorShell(): React.JSX.Element {
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
       },
     },
-    previewDraft: (project, shotId, range, geometry) => {
+    previewDraft: (project, shotId, range, geometry, retained) => {
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
+      setRetainedRehearsalPreview(retained);
       openDraftPreview(project);
       return true;
     },
@@ -4049,7 +4092,7 @@ export function EditorShell(): React.JSX.Element {
                   header={(windowMenu) => <WorkbenchCommandBar
                     windowMenu={windowMenu} snapshot={projectSnapshot} shotId={currentShotId}
                     busy={busy} previewOpen={productPreviewOpen}
-                    modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen || exportQueueOpen}
+                    modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen || exportQueueOpen || performanceNotesOpen}
                     navigationBlocked={assemblyActive || Boolean(characterFloatMode) || flaCharacterRecoveryRecord.kind !== 'none'}
                     exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
                     saveState={saveState}
@@ -4068,11 +4111,13 @@ export function EditorShell(): React.JSX.Element {
                       resourceCommands.current?.importAssets(kind);
                     }}
                     onPreview={openProductPreview} onExport={onExportVideo}
+                    onRehearsal={() => setRehearsalOpen(true)}
                     onOpenTool={openCreativeTool}
                     playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
                     onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                     onExportSettings={onExportVideo}
                     onExportQueue={() => setExportQueueOpen(true)}
+                    onOpenPerformanceNotes={() => setPerformanceNotesOpen(true)}
                     onCanvasView={(mode) => {
                       workbench.current?.show('stage');
                       canvasViewportStore.setMode(mode);
@@ -4209,6 +4254,8 @@ export function EditorShell(): React.JSX.Element {
                         playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
                         onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                         onPreviewCreativeIntent={openDraftPreview}
+                        onPickFootContact={(layerId, apply) => requestStagePick('point', apply, layerId)}
+                        onCancelFootContactPick={timelinePick ? clearCreativeStagePick : undefined}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,
@@ -4219,6 +4266,12 @@ export function EditorShell(): React.JSX.Element {
           </PendingDialoguePlacementProvider>
           </CanvasPropertyPreviewProvider>
           </ActionWorkbenchContext.Provider>
+          {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
+            <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
+              receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
+              shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
+              onClose={() => setRehearsalOpen(false)} />
+          )}
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
@@ -4240,6 +4293,7 @@ export function EditorShell(): React.JSX.Element {
               onHandoffReady={commitProductPreviewSurface}
               project={projectSnapshot.project}
               draftProject={productPreviewDraft}
+              mediaSource={retainedPreviewMedia}
               layerEffectPreview={!productPreviewDraft &&
                 layerEffectPreview?.projectInstanceId === openInstanceId &&
                 layerEffectPreview?.revision === projectSnapshot.revision
@@ -4381,6 +4435,10 @@ export function EditorShell(): React.JSX.Element {
             onOpen={root => { cancelNewProject(); void switchToProject(root); }} /></> : undefined}
         />
       ) : null}
+      {performanceNotesOpen && projectSnapshot && page === 'editor' && <PerformanceNotesDialog
+        key={projectSnapshot.projectRoot} snapshot={projectSnapshot} shotId={currentShotId}
+        openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
+        onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}
     </main>
   );

@@ -96,7 +96,7 @@ it('rejects apply and reversal when the same parent changes the formal coordinat
       initial.shots[0]!.layers.find(layer => layer.id === IDS.layerChar));
     expect(applyRehearsalChanges(current, changes)).toEqual({ project: current, conflicts: [changes[0]!.path] });
     const later = edit(draft, IDS.layerAsset, parentEdit);
-    expect(reverseDirectorReview(later, director)).toEqual({ project: later, conflicts: [changes[0]!.path] });
+    expect(reverseDirectorReview(later, director)).toEqual({ project: later, conflicts: [changes[0]!.path], keptConflicts: [] });
   }
   // Neither a change to an unconnected layer's transform nor a renamed parent
   // changes this child's affine coordinate system.

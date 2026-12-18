@@ -77,8 +77,9 @@ import {
 import {
   PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS,
   useProductPreviewAudio,
+  type ProductPreviewAudioSource,
 } from './productPreviewAudio';
-import { useProductPreviewImages } from './productPreviewImages';
+import { useProductPreviewImages, type ProductPreviewImageSessionOptions } from './productPreviewImages';
 import {
   advanceProductPreviewHandoffPhase,
   canStartProductPreviewPlayback,
@@ -90,6 +91,13 @@ import {
   type ProductPreviewHandoffPhase,
 } from './productPreviewReveal';
 
+/** Optional read-only media source for a frozen Preview revision. */
+export interface ProductPreviewMediaSource {
+  audio: ProductPreviewAudioSource;
+  image: NonNullable<ProductPreviewImageSessionOptions['readCanvasImage']>;
+  missingAudioOrVideo: boolean;
+}
+
 export interface ProductPreviewOverlayProps {
   dialogueSilence?: DialogueSilence;
   /** Project folder of the current project, used by bounded asset reads. */
@@ -98,6 +106,7 @@ export interface ProductPreviewOverlayProps {
   project: Project;
   /** Computed edit preview, discarded when the overlay closes. */
   draftProject?: Project | null;
+  mediaSource?: ProductPreviewMediaSource;
   layerEffectPreview?: LayerEffectPreview;
   /** Shot selected in the editor, or `null` when nothing is selected. */
   shotId: string | null;
@@ -129,6 +138,7 @@ export function ProductPreviewOverlay({
   projectRoot,
   project: formalProject,
   draftProject,
+  mediaSource,
   layerEffectPreview,
   shotId,
   autoPlay = false,
@@ -300,8 +310,10 @@ export function ProductPreviewOverlay({
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
-  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);
-  const audioWarning = audioController.warning;
+  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, mediaSource?.audio);
+  const historicalMediaWarning = mediaSource?.missingAudioOrVideo
+    ? '部分历史音视频未留存；不会用当前素材替代。' : undefined;
+  const audioWarning = audioController.warning || historicalMediaWarning;
 
   const commitTransportState = useCallback(
     (
@@ -723,12 +735,7 @@ export function ProductPreviewOverlay({
       ...new Set([...imagePlan.requiredAssetIds, ...decodeFallbackAssetIds]),
     ],
   };
-  const assets = useProductPreviewImages(
-    projectRoot,
-    project,
-    imageScope,
-    nextAssetIds,
-  );
+  const assets = useProductPreviewImages(projectRoot, project, imageScope, nextAssetIds, mediaSource?.image);
   const currentStageImageFailures = stageImageFailures.filter(
     (failure) =>
       imagePlan.requiredAssetIds.includes(failure.assetId) &&

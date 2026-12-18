@@ -220,7 +220,7 @@ export function AssetImportPanel({
     ],
   );
 
-  const chooseFiles = useCallback(async (): Promise<void> => {
+  const chooseFiles = useCallback(async (referenceRange?: { startMs: number; endMs: number }): Promise<void> => {
     const request = beginImport();
     if (!request) return;
     try {
@@ -231,6 +231,7 @@ export function AssetImportPanel({
           projectRoot: current.projectRoot,
           project: current.project,
           baseRevision: current.revision,
+          ...(referenceRange ? { referenceRange } : {}),
         }),
         request,
       );
@@ -371,6 +372,8 @@ export function AssetImportPanel({
         )
       : null;
 
+  const [referenceStart, setReferenceStart] = useState(0);
+  const [referenceEnd, setReferenceEnd] = useState(1);
   return (
     <>
       <section
@@ -388,6 +391,17 @@ export function AssetImportPanel({
           </div>
           <span className="asset-import-header-note">使用工作区顶部“导入素材”</span>
         </div>
+        <details>
+          <summary>导入参考片段</summary>
+          <label>起点（秒） <input type="number" min={0} step={0.001} value={referenceStart}
+            onChange={event => setReferenceStart(event.currentTarget.valueAsNumber || 0)} /></label>
+          <label>终点（秒） <input type="number" min={0} step={0.001} value={referenceEnd}
+            onChange={event => setReferenceEnd(event.currentTarget.valueAsNumber || 0)} /></label>
+          <button type="button" disabled={!snapshot || busy || referenceStart < 0 || referenceEnd <= referenceStart ||
+            referenceEnd - referenceStart > 60 || referenceEnd > 86400} onClick={() => void chooseFiles({
+            startMs: Math.round(referenceStart * 1000), endMs: Math.round(referenceEnd * 1000),
+          })}>选择参考文件</button>
+        </details>
         {showFlaAction ? (
           <div className="asset-import-actions">
             <button

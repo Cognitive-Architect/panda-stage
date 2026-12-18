@@ -116,6 +116,7 @@ export interface FullProbeMediaAdapter {
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
+  renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
   encodePngStream?(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
@@ -2190,6 +2191,20 @@ export class ExportService {
     }
     if (failures.length > 0) {
       throw new Error('Formal ' + profile.format.toUpperCase() + ' verification failed: ' + failures.join(', '));
+    }
+  }
+
+  /** Make a temporary audition soundtrack using the exact formal mix plan. */
+  async renderObservationSoundtrack(input: FrozenExportInput, outputPath: string, signal: AbortSignal): Promise<boolean> {
+    if (!this.mediaAdapter?.renderObservationSoundtrack) throw new Error('当前媒体工具无法输出排练同期声。');
+    const directory = await this.fileSystem.createJobDirectory(randomUUID());
+    try {
+      const plan = await this.prepareFormalAudioMixPlan(input, directory, this.mediaAdapter, signal);
+      if (!plan) return false;
+      await this.mediaAdapter.renderObservationSoundtrack(plan, outputPath, signal);
+      return true;
+    } finally {
+      await this.fileSystem.cleanupJobDirectory(directory);
     }
   }
 

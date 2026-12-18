@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Trash2, Volume2, VolumeX } from 'lucide-react';
 import type { AudioClip } from '../../../domain';
 import { audioClipStore } from '../../stores/audioClipStore';
 import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
@@ -44,7 +44,10 @@ export function StandaloneAudioControls({ clip, displayName }: { clip: AudioClip
         onPointerCancel={cancel}
         onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); cancel(); } }} />
     </label>
-    <IconButton aria-label="删除音频片段" title="删除音频片段" variant="danger" icon={<Trash2 size={16} />} onClick={() => apply(() => audioClipStore.remove(clip.id))} />
+    <IconButton aria-label={clip.muted ? '取消片段静音' : '片段静音'} title={clip.muted ? '取消片段静音' : '片段静音'}
+      aria-pressed={clip.muted ?? false} icon={clip.muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+      onClick={() => apply(() => audioClipStore.setMuted(clip.id, !clip.muted))} />
+    <IconButton aria-label="删除音频片段"  title="删除音频片段" variant="danger" icon={<Trash2 size={16} />} onClick={() => apply(() => audioClipStore.remove(clip.id))} />
     {error ? <span role="alert">{error}</span> : null}
   </div>;
 }

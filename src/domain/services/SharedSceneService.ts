@@ -80,6 +80,7 @@ function buildLayerFromSharedMember(
     flipX: member.flipX,
     ...(member.depth !== undefined ? { depth: member.depth } : {}),
     ...(member.cameraSpace !== undefined ? { cameraSpace: member.cameraSpace } : {}),
+    ...(member.contactMarks ? { contactMarks: structuredClone(member.contactMarks) } : {}),
     ...(member.visualEffects ? { visualEffects: structuredClone(member.visualEffects) } : {}),
     ...(parentLayerId ? { parentLayerId } : {}),
   };
@@ -164,6 +165,10 @@ export function materializeSharedSceneIntoShot(
         ...nextLayer,
         source: structuredClone(member.source),
       };
+    }
+
+    if (!overrides.has('contacts') && JSON.stringify(nextLayer.contactMarks) !== JSON.stringify(member.contactMarks)) {
+      nextLayer = { ...nextLayer, contactMarks: member.contactMarks && structuredClone(member.contactMarks) };
     }
 
     if (!overrides.has('hierarchy')) {
@@ -340,6 +345,9 @@ function diffLayerSharedOverrideGroups(prevLayer: Layer, nextLayer: Layer): Shar
   if (prevLayer.parentLayerId !== nextLayer.parentLayerId) {
     groups.push('hierarchy');
   }
+  if (JSON.stringify(prevLayer.contactMarks) !== JSON.stringify(nextLayer.contactMarks)) {
+    groups.push('contacts');
+  }
   return groups;
 }
 
@@ -513,6 +521,7 @@ export function extractSharedSceneFromShot(
       zIndex: layer.zIndex,
       ...(layer.depth !== undefined ? { depth: layer.depth } : {}),
       ...(layer.cameraSpace !== undefined ? { cameraSpace: layer.cameraSpace } : {}),
+      ...(layer.contactMarks ? { contactMarks: structuredClone(layer.contactMarks) } : {}),
       ...(layer.visualEffects ? { visualEffects: structuredClone(layer.visualEffects) } : {}),
       ...(parentMemberId ? { parentMemberId } : {}),
     });
@@ -1136,6 +1145,7 @@ export function pushLocalOverrideToSharedScene(
   if (groupSet.has('source')) {
     patch.source = structuredClone(localLayer.source);
   }
+  if (groupSet.has('contacts')) patch.contactMarks = localLayer.contactMarks && structuredClone(localLayer.contactMarks);
   if (groupSet.has('hierarchy')) {
     const parentEntry = localLayer.parentLayerId
       ? Object.entries(shot.sharedSceneLink.memberLayerIds).find(

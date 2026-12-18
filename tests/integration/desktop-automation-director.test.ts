@@ -1,6 +1,7 @@
 import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
+import { createConnection, type Socket } from 'node:net';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -10,7 +11,8 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -71,6 +73,8 @@ it('uses an authenticated receipt to reverse one of three units after a native P
   const readReviewStill = vi.fn(async (jobId: string, _scope: unknown, shotTimeMs: number) => jobId === comparisonJobId && shotTimeMs === 500
     ? { shotId: observationShotId, shotTimeMs, before: beforeBytes, after: afterBytes } : undefined);
   const senderFrame = { routingId: 3 };
+  let droppedClient: Socket | undefined;
+  let blockRestoreSave: { operationId: string; file: string } | undefined;
   const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
@@ -79,6 +83,13 @@ it('uses an authenticated receipt to reverse one of three units after a native P
         hasProject: true, dirty: false, paused: false, busy: false,
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
       };
+      if (request.command.name === 'director.review' && request.command.action.kind === 'reverse' &&
+          !request.command.action.preview && result.ok && result.data.changed) droppedClient?.destroy();
+      if (request.command.name === 'director.review' && request.command.action.kind === 'restore' &&
+        request.command.action.operationId === blockRestoreSave?.operationId && blockRestoreSave && result.ok && result.data.changed) {
+        // Block receipt persistence after the renderer edit, not Main's entry check.
+        mkdirSync(blockRestoreSave.file);
+      }
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
@@ -89,12 +100,15 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const projects = new ProjectService();
     const created = await projects.create(root, { name: '原始工程' });
     const shots = new ShotService();
-    const fixture = buildProject();
+    // The retained candidate now verifies the project-scoped bytes of every image it uses.
+    const asset = { ...buildProject().assets[0]!, relativePath: 'assets/director-plate.png',
+      width: 16, height: 12, sha256: createHash('sha256').update(beforeBytes).digest('hex') };
+    await writeFile(path.join(root, asset.relativePath), beforeBytes);
     const bareProject = [1, 2, 3].reduce((current, i) => shots.create(current, { name: '原镜 ' + i, durationMs: 1000 }), created.project);
     const { project: withLayer, layer } = new LayerService().createFromAsset(
-      { ...bareProject, assets: [fixture.assets[0]!] },
+      { ...bareProject, assets: [asset] },
       bareProject.shots[2]!.id,
-      { version: 2, type: 'asset-image', assetId: fixture.assets[0]!.id, position: { x: 25, y: 25 } },
+      { version: 2, type: 'asset-image', assetId: asset.id, position: { x: 25, y: 25 } },
     );
     const project = { ...withLayer, shots: withLayer.shots.map((item, index) => index !== 2 ? item : {
       ...item, layers: item.layers.map(existing => existing.id !== layer.id ? existing : {
@@ -126,7 +140,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const firstUnit = await commitUnit(0);
     const secondUnit = await commitUnit(1);
     const chosen = await commitUnit(2);
-    expect(chosen).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
+    expect(chosen).toMatchObject({ status: 'confirmed', changed: true, missingImageIds: [], directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(chosen).not.toHaveProperty('directorReceipt');
     expect(trackValue()).toBe(400);
     const committed = await getState();
@@ -186,18 +200,74 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(missingStill).toMatchObject({ observationStatus: 'unavailable' });
     expect(missingStill).not.toHaveProperty('retainedStill');
     expect(trackValue()).toBe(400);
-    const reversed = (await run('director.review', { session: state.session, expectedRevision: state.revision,
-      action: { kind: 'reverse', reviewId: chosen.directorReviewId } })).data;
-    expect(reversed).toMatchObject({ status: 'reversed', changed: true });
+    const operationId = randomUUID();
+    const reversal = { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'reverse', reviewId: chosen.directorReviewId, operationId } };
+    const unreadable = path.join(reviewRoot, (await readdir(reviewRoot))[0]!, operationId + '.json');
+    await writeFile(unreadable, '{');
+    await expect(run('director.review', reversal)).rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(trackValue()).toBe(400);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(state.revision);
+    await unlink(unreadable);
+    const lookup = { ...reversal, action: { ...reversal.action, receiptOnly: true } };
+    // The first request may never have reached Main. Even at the new revision
+    // a receipt-only lookup must not perform the previously previewed edit.
+    editorProjectStore.editProject(value => ({ ...value, name: '回执补查前的独立手修' }), 'Owner 再改');
+    const currentRevision = (await getState()).revision;
+    expect(currentRevision).toBe(state.revision + 1);
+    await expect(run('director.review', { ...lookup, expectedRevision: currentRevision })).rejects
+      .toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision);
+    expect(trackValue()).toBe(400);
+    const wire = JSON.parse(await readFile(file, 'utf8'));
+    let received = '';
+    await new Promise<void>((resolve, reject) => {
+      droppedClient = createConnection({ host: '127.0.0.1', port: wire.port });
+      droppedClient.setTimeout(3000, () => droppedClient?.destroy(new Error('Desktop test request timed out')));
+      droppedClient.on('data', data => { received += data; });
+      droppedClient.once('error', reject);
+      droppedClient.once('close', () => resolve());
+      droppedClient.once('connect', () => droppedClient?.write(JSON.stringify({
+        protocol: wire.protocol, credential: wire.credential, command: {
+          name: 'director.review', ...reversal, expectedRevision: currentRevision,
+        },
+      }) + '\n'));
+    });
+    expect(received).toBe('');
+    droppedClient = undefined;
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
+    const arrivedAgain = (await run('director.review', lookup)).data;
+    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded' });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
-    expect(current.name).toBe('保留后续手修');
+    expect(current.name).toBe('回执补查前的独立手修');
     expect(trackValue()).toBe(120);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots[2]!.name).toBe('修改 2');
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.redo()).toBe(true);
     expect(trackValue()).toBe(120);
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const reopened = await getState();
+    const restoreId = randomUUID();
+    const blockedFile = path.join(path.dirname(unreadable), restoreId + '.json');
+    blockRestoreSave = { operationId: restoreId, file: blockedFile };
+    const restore = { session: reopened.session, expectedRevision: reopened.revision,
+      action: { kind: 'restore', reviewId: operationId, operationId: restoreId } };
+    expect((await run('director.review', restore)).data)
+      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId });
+    const restoredRevision = editorProjectStore.getSnapshot()!.revision;
+    expect(restoredRevision).toBe(reopened.revision + 1);
+    expect(trackValue()).toBe(400);
+    await rm(blockedFile, { recursive: true });
+    blockRestoreSave = undefined;
+    expect((await run('director.review', { ...restore, action: { ...restore.action, receiptOnly: true } })).data)
+      .toMatchObject({ status: 'restored', changed: false, recovered: true, directorReviewStatus: 'recorded', directorReviewId: restoreId });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(restoredRevision);
+    expect(trackValue()).toBe(400);
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('回执补查前的独立手修');
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

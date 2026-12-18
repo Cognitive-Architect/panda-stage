@@ -46,7 +46,8 @@ export interface ActionWorkbench {
   openPreset(presetId: ActionPresetId, layerId?: string, startMs?: number): boolean;
   previewPreset(presetId: ActionPresetId): string | undefined;
   quickApply(presetId: ActionPresetId): string | undefined;
-  stagePick: { kind: 'point' | 'layer'; accept: (hit: StageHit) => void } | null;
+  stagePick: { kind: 'point' | 'layer'; accept: (hit: StageHit) => void;
+    timelineTarget?: { shotId: string; instanceId: number; layerId: string } } | null;
 }
 
 export const ActionWorkbenchContext = createContext<ActionWorkbench | null>(null);

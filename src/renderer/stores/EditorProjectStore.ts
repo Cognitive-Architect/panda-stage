@@ -90,6 +90,8 @@ export interface EditorProjectStaleGuard {
 }
 
 export interface EditorProjectEditOptions {
+  /** Validate or capture a receipt from the final canonical state without publishing it first. */
+  beforeCommit?: (current: Project, next: Project) => void;
   readonly label?: string;
   readonly history?: ExecuteHistoryOptions;
   readonly replayEffects?: HistoryReplayEffects;
@@ -328,6 +330,7 @@ export class EditorProjectStore {
       result.history ?? opts.history,
       result.replayEffects ?? opts.replayEffects,
       beforeJson,
+      opts.beforeCommit,
     );
     return {
       project: committed.project,
@@ -354,6 +357,7 @@ export class EditorProjectStore {
     options: ExecuteHistoryOptions = {},
     replayEffects: HistoryReplayEffects = {},
     beforeJson?: string,
+    beforeCommit?: EditorProjectEditOptions['beforeCommit'],
   ): { project: Project; changed: boolean } {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
@@ -381,6 +385,7 @@ export class EditorProjectStore {
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };
     }
+    beforeCommit?.(current.project, project);
     this.pendingCommitJson = { project, json: nextJson };
     try {
       this.history.execute(

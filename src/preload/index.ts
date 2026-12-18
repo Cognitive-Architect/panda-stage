@@ -1,3 +1,6 @@
+import { AssetCanvasImageReadResponseSchema } from '../shared/asset-canvas-image-api';
+import { AssetPreviewAudioReadResponseSchema } from '../shared/asset-preview-audio-api';
+import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automation-rehearsal-api';
 /**
  * Main-window preload bridge (C01-E, #1628).
  *
@@ -24,6 +27,8 @@ import {
 } from '../shared/asset-import-api';
 import {
   DesktopAutomationImportGrantSchema,
+  DesktopAutomationResultSchema,
+  DesktopRehearsalWorkbenchCommandSchema,
   DesktopAutomationRendererRequestSchema,
   DesktopAutomationRendererResponseSchema,
   DesktopAutomationStatusSchema,
@@ -52,6 +57,7 @@ import { recoveryInvoke } from '../shared/ipc/invoke/recovery';
 import { recentProjectsInvoke } from '../shared/ipc/invoke/recent-projects';
 import { projectResourceImportInvoke } from '../shared/ipc/invoke/project-resource-import';
 import { autorigInvoke } from '../shared/ipc/invoke/autorig';
+import { RehearsalObservationControlSchema } from '../shared/desktop-automation-rehearsal-api';
 import type { PandaStageBridge, Unsubscribe } from '../shared/ipc/panda-stage-bridge';
 import { invokeContract, sendValidated, subscribeStrict, subscribeValidated } from './invoke';
 
@@ -69,12 +75,25 @@ const cancelMouthPoseAnalysis = invokeContract(assetsInvoke.cancelMouthPoseAnaly
 
 const pandaStageApi = {
   desktopAutomation: {
+    readRehearsalAudio: async value => AssetPreviewAudioReadResponseSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO, RetainedRehearsalImageRequestSchema.parse(value),
+    )),
+    readRehearsalImage: async value => AssetCanvasImageReadResponseSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, RetainedRehearsalImageRequestSchema.parse(value),
+    )),
+    rehearsal: async value => DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, DesktopRehearsalWorkbenchCommandSchema.parse(value),
+    )),
     importAssets: async (request: unknown) => assetsInvoke.importDropped.response.parse(
       await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
     ),
     selectResourceSource: async (request: unknown) => projectResourceImportInvoke.chooseSource.response.parse(
       await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
     ),
+    rehearsalObservationControl: async (request: unknown) =>
+      DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
+        IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, RehearsalObservationControlSchema.parse(request),
+      )),
     status: async () =>
       DesktopAutomationStatusSchema.parse(
         await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS),
@@ -101,6 +120,7 @@ const pandaStageApi = {
     confirmSwitch: invokeContract(projectInvoke.confirmSwitch),
     create: invokeContract(projectInvoke.create),
     createAt: invokeContract(projectInvoke.createAt),
+    seriesPerformance: invokeContract(projectInvoke.seriesPerformance),
     seriesProduction: invokeContract(projectInvoke.seriesProduction),
     open: invokeContract(projectInvoke.open),
     save: invokeContract(projectInvoke.save),

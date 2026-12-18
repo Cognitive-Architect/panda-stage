@@ -37,7 +37,7 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     const selected = entry.id === clip?.id;
     const asset = snapshot?.project.assets.find(asset => asset.id === entry.assetId);
     return JSON.stringify([instance, shotId, entry.id, entry.assetId, asset?.sha256, entry.offsetMs,
-      entry.endMs - entry.startMs, selected ? entry.startMs : null, selected ? entry.volume : null]);
+      entry.endMs - entry.startMs, selected ? entry.startMs : null, selected ? entry.volume : null, selected && entry.muted === true]);
   };
   const keys = JSON.stringify(candidates.map(candidate => readKey(candidate.entry)));
   const candidateIds = new Set(candidates.map(candidate => candidate.entry.id));

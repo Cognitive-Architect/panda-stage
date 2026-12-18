@@ -172,7 +172,6 @@ describe('CanvasStage permanent guide contract', () => {
     );
 
     expect(stage).not.toContain('data-center-guides');
-    expect(stage).not.toContain('<Line');
     expect(stage).not.toContain(
       'PROJECT_WIDTH / 2, 0, PROJECT_WIDTH / 2',
     );
@@ -180,6 +179,20 @@ describe('CanvasStage permanent guide contract', () => {
       '0, PROJECT_HEIGHT / 2, PROJECT_WIDTH',
     );
   });
+
+  it.each([['LF', '\n'], ['CRLF', '\r\n']])(
+    'only draws the explicit contact-mark segment under the editing guard (%s)',
+    (_lineEnding, newline) => {
+      const stage = readFileSync('src/renderer/features/canvas/CanvasStage.tsx', 'utf8').replace(/\r?\n/g, newline);
+      const start = stage.search(/\{!playbackActive && !displayCamera && !cameraTool && !activeScenePreview &&\s+selectedStageLayer\?\.layer\.contactMarks\?\.map/u);
+      const end = stage.indexOf('{dynamicToolGuide', start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const contactOverlay = stage.slice(start, end);
+      expect(contactOverlay).toContain('listening={false} name="scene-contact-mark"');
+      expect(contactOverlay).toContain('{end && <Line points={[start.x, start.y, end.x, end.y]}');
+    },
+  );
 });
 
 describe('layer position input', () => {

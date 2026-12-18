@@ -1,0 +1,34 @@
+.rehearsal-workbench {
+  inline-size: min(720px, calc(100vw - 32px));
+  max-block-size: calc(100vh - 32px);
+  padding: 16px;
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-panel);
+  border: 1px solid var(--ui-color-border);
+  border-radius: 8px;
+}
+.rehearsal-workbench::backdrop { background: rgb(0 0 0 / 56%); }
+.rehearsal-workbench header, .rehearsal-workbench-row, .rehearsal-workbench-edit {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rehearsal-workbench header { justify-content: space-between; }
+.rehearsal-workbench h2, .rehearsal-workbench h3 { margin-block: 8px; }
+.rehearsal-workbench-row { margin-block: 6px; }
+.rehearsal-workbench-row > span { flex: 1 1 140px; overflow-wrap: anywhere; }
+.rehearsal-workbench-edit > label { display: grid; gap: 4px; max-inline-size: 100%; }
+.rehearsal-workbench-edit :is(input, select) { max-inline-size: 100%; }
+.rehearsal-workbench-pick {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-block: 6px;
+  overflow-wrap: anywhere;
+}
+.rehearsal-workbench-pick small {
+  grid-column: 2;
+  color: var(--ui-color-text-secondary);
+}

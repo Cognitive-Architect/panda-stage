@@ -1,3 +1,5 @@
+import { DesktopAutomationResultSchema } from '../../desktop-automation-api';
+import { WorkbenchPerformanceRequestSchema } from '../../desktop-automation-series-api';
 import { SeriesBatchActionSchema, SeriesBatchResponseSchema } from '../../series-production-api';
 import { IPC_CHANNELS } from '../channels';
 import {
@@ -71,6 +73,7 @@ export const projectInvoke = {
     request: ProjectSaveCopyRequestSchema,
     response: ProjectOperationResponseSchema,
   },
+  seriesPerformance: { channel: IPC_CHANNELS.PROJECT_SERIES_PERFORMANCE, request: WorkbenchPerformanceRequestSchema, response: DesktopAutomationResultSchema },
   seriesProduction: { channel: IPC_CHANNELS.PROJECT_SERIES_PRODUCTION, request: SeriesBatchActionSchema, response: SeriesBatchResponseSchema },
   inspectTemplate: {
     channel: IPC_CHANNELS.PROJECT_INSPECT_TEMPLATE,

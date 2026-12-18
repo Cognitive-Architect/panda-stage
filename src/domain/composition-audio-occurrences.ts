@@ -89,9 +89,9 @@ export function visitCompositionPlaybackWindows(project: Project, root: Shot, vi
 /** Build one audible half-open interval per concrete occurrence, not per definition.
  * Ancestor clocks compose continuously; rounding is deferred to the root output boundary. */
 export function collectCompositionAudioOccurrences(project: Project, root: Shot): readonly CompositionAudioOccurrence[] {
-  if (!root.layers?.some(layer => layer.source.kind === 'composition')) return root.audioClips ?? [];
+  if (!root.layers?.some(layer => layer.source.kind === 'composition') && !root.audioClips?.some(clip => clip.muted)) return root.audioClips ?? [];
   const assetDurations = new Map(project.assets.filter(item => item.kind === 'audio').map(item => [item.id, item.durationMs]));
-  const clips: CompositionAudioOccurrence[] = [...root.audioClips];
+  const clips: CompositionAudioOccurrence[] = (root.audioClips ?? []).map(clip => clip.muted ? { ...clip, volume: 0 } : clip);
   visitCompositionPlaybackWindows(project, root, ({ content, clock, start, end, path, volume }) => {
     if (volume === 0) return;
     for (const clip of content.audioClips) {
@@ -111,7 +111,7 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
       const playbackRate = Math.abs(clock.rate);
       const reverse = clock.rate < 0;
       clips.push({ ...clip, id: occurrenceId(root.id, path, clip.id), startMs, endMs, offsetMs,
-        instancePath: path, volume: Math.min(2, clip.volume * volume),
+        instancePath: path, volume: clip.muted ? 0 : Math.min(2, clip.volume * volume),
         ...(reverse || playbackRate !== 1 ? { playbackRate, sourceEndMs, ...(reverse ? { reverse: true as const } : {}) } : {}),
       });
     }

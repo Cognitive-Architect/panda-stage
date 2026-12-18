@@ -1,11 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { MainProjectAssetReader } from '../services/ExportPreparationService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
+import { ProjectService } from '../services/ProjectService';
+import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
+import type { Asset } from '../../domain/models/asset';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 
 export function createRehearsalDraftStore(userData: string) {
+  const projects = new ProjectService();
+  const reader = new MainProjectAssetReader();
+  const mediaBudget = CANVAS_IMAGE_MAX_BYTES;
+  const writes = new ProjectOperationCoordinator();
+
   async function filename(projectId: string, root: string, draftId: string) {
     if (!/^[a-f0-9-]{36}$/iu.test(draftId)) throw new Error('Invalid draft ID.');
     const realRoot = await realpath(root);
@@ -13,30 +23,112 @@ export function createRehearsalDraftStore(userData: string) {
     return path.join(userData, 'rehearsal-drafts', key, draftId + '.json');
   }
 
+  async function frozenFile(projectId: string, root: string, sha256: string) {
+    if (!/^[a-f0-9]{64}$/u.test(sha256)) throw new Error('The retained media digest is not valid.');
+    const metadata = await filename(projectId, root, '00000000-0000-0000-0000-000000000000');
+    return path.join(path.dirname(metadata), 'images', sha256);
+  }
+
+  async function readFrozen(file: string, hash: string): Promise<Uint8Array<ArrayBuffer>> {
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const details = await handle.stat();
+      if (!details.isFile() || details.size <= 0 || details.size > CANVAS_IMAGE_MAX_BYTES) throw new Error('Invalid retained media size.');
+      const bytes = new Uint8Array(details.size);
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const result = await handle.read(bytes, offset, bytes.byteLength - offset, offset);
+        if (!result.bytesRead) throw new Error('Retained media ended before its recorded size.');
+        offset += result.bytesRead;
+      }
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) throw new Error('Retained media content changed.');
+      return bytes;
+    } finally { await handle.close(); }
+  }
+
+  async function freezeMedia(projectId: string, root: string, images: readonly Asset[]) {
+    const saved = await projects.openReadOnly(root).catch(() => undefined);
+    const available = saved?.project.id === projectId ? saved.project : undefined;
+    let remaining = mediaBudget;
+    const missing: string[] = [];
+    for (const image of images) {
+      const hash = image.sha256;
+      if (!hash) { missing.push(image.id); continue; }
+      try {
+        const file = await frozenFile(projectId, root, hash);
+        const cached = await stat(file).catch(() => undefined);
+        if (cached?.isFile()) {
+          // Existing content only counts as available if it still matches.
+          if (cached.size > remaining) { missing.push(image.id); continue; }
+          const bytes = await readFrozen(file, hash);
+          remaining -= bytes.byteLength;
+          continue;
+        }
+        // Only open a source authorized by the saved Project catalog. Paths
+        // received in the renderer draft are not used to address the filesystem.
+        const source = available?.assets.find(asset =>
+          asset.kind === image.kind && asset.id === image.id && asset.sha256 === hash && asset.mimeType === image.mimeType);
+        if (!available || !source || await reader.getByteLength(root, source) > remaining) {
+          missing.push(image.id); continue;
+        }
+        const { bytes } = await reader.read(root, available, source);
+        if (bytes.byteLength > remaining || createHash('sha256').update(bytes).digest('hex') !== hash) {
+          missing.push(image.id); continue;
+        }
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const temporary = file + '.' + randomUUID() + '.tmp';
+        try {
+          await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
+          await link(temporary, file).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+        } finally { await unlink(temporary).catch(() => undefined); }
+        remaining -= bytes.byteLength;
+      } catch {
+        missing.push(image.id);
+      }
+    }
+    return missing;
+  }
+
   const store = {
     async retain(projectId: string, root: string, value: RehearsalDraft): Promise<'stored' | 'existing' | 'collision'> {
-      const draft = RehearsalDraftSchema.parse(value);
+      let draft = RehearsalDraftSchema.parse(value);
       if (draft.projectId !== projectId) throw new Error('Draft does not belong to this Project.');
-      const payload = JSON.stringify(draft);
-      if (Buffer.byteLength(payload) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
+      if (Buffer.byteLength(JSON.stringify(draft)) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
       const file = await filename(projectId, root, draft.id);
-      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-      const temp = file + '.' + randomUUID() + '.tmp';
-      const handle = await open(temp, 'wx', 0o600);
-      try {
-        try { await handle.writeFile(payload); await handle.sync(); }
-        finally { await handle.close(); }
-        try {
-          await link(temp, file);
-          return 'stored';
-        } catch (error) {
-          if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
-          const previous = await store.get(projectId, root, draft.id);
-          return isDeepStrictEqual(previous, RehearsalDraftSchema.parse(JSON.parse(payload))) ? 'existing' : 'collision';
+      return writes.runExclusive(path.dirname(file), async () => {
+        const versionContent = (value: RehearsalDraft) => JSON.parse(JSON.stringify({ ...value, missingImageIds: undefined, missingAudioIds: undefined }));
+        const same = (left: RehearsalDraft, right: RehearsalDraft) =>
+          isDeepStrictEqual(versionContent(left), versionContent(right));
+        const prior = await store.get(projectId, root, draft.id).catch(error => {
+          if (error?.code === 'ENOENT') return undefined;
+          throw error;
+        });
+        if (prior) return same(prior, draft) ? 'existing' : 'collision';
+        if (draft.images?.length || draft.audio?.length) {
+          const missing = new Set(await freezeMedia(projectId, root, [...draft.images ?? [], ...draft.audio ?? []]));
+          draft = { ...draft, missingImageIds: draft.images?.filter(asset => missing.has(asset.id)).map(asset => asset.id),
+            missingAudioIds: draft.audio?.filter(asset => missing.has(asset.id)).map(asset => asset.id) };
         }
-      } finally {
-        await unlink(temp).catch(() => undefined);
-      }
+        const payload = JSON.stringify(draft);
+        if (Buffer.byteLength(payload) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); }
+          finally { await handle.close(); }
+          try {
+            await link(temp, file);
+            return 'stored';
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+            const previous = await store.get(projectId, root, draft.id);
+            return same(previous, RehearsalDraftSchema.parse(JSON.parse(payload))) ? 'existing' : 'collision';
+          }
+        } finally {
+          await unlink(temp).catch(() => undefined);
+        }
+      });
     },
     async get(projectId: string, root: string, draftId: string): Promise<RehearsalDraft> {
       const file = await filename(projectId, root, draftId);
@@ -57,8 +149,78 @@ export function createRehearsalDraftStore(userData: string) {
         return draft;
       } finally { await handle.close(); }
     },
-    async discard(projectId: string, root: string, draftId: string) {
-      await unlink(await filename(projectId, root, draftId));
+    async inspect(projectId: string, root: string, id: string): Promise<RehearsalDraft> {
+      const draft = await store.get(projectId, root, id);
+      if (!draft.images?.length && !draft.audio?.length) return draft;
+      const missing = new Set([...draft.missingImageIds ?? [], ...draft.missingAudioIds ?? []]);
+      for (const image of [...draft.images ?? [], ...draft.audio ?? []]) {
+        if (missing.has(image.id)) continue;
+        try {
+          if (!image.sha256) throw new Error('This retained source has no version identity.');
+          await readFrozen(await frozenFile(projectId, root, image.sha256), image.sha256);
+        } catch { missing.add(image.id); }
+      }
+      return { ...draft, missingImageIds: draft.images?.filter(asset => missing.has(asset.id)).map(asset => asset.id),
+        missingAudioIds: draft.audio?.filter(asset => missing.has(asset.id)).map(asset => asset.id) };
+    },
+    async readImage(projectId: string, root: string, id: string, assetId: string, sha256: string) {
+      const draft = await store.get(projectId, root, id);
+      const image = draft.images?.find(row => row.id === assetId && row.sha256 === sha256);
+      if (!image || draft.missingImageIds?.includes(assetId)) throw new Error('This retained image is missing.');
+      const bytes = await readFrozen(await frozenFile(projectId, root, sha256), sha256);
+      return { ok: true, status: 'ready', assetId, mimeType: image.mimeType, width: image.width, height: image.height,
+        byteLength: bytes.byteLength, bytes } as const;
+    },
+    async readAudio(projectId: string, root: string, id: string, assetId: string, sha256: string) {
+      const draft = await store.get(projectId, root, id);
+      const audio = draft.audio?.find(row => row.id === assetId && row.sha256 === sha256);
+      if (!audio || draft.missingAudioIds?.includes(assetId)) throw new Error('This retained audio is missing.');
+      const bytes = await readFrozen(await frozenFile(projectId, root, sha256), sha256);
+      return { ok: true, status: 'ready', assetId, mimeType: audio.mimeType, byteLength: bytes.byteLength, bytes } as const;
+    },
+    async list(projectId: string, root: string, offset = 0, limit = 20) {
+      const directory = path.dirname(await filename(projectId, root, '00000000-0000-0000-0000-000000000000'));
+      const filenames = await readdir(directory).catch(error => {
+        if (error?.code === 'ENOENT') return [];
+        throw error;
+      });
+      const summaries = [];
+      const drafts = filenames.filter(file => /^[0-9a-f-]{36}\.json$/iu.test(file)).sort();
+      for (const file of drafts.slice(offset, offset + limit)) {
+        const id = file.slice(0, -5);
+        // A damaged draft must not prevent locating healthy ones.
+        const draft = await store.get(projectId, root, id).catch(() => undefined);
+        if (!draft) continue;
+        summaries.push({
+          id: draft.id, label: draft.label, source: draft.source, shotIds: draft.shotIds,
+          retainedForConfirmation: draft.retainedForConfirmation === true,
+          pinnedImageCount: draft.images?.length ?? 0,
+          pinnedAudioCount: draft.audio?.length ?? 0,
+        });
+      }
+      return { summaries, offset, total: drafts.length, unreadableCount: Math.min(Math.max(0, drafts.length - offset), limit) - summaries.length };
+    },
+    async discard(projectId: string, root: string, draftId: string, expectedSource?: RehearsalDraft['source']) {
+      const file = await filename(projectId, root, draftId);
+      return writes.runExclusive(path.dirname(file), async () => {
+        const draft = await store.get(projectId, root, draftId);
+        if (expectedSource && !isDeepStrictEqual(draft.source, expectedSource)) return 'changed';
+        await unlink(file);
+        const unusedHashes = new Set([...draft.images ?? [], ...draft.audio ?? []].flatMap(image => image.sha256 ? [image.sha256] : []));
+        if (!unusedHashes.size) return;
+        // Only consider media referenced by the removed draft. Leave all
+        // bytes available if another record cannot be checked for references.
+        const peers = await readdir(path.dirname(file)).catch(() => undefined);
+        if (!peers || peers.length > 200) return;
+        for (const candidate of peers.filter(name => /^[0-9a-f-]{36}\.json$/iu.test(name))) {
+          const entry = await store.get(projectId, root, candidate.slice(0, -5)).catch(() => undefined);
+          if (!entry) return;
+          for (const image of [...entry.images ?? [], ...entry.audio ?? []]) if (image.sha256) unusedHashes.delete(image.sha256);
+        }
+        for (const hash of unusedHashes) {
+          await unlink(await frozenFile(projectId, root, hash)).catch(() => undefined);
+        }
+      });
     },
   };
   return store;

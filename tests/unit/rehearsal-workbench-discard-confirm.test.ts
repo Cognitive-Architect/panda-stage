@@ -1,0 +1,196 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { z } from 'zod';
+import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-automation-director-api';
+import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
+import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
+import { buildProject } from './domain/testProject';
+
+type DirectorCommand = z.infer<typeof DesktopDirectorCommandSchema>;
+
+let root: Root | undefined;
+let container: HTMLElement | undefined;
+
+afterEach(async () => {
+  if (root) await act(async () => root!.unmount());
+  root = undefined;
+  container?.remove();
+  vi.unstubAllGlobals();
+});
+
+it('uses shared confirmation and removes only the originally reviewed retention and revision', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject();
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: 1 };
+  const draft = { id: crypto.randomUUID(), label: '原始步态', shotIds: [project.shots[0]!.id],
+    source: { candidateId: crypto.randomUUID(), candidateVersion: 2 },
+    retainedForConfirmation: false, pinnedImageCount: 1, pinnedAudioCount: 1 };
+  const discard = vi.fn();
+  vi.stubGlobal('pandaStage', { desktopAutomation: {
+    rehearsal: async (command: { name: string; action?: Record<string, unknown> }) => {
+      if (command.name === 'query') return { ok: true, data: { session } };
+      if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [draft], total: 1 } };
+      if (command.action?.kind === 'discard-draft') discard(command);
+      return { ok: true, data: { status: 'discarded' } };
+    },
+  } });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+  const render = (revision: number) => act(async () => root!.render(createElement(RehearsalWorkbench, {
+    receiptChecks, projectId: project.id, characters: project.characters, shots: project.shots, shot: project.shots[0]!,
+    revision, visible: true, onClose: vi.fn(),
+  })));
+  const opener = () => [...container!.querySelectorAll('button')].find(button => button.textContent === '移除')!;
+  const open = () => act(async () => { opener().focus(); opener().click(); });
+  const clickConfirm = (action: 'confirm' | 'cancel') => act(async () =>
+    document.querySelector<HTMLButtonElement>(`[data-testid="confirm-dialog-${action}"]`)!.click());
+
+  await render(5);
+  await open();
+  expect(container.querySelector('dialog')?.open).toBe(false);
+  expect(document.querySelector('[data-testid="confirm-dialog"]')?.textContent).toContain(draft.label);
+  await clickConfirm('cancel');
+  expect(container.querySelector('dialog')?.open).toBe(true);
+  expect(document.activeElement).toBe(opener());
+  expect(discard).not.toHaveBeenCalled();
+
+  await open();
+  await render(6);
+  await clickConfirm('confirm');
+  expect(discard).not.toHaveBeenCalled();
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('版本已变更');
+
+  await open();
+  await clickConfirm('confirm');
+  expect(discard).toHaveBeenCalledExactlyOnceWith({ name: 'rehearsal', session,
+    action: { kind: 'discard-draft', draftId: draft.id, expectedRevision: 6, expectedSource: draft.source },
+  });
+});
+
+it.each(['pending', 'no-record', 'late-recorded'] as const)(
+  'retains the original receipt check across workbench remounts (%s)', async outcome => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject();
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: 1 };
+  const otherSession = { ...session, sessionId: crypto.randomUUID(), instanceId: 2 };
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+  const otherReceipts = createDirectorReceiptChecks(otherSession.instanceId);
+  const firstShot = project.shots[0]!;
+  const secondShot = { ...firstShot, id: crypto.randomUUID() };
+  const reviewId = crypto.randomUUID();
+  const otherReviewId = crypto.randomUUID();
+  let receiptRecorded = false;
+  let finish!: (result: DesktopAutomationResult) => void;
+  const confirmation = new Promise<DesktopAutomationResult>(resolve => { finish = resolve; });
+  let checkAttempts = 0;
+  let activeSession = session;
+  const commands: DirectorCommand[] = [];
+  const send = async (command: DirectorCommand | { name: 'query' | 'rehearsal' }): Promise<DesktopAutomationResult> => {
+    if (command.name === 'query') return { ok: true, data: { session: activeSession } };
+    if (command.name === 'rehearsal') return { ok: true, data: { summaries: [], total: 0 } };
+    if (command.name !== 'director.review') throw new Error('Unexpected command');
+    commands.push(command);
+    const { action } = command;
+    if (action.kind === 'list') return { ok: true, data: {
+      reviews: [
+        { reviewId, title: '采纳记录', status: 'recorded', shotIds: [firstShot.id, secondShot.id] },
+        { reviewId: otherReviewId, title: '另一条', status: 'recorded', shotIds: [secondShot.id] },
+        ...(receiptRecorded ? [{ reviewId: crypto.randomUUID(), title: '撤回记录已入档', status: 'recorded',
+          revisionOf: { kind: 'reverse' }, shotIds: [firstShot.id] }] : []),
+      ],
+    } };
+    if (action.kind !== 'reverse') throw new Error('Unexpected action');
+    if (action.preview) return { ok: true, data: {
+      status: 'preview', reviewId: action.reviewId, revision: command.expectedRevision, selections: [], conflicts: [], wouldChange: true,
+    } };
+    if (action.reviewId === otherReviewId) return { ok: true, data: { status: 'reversed', changed: false } };
+    if (!action.receiptOnly) return confirmation;
+    checkAttempts += 1;
+    if (checkAttempts === 1) return { ok: false, code: 'UNAVAILABLE', message: '暂时无法查回执' };
+    return outcome === 'pending'
+      ? { ok: true, data: { status: 'reversed', changed: false, directorReviewStatus: 'recorded' } }
+      : { ok: false, code: 'NOT_FOUND', message: 'No recorded operation.' };
+  };
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  const render = (shot: typeof firstShot | null, revision = 4, other = false) => act(async () => {
+    activeSession = other ? otherSession : session;
+    root!.render(shot ? createElement(RehearsalWorkbench, {
+      key: `${activeSession.instanceId}:${shot.id}`, receiptChecks: other ? otherReceipts : receiptChecks,
+      projectId: project.id, characters: project.characters, shots: [firstShot, secondShot], shot,
+      revision, visible: true, onClose: () => root!.render(null),
+    }) : null);
+  });
+  const button = (text: string) => [...container!.querySelectorAll('button')].find(value => value.textContent === text);
+  const click = (text: string) => act(async () => button(text)!.click());
+
+  await render(firstShot);
+  await click('采纳历史');
+  await click('预览撤回');
+  await click('确认撤回');
+  const original = commands.at(-1)!;
+  expect(original).toMatchObject({ expectedRevision: 4, action: { operationId: expect.any(String), preview: false } });
+  await click('关闭');
+
+  const newRevision = outcome === 'no-record' ? 4 : 5;
+  await render(secondShot, newRevision);
+  await click('采纳历史');
+  expect(button('补查本次回执')).toBeUndefined();
+  if (outcome === 'late-recorded') {
+    await click('预览撤回');
+    await click('确认撤回');
+    expect(container.textContent).toContain('请回原镜头补查回执');
+    const other = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .filter(item => item.textContent === '预览撤回')[1]!;
+    await act(async () => other.click());
+    await click('确认撤回');
+    expect(commands.filter(({ action }) => action.kind === 'reverse' && !action.preview)).toEqual([
+      original, expect.objectContaining({ action: expect.objectContaining({ reviewId: otherReviewId }) }),
+    ]);
+  }
+  // Even reopening the same Project UUID as a different instance cannot see the old check.
+  await render(firstShot, newRevision, true);
+  await click('采纳历史');
+  expect(button('补查本次回执')).toBeUndefined();
+  await render(firstShot, newRevision);
+  await click('采纳历史');
+  expect(button('补查本次回执')?.disabled).toBe(true);
+  if (outcome === 'late-recorded') {
+    expect(container.textContent).not.toContain('撤回记录已入档');
+    await act(async () => {
+      receiptRecorded = true;
+      finish({ ok: true, data: { status: 'reversed', changed: true, directorReviewStatus: 'recorded' } });
+    });
+    expect(button('补查本次回执')).toBeUndefined();
+    expect(container.textContent).toContain('撤回记录已入档');
+    expect(button('预览恢复')).toBeDefined();
+    return;
+  }
+  await act(async () => finish(outcome === 'pending'
+    ? { ok: true, data: { status: 'reversed', changed: true, directorReviewStatus: 'pending' } }
+    : { ok: false, code: 'UNAVAILABLE', message: 'First write did not reach Main.' }));
+  expect(button('补查本次回执')?.disabled).toBe(false);
+  await click('关闭');
+  await render(firstShot, newRevision + 1);
+  await click('采纳历史');
+  await click('补查本次回执');
+  expect(container.textContent).toContain('暂时无法查回执');
+  expect(button('补查本次回执')?.disabled).toBe(false);
+  await click('补查本次回执');
+  const check = { ...original, action: { ...original.action, receiptOnly: true } };
+  expect(commands.filter(({ action }) => action.kind === 'reverse' && !action.preview)).toEqual([
+    original, check, check,
+  ]);
+  expect(container.textContent).toContain(outcome === 'pending' ? '已找到本次操作的回执' : '请重新预览');
+  await click('关闭');
+  await render(firstShot, newRevision + 1);
+  await click('采纳历史');
+  expect(button('补查本次回执')).toBeUndefined();
+});

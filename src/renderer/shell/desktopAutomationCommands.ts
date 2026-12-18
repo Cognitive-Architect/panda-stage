@@ -1,3 +1,10 @@
+import { observeFootContacts } from '../../domain/services/FootContactObservationService';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../../domain/shot-camera';
+import { prepareShot } from '../../domain/prepared-shot';
+import { evaluatePreparedShotObjectAtTime } from '../../domain/evaluate-shot-at-time';
+
+import { rehearseFootContact } from '../../domain/services/FootContactRehearsalService';
+import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
   saveSequenceSubtitles, writeSrt } from '../../domain/services/EditorialPresentationService';
@@ -24,7 +31,7 @@ import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
-import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -35,7 +42,7 @@ import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceL
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorReverseGroups, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -75,6 +82,7 @@ import {
 } from '../../domain';
 import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
+import { planCharacterSteps } from '../../domain/services/CharacterGaitService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -400,7 +408,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -466,36 +474,63 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'director.review') {
       const saved = request.directorReceipt;
-      if (command.action.kind !== 'reverse' || !saved || saved.id !== command.action.reviewId) {
+      const action = command.action;
+      if ((action.kind !== 'reverse' && action.kind !== 'restore') || !saved || saved.id !== action.reviewId ||
+        (action.kind === 'restore' && saved.revisionOf?.kind !== 'reverse')) {
         return fail('INVALID_REQUEST', 'This review has not been verified by the desktop editor.');
       }
-      const groups = command.action.groups;
+      if (action.receiptOnly) return fail('INVALID_REQUEST', 'A receipt lookup cannot dispatch an editor operation.');
+      const groups = action.kind === 'reverse' ? action.groups : undefined;
+      const selection = action.kind === 'reverse' ? action.selection : undefined;
+      const preserveConflicts = action.kind === 'reverse' ? action.preserveConflicts : undefined;
+      if (selection && !directorSelections(saved).some(source =>
+        source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion &&
+        source.selectionId === selection.selectionId)) {
+        return fail('INVALID_REQUEST', 'A requested source selection does not belong to this Director review.');
+      }
       const known = directorReverseGroups(saved);
       if (groups?.some(requested => !known.some(group => group.shotId === requested.shotId && group.kind === requested.kind))) {
         return fail('INVALID_REQUEST', 'A requested reverse group does not belong to this Director review.');
       }
-      const reversed = reverseDirectorReview(current.project, saved, groups);
-      if (command.action.preview) {
+      const reversed = reverseDirectorReview(current.project, saved, groups, selection, preserveConflicts);
+      if (action.preview) {
         const descriptions = (groups ?? known).map(group => {
           const result = reverseDirectorReview(current.project, saved, [group]);
           return { ...group, status: result.conflicts.length ? 'conflict' : result.project === current.project ? 'already-reversed' : 'available',
             conflicts: result.conflicts };
         });
-        return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts });
+        return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
+          ...(selection && { selection }), selections: directorSelections(saved, current.project),
+          ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
+          wouldChange: reversed.project !== current.project });
       }
       if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
         conflicts: reversed.conflicts, revision: current.revision } };
+      const title = action.kind === 'restore' ? '恢复指定返工' : '撤回指定返工';
+      let directorRevisionReceipt: ReturnType<typeof prepareDirectorReview> | undefined;
+      const operationId = action.operationId;
       if (reversed.project !== current.project) editorProjectStore.editProject(() => ({
         ...reversed.project, updatedAt: new Date().toISOString(),
-      }), '撤回指定返工');
-      return outcome(current.revision, { status: 'reversed', reviewId: saved.id, ...(groups && { groups }) });
+      }), { label: title, ...(operationId ? { beforeCommit: (before: Project, after: Project) => {
+          // Preflight the exact canonical result, including ordinary effect
+          // follow-through, before any history change or project revision.
+          directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
+            { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
+            { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts } });
+        } } : {}) });
+      return outcome(current.revision, { status: action.kind === 'restore' ? 'restored' : 'reversed', reviewId: saved.id,
+        ...(groups && { groups }), ...(selection && { selection }),
+        ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
+        ...(directorRevisionReceipt && { directorRevisionReceipt }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current, verifiedDraft: request.rehearsalDraft,
+      current, verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'foot-contact.rehearse':
+            return rehearseFootContact(project, operation);
           case 'subtitle.style.duplicate':
             return new SubtitleStyleService().duplicate(project, operation.styleId, operation.title);
           case 'subtitle.style.delete':
@@ -505,6 +540,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'camera.edit':
             if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
             return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
+          case 'effects.marker.foot-contact':
+            return setFootContactMarker(project, operation.shotId, operation.edit).project;
           case 'audio.place':
           case 'audio.edit':
           case 'dialogue.create':
@@ -519,6 +556,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return applyDesktopLayerVisual(project, { ...scope, ...operation }).project;
           case 'character.part.keyframe':
             return editPartMotion(project, { ...scope, ...operation });
+          case 'character.steps.apply':
+            return planCharacterSteps(project, operation);
           case 'character.face.keyframe':
             return editFaceMotion(project, { ...scope, ...operation });
           case 'character.bone.keyframe':
@@ -541,7 +580,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: previewDraft,
+      preview: (project, shotId, retained) => previewDraft(project, shotId, undefined, undefined, retained),
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;
@@ -558,6 +597,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'character.steps.apply') {
+      const next = planCharacterSteps(current.project, command);
+      editorProjectStore.updateProject(next, '分步编排');
+      const before = new Set(current.project.shots.find(shot => shot.id === command.shotId)?.timelineEvents.map(event => event.id));
+      const steps = next.shots.find(shot => shot.id === command.shotId)!.timelineEvents.filter(event =>
+        event.type === 'character-action' && !before.has(event.id));
+      return outcome(current.revision, { steps, rhythmBasis: command.rhythm || command.rhythmSourceId ? 'borrowed-timing' : 'inferred',
+        ...(command.rhythmSourceId ? { rhythmSourceId: command.rhythmSourceId } : {}), stopMs: command.endMs });
     }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
@@ -1221,11 +1269,49 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const particles = evaluated ? sampleAttachedParticles(current.project, shot, layer, evaluated, time) : [];
       return outcome(current.revision, { command: command.name, layerId: layer.id, timeMs: command.timeMs, particles });
     }
+    if (command.name === 'effects.foot-contact.observe') {
+      const project = current.project;
+      const shot = project.shots.find(row => row.id === command.shotId);
+      if (!shot || !shot.layers.some(row => row.id === command.layerId && row.source.kind === 'character')) {
+        return fail('NOT_FOUND', '找不到所选镜头的角色。');
+      }
+      const input = command.input;
+      if (command.camera === 'external-background') return outcome(current.revision, { command: command.name,
+        layerId: command.layerId, ...observeFootContacts(input) });
+      if (input.width !== project.width || input.height !== project.height) {
+        return fail('INVALID_REQUEST', '自有镜头采样必须使用工程画面尺寸。');
+      }
+      const prepared = prepareShot(project, shot);
+      const camera = prepareShotCamera(project, shot, 'static');
+      const frames = input.frames.map(frame => {
+        const timeMs = Math.round(frame.frame * 1000 / input.fps);
+        const layer = timeMs < shot.durationMs ? evaluatePreparedShotObjectAtTime(prepared, command.layerId, timeMs)?.layer : undefined;
+        const transform = layer ? resolveLayerCameraTransform(layer, camera(timeMs), project.width, project.height) : null;
+        if (!transform) return { ...frame, feet: {} };
+        const a = -transform.rotation * Math.PI / 180;
+        const projectPoint = (point: { x: number; y: number }) => {
+          const x = point.x - transform.x, y = point.y - transform.y;
+          return { x: (x * Math.cos(a) - y * Math.sin(a)) / transform.scaleX + transform.offsetX,
+            y: (x * Math.sin(a) + y * Math.cos(a)) / transform.scaleY + transform.offsetY };
+        };
+        const projectFoot = (foot: typeof frame.feet.left) => foot && { ankle: projectPoint(foot.ankle), confidence: foot.confidence,
+          ...(foot.heel ? { heel: projectPoint(foot.heel) } : {}), ...(foot.forefoot ? { forefoot: projectPoint(foot.forefoot) } : {}) };
+        return { ...frame, feet: { left: projectFoot(frame.feet.left), right: projectFoot(frame.feet.right) } };
+      });
+      return outcome(current.revision, { command: command.name, layerId: command.layerId, ...observeFootContacts({ ...input, frames }, true) });
+    }
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);
       if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
       return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
         markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [] });
+    }
+    if (command.name === 'effects.marker.foot-contact') {
+      const result = editorProjectStore.editProjectWithResult(project => {
+        const { project: updated, ...value } = setFootContactMarker(project, command.shotId, command.edit);
+        return { project: updated, value };
+      }, '标定一次落脚');
+      return outcome(current.revision, { command: command.name, ...result.value });
     }
     if (command.name === 'effects.marker.set') {
       const result = editorProjectStore.editProjectWithResult(project => {
@@ -1243,6 +1329,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'effects.audio.timing') {
+      editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');
+      return outcome(current.revision, { command: command.name, cueId: command.cueId, clipId: command.clipId, mode: command.mode });
     }
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');

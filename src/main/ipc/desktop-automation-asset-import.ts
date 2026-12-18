@@ -17,7 +17,7 @@ export function createDesktopAutomationAssetImporter(
         '工程会话或版本已变化，请重新读取。'), projectRoot);
     }
     try {
-      if (command.expectedSourceVersion && command.paths.length !== 1) {
+      if ((command.expectedSourceVersion || command.referenceRange) && command.paths.length !== 1) {
         throw new AssetImportServiceError('ASSET_IMPORT_OPERATION_FAILED', snapshot.projectRoot,
           '带来源版本的导入只接受一个选中的文件。');
       }
@@ -25,7 +25,7 @@ export function createDesktopAutomationAssetImporter(
         projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
         candidates: command.paths.map(sourcePath => ({
           sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
-          expectedSourceVersion: command.expectedSourceVersion,
+          expectedSourceVersion: command.expectedSourceVersion, referenceRange: command.referenceRange,
         })),
       }, undefined, command.session.instanceId);
       return { ok: true, status: 'completed', ...operation };

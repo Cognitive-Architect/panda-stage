@@ -155,7 +155,7 @@ const AudioAssetCurrentSchema = z
 
 export const VideoTimingMetadataSchema = z
   .object({
-    codec: z.enum(['h264', 'vp9', 'vp8', 'mpeg4']),
+    codec: z.enum(['h264', 'vp9', 'vp8', 'mpeg4', 'gif']),
     streamIndex: z.number().int().nonnegative().optional(),
     audioStreamIndex: z.number().int().nonnegative().optional(),
     audioStartOffsetMs: z.number().int().safe().optional(),
@@ -168,6 +168,11 @@ export const VideoTimingMetadataSchema = z
     startTick: z.number().int().safe(),
     endTick: z.number().int().safe(),
     presentationTicks: z.array(z.number().int().safe()).min(1).max(1_200),
+    rotation: z.number().int().safe().optional(),
+    streamStartTick: z.number().int().safe().optional(),
+    endTimingSource: z.enum(['frame-duration', 'stream-duration', 'previous-interval', 'estimated-frame', 'selection-end']).optional(),
+    referenceRange: z.strictObject({ startMs: z.number().int().nonnegative(), endMs: z.number().int().positive(),
+      seekSeconds: z.number().finite() }).optional(),
     hasAudio: z.boolean(),
   })
   .strict();

@@ -1,3 +1,7 @@
+import { MAX_GAIT_STEPS } from '../domain/models/gaitRhythm';
+import { FootContactObservationSchema, MAX_REFERENCE_FOOT_ANCHORS, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
+import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
+import { ActionReferenceSelectionSchema } from '../domain/models/actionReference';
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
@@ -17,7 +21,7 @@ import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
-import { EffectDriverSchema } from '../domain/models/effectCue';
+import { EffectDriverSchema, FootContactEditSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
 import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
@@ -58,7 +62,7 @@ import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
-import { AssetImportErrorSchema, SelectedSourceVersionSchema } from './asset-import-api';
+import { AssetImportErrorSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
@@ -256,6 +260,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
     section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('universal-motions'), ...QueryPage }),
+  z.strictObject({ kind: z.literal('gait-rhythms'), steps: z.number().int().min(1).max(MAX_GAIT_STEPS), ...QueryPage }),
   z.strictObject({ kind: z.literal('bitmap-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('character-swap'), shotId: z.uuid(), layerId: z.uuid(), targetCharacterId: z.uuid(),
     targetOverrides: CharacterReplacementMappingOverridesSchema.optional() }),
@@ -654,6 +659,8 @@ const audioEditStep = z.strictObject({ name: z.literal('audio.edit'), shotId: z.
     z.strictObject({ kind: z.literal('trim-start'), startMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('trim-end'), endMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('volume'), volume: z.number().min(0).max(2) }),
+    z.strictObject({ kind: z.literal('mute'), muted: z.boolean() }),
+    z.strictObject({ kind: z.literal('replace-source'), assetId: z.uuid() }),
     z.strictObject({ kind: z.literal('duplicate'), startMs: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('split'), atMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('remove') }),
@@ -766,26 +773,39 @@ const dialogueCreateStep = z.strictObject({ name: z.literal('dialogue.create'), 
     z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
   ]) });
 const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(), edit: GuardedDialogueEditSchema });
+const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
 const c02SkinStep = z.strictObject({ name: z.literal('c02.skin'), operation: DesktopC02SkinOperationSchema });
 const c02SharedSceneStep = z.strictObject({ name: z.literal('c02.shared-scene'), operation: DesktopC02SharedSceneOperationSchema });
+const gaitLegParts = z.strictObject({ thigh: z.uuid(), shin: z.uuid(), foot: z.uuid(), footFollower: z.uuid().optional() });
+const characterSteps = z.strictObject({ name: z.literal('character.steps.apply'),
+  shotId: z.uuid(), layerId: z.uuid(), gait: z.enum(['walk', 'run']), startMs: TimeMsSchema, endMs: TimeMsSchema,
+  steps: z.number().int().min(1).max(MAX_GAIT_STEPS), firstSide: z.enum(['left', 'right']), direction: z.union([z.literal(-1), z.literal(1)]),
+  distance: z.number().positive().finite().optional(), rhythm: z.array(z.number().positive().max(10000)).min(1).max(MAX_GAIT_STEPS).optional(),
+  rhythmSourceId: z.string().min(1).max(160).optional(),
+  parts: z.strictObject({ left: gaitLegParts, right: gaitLegParts }),
+});
 
 export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   ...EditSchema.options, layerKeyframeStep, ShotRenameSchema, audioPlaceStep, audioEditStep, cameraEditStep,
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
-  motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep,
-  dialogueCreateStep, dialogueEditStep,
+  motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
+  dialogueCreateStep, dialogueEditStep, footContactStep,
+  z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
+    sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
+    delayFrames: z.number().int().min(0).max(92), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('subtitle.style.duplicate'), styleId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('subtitle.style.delete'), styleId: z.uuid(), confirm: z.literal(true) }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
-const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
+  characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
@@ -799,9 +819,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('animation.frame.read'), ...Scene, animationId: z.uuid(),
     frameIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.image.read'), ...Scene, assetId: z.uuid(),
-    sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
+    sampleIndex: TimeMsSchema.max(1_000_000).optional(), sourceTimeMs: z.number().finite().nonnegative().optional(),
+    imageSequence: z.strictObject({ assetIds: z.array(z.uuid()).min(2).max(1200), fps: z.number().int().min(1).max(120) }).optional() })
+    .refine(command => command.sampleIndex === undefined || command.sourceTimeMs === undefined, 'Choose frame index or elapsed source time.'),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
-    paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional() }),
+    paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional(), referenceRange: ReferenceMediaRangeSchema.optional() }),
   z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
@@ -847,12 +869,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
     emitter: ParticleEmitterSchema.nullable() }),
   z.strictObject({ name: z.literal('effects.emitter.sample'), ...Scene, shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.foot-contact.observe'), ...GuardedScene, layerId: z.uuid(),
+    camera: z.enum(['external-background', 'native-shot']),
+    input: FootContactObservationSchema }),
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
     title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
     eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
+  z.strictObject({ name: z.literal('effects.audio.timing'), ...GuardedScene, cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) }),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,
@@ -1136,9 +1163,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     source: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('pose'), poseId: z.uuid(), durationMs: TimeMsSchema, ...BodyPosePlacementFields }),
       z.strictObject({ kind: z.literal('range'), startMs: TimeMsSchema, endMs: TimeMsSchema,
-        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100), reference: ActionReferenceSelectionSchema.optional() }),
       z.strictObject({ kind: z.literal('bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
-        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100),
+        reference: ActionReferenceSelectionSchema.optional(),
+        compact: z.boolean().optional(), retainedSourceTimesMs: z.array(TimeMsSchema).max(1200).optional() }),
     ]),
   }),
   z.strictObject({ name: z.literal('character.body-pose.delete'), ...BodyPoseShape, poseId: z.uuid() }),
@@ -1183,6 +1212,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('motion.bake.restore'), controllerId: z.uuid(), startMs: TimeMsSchema,
         legacyExpressionIds: z.array(z.uuid()).optional() }),
       z.strictObject({ kind: z.literal('motion.controllers'), controllers: LayerProceduralControllersSchema }),
+      z.strictObject({ kind: z.literal('contact.mark'), timeMs: TimeMsSchema, mark: z.strictObject({
+        id: z.uuid().optional(), name: NameSchema, kind: LayerContactKindSchema,
+        start: LayerContactPointSchema, end: LayerContactPointSchema.optional(),
+      }) }),
+      z.strictObject({ kind: z.literal('contact.remove'), markId: z.uuid() }),
       z.strictObject({ kind: z.literal('warp.clear') }),
     ]) }),
   layerTemporalEditStep.extend(GuardedScene),
@@ -1349,6 +1383,9 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   })).min(1).max(6) }),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
+export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.literal('effects.foot-contact.reference'), ...GuardedScene,
+    layerId: z.uuid(), assetId: z.uuid(), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
+    shoeAnchors: ReferenceShoeAnchorsSchema.optional(), anchors: z.array(ReferenceFootAnchorSchema).max(MAX_REFERENCE_FOOT_ANCHORS).optional() });
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
@@ -1371,6 +1408,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,
+  DesktopReferenceFootContactSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,
     operationId: z.uuid(), generation: z.uuid().optional(), operations: z.array(BatchEditSchema).min(1).max(32) }),
@@ -1474,7 +1512,17 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   directEditOperationId: z.uuid().optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
+  prepareRehearsalConfirmation: z.literal(true).optional(),
 }).strict();
+
+export const DesktopRehearsalWorkbenchCommandSchema = z.union([
+  DesktopRehearsalSchema,
+  DesktopReferenceFootContactSchema,
+  DesktopDirectorCommandSchema.refine(({ action }) =>
+    action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore'),
+  z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
+]);
+export type DesktopRehearsalWorkbenchCommand = z.infer<typeof DesktopRehearsalWorkbenchCommandSchema>;
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),

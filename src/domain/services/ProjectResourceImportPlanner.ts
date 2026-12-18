@@ -1,3 +1,6 @@
+import { captureBorrowedGaitRhythms, sameGaitRhythmSource } from './CharacterGaitRhythm';
+import { MAX_BORROWED_GAIT_RHYTHMS, type GaitRhythm, type GaitRhythmSource } from '../models/gaitRhythm';
+import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from './BorrowedCharacterAction';
 import { ensembleRecipeAssetDependencies } from '../models/actionRecipe';
 import type { CompositionDefinition } from '../models/composition';
 import { actorResourceRequiredSlots, findActorResource, nativeActorResources, planActorResource, remapActorResource,
@@ -5,6 +8,9 @@ import { actorResourceRequiredSlots, findActorResource, nativeActorResources, pl
 import type { UserMotionPreset } from '../models/userMotionPreset';
 import { BUILTIN_UNIVERSAL_MOTIONS } from '../universal-motion-library';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { DialogueService } from './DialogueService';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
@@ -13,17 +19,19 @@ import type { SharedSceneDefinition } from '../models/sharedScene';
 import type { ShotTemplate } from '../models/shotTemplate';
 import { ShotSchema } from '../models/shot';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
-import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
+import { remapBorrowedRigAssets, resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
   isFlaGraphicDefinition,
+  CharacterActionSchema,
   ProjectSchema,
   resolveCharacterPartVisualSource,
   type AnimationDefinition,
   type Asset,
   type Character,
   type CharacterAction,
+  type CharacterPartVisualSource,
   type CharacterBodyPose,
   type CharacterExpression,
   type CharacterMotionMapping,
@@ -73,6 +81,7 @@ export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
   id: string;
   templateMode?: 'instantiate' | 'retain';
+  gaitRhythmSource?: GaitRhythmSource;
   dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
   actorOverrides?: readonly { layerId: string; characterId: string; voice: 'keep' | 'clear' }[];
   actionTarget?: { characterId: string; partMap: Record<string, string>; boneMap?: Record<string, string> };
@@ -204,7 +213,7 @@ export interface BuiltProjectResourceImportCandidate {
   compositionResults?: { sourceId: string; targetId: string }[];
   importedAnimationSegmentIds?: string[];
   importedMotionPresetIds?: string[];
-  importedActions?: { sourceId: string; characterId: string; actionId: string }[];
+  importedActions?: { sourceId: string; characterId: string; actionId: string; reused?: true }[];
   importedActionRecipeIds?: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
@@ -1288,8 +1297,9 @@ export interface EffectiveImportScope {
 function collectCharacterDirectAssetIds(
   character: Character,
   out: Set<string>,
+  appearanceOnly = false,
 ): void {
-  if (character.mode !== 'composite') for (const skin of character.skins ?? []) {
+  if (!appearanceOnly && character.mode !== 'composite') for (const skin of character.skins ?? []) {
     for (const assetId of layerAppearanceAssetIds(skin)) out.add(assetId);
   }
   for (const pose of character.mouthPoseSet?.poses ?? []) {
@@ -1300,7 +1310,7 @@ function collectCharacterDirectAssetIds(
       const vs = resolveCharacterPartVisualSource(part);
       if (vs.kind === 'image') {
         out.add(vs.assetId);
-        if (part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
+        if (!appearanceOnly && part.autoRigBaseline?.originalAssetId) out.add(part.autoRigBaseline.originalAssetId);
       }
     }
     for (const expression of character.expressions ?? []) {
@@ -1309,7 +1319,7 @@ function collectCharacterDirectAssetIds(
       }
     }
     if (character.mode === 'adaptive-parts' && character.riglessAppearance) out.add(character.riglessAppearance.assetId);
-    for (const part of character.borrowedRig?.parts ?? []) {
+    for (const part of appearanceOnly ? [] : (character.borrowedRig?.parts ?? [])) {
       const visual = resolveCharacterPartVisualSource(part);
       if (visual.kind === 'image') out.add(visual.assetId);
     }
@@ -1332,6 +1342,7 @@ function collectCharacterDirectAssetIds(
 function collectCharacterDirectAnimationIds(
   character: Character,
   out: Set<string>,
+  appearanceOnly = false,
 ): void {
   if (character.talkingAnimationId) out.add(character.talkingAnimationId);
   for (const source of Object.values(character.expressionTalkingSources ?? {})) {
@@ -1340,7 +1351,7 @@ function collectCharacterDirectAnimationIds(
   for (const pose of character.mouthPoseSet?.poses ?? []) {
     if (pose.source.kind !== 'image') out.add(pose.source.animationId);
   }
-  for (const action of character.actions ?? []) {
+  for (const action of appearanceOnly ? [] : (character.actions ?? [])) {
     if (!('kind' in action)) out.add(action.animationId);
   }
   if (character.mode === 'adaptive-parts') {
@@ -1362,6 +1373,61 @@ function collectCharacterDirectAnimationIds(
       out.add(character.mouthOpenVisualSource.animationId);
     }
   }
+}
+
+/** Appearance inputs pinned by a performance review; standalone Action imports stay track-only. */
+export function collectPerformanceAppearanceSources(project: Project, actor: Character, shot: Shot,
+  layer: Shot['layers'][number], startMs: number, endMs: number) {
+  const assets = new Set<string>();
+  const animations = new Set<string>();
+  const boundaries = new Set([startMs]);
+  const attachmentEvents: Extract<Shot['timelineEvents'][number], { type: 'character-part-attachment' }>[] = [];
+  const skinEvents: Extract<Shot['timelineEvents'][number], { type: 'character-skin' }>[] = [];
+  for (const event of shot.timelineEvents) {
+    if (event.layerId !== layer.id || event.startMs >= endMs) continue;
+    if (event.type === 'character-part-attachment') attachmentEvents.push(event);
+    if (event.type === 'character-skin') skinEvents.push(event);
+    if ((event.type === 'character-skin' || event.type === 'character-part-attachment') && event.startMs > startMs) {
+      boundaries.add(event.startMs);
+    }
+  }
+  const schedule = [];
+  let previous = '';
+  for (const at of [...boundaries].sort((left, right) => left - right)) {
+    const skinId = resolveActiveSkinIdAtTime(actor, layer, skinEvents, at);
+    const active = resolveLayerCharacter(project, layer, skinId);
+    if (!active) continue;
+    const visuals = [];
+    if (active.mode === 'adaptive-parts') {
+      const protectedParts = characterBoneProtectedPartIds(active);
+      const attachments = resolveCharacterPartAttachmentsAtTime(attachmentEvents, layer.id, at);
+      for (const part of active.parts) {
+        if (protectedParts.has(part.partId) || (!layer.characterPartOverrides?.[part.partId]?.visual &&
+            attachments.get(part.partId)?.attachment.kind !== 'source')) continue;
+        const { visual } = resolveCharacterPartInstanceVisualSelection(project, layer, active, part.partId, attachments.get(part.partId));
+        if (visual) visuals.push({ partId: part.partId, visual });
+      }
+    }
+    const state = { skinId, visuals };
+    const signature = JSON.stringify(state);
+    if (signature === previous) continue;
+    previous = signature;
+    schedule.push({ at, ...state });
+    const collectVisual = (source: CharacterPartVisualSource) => {
+      if (source.kind === 'image') assets.add(source.assetId);
+      else animations.add(source.animationId);
+    };
+    for (const { visual } of visuals) collectVisual(visual.source);
+    const replaced = new Set(visuals.map(item => item.partId));
+    for (const basis of layer.shotMotion?.adaptiveBasis?.parts ?? []) {
+      if (!replaced.has(basis.target.partId)) collectVisual(basis.visualSource);
+    }
+    const visibleBasis = active.mode === 'adaptive-parts' && replaced.size
+      ? { ...active, parts: active.parts.filter(part => !replaced.has(part.partId)) } : active;
+    collectCharacterDirectAssetIds(visibleBasis, assets, true);
+    collectCharacterDirectAnimationIds(visibleBasis, animations, true);
+  }
+  return { assets, animations, schedule };
 }
 
 interface TemplateDirectDependencyIds {
@@ -1574,9 +1640,11 @@ function actionBones(action: CharacterAction) {
   return 'kind' in action ? [...new Set(action.boneTracks?.map(track => track.boneId) ?? [])] : [];
 }
 
-type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>; name: string };
+type ActionPlan = { sourceId: string; characterId: string; partMap: Record<string, string>; boneMap: Record<string, string>;
+  name: string; reusedActionId?: string; gaitRhythms?: GaitRhythm[] };
 
-function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[]) {
+function planActionImports(source: Project, target: Project, selections: readonly ProjectResourceImportSelection[],
+  trackBorrowedActions: boolean, captureDefaultRhythms = true) {
   const plans: ActionPlan[] = [];
   const issues: string[] = [];
   for (const selection of selections) {
@@ -1606,6 +1674,50 @@ function planActionImports(source: Project, target: Project, selections: readonl
       issues.push(`动作“${action.name}”需要逐一映射到不同的目标骨骼。`);
       continue;
     }
+    const sourceOwnerId = source.characters.find(item => item.actions?.includes(action))!.id;
+    const sourceHash = actionDefinitionHash(action);
+    const bindingHash = actionBindingHash(binding.partMap, boneMap);
+    const exactImports = trackBorrowedActions && 'kind' in action ? owner.actions?.filter(candidate => {
+      const stamp = 'borrowedAction' in candidate ? candidate.borrowedAction : undefined;
+      return stamp?.sourceProjectId === source.id && stamp.sourceActionId === action.id &&
+        stamp.sourceCharacterId === sourceOwnerId && stamp.sourceDefinitionHash === sourceHash &&
+        stamp.bindingHash === bindingHash &&
+        stamp.targetProjectId === target.id && stamp.targetCharacterId === owner.id && stamp.targetActionId === candidate.id;
+    }) ?? [] : [];
+    const exactRhythm = selection.gaitRhythmSource;
+    if (exactRhythm && !trackBorrowedActions) {
+      issues.push('请单独借入一个动作来保存其指定落脚节奏。');
+      continue;
+    }
+    const capture = () => trackBorrowedActions ? captureBorrowedGaitRhythms(source, sourceOwnerId, action.id, exactRhythm) : [];
+    const selectedRhythms = exactRhythm ? capture() : [];
+    if (exactRhythm && selectedRhythms.length !== 1) {
+      issues.push('指定动作实例没有可借的落脚节奏，请在来源工程核对并保存。');
+      continue;
+    }
+    if (exactImports.length > 1) {
+      issues.push(`动作“${action.name}”已有多个匹配的借入版本，请先从目标角色选择要放置的动作。`);
+      continue;
+    }
+    if (exactImports.length === 1) {
+      const reused = exactImports[0]!;
+      const prior = ('borrowedAction' in reused ? reused.borrowedAction?.gaitRhythms : undefined) ?? [];
+      const rhythm = selectedRhythms[0];
+      const existing = rhythm && prior.find(item => sameGaitRhythmSource(item, rhythm));
+      if (existing && rhythm && (existing.startFrame !== rhythm.startFrame ||
+          JSON.stringify(existing.landings) !== JSON.stringify(rhythm.landings))) {
+        issues.push('已借入的该动作实例节奏与当前来源不同，请保留旧版本或单独导入新动作版本。');
+        continue;
+      }
+      const next = rhythm ? (existing ? [] : [...prior, rhythm]) : (prior.length || !captureDefaultRhythms ? [] : capture());
+      if (next.length > MAX_BORROWED_GAIT_RHYTHMS) {
+        issues.push('该借入动作可留存的单步节奏已满。');
+        continue;
+      }
+      plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap,
+        name: reused.name, reusedActionId: reused.id, ...(next.length ? { gaitRhythms: next } : {}) });
+      continue;
+    }
     const prior = plans.filter(plan => plan.characterId === owner.id);
     const names = [...(owner.actions ?? []), ...prior].map(item => normalizeResourceName(item.name));
     if (names.length >= 64) {
@@ -1613,7 +1725,9 @@ function planActionImports(source: Project, target: Project, selections: readonl
       continue;
     }
     const { name } = allocateUniqueResourceName(action.name, new Set(names));
-    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name });
+    const gaitRhythms = exactRhythm ? selectedRhythms : (captureDefaultRhythms ? capture() : []);
+    plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name,
+      ...(gaitRhythms.length ? { gaitRhythms } : {}) });
   }
   return { plans, issues };
 }
@@ -1647,9 +1761,10 @@ export function buildProjectResourceImportPreview(
   reuseIdenticalAssets = false,
   reuseDefinitions: readonly ProjectResourceReuseSelection[] = [],
   canReuseAsset: (source: Asset, target: Asset) => boolean = () => true,
+  trackBorrowedActions = selections.length === 1 && selections[0]?.kind === 'character-action',
 ): ProjectResourceImportPreviewPlan {
   const closure = collectProjectResourceClosure(sourceProject, selections);
-  const actions = planActionImports(sourceProject, targetProject, selections);
+  const actions = planActionImports(sourceProject, targetProject, selections, trackBorrowedActions, false);
   const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections);
   const reuseAnalysis = analyzeProjectResourceReuse({
     sourceProject,
@@ -1800,7 +1915,10 @@ export function buildProjectResourceImportPreview(
         !templateCharacterIds.has(diagnostic.sourceId),
     ),
     nameConflicts,
-    ...(actions.plans.length ? { actionPlans: actions.plans } : {}),
+    ...(actions.plans.length ? { actionPlans: actions.plans.map(({ gaitRhythms: _rhythms, ...summary }) => {
+      void _rhythms;
+      return summary;
+    }) } : {}),
     issues: [...closure.issues, ...actions.issues, ...actorResources.issues],
   };
 }
@@ -1959,8 +2077,10 @@ function remapCharacterActions(
       });
       continue;
     }
+    const { borrowedAction: _borrowedAction, ...definition } = action;
+    void _borrowedAction;
     mapped.push({
-      ...action,
+      ...definition,
       id: nextId,
       animationId: remapAnimation(action.animationId),
       placement: { ...action.placement },
@@ -2090,6 +2210,7 @@ export function buildImportedProjectCandidate(options: {
   reusedCharacters?: ReadonlyMap<string, ProjectResourceReusableDefinition>;
   /** Optional explicit selection list used to avoid creating orphan animations only owned by reused characters. */
   selections?: readonly ProjectResourceImportSelection[];
+  trackBorrowedActions?: boolean;
 }): BuiltProjectResourceImportCandidate {
   const {
     targetProject,
@@ -2101,6 +2222,7 @@ export function buildImportedProjectCandidate(options: {
     reusedAnimations = new Map(),
     reusedCharacters = new Map(),
     selections,
+    trackBorrowedActions = selections?.length === 1 && selections[0]?.kind === 'character-action',
   } = options;
 
   // Template clips/attachments reference their character's internal part,
@@ -3299,28 +3421,51 @@ export function buildImportedProjectCandidate(options: {
     });
   }
 
-  const actionImports = planActionImports(sourceProject, targetProject, selections ?? []);
+  const actionImports = planActionImports(sourceProject, targetProject, selections ?? [], trackBorrowedActions);
   const actorResources = planActorPoseAndSkinImports(sourceProject, targetProject, selections ?? []);
   const actorIssues = [...actionImports.issues, ...actorResources.issues];
   if (actorIssues.length) throw new Error(actorIssues.join('；'));
   const importedActions: NonNullable<BuiltProjectResourceImportCandidate['importedActions']> = [];
+  let enrichedBorrowedRhythm = false;
   const targetCharacters = targetProject.characters.map(owner => {
-    const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).map(plan => {
+    const enrichments = new Map<string, GaitRhythm[]>();
+    const additions = actionImports.plans.filter(plan => plan.characterId === owner.id).flatMap(plan => {
       const source = sharedAction(sourceProject, plan.sourceId)!;
+      const sourceOwner = sourceProject.characters.find(item => item.actions?.includes(source))!;
+      if (plan.reusedActionId) {
+        if (plan.gaitRhythms) enrichments.set(plan.reusedActionId, plan.gaitRhythms);
+        importedActions.push({ sourceId: plan.sourceId, characterId: owner.id, actionId: plan.reusedActionId, reused: true });
+        return [];
+      }
       const mapped = remapCharacterActions([source], remapAnimation, id => plan.partMap[id]!, allocateId, undefined, id => plan.boneMap[id]!).actions![0]!;
-      importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: mapped.id });
-      return { ...mapped, name: plan.name };
+      const action = CharacterActionSchema.parse({ ...mapped, name: plan.name });
+      importedActions.push({ sourceId: source.id, characterId: owner.id, actionId: action.id });
+      if (!trackBorrowedActions) return [action];
+      return [{ ...action, borrowedAction: {
+        sourceProjectId: sourceProject.id, sourceCharacterId: sourceOwner.id, sourceActionId: source.id,
+        sourceProjectUpdatedAt: sourceProject.updatedAt, sourceDefinitionHash: actionDefinitionHash(source),
+        targetProjectId: targetProject.id, targetCharacterId: owner.id, targetActionId: action.id,
+        bindingHash: actionBindingHash(plan.partMap, plan.boneMap),
+        importedContentHash: borrowedActionContentHash(action),
+        ...(plan.gaitRhythms ? { gaitRhythms: plan.gaitRhythms } : {}),
+      } }];
     });
     additions.push(...importedPrivateActions.get(owner.id) ?? []);
     const resources = actorResources.plans.filter(plan => plan.binding.characterId === owner.id).map(plan =>
       remapActorResource(plan.resource, plan.binding, allocateId(), plan.name, remapAsset));
     const poses = resources.flatMap(item => item.kind === 'character-pose' ? [item.definition] : []);
     const skins = resources.flatMap(item => item.kind === 'character-skin' ? [item.definition] : []);
-    return { ...owner, ...(additions.length ? { actions: [...(owner.actions ?? []), ...additions] } : {}),
+    if (enrichments.size) enrichedBorrowedRhythm = true;
+    const actions = (owner.actions ?? []).map(action => {
+      const gaitRhythms = enrichments.get(action.id);
+      return 'borrowedAction' in action && action.borrowedAction && gaitRhythms
+        ? { ...action, borrowedAction: { ...action.borrowedAction, gaitRhythms } } : action;
+    });
+    return { ...owner, ...(additions.length || enrichments.size ? { actions: [...actions, ...additions] } : {}),
       ...(owner.mode === 'adaptive-parts' && poses.length ? { bodyPoses: [...(owner.bodyPoses ?? []), ...poses] } : {}),
       ...(owner.mode !== 'composite' && skins.length ? { skins: [...(owner.skins ?? []), ...skins] } : {}) };
   });
-  const hasChanges = importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.length > 0 ||
+  const hasChanges = enrichedBorrowedRhythm || importedCompositions.length > 0 || actorResources.plans.length > 0 || importedScenes.size > 0 || importedActions.some(item => !item.reused) ||
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||

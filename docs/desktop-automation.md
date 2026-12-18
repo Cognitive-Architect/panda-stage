@@ -14,7 +14,7 @@
 
 1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
 2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。
-3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
+3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / list-drafts / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
 4. 空闲断线后，只读可重连原服务。服务停止或凭据失效时，回执会给出 `recovery` 和已验证的在线会话列表（不含凭据）。同一个 stream 可发送 `{"id":"list","command":{"name":"sessions"}}`，再用 `{"id":"verify","command":{"name":"inspect-session","sessionId":"<id>"}}` 只读核对工程，最后用 `{"id":"bind","command":{"name":"bind","sessionId":"<id>","projectId":"<id>","instanceId":1}}` 显式重新绑定。三个 ID 都匹配才切换，真正的业务查询失败原样返回。写入回执丢失时有 `outcomeUnknown`、原线上的 `wireRequestId`（有正式 `operationId` 时也返回），不得当成“没有执行”，须先用原 operationId 或正式状态/回执核对。
 
 5. 要持续接收正式任务回执，同一 stream 可发送 `{"id":"export-watch","command":{"name":"watch","status":{"name":"job.status","jobId":"<id>"}}}`；也支持传入含原 `session / operationId / generation?` 的 `production.status` 摘要。普通响应确认开始观察；之后用同一个 `id` 单独输出 `{event:"receipt",state,result}`。每次只报告正式状态变化，`progress` 包含实际进度字段（若正式回执有提供），`settled` 原样携带完成、失败、部分成功、取消或未知的回执。`unavailable` 或 `expired` 是观察结束，不等于任务失败；按原身份直接查询或调用正式 `production.reconcile`。观察不会阻塞前台命令或重放请求；最多 4 个活跃观察，默认每 500 ms 查询、5 分钟到期。发送 `{"id":"stop","command":{"name":"unwatch","watchId":"export-watch"}}`、重新绑定或关闭 stdin 均可释放观察，不会取消正式任务。
@@ -33,23 +33,54 @@
 
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
 
+## 标定单次落脚
+
+先查工程实例、镜头、图层与修订。时间轴选角色后用入点、出点限定范围，「落脚标定」可选左右脚、发生次与阶段，并在画布点鞋跟和前掌。不可见点可留空。播放头移开时可以回原帧继续；移动已有标记要明确选「移到当前帧重标」，再取点或留空。桌面命令 effects.marker.foot-contact 传 session / expectedRevision / shotId，在 edit 内传 layerId / side / occurrence / phase / origin / source / frame / range 及可选 heel / forefoot。帧号和 range.first / last 从零起且包含两端。显式 frame 使用所选播放头；省略时按来源帧率映射到正式时间轴，可用 alignment: {sourceStartFrame,shotStartFrame} 指定对齐起点。参考来源 source: {version,frame,fps} 保留来源帧率；返回来源毫秒与局部重算范围；同侧鞋跟、前掌分别由其前后可靠点限定。传原 markerId 可校正同一次，保留原始来源和身份；同帧省略点位时保留原坐标，明确传 `clearPoints: true` 才清空未重选的点位。更换帧时不会沿用原坐标。effects.inspect 可读回保存重开的标记。本入口记录或校正事件，不直接改腿部动画键。
+
+参考片已正式导入后，可在「落脚标定 → 从参考片找落脚」选取片段，用当前播放头作为参考起帧的对应位置。分析只产生提议；采用一条才写入正式落脚标记，随后照常在画布校正。这段分析不需要联网，不移素材或动作键。
+
+桌面命令 `effects.foot-contact.reference` 读已导入的 `assetId`、角色图层和至多 144 个原片画格（区间两端包含）。沿用本地 MoveNet 读踝点，先用角色外分散背景扣除共同平移。明显切镜时重置；低纹理、遮挡、无法可靠配准会列不确定区间，不补造步子。单帧跳变或拉伸不能独自构成完整落脚。MoveNet 不提供鞋跟和前掌；轮廓清楚时，以独立鞋形证据提出推测抬跟。可提供起帧 `shoeAnchors`，或在明确画格传 `anchors: [{frame,side,points:{ankle,heel,forefoot}}]` 补点；工作台可在同一参考播放器直接点取，补分析附近画格，不替换范围外的提议。失跟即留空，源片点不作为当前工程坐标。需采纳时，沿用 `effects.marker.foot-contact` 的已知时间对齐和实际画布校正；可变帧率暂不转换成固定帧率标记。
+
+有自有镜头画面轨迹时，`effects.foot-contact.observe` 的 `camera: "native-shot"` 用正式相机和图层投影反解到工程坐标；外部已测配对可用 `camera: "external-background"`，逐帧提供角色点、分散背景对应和切镜标记。都只返回提议和不确定范围。不要把动画帧、用户手标或模拟踝点测试当成特定实片的识别验收。
+
+脚步声绑定使用既有 `effects.bind`：用 `driver: {kind:"marker", id:<落脚标记编号>}` 与普通 `audioClipIds`，保留片段相对于落脚的现有偏移。只改腿而未移落脚不重排声音。`effects.audio.timing` 使用 `cueId / clipId / mode`，可锁定这一段时间（`lock`）、从当前偏移恢复跟随（`follow`），或只断开这一段声音（`detach`）；不会删片段或断开其他关联。将 `effects.marker.foot-contact` 作为排练候选操作，可在「视图 → 排练」试听同一音轨，候选回执区分 `directPaths / followingPaths`，列出 `linkedSoundChanges` 的前后时刻。关闭预览不写工程；采纳和撤销沿用正式工程事务。声音轨上可手动调偏移与音量，也可用 `audio.edit` 的 `replace-source`（`assetId`）更换现有片段素材、用 `mute`（`muted`）独立静音而保留原音量。替换素材不丢失原片段编号和关联，例如可选不同材质、力度或距离录制的脚步声。可在素材库给录音添加 `材质:木板`、`力度:轻`、`距离:近` 等关键词（也支持 `material:`、`force:`、`distance:`）；绑定行的「按录音属性换声」可独立筛选三项再选实际录音，找不到则保持原声。
+
+在「视图 → 排练 → 试演单次抬跟」选择已有抬跟标记、覆盖该次动作的原动作段和脚骨骼。用鞋跟和前掌手标确定鞋底方向；可选支撑图层，把同一鞋尖锚跟到运动的踏板。不改原动作，并排预览原版、抬跟及延迟版；默认晚两帧，时间从该次自由摆腿段取得，下一落地保持原时刻和姿势。腿够不到或剩余时间不足时不采纳任何改动，可降低抬跟角度或缩短延迟。采纳新增仅供当前角色实例使用的动作，骨骼源键可继续编辑。
+
+需要沿台阶或跟随平台时，在时间轴选场景图层，打开「接触标记」，在画布点两端绘制有边界的地面或座面；轴点和握点只点一次。标记保存在图层局部坐标，跟随可动布景；选中图层会在画布显示。沿用共享布景提取/新建镜头即可复用，也可单独推送或恢复「接触标记」继承。桌面用 `layer.visual.edit` 的 `contact.mark`（`timeMs, mark: {kind,name,start,end?}`，输入是该帧舞台坐标，带既有 ID 时替换）和 `contact.remove`（`markId`），用图层视觉查询读取保存的局部值。
+
+Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，传 `shotId / markerId / sourceEventId / footBoneId / heelLiftDeg / delayFrames`，支撑面在其他图层时传 `supportLayerId`，沿已画的地面线时还传 `supportMarkId`。达不到的版本不会清空可用候选，回执列出减量方案或未找到可行版本。开始时声明 `allowSharedDefinitions: true`，用原版与候选真实预览；采纳前显式复核角色动作库影响，再传 `authorizeSharedImpact: true`。原动作、其他循环及其他镜头不写入。
+
 ## 正式画面观察
 
 `observe.frames` 支持最多 12 个样本和可选 `region:{x,y,width,height}`。区域用输出像素坐标，软件先按正式动画、镜头、遮罩和字幕合成，再从完整像素裁切；不会把孤立图层冒充场景。对照已有已完成观察时传 `compareToJobId`，保持同一工程实例、镜头、帧序列、机位模式、输出尺寸及区域；回执配对实际文件和求值状态。旧图已释放就标不可用，当前图不会冒充旧图。对照和区域是观察功能，不改变正式导出。
 
 ## 非破坏性排练
 
-`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异。可以排练图层变换、转身、表情、分件、脸部与骨骼键、动作、对白、口型和相机等原生操作。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象；用 `discard-draft` 删除已保存的草稿。新素材须先正式导入。
+`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异。可以排练图层变换、转身、表情、分件、脸部与骨骼键、动作、对白、口型和相机等原生操作。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象。用 `list-drafts` 查当前本机工程的候选和涉及镜头；`discard-draft` 只移除排练留存，不回滚正式镜头。确认前捕获列表中的 `source`，作为 `expectedSource` 提交可防止清理已变化的对象。确认时先在 Main 留存该次差异，再再次核对当前修订和授权后应用；返回 `retainedDraftId`。留存失败不会提交。重开后即使该差异已在正式镜头，也可找回为可继续派生的候选。工作台的「视图 → 排练」用了相同的派生、留存、找回和确认流程。
 
-组合时向 `combine.picks` 传 `candidateId` 和差异 `paths`，或用 `scope` 按 `shotIds / layerIds / collections / timeRange` 选取。两种选法互斥，时间段按毫秒左闭右开，终点必须晚于起点。移动的关键帧要同时选中原位置和新位置。每个选择可附 `retime`，例如 `{"anchorMs":500,"scale":1.2,"offsetMs":250,"transitionEasing":"ease-in"}`。默认报告冲突，显式选 `conflictPolicy: "skip-conflicts" / "prefer-first" / "prefer-last"` 或按 `resolutions: [{path,winnerCandidateId}]` 处理。无冲突内容仍须确认才生效。已有配音的对白可整体平移，共用的录音会分出独立片段。改变录音时长或拆开对白锚点会返回冲突。
+候选留存检查所涉镜头的已保存位图和 SVG 来源。按内容摘要复用有界图片副本；同名贴图更新时，旧候选仍按旧摘要显示，不改正式工程当前素材。在有界范围内也保留镜头起点。后来编辑与采纳冲突时，仍可打开旧版继续派生；正式确认只允许没有冲突的变化。有大镜头只留差异时，回执标明无法完整恢复旧景。
+
+留存、确认、找回及旧版预览回执分别列出缺失图片、未冻结的音视频、超限或缺少镜头起点。缺件不会偷偷换用当前素材。确认前发现缺件会返回 `retention-incomplete`；候选仍在，工程未改。接受列出的限制时才以 `acceptPartialMedia: true` 确认。旧版预览中未冻结的音视频不会冒充历史实录。已更换素材的历史候选可预览和派生，要用当前素材重新试演才可采纳。现行实时观察读取当前素材，不能替代历史预览。新素材须先正式导入。
+
+组合时向 `combine.picks` 传 `candidateId` 和差异 `paths`，或用 `scope` 按 `shotIds / layerIds / collections / timeRange` 选取。两种选法互斥，时间段按毫秒左闭右开，终点必须晚于起点。移动的关键帧要同时选中原位置和新位置。每个选择可附 `retime`，例如 `{"anchorMs":500,"scale":1.2,"offsetMs":250,"transitionEasing":"ease-in"}`。默认报告冲突，显式选 `conflictPolicy: "skip-conflicts" / "prefer-first" / "prefer-last"` 或按 `resolutions: [{path,winnerCandidateId}]` 处理。无冲突内容仍须确认才生效。compare / includeValues 并列排练起点、当前值及候选值；combine 可传返回的 currentRevision 重新核对。工作台「从同起点试演」建立同批的独立版本，「比较并合版」按差异选择。遇重叠时可回看各候选，或明确只合独立项。双方已改成同一值不计入实际采纳。正式留存和合版采纳后的导演回执保留实际变化的来源版本、路径与不可拆开的移动组；旧回执仍可按原粒度查阅。已有配音的对白可整体平移，共用的录音会分出独立片段。改变录音时长或拆开对白锚点会返回冲突。
 
 共享角色、布景和字幕样式修改在 `start` 传 `allowSharedDefinitions: true`，涉及关联镜头还要传 `allowSharedScenes: true`。排练支持 `character.create` 及组合和分件角色创建。样式可用 `subtitle.style.duplicate`（styleId、title）、`subtitle.style.edit` 或 `subtitle.style.delete`（styleId、confirm 为 true，限未引用样式）。先查看 `sharedImpact.affectedShotIds`，确认范围后才在 `confirm` 传 `authorizeSharedImpact: true`。影响扩大时按新版本重新排练。确认可附 `observeAfter: {jobId,shotId,samples}`，单独读取 `observation` 或查询该任务。附图失败只重试观察，切勿重放已生效的编辑。导演撤回时共享定义和关联布景用 `shared` 组，改名和无关镜头各自保留独立分组。未配对的节拍可查 `diffFromFirst.unmatchedFirst / unmatchedCandidate`。
 
 `rehearsal / observe` 传 `setId`、有序 `candidateIds`（一至五版）、`shotId`、`expectedRevision` 和新的 UUID `jobId`。同一时间比较传 `samples`。独立节拍改传 `perCandidateSamples`，每版一条，例如 `{"candidateId":"<id>","samples":{"kind":"frames","frameIndexes":[18]},"beatLabels":["落地"]}`。标签按名称匹配，两侧都省略标签按顺序配对。可选 `layerIds`、`cameraMode`、`output`、`region`、`includeTrajectory`、`includeContactSheet`。用 `job.status` 查看候选画格、与首版的配对、图层和相机变化、临时 `contactSheetPath` 与 `manifestPath`。只对可核验且单张不超过 8 MiB 的配对 PNG 比较文件字节，计数为 `comparedFiles / differingFiles`。锚点出画、接近等为提示。纯几何 `delivery: "geometry"` 只返回轨迹，省略输出、裁剪和对照页。单版越界仅影响该版。用 `job.cancel` 停止当前和后续取帧，已完成画格保留至现有回执到期或淘汰。
 
+连续画格用 `continuous: {startFrame, endFrame}` 代替 `samples`，帧编号从 0 起，包含两端（最多两批共 24 帧）。工作台选段、缺帧提示和播放窗口沿用时间轴的 F 编号（例如 F20–F38）。可将 `setId` 作为一个候选编号观察未编辑原版。连续观察不传固定 `region`；可传 `continuous.follow`，给出同尺度的 `width/height`，以及已校准的 `targets`（`layerId`、可选 `boneId`、局部 `offsetX/offsetY`）或各版 `tracks`（同一输出像素坐标的 `candidateId/frames/frameIndex/points`）。已给定的画格校准优先；目标遗失或无法同框则保留原景。回执带 `frameIndexes`、实际画格、每帧框位置与缺失范围。检查实际缺帧范围后可在相同完整请求中给出 `continuous.retryOf` 和新 jobId，保留同一镜头、候选、版本、范围及输出设置，只补缺失画格并生成新的对照结果。已核验画格与同期声直接沿用；媒体不能证明与原观察一致时不补取该段，可明确发起新的完整观察。可用的 `playbackPath` 是临时本地同步画格对照，支持原速、慢放、循环与单帧。同期声由该版冻结的正式混音计算，只播放选中版，声音准备失败时分版返回 `audioError`，画格仍可查看。
+
+
+连续对照可传 `continuous.alignFootContactLayerId` 选择有落脚标注的角色，以请求列表首版为参照，按同侧、同次、同阶段对齐；只在相邻可信配对之间换算，不猜测缺步或延长尾段。播放器保留「真实时间／落脚对齐」两档，未配对仍可看原时钟画格。若该角色的已捕获动作绑定了可验证的导入参考，或已有按原素材摘要核实的落脚标记，同时显示参考原帧；参考按媒体自身时钟播放，不使用动作实例变速替代原速。素材变更、参考范围或帧不可用时不换用同名素材。对齐不拉伸同期声，切回真实时间可继续听选中版。回执每版的 `alignment` 包含原始镜头时间、参考帧及帧率、未配对事件、可核对的动作实例／可编辑源帧、声音及运镜位置。用 `navigate` 的 `shotId / layerId / timeMs` 返回当前工程的正式时间轴；工作台回跳会检查目标还在当前版本，不会把候选专属差异当作已采纳的键。
+
 ## 系列场记
 
 `series.continuity` 按显式 `seriesId` 工作，使用 help 查看各 `action` 的字段。依次用 `link-episode` 关联合法路径及可核对的原生工程 ID，用 `bind` 明确跨集角色、道具、场景身份。制作顺序和剧情时间独立；同名不合并。用 `capture` 从输入镜头/图层/画格实际求值，用 `record` 记录有出处的声明或推测；`query` 按角色、剧情时点和主题获取来源、冲突与失效状态。支持撤回声明、显式记录并撤回导演认可。场记只保存在此安装的应用数据，不修改历史工程；无法访问或原作变动不会用其他值顶替。开镜时用 `query` 的 `episodeId` 和 `openingShotId` 定向对照上一镜；`locate-evidence` 给出在来源工程打开后可用的正式观察坐标，`locate-resource` 给出已有跨工程导入入口，不自动写旧作。历史工程未打开时，可显式使用 `series.continuity / observe-history` 的 `episodeId / shotId / timeMs / jobId`，或 `observe-evidence` 的 `factId / jobId`。两者只读已保存的已关联来源，并通过正式帧观察返回 PNG；用原 jobId 查询进度。
+- 单借角色动作时，`locate-resource` 可附 `target: { episodeId, characterId }`，从已保存目标工程识别该来源版本是未借入、已借未放置还是已有正式放置。回包给出实际动作编号和放置位置；只借未排不登记为使用。同一来源内容、角色及部件映射重复导入会复用已保存的可编辑动作，不改其手修；同名不同内容或不同映射不混用。保存后通过 `record-resource-use` 核验镜头、图层、事件和动作，记录实际借入版本及目标轨道是否改编。放置和新使用回执中的 `playback`（`basis: authored`）单独记录该事件保存的变速、反放、循环和源区间，区分原样借入的轨道与已调整的放置；不据此宣称烘焙动作已按这些参数播放，或渲染未走降级。来源镜头可从当前场记查看；若导入时未冻结镜头位置，不把后来重设的场记位置当作历史凭证。
+
+工作台「视图 → 表演场记」针对关联分集的已保存动作。桌面命令可用 `save-resource` 的 `resource.selection` 记录镜头、图层、动作事件及半开时段；`record-resource-use` 仍只证明实际保存的使用。对已保存的片段显式调用 `review-performance / resourceRecordId`，读取 `definitionHash` 和 `performanceHash`。确认所见后把两者作为 `expectedDefinitionHash` 和 `expectedPerformanceHash` 提交给 `approve-resource`；不在认可操作内重新取当前版本。为 `approval.performance` 指明范围、理由来源及用法（可复用或反例）。同一片段可同时是某类戏的反例及另一风格的可借演法。对照备注是可人工参考的定位提示，不代表旧画面已存档。选用或认可都不自动设置长期风格习惯；习惯归单独确认的导演取舍。同名动作内容、选中事件、实际影响选段通道的同层叠加动作或相关已保存素材变化后，不用旧认可推荐新版本。按分集查询 `recommendResources: true`，反例独立返回；可按风格传 `recommendationStyle`。用 `exclude-resource` 限定不推荐范围，`withdraw-approval` 可按 `approvalScope` 和 `performanceUsage` 只撤一个范围和用法的认可；清理历史先读 `preview-performance-removal`，再以其摘要和相同 `historyIndex`（单条）调用 `clear-performance-history`，不删除已保存工程、成片或正式使用回执。
+
 
 下列动作独立结算来源、真实使用和认可：`save-resource` 核实原生资源并记录其来源版本，选填 `sourceLocation: {shotId,timeMs}` 用于定位（操作者提供的位置，不表示系统推断其创作来源）。`record-resource-use` 当前核实已保存的角色动作实例：给出 `resourceRecordId` 及 `use: {episodeId,shotId,layerId,eventId}`，精确检查动作与本作或已有正式跨工程动作 ID 映射；没有映射的使用不自动认领。`approve-resource` 独立记录导演和系列/单作/风格范围，`withdraw-approval` 可撤回而保留使用。旧 `status: "used"` 声明与正式记录有不同的 `useStatus`。已关联来源离线、改版或迁移时，查询保留原记录并重新核对所请求的位置/版本，不写原作。
 
@@ -62,6 +93,8 @@
 要查相机、图层和可用骨骼原点的轨迹，可用 `observe.frames` 的 `delivery:"geometry"`，不占用 PNG 渲染器，也不接受区域裁剪或像素比较。真实画格仍用默认 PNG 模式。
 
 确认独立返工的排练时，可在 `rehearsal / confirm` 传 `directorNote`。成功回执含 `directorReviewId`，把它和镜头信息保留给导演；这是实际提交差异，不是整工程快照。用 `director.review` 对同工程和实时版本的该 ID 执行 `action:{kind:"detail",reviewId}` 查看差异。在正式保存重开后，仍可用 `kind:"reverse"` 选择性撤回；后续同属性变化或被锁/共享镜头会返回冲突，不会覆盖，成功的逆向操作可正常 Undo。若编辑已完成、回执记录失败，返回 `directorReviewStatus:"unavailable"`，不要重做该编辑。此回执绑定本机实际工程路径，不自动携带到副本或其他机器；前后像素仍走正式观察：修改前创建观察，修改后以相同设置用 `compareToJobId` 生成对照；读取导演回执时可附 `comparisonJobId`。只有镜头、桌面会话、工程实例和前后修改版本都匹配，才返回仍可读的画格。默认不保存图片。两侧正式画格仍可读时，可用 `director.review / retain-still` 显式保存一对指定 `shotTimeMs` 的图（需 `comparisonJobId`，每张 PNG 至多 1 MiB，每条回执一对）；在同一原生工程重开后对 `detail` 请求 `includeRetainedStill:true`，读取 Base64 PNG 和原始镜头时间。未保留、失效或缺图时仍可查真实编辑差异，不显示伪造的前后图。
+
+排练的「采纳历史」与桌面命令共用已保存的回执。合版可预览一次选择：把 `reverse` 的 `preview:true` 回执里 `selections` 中 `candidateId`、`candidateVersion` 和存在时的 `selectionId` 原样传到 `reverse.selection`。默认遇冲突不动工程；显式 `preserveConflicts:true` 只反转其余安全部分，保留后来手修和耦合编辑。正式选择撤回和 `restore` 均需新 `operationId`；结果不明时带原操作、原 `operationId` 和原 `expectedRevision`，明确加 `receiptOnly:true` 补查，收到无记录时先重新预览，不重发写命令。恢复使用撤回返回的 `directorReviewId`，只逆转上次实际撤掉的差异，不重放整份原选择。无细分来源的旧记录仍以既有镜头分组为准。
 
 同一回执内若有内容冲突，用 `action: {kind:"reverse", reviewId, preview:true}` 只读核对各组。返回的 `groups` 按真实镜头分组：`title` 是独立标题，`content` 保留该镜头其余编辑的依赖范围，不允许任意选字段拆开锚点、变换或配音。只撤回其中几组时，在当前 `expectedRevision` 下传 `groups: [{shotId, kind}]`，省略 `preview`。选中的组一起重新校验；有冲突就全部不写，成功只记一次撤销。省略 `groups` 保持原来的整条回执撤回。
 
@@ -335,7 +368,9 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
 - 私有动作源键可指定一个 partId 或 boneId，按需带 loopIndex（从 0 起算）；key.copy 的 fromSourceTimeMs 和目标 sourceTimeMs 都是动作源时间，已有键默认保留。action.edit 的 blend 可独立设置 fadeInMs / fadeOutMs 及对应 fadeInCurve / fadeOutCurve（interpolation，可选 curve）。淡入淡出共同限制设定的 weight；移动动作段保留这些设置。
 - 整镜换演员先用 `query character-swap` 读取已匹配、缺失及歧义的骨骼和部件；`c02.skin` 的 replace-character 可带 `targetOverrides.partMap` 和 `targetOverrides.boneMap`（源 ID → 目标 ID，null 先保留不迁移）。两类手工配对独立保存。可安全重定位的通用动作保持可编辑；未能原样迁移的内容留在该图层的待恢复记录中。
-- 身体姿势先用 `character.body-pose.plan` 预览目标，再 apply。可限制源 partIds / boneIds，指定对应目标、左右镜像，或用 private-source 和当前 eventId / expectedActionId 写入私有动作。desktop 的 `character.body-pose.action` 可把已保存姿势或原生选区另存为动作；只有显式 bake 才逐帧采样混合结果，原镜头不改。
+- 身体姿势先用 `character.body-pose.plan` 预览目标，再 apply。可限制源 partIds / boneIds，指定对应目标、左右镜像，或用 private-source 和当前 eventId / expectedActionId 写入私有动作。desktop 的 `character.body-pose.action` 可把已保存姿势或原生选区另存为动作；只有显式 bake 才逐帧采样混合结果，原镜头不改。另存区间记录源工程/镜头/实例和原帧范围。逐帧方式可选 `compact` 压缩共线键，用 `retainedSourceTimesMs` 保留阶段或人工定位的镜内时刻；省略 `compact` 保持原先逐帧行为。已获准导入的参考可随动作关联：`reference` 接受 `{kind:"video",assetId,startMs}`，或 `{kind:"stills",assetIds,fps,startMs}`；动作保留可编辑键和当次素材指纹。参考只提供原帧对应，不自动推断身体动作。
+
+- `asset.image.read` 可按 `sampleIndex` 读指定解码原帧（包括重复时间戳），或用 `sourceTimeMs` 读从第一呈现帧算起的实际时刻，两者不可同时传入。对已导入的 MP4、MOV、WebM、GIF 返回原帧号、呈现时基和时长证据。图片序列可传 `imageSequence: {assetIds,fps}`，`assetId` 需为首张图片的编号，按所给顺序及帧率查阅，不能混入非图像素材。超出有效区间不钳位到末帧。视频可用 `asset.import` 的 `referenceRange: {startMs,endMs}` 从较长原片单独选择半开区间。区间内 `sampleIndex` 为此选段中的解码顺序，源文件定位用呈现时间戳及时基；底层可为帧间预测读取前后必要数据，不会返回区间外的画面。选段仍受现有上限。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。

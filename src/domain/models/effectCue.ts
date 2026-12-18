@@ -13,7 +13,27 @@ export const EffectDriverSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('audio'), id: IdSchema, edge }),
 ]);
 export type EffectDriver = z.infer<typeof EffectDriverSchema>;
-export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms });
+const contactPoint = z.strictObject({ x: z.number().finite(), y: z.number().finite() });
+export const FootContactPhaseSchema = z.enum(['support', 'heel-lift', 'lift-off', 'passing', 'landing', 'pause']);
+export const FootContactSchema = z.strictObject({
+  layerId: IdSchema, side: z.enum(['left', 'right']), occurrence: ms.min(1),
+  phase: FootContactPhaseSchema,
+  origin: z.enum(['observed', 'inferred', 'borrowed', 'manual']),
+  source: z.strictObject({
+    version: NameSchema, frame: ms, fps: z.number().positive().finite(),
+    kind: z.literal('gait-action').optional(),
+  }),
+  heel: contactPoint.optional(), forefoot: contactPoint.optional(),
+});
+export const FootContactEditSchema = FootContactSchema.extend({
+  markerId: IdSchema.optional(), frame: ms.optional(),
+  clearPoints: z.boolean().optional(),
+  alignment: z.strictObject({ sourceStartFrame: ms, shotStartFrame: ms }).optional(),
+  range: z.strictObject({ first: ms, last: ms }),
+});
+export type FootContactEdit = z.infer<typeof FootContactEditSchema>;
+export type FootContact = z.infer<typeof FootContactSchema>;
+export const TimelineMarkerSchema = z.strictObject({ id: IdSchema, name: NameSchema, timeMs: ms, footContact: FootContactSchema.optional() });
 export const EffectCueSchema = z.strictObject({
   id: IdSchema,
   name: NameSchema,
@@ -24,10 +44,12 @@ export const EffectCueSchema = z.strictObject({
   layerIds: z.array(IdSchema).max(128),
   eventIds: z.array(IdSchema).max(2048),
   audioClipIds: z.array(IdSchema).max(128),
+  lockedAudioClipIds: z.array(IdSchema).max(128).optional(),
   dialogueIds: z.array(IdSchema).max(128).optional(),
   parentKeys: z.array(z.strictObject({ layerId: IdSchema, timeMs: ms })).max(128).optional(),
   cameraKeyTimes: z.array(ms).max(128).optional(),
-});
+}).refine(cue => !cue.lockedAudioClipIds?.some(id => !cue.audioClipIds.includes(id)),
+  'A timing lock must refer to audio belonging to this cue.');
 export type EffectCue = z.infer<typeof EffectCueSchema>;
 
 export function effectDriverTime(shot: Shot, driver: EffectDriver): number | undefined {
@@ -52,12 +74,13 @@ export function normalizeEffectCues(shot: Shot): Shot {
     const layerIds = cue.layerIds.filter(id => layers.has(id));
     const eventIds = cue.eventIds.filter(id => events.has(id));
     const audioClipIds = cue.audioClipIds.filter(id => clips.has(id));
+    const lockedAudioClipIds = cue.lockedAudioClipIds?.filter(id => audioClipIds.includes(id));
     const dialogueIds = cue.dialogueIds?.filter(id => dialogues.has(id));
     const parentKeys = cue.parentKeys?.filter(ref => shot.layers.some(layer => layer.id === ref.layerId && layer.parentKeys?.some(key => key.timeMs === ref.timeMs)));
     const cameraKeyTimes = cue.cameraKeyTimes?.filter(time => shot.camera?.keys.some(key => key.timeMs === time));
     if (!layerIds.length && !eventIds.length && !audioClipIds.length && !dialogueIds?.length && !parentKeys?.length && !cameraKeyTimes?.length) return [];
-    if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && dialogueIds?.length === cue.dialogueIds?.length && parentKeys?.length === cue.parentKeys?.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
-    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), cameraKeyTimes: cameraKeyTimes?.length ? cameraKeyTimes : undefined }];
+    if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && lockedAudioClipIds?.length === cue.lockedAudioClipIds?.length && dialogueIds?.length === cue.dialogueIds?.length && parentKeys?.length === cue.parentKeys?.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
+    return [{ ...cue, layerIds, eventIds, audioClipIds, ...(lockedAudioClipIds?.length ? { lockedAudioClipIds } : { lockedAudioClipIds: undefined }), ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), cameraKeyTimes: cameraKeyTimes?.length ? cameraKeyTimes : undefined }];
   });
   if (!cues.length) { const rest = { ...shot }; delete rest.effectCues; return rest; }
   return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])

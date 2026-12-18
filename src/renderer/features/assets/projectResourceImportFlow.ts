@@ -32,6 +32,8 @@ export type CrossProjectResourceImportCommitResult =
       importedAnimationSegmentIds?: string[];
       importedMotionPresetIds?: string[];
       importedActionRecipeIds?: string[];
+      borrowedActionCount?: number;
+      reusedBorrowedActionCount?: number;
       importedShotTemplateIds?: string[];
       /** Requested definition reuses that the formal transaction copied instead. */
       degradedReuseCount: number;
@@ -78,6 +80,7 @@ export function describeCrossProjectImportResult(
 
   if (result.importedAnimationSegmentIds?.length) added.push(`${result.importedAnimationSegmentIds.length} 个动画片段`);
   if (result.importedMotionPresetIds?.length) added.push(`${result.importedMotionPresetIds.length} 个运动预设`);
+  if (result.borrowedActionCount) added.push(`${result.borrowedActionCount} 个角色动作`);
   if (result.importedActionRecipeIds?.length) added.push(`${result.importedActionRecipeIds.length} 个表演配方`);
   if (result.importedShotTemplateIds?.length) added.push(`${result.importedShotTemplateIds.length} 个镜头模板`);
 
@@ -92,6 +95,7 @@ export function describeCrossProjectImportResult(
     reused.push(`${result.reusedAnimationCount} 个 Graphic/动画`);
   }
 
+  if (result.reusedBorrowedActionCount) reused.push(`${result.reusedBorrowedActionCount} 个已借入的动作`);
   const parts: string[] = [];
   if (added.length > 0) parts.push(`新增 ${added.join('、')}`);
   if (reused.length > 0) parts.push(`复用 ${reused.join('、')}`);
@@ -215,6 +219,10 @@ export async function commitCrossProjectResourceImport(options: {
       createdShotIds: response.createdShotIds ?? [],
       ...(response.importedAnimationSegmentIds?.length ? { importedAnimationSegmentIds: response.importedAnimationSegmentIds } : {}),
       ...(response.importedMotionPresetIds?.length ? { importedMotionPresetIds: response.importedMotionPresetIds } : {}),
+      ...(response.importedActions?.length ? {
+        borrowedActionCount: response.importedActions.filter(action => !action.reused).length,
+        reusedBorrowedActionCount: response.importedActions.filter(action => action.reused).length,
+      } : {}),
       ...(response.importedActionRecipeIds?.length ? { importedActionRecipeIds: response.importedActionRecipeIds } : {}),
       ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
       degradedReuseCount,

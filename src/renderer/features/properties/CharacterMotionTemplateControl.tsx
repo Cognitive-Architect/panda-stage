@@ -1,11 +1,14 @@
 import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { frameTimeMs, resolveTimelineFrameTime, TIMELINE_FPS, type Layer, type Project, type Shot } from '../../../domain';
 import {
   CHARACTER_MOTION_TEMPLATES, characterTemplateHeadParts, isHeadMotionTemplate,
   planCharacterAppearanceSwitch, planCharacterMotionTemplate, type CharacterMotionTemplate,
 } from '../../../domain/services/CharacterMotionTemplateService';
-import { gaitPartOptions, planCharacterGait, type CharacterGait, type GaitParts } from '../../../domain/services/CharacterGaitService';
+import { gaitPartOptions, planCharacterGait, planCharacterSteps, type CharacterGait, type GaitParts } from '../../../domain/services/CharacterGaitService';
+import { gaitRhythmOptions } from '../../../domain/services/CharacterGaitRhythm';
+import { MAX_GAIT_STEPS } from '../../../domain/models/gaitRhythm';
+import { NumericField } from '../../ui/NumericField';
 import { planMonologueBackdrop } from '../../../domain/services/MonologueBackdropService';
 import { upsertCharacterActionEvent } from '../../../domain/services/CharacterActionEventService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -57,6 +60,10 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
   const [legDraft, setLegDraft] = useState<{ characterId: string; parts: GaitParts }>();
   const [direction, setDirection] = useState<1 | -1>(1);
   const [travel, setTravel] = useState(false);
+  const [stepCount, setStepCount] = useState<number>();
+  const [firstSide, setFirstSide] = useState<'left' | 'right'>('right');
+  const [stopDistance, setStopDistance] = useState<number>();
+  const [rhythmSource, setRhythmSource] = useState('');
   const [preview, setPreview] = useState<Preview>();
   const [previewFrame, setPreviewFrame] = useState(0);
   const [error, setError] = useState('');
@@ -88,6 +95,12 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
       : { left: emptyLeg, right: emptyLeg };
   const completeLegs = [legs.left, legs.right].every(({ thigh, shin, foot }) =>
     [thigh, shin, foot].every((id) => gaitParts.some((part) => part.id === id)));
+  const availableRhythms = useMemo(
+    () => stepCount && gait ? gaitRhythmOptions(snapshot.project, stepCount) : [],
+    [snapshot.project, stepCount, gait],
+  );
+  const chosenRhythm = availableRhythms.find(row => row.id === rhythmSource);
+  const numericScope = JSON.stringify([instance, shot.id, layer.id, snapshot.revision, startFrame, kind]);
   const backdrop = kind === 'backdrop';
   const backdropAssets = snapshot.project.assets.filter((asset) => asset.kind === 'image');
   const head = !appearance && !gait && !backdrop && isHeadMotionTemplate(kind);
@@ -136,8 +149,12 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
     if (kind === 'baked-appearance') return upsertCharacterActionEvent(project, shot.id, layer.id, {
       actionId: appearanceAction?.id ?? '', startMs, endMs,
     });
-    if (kind === 'walk' || kind === 'run') return planCharacterGait(project, { ...target, gait: kind,
-      startMs, endMs, cycles, direction, travel, parts: legs });
+    if (kind === 'walk' || kind === 'run') {
+      const gaitTarget = { ...target, gait: kind, startMs, endMs, direction, parts: legs };
+      if (stepCount !== undefined) return planCharacterSteps(project, { ...gaitTarget,
+        steps: stepCount, firstSide, distance: stopDistance, rhythmSourceId: rhythmSource || undefined });
+      return planCharacterGait(project, { ...gaitTarget, cycles, travel });
+    }
     return planCharacterMotionTemplate(project, { ...target, kind, startMs, endMs,
       amplitude, cycles, deltaY, headPartId: headId, templateName: labels[kind] });
   }
@@ -215,9 +232,31 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
           <option value={1}>朝角色局部右侧</option>
           <option value={-1}>朝角色局部左侧</option>
         </select></label>
-        <label><input type="checkbox" checked={travel} onChange={(event) => { clear(); setTravel(event.target.checked); }} />随步幅位移</label>
-        <label>周期数<input type="number" min={1} max={12} value={cycles}
-          onChange={(event) => { clear(); setCycles(Number(event.target.value)); }} /></label>
+        <label><input type="checkbox" checked={stepCount !== undefined}
+          onChange={(event) => { clear(); setStepCount(event.target.checked ? 5 : undefined); }} />按单步编排并停住</label>
+        {stepCount === undefined ? <>
+          <label><input type="checkbox" checked={travel} onChange={(event) => { clear(); setTravel(event.target.checked); }} />随步幅位移</label>
+          <label>周期数<input type="number" min={1} max={12} value={cycles}
+            onChange={(event) => { clear(); setCycles(Number(event.target.value)); }} /></label>
+        </> : <>
+          <NumericField label="步数" scrubLabel="步数" value={String(stepCount)} step={1} min={1} max={MAX_GAIT_STEPS}
+            disabled={layer.locked || !taskActive} scope={numericScope} onCommit={value => {
+              clear(); setStepCount(Math.round(value));
+            }} />
+          <label>先迈<select value={firstSide} onChange={(event) => { clear(); setFirstSide(event.target.value === 'left' ? 'left' : 'right'); }}>
+            <option value="right">右脚</option><option value="left">左脚</option>
+          </select></label>
+          <NumericField label="到停点的距离" scrubLabel="到停点的距离" value={String(stopDistance ?? '')}
+            step={1} min={1} placeholder="按腿长推演" fallbackValue={1} disabled={layer.locked || !taskActive}
+            scope={numericScope} onCommit={value => { clear(); setStopDistance(value); }}
+            onEmptyCommit={() => { clear(); setStopDistance(undefined); }} />
+          {(availableRhythms.length > 0 || rhythmSource) && <label>只借节奏<select value={rhythmSource}
+            onChange={(event) => { clear(); setRhythmSource(event.target.value); }}>
+            <option value="">按步数推演</option>
+            {rhythmSource && !chosenRhythm && <option value={rhythmSource} disabled>原选节奏已不可用，请重新选择</option>}
+            {availableRhythms.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>}
+        </>}
       </> : <>
         <label>{kind === 'teleport' ? '相对 X（像素）' : head ? '幅度' : '幅度（像素）'}
           <input type="number" value={amplitude} onChange={(event) => { clear(); setAmplitude(Number(event.target.value)); }} />
@@ -233,7 +272,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
     <div className="animation-curve-fields">
       <span>{formatTimecode(startMs)}{kind === 'teleport' ? ' 起 · 保持位置' :
         kind === 'appearance' ? ' 起 · 保持表情' : kind === 'baked-appearance' ? ' 起 · 结束恢复原外观' :
-          backdrop ? ' 起 · 结束时收起黑幕' : gait && travel ? ' 起 · 保持终点' :
+          backdrop ? ' 起 · 结束时收起黑幕' : gait && (travel || stepCount !== undefined) ? ' 起 · 保持终点' :
           ' 起 · 结束回到原姿势'}</span>
       <Button type="button" disabled={layer.locked || (head && !headId) || (gait && !completeLegs) || (backdrop && !backdropAssetId)} onClick={prepare}>预览</Button>
       {currentPreview ? <>

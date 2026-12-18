@@ -1,3 +1,4 @@
+import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { z } from 'zod';
 
 export const FLA_NATIVE_VIDEO_MAX_FRAMES = 1_200;
@@ -12,13 +13,13 @@ const SafeInteger = z.number().int().safe();
 const IntegerField = NumberField.pipe(SafeInteger);
 const StreamSchema = z.object({
   index: NumberField.pipe(SafeInteger.nonnegative()),
-  codec_name: z.enum(['h264', 'vp9', 'vp8', 'mpeg4']),
+  codec_name: z.enum(['h264', 'vp9', 'vp8', 'mpeg4', 'gif']),
   width: NumberField.pipe(SafeInteger.positive()),
   height: NumberField.pipe(SafeInteger.positive()),
   time_base: z.string().regex(/^[1-9]\d*\/[1-9]\d*$/u),
   start_pts: IntegerField.optional(),
   duration_ts: NumberField.pipe(SafeInteger.positive()).optional(),
-  nb_frames: NumberField.pipe(SafeInteger.positive().max(FLA_NATIVE_VIDEO_MAX_FRAMES)).optional(),
+  nb_frames: NumberField.pipe(SafeInteger.positive()).optional(),
   side_data_list: z.array(z.object({ rotation: NumberField.optional() })).optional(),
 });
 const StreamsSchema = z.object({
@@ -29,26 +30,29 @@ const StreamsSchema = z.object({
 });
 const FrameSchema = z.object({
   best_effort_timestamp: IntegerField,
-  pkt_duration: NumberField.pipe(SafeInteger.positive()).optional(),
+  pkt_duration: NumberField.pipe(SafeInteger.nonnegative()).optional(),
+  duration: NumberField.pipe(SafeInteger.nonnegative()).optional(),
 });
 const FramesSchema = z.object({
   frames: z.array(FrameSchema).min(1).max(FLA_NATIVE_VIDEO_MAX_FRAMES),
 });
 
-export function readFlaNativeVideoStream(value: unknown) {
+export function readFlaNativeVideoStream(value: unknown, allowGif = false, range?: ReferenceMediaRange) {
   const decoded = StreamsSchema.parse(value);
   const videos = decoded.streams.filter(
     (stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1,
   );
   if (videos.length !== 1) throw new Error('Embedded video must have one playable video stream.');
   const stream = StreamSchema.parse(videos[0]);
+  if (stream.codec_name === 'gif' && !allowGif) throw new Error('GIF is a standalone reference format.');
   const [numerator, denominator] = stream.time_base.split('/').map(Number);
   const startTick = stream.start_pts ?? 0;
   const durationTicks = stream.duration_ts;
   if (!Number.isSafeInteger(numerator) || !Number.isSafeInteger(denominator) ||
       stream.width * stream.height > FLA_NATIVE_VIDEO_MAX_PIXELS ||
+      (!range && stream.nb_frames !== undefined && stream.nb_frames > FLA_NATIVE_VIDEO_MAX_FRAMES) ||
       (durationTicks !== undefined && (
-        durationTicks * numerator! / denominator! > MAX_SECONDS ||
+        (!range && durationTicks * numerator! / denominator! > MAX_SECONDS) ||
         !Number.isSafeInteger(startTick + durationTicks)
       ))) {
     throw new Error('Embedded video exceeds the supported timing or frame size.');
@@ -81,39 +85,86 @@ export function readFlaNativeVideoStream(value: unknown) {
     codec: stream.codec_name,
     width: swapAxes ? stream.height : stream.width,
     height: swapAxes ? stream.width : stream.height,
+    rotation,
     timeBase: { numerator: numerator!, denominator: denominator! },
     startTick,
     durationTicks,
     frameCount: stream.nb_frames,
     hasAudio: audioStreams.length > 0,
+    range,
+    referenceMode: allowGif,
   };
 }
 
 export function readFlaNativeVideoFrames(value: unknown, stream: ReturnType<typeof readFlaNativeVideoStream>) {
-  const { frames } = FramesSchema.parse(value);
-  if (stream.frameCount !== undefined && frames.length !== stream.frameCount) {
+  const source = stream.range;
+  const { numerator, denominator } = stream.timeBase;
+  const streamEnd = stream.durationTicks !== undefined ? stream.startTick + stream.durationTicks : undefined;
+  const tickFactor = BigInt(numerator) * 1000n;
+  const origin = BigInt(stream.startTick);
+  const point = (ms: number) => BigInt(ms) * BigInt(denominator);
+  const position = (tick: number) => (BigInt(tick) - origin) * tickFactor;
+  const endOf = (frame: z.infer<typeof FrameSchema>, previous?: z.infer<typeof FrameSchema>) => {
+    const duration = frame.pkt_duration || (stream.referenceMode ? frame.duration : 0);
+    if (duration) return frame.best_effort_timestamp + duration;
+    if (streamEnd !== undefined && streamEnd > frame.best_effort_timestamp) return streamEnd;
+    return frame.best_effort_timestamp + (previous ? Math.max(1, frame.best_effort_timestamp - previous.best_effort_timestamp)
+      : Math.max(1, Math.round(denominator / (24 * numerator))));
+  };
+  const rawFrames = source ? z.object({ frames: z.array(FrameSchema).max(24_000) }).parse(value).frames
+    : FramesSchema.parse(value).frames;
+  const frames = source ? rawFrames.filter((frame, i) => {
+    const t = position(frame.best_effort_timestamp);
+    if (t >= point(source.endMs)) return false;
+    // Samples with identical PTS are still inspectable in decode order when
+    // inside the interval, but only the last equal-PTS sample can be held.
+    if (t >= point(source.startMs)) return true;
+    const next = rawFrames[i + 1]?.best_effort_timestamp ?? endOf(frame, rawFrames[i - 1]);
+    return position(next) > point(source.startMs);
+  }) : rawFrames;
+  if (!frames.length || frames.length > FLA_NATIVE_VIDEO_MAX_FRAMES) throw new Error('参考选段为空或超过单段帧数上限。');
+  if (!source && stream.frameCount !== undefined && frames.length !== stream.frameCount) {
     throw new Error('Decoded frame count differs from the embedded video stream.');
   }
   const presentationTicks = frames.map((frame) => frame.best_effort_timestamp);
   const lastFrame = frames.at(-1)!;
   const firstTick = presentationTicks[0]!;
-  const streamEnd = stream.durationTicks !== undefined ? stream.startTick + stream.durationTicks : undefined;
   let endTick: number;
-  if (lastFrame.pkt_duration !== undefined) {
-    endTick = lastFrame.best_effort_timestamp + lastFrame.pkt_duration;
+  let endTimingSource: 'frame-duration' | 'stream-duration' | 'previous-interval' | 'estimated-frame' | 'selection-end';
+  const frameDuration = lastFrame.pkt_duration || (stream.referenceMode ? lastFrame.duration : 0) || 0;
+  if (frameDuration > 0) {
+    endTick = lastFrame.best_effort_timestamp + frameDuration;
+    endTimingSource = 'frame-duration';
   } else if (streamEnd !== undefined && streamEnd > lastFrame.best_effort_timestamp) {
     endTick = streamEnd;
+    endTimingSource = 'stream-duration';
   } else if (presentationTicks.length >= 2) {
     const lastDelta = presentationTicks.at(-1)! - presentationTicks.at(-2)!;
     endTick = lastFrame.best_effort_timestamp + Math.max(1, lastDelta);
+    endTimingSource = 'previous-interval';
   } else {
     endTick = lastFrame.best_effort_timestamp + Math.max(1, Math.round(stream.timeBase.denominator / (24 * stream.timeBase.numerator)));
+    endTimingSource = 'estimated-frame';
   }
-  const effectiveStartTick = Math.min(stream.startTick, firstTick);
-  const effectiveDurationTicks = endTick - firstTick;
-  const durationSeconds = effectiveDurationTicks * stream.timeBase.numerator / stream.timeBase.denominator;
-  if (!Number.isSafeInteger(endTick) || endTick <= lastFrame.best_effort_timestamp ||
-      durationSeconds > MAX_SECONDS ||
+  const pointTickCeil = (ms: number) => Number(origin + (point(ms) + tickFactor - 1n) / tickFactor);
+  const nextFrame = source ? rawFrames[rawFrames.indexOf(lastFrame) + 1] : undefined;
+  if (nextFrame && nextFrame.best_effort_timestamp > lastFrame.best_effort_timestamp) {
+    endTick = nextFrame.best_effort_timestamp;
+    endTimingSource = 'frame-duration';
+  }
+  if (source && position(endTick) > point(source.endMs)) {
+    endTick = pointTickCeil(source.endMs);
+    endTimingSource = 'selection-end';
+  }
+  const effectiveStartTick = source ? Math.max(firstTick, pointTickCeil(source.startMs)) : Math.min(stream.startTick, firstTick);
+  const effectiveDurationTicks = endTick - (source ? effectiveStartTick : firstTick);
+  const max = (left: bigint, right: bigint) => left > right ? left : right;
+  const min = (left: bigint, right: bigint) => left < right ? left : right;
+  const durationSeconds = source
+    ? Number(min(point(source.endMs), position(endTick)) - max(point(source.startMs), position(firstTick))) / denominator / 1000
+    : effectiveDurationTicks * numerator / denominator;
+  if (!Number.isSafeInteger(effectiveStartTick) || !Number.isSafeInteger(endTick) || endTick <= lastFrame.best_effort_timestamp ||
+      durationSeconds <= 0 || durationSeconds > MAX_SECONDS ||
       presentationTicks.some((tick, index) => index > 0 && tick < presentationTicks[index - 1]!)) {
     throw new Error('Embedded video has an invalid presentation timeline.');
   }
@@ -125,6 +176,10 @@ export function readFlaNativeVideoFrames(value: unknown, stream: ReturnType<type
   return {
     ...stream,
     startTick: effectiveStartTick,
+    streamStartTick: stream.startTick,
+    endTimingSource,
+    referenceRange: source ? { ...source, seekSeconds: firstTick * numerator / denominator } : undefined,
+    durationSeconds,
     durationTicks: effectiveDurationTicks,
     frameCount: frames.length,
     presentationTicks,

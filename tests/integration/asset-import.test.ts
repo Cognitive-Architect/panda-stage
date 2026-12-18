@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   copyFile,
   mkdir,
@@ -20,10 +22,15 @@ import {
   AssetImportServiceError,
   type AssetImportRevisionSnapshot,
 } from '../../src/main/services/AssetImportService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
+import { resolveVideoReferenceFrame } from '../../src/shared/fla-video-clock';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 
 const fixtureDirectory = path.resolve('tests/fixtures/assets');
+// Three 8x8 colour frames of 10, 120 and 40ms, with a loop extension.
+const VARIABLE_DURATION_GIF = Buffer.from('R0lGODlhCAAIAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwAAAAACAAIAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBDAABACwAAAAACAAIAIEAgAAAAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBBAABACwAAAAACAAIAIEAAP8AAAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAA7', 'base64');
 const temporaryDirectories: string[] = [];
 const IDS = Array.from(
   { length: 40 },
@@ -147,6 +154,108 @@ function deferred(): {
 }
 
 describe('asset import integration', () => {
+  it('imports an authorised animated GIF and reopens the exact variable-duration reference frame', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const sourcePath = path.join(parent, '合法参考.gif');
+    await writeFile(sourcePath, VARIABLE_DURATION_GIF);
+    const sourceHash = await hash(sourcePath);
+    const ffmpeg = new FFmpegAdapter(process.platform === 'win32' ? {
+      ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+      ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe'),
+    } : {});
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId, videoProbe: ffmpeg });
+    const imported = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [{ sourcePath, declaredMimeType: 'image/gif' }] });
+    expect(imported.results[0]).toMatchObject({ status: 'imported', asset: { kind: 'video', durationMs: 170 } });
+    const asset = (await projectService.open(projectRoot)).project.assets[0]!;
+    if (asset.kind !== 'video') throw new Error('Missing GIF reference');
+    expect(asset.videoTiming.presentationTicks).toEqual([0, 1, 13]);
+    expect(resolveVideoReferenceFrame(asset.videoTiming, { sourceTimeMs: 129 })).toMatchObject({ sampleIndex: 1, durationMs: 120 });
+    expect(resolveVideoReferenceFrame(asset.videoTiming, { sourceTimeMs: 130 })).toMatchObject({ sampleIndex: 2, durationMs: 40 });
+    expect(await hash(sourcePath)).toBe(sourceHash);
+    expect(await hash(path.join(projectRoot, asset.relativePath))).toBe(sourceHash);
+    const reader = new FlaEmbeddedVideoService({ ffmpegAdapter: ffmpeg });
+    try {
+      const second = await reader.readSampleFrame({ projectRoot, asset, sampleIndex: 1 });
+      const third = await reader.readSampleFrame({ projectRoot, asset, sampleIndex: 2 });
+      expect(second).toMatchObject({ ok: true, mimeType: 'image/png', sampleIndex: 1 });
+      expect(third).toMatchObject({ ok: true, mimeType: 'image/png', sampleIndex: 2 });
+      if (second.ok && third.ok) expect(second.bytes).not.toEqual(third.bytes);
+    } finally {
+      await reader.dispose();
+    }
+  }, 20_000);
+
+  it('reimports a missing GIF copy and only reuses a readable, matching range in the same batch', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const sourcePath = path.join(parent, 'replaceable-reference.gif');
+    await writeFile(sourcePath, VARIABLE_DURATION_GIF);
+    const ffmpeg = new FFmpegAdapter(process.platform === 'win32' ? {
+      ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+      ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe'),
+    } : {});
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId, videoProbe: ffmpeg });
+    const sourceHash = await hash(sourcePath);
+    const full = { sourcePath, declaredMimeType: 'image/gif' };
+    const cut = { ...full, referenceRange: { startMs: 10, endMs: 140 } };
+    const imported = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0, candidates: [full] });
+    const missing = imported.results[0]!.asset!;
+    await rm(path.join(projectRoot, missing.relativePath));
+
+    const snapshot = getCurrentProjectSnapshot();
+    const retry = await service.importCandidates({ projectRoot, project: snapshot.project,
+      baseRevision: snapshot.revision, candidates: [full, cut, full, cut] });
+    const [liveFull, liveCut, dupFull, dupCut] = retry.results;
+    expect(retry.results.map(result => result.status)).toEqual(['imported', 'imported', 'duplicate', 'duplicate']);
+    expect(liveFull?.asset?.id).not.toBe(missing.id);
+    expect(liveCut?.asset?.id).not.toBe(liveFull?.asset?.id);
+    expect(dupFull?.duplicateOfAssetId).toBe(liveFull?.asset?.id);
+    expect(dupCut?.duplicateOfAssetId).toBe(liveCut?.asset?.id);
+    expect(await hash(path.join(projectRoot, liveFull!.asset!.relativePath))).toBe(sourceHash);
+    expect(await hash(path.join(projectRoot, liveCut!.asset!.relativePath))).toBe(sourceHash);
+    expect(await hash(sourcePath)).toBe(sourceHash);
+
+    await writeFile(path.join(projectRoot, liveCut!.asset!.relativePath), 'not the original bytes');
+    const updated = getCurrentProjectSnapshot();
+    const repaired = await service.importCandidates({ projectRoot, project: updated.project,
+      baseRevision: updated.revision, candidates: [cut, full] });
+    expect(repaired.results.map(result => result.status)).toEqual(['imported', 'duplicate']);
+    expect(repaired.results[0]?.asset?.id).not.toBe(liveCut?.asset?.id);
+    expect(repaired.results[1]?.duplicateOfAssetId).toBe(liveFull?.asset?.id);
+    expect(await hash(path.join(projectRoot, repaired.results[0]!.asset!.relativePath))).toBe(sourceHash);
+  }, 20_000);
+
+  it('indexes and decodes only an authorised short window of a 41s, 30fps reference', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const sourcePath = path.join(parent, 'long.mp4');
+    const ffmpeg = new FFmpegAdapter(process.platform === 'win32' ? {
+      ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+      ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe'),
+    } : {});
+    await promisify(execFile)(ffmpeg.ffmpegPath, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i',
+      'testsrc2=size=16x16:rate=30:duration=41', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '60', '-threads', '1', sourcePath]);
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId, videoProbe: ffmpeg });
+    const referenceRange = { startMs: 40125, endMs: 40500 };
+    const imported = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [{ sourcePath, declaredMimeType: 'video/mp4', referenceRange }] });
+    expect(imported.results[0]).toMatchObject({ status: 'imported', asset: { kind: 'video', videoTiming: { referenceRange } } });
+    await expect(ffmpeg.probeFlaNativeVideo(sourcePath)).rejects.toMatchObject({ code: 'PROBE_FAILED' });
+    const asset = (await projectService.open(projectRoot)).project.assets[0]!;
+    if (asset.kind !== 'video') throw new Error('Missing timed video reference');
+    expect(asset.videoTiming.presentationTicks).toHaveLength(12);
+    expect(asset.videoTiming.presentationTicks[0]! / asset.videoTiming.timeBase.denominator).toBeCloseTo(40.1, 5);
+    expect(resolveVideoReferenceFrame(asset.videoTiming, { sourceTimeMs: 0 })).toMatchObject({ sourceTimeMs: 0, sourceElapsedMs: 40100 });
+    const reader = new FlaEmbeddedVideoService({ ffmpegAdapter: ffmpeg });
+    try {
+      const first = await reader.readSampleFrame({ projectRoot, asset, sampleIndex: 0 });
+      const last = await reader.readSampleFrame({ projectRoot, asset, sampleIndex: 11 });
+      expect(first).toMatchObject({ ok: true, sampleIndex: 0 });
+      expect(last).toMatchObject({ ok: true, sampleIndex: 11 });
+    } finally {
+      await reader.dispose();
+    }
+  }, 30_000);
+
   it('imports PNG, JPG, MP3, and WAV, saves relative records, and survives source deletion', async () => {
     const {
       parent,

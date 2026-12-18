@@ -2,6 +2,14 @@ import { z } from 'zod';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
+const DirectorSelectionSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive(), selectionId: z.uuid().optional() });
+export type DirectorSelection = z.infer<typeof DirectorSelectionSchema>;
+export const directorSelectionKey = ({ candidateId, candidateVersion, selectionId }: DirectorSelection) =>
+  `${candidateId}:${candidateVersion}${selectionId ? `:${selectionId}` : ''}`;
+const DirectorRevisionSchema = z.strictObject({
+  kind: z.enum(['reverse', 'restore']), reviewId: z.uuid(), selection: DirectorSelectionSchema.optional(),
+  preserveConflicts: z.literal(true).optional(),
+});
 export const DirectorReceiptSchema = z.strictObject({
   id: z.uuid(),
   title: z.string().trim().min(1).max(160),
@@ -9,7 +17,9 @@ export const DirectorReceiptSchema = z.strictObject({
   sharedScope: z.literal(true).optional(),
   sharedShotIds: z.array(z.uuid()).optional(),
   coupledSceneShotIds: z.array(z.uuid()).optional(),
+  revisionOf: DirectorRevisionSchema.optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
+  sourceSelectionIds: z.array(z.uuid().nullable()).min(1).max(512).optional(),
   exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
   capture: z.strictObject({
     sessionId: z.uuid(),
@@ -17,7 +27,8 @@ export const DirectorReceiptSchema = z.strictObject({
     beforeRevision: z.number().int().nonnegative(),
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
-}).refine(receipt => receipt.changes.every(change => {
+}).refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
+  'Source selection IDs must match the recorded changes.').refine(receipt => receipt.changes.every(change => {
   const [root, shot] = change.path;
   if (root && 'field' in root && root.field !== 'shots') return receipt.sharedScope === true;
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
@@ -40,8 +51,17 @@ export const DesktopDirectorCommandSchema = z.strictObject({
     z.strictObject({ kind: z.literal('retain-still'), reviewId: z.uuid(), comparisonJobId: z.uuid(),
       shotTimeMs: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid(), preview: z.boolean().optional(),
+      selection: DirectorSelectionSchema.optional(), operationId: z.uuid().optional(), receiptOnly: z.literal(true).optional(), preserveConflicts: z.literal(true).optional(),
       groups: z.array(DirectorReverseGroupSchema).min(1).max(64)
         .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length,
-          'Reverse groups must be unique.').optional() }),
+          'Reverse groups must be unique.').optional() }).refine(action =>
+      !(action.groups && (action.selection || action.operationId)) && (!action.preserveConflicts || action.selection !== undefined) &&
+      (!action.selection || action.preview === true || action.operationId !== undefined) &&
+      (!action.receiptOnly || (!action.preview && action.operationId !== undefined)),
+    'Choose only one kind of reversals. Applying a source selection requires an operation ID.'),
+    z.strictObject({ kind: z.literal('restore'), reviewId: z.uuid(), preview: z.boolean().optional(),
+      operationId: z.uuid().optional(), receiptOnly: z.literal(true).optional() }).refine(action =>
+      (action.preview === true || action.operationId !== undefined) && (!action.receiptOnly || !action.preview),
+    'Applying a restore requires an operation ID.'),
   ]),
 });

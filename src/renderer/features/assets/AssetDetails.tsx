@@ -34,6 +34,7 @@ import {
   IMAGE_ASSET_USAGE_OPTIONS,
 } from './assetUsage';
 import { AssetImagePreview } from './AssetImagePreview';
+import { AssetVideoReference } from './AssetVideoReference';
 
 export interface AssetDetailsProps {
   asset: Asset | null;
@@ -565,6 +566,9 @@ export function AssetDetails({
         </div>
       </div>
 
+      {asset.kind === 'video' && mediaPreview?.enabled && (
+        <AssetVideoReference key={`${mediaPreview.projectRoot}:${asset.id}:${asset.sha256}`} asset={asset} projectRoot={mediaPreview.projectRoot} canSelect />
+      )}
       {isAuthorEditable ? (
         <form
           className="asset-author-metadata-form"

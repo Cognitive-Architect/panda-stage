@@ -1,0 +1,186 @@
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { z } from 'zod';
+import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import { Button } from '../ui';
+import { directorReceiptEditKey, directorReceiptScope, type DirectorReceiptChecks, type DirectorReviewEdit } from './directorReceiptChecks';
+
+type Command = z.infer<typeof DesktopDirectorCommandSchema>;
+type Selection = DirectorSelection & { label?: string };
+type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
+type Preview = { selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[] };
+type Edit = DirectorReviewEdit;
+
+type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks };
+type ReviewedPreview = { review: Review; scope: string; result: Preview; action: Edit };
+
+export function DirectorSelectionHistory(props: Props) {
+  return <ShotSelectionHistory key={directorReceiptScope(props.session, props.shotId)} {...props} />;
+}
+
+function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks }: Props) {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const running = useRef(false);
+  const previewEpoch = useRef(0);
+  const [page, setPage] = useState<{ scope: string; reviews: Review[]; nextReviewId?: string }>();
+  const [cursor, setCursor] = useState<string>();
+  const [savedPreview, setPreview] = useState<ReviewedPreview>();
+  const receiptScope = directorReceiptScope(session, shotId);
+  const unsettled = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.get(receiptScope));
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const [notice, setNotice] = useState('');
+  const refresh = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.recordedVersion(receiptScope));
+  const scope = JSON.stringify([shotId, revision, cursor, refresh]);
+  const reviews = page?.scope === scope ? page.reviews : [];
+  const nextReviewId = page?.scope === scope ? page.nextReviewId : undefined;
+  const preview = savedPreview?.scope === scope && reviews.some(row => row.reviewId === savedPreview.review.reviewId)
+    ? savedPreview : undefined;
+
+  useLayoutEffect(() => {
+    previewEpoch.current += 1;
+    setPreview(undefined);
+  }, [scope]);
+
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    void window.pandaStage.desktopAutomation.rehearsal({ name: 'director.review', session, expectedRevision: revision,
+      action: { kind: 'list', limit: 20, afterReviewId: cursor } }).then(result => {
+      if (!live) return;
+      if (!result.ok) { setPage(undefined); setNotice(result.message); return; }
+      const rows = (result.data.reviews as Review[]).filter(row => row.status === 'recorded' && row.shotIds?.includes(shotId));
+      setPage({ scope, reviews: rows, nextReviewId: typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : undefined });
+    }, () => { if (live) { setPage(undefined); setNotice('暂时读不到采纳记录。'); } });
+    return () => { live = false; };
+  }, [open, session, revision, shotId, cursor, scope]);
+
+  function invalidatePreview() {
+    previewEpoch.current += 1;
+    setPreview(undefined);
+  }
+
+  function navigate(destination?: string) {
+    invalidatePreview();
+    setPage(undefined);
+    setNotice('');
+    setCursor(destination);
+  }
+
+  function run(review: Review | undefined, action: Edit, expectedRevision = revision) {
+    if (blocked || running.current || receiptChecks.instanceId !== session.instanceId) return;
+    const existing = receiptChecks.get(receiptScope);
+    if (action.receiptOnly ? (!existing || existing.inFlight || existing.action.operationId !== action.operationId) : existing) return;
+    const operation = action.preview ? undefined : {
+      action: existing?.action ?? action,
+      revision: existing?.revision ?? expectedRevision,
+      inFlight: true,
+      editKey: directorReceiptEditKey(session, action),
+      historyScopes: existing?.historyScopes ?? [...new Set(review?.shotIds ?? [shotId])].map(id => directorReceiptScope(session, id)),
+    };
+    if (operation && (!operation.action.operationId || !receiptChecks.replace(receiptScope, existing, operation))) {
+      setNotice('此项操作尚未核实，请回原镜头补查回执。');
+      return;
+    }
+    running.current = true;
+    invalidatePreview();
+    const epoch = previewEpoch.current;
+    setPending(true);
+    setNotice('');
+    const settleOperation = (keep: boolean, recorded = false) => {
+      if (operation) receiptChecks.replace(receiptScope, operation, keep ? { ...operation, inFlight: false } : undefined, recorded);
+    };
+    void Promise.resolve().then(() => window.pandaStage.desktopAutomation.rehearsal({
+      name: 'director.review', session, expectedRevision, action,
+    })).then(result => {
+      if (!result.ok) {
+        const noReceipt = action.receiptOnly && !result.outcomeUnknown && result.code === 'NOT_FOUND';
+        settleOperation(!noReceipt && (Boolean(action.receiptOnly || result.outcomeUnknown) ||
+          result.code === 'TIMEOUT' || result.code === 'UNAVAILABLE'));
+        if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
+        setNotice(noReceipt ? '没有找到本次操作的回执。若仍需处理，请重新预览。' : result.message);
+        return;
+      }
+      const data = result.data;
+      settleOperation(data.directorReviewStatus === 'pending', data.directorReviewStatus === 'recorded');
+      if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
+      if (action.preview) {
+        const requestedSelection = action.kind === 'reverse' ? action.selection : undefined;
+        const returnedSelection = data.selection as DirectorSelection | undefined;
+        if (review && data.status === 'preview' && data.reviewId === review.reviewId && data.revision === expectedRevision &&
+          (returnedSelection && directorSelectionKey(returnedSelection)) === (requestedSelection && directorSelectionKey(requestedSelection))) {
+          setPreview({ review, scope, action, result: data as unknown as Preview });
+        } else setNotice('预览已过期，请重试。');
+      } else {
+        if (data.directorReviewStatus === 'pending') {
+          setNotice('工程已改。可补记回执，不会重复编辑。');
+          return;
+        }
+        if (data.status === 'conflict') {
+          setNotice('正式工程已变动，请重新预览冲突。');
+        } else {
+          setCursor(undefined);
+          setNotice(data.directorReviewStatus === 'unavailable' ? '已编辑，但无法保留恢复记录。'
+            : action.receiptOnly ? (data.directorReviewStatus === 'recorded' ? '已找到本次操作的回执。'
+              : '本次操作未改动工程，没有生成回执。')
+              : action.kind === 'restore' ? '已恢复上次实际撤回的部分。' : '已执行撤回。');
+        }
+      }
+    }, () => {
+      settleOperation(true);
+      if (!mounted.current || (action.preview && previewEpoch.current !== epoch)) return;
+      setNotice(action.preview ? '暂时无法预览。' : '结果待核实，请先补查本次记录。');
+    }).finally(() => {
+      running.current = false;
+      if (mounted.current) setPending(false);
+    });
+  }
+
+  return <section aria-label="采纳历史">
+    <Button variant="secondary" aria-expanded={open} onClick={() => { invalidatePreview(); setOpen(!open); }}>采纳历史</Button>
+    {open && <>
+      {reviews.map(review => <div className="rehearsal-workbench-row" key={review.reviewId}>
+        <span>{review.title}</span>
+        {review.revisionOf?.kind !== 'restore' && <Button variant="secondary" disabled={blocked || pending || !!unsettled}
+          onClick={() => run(review, { kind: review.revisionOf?.kind === 'reverse' ? 'restore' : 'reverse',
+            reviewId: review.reviewId, preview: true })}>{review.revisionOf?.kind === 'reverse' ? '预览恢复' : '预览撤回'}</Button>}
+      </div>)}
+      {!reviews.length && <p>本页没有此镜头的记录。</p>}
+      {cursor && <Button variant="secondary" onClick={() => navigate()}>首页</Button>}
+      {nextReviewId && <Button variant="secondary" onClick={() => navigate(nextReviewId)}>下一页</Button>}
+      {preview && !unsettled && <div>
+        <p>{preview.review.title || '当前采纳记录'}</p>
+        {preview.action.kind === 'reverse' && preview.result.selections.length > 0 && <div className="rehearsal-workbench-row">
+          <label>选择要撤回的项 <select value={preview.action.selection ? directorSelectionKey(preview.action.selection) : ''}
+          disabled={blocked || pending} onChange={event => {
+            const selected = preview.result.selections.find(source => directorSelectionKey(source) === event.target.value);
+            const selection = selected && { candidateId: selected.candidateId, candidateVersion: selected.candidateVersion,
+              ...(selected.selectionId && { selectionId: selected.selectionId }) };
+            run(preview.review, { kind: 'reverse', reviewId: preview.review.reviewId, preview: true, selection });
+          }}>
+            <option value="">选择一项</option>
+            {preview.result.selections.map((source, index) => <option key={directorSelectionKey(source)}
+              value={directorSelectionKey(source)}>{index + 1}. {source.label || '采纳项'} · v{source.candidateVersion}</option>)}
+          </select></label>
+        </div>}
+        {preview.result.conflicts.length > 0 && <p>有 {preview.result.conflicts.length} 处后来编辑与记录冲突，默认不写入。</p>}
+        {!!preview.result.keptConflicts?.length && <p>保留 {preview.result.keptConflicts.length} 处冲突，其他可撤回项单独写入。</p>}
+        {preview.action.kind === 'reverse' && preview.action.selection && preview.result.conflicts.length > 0 &&
+          <Button variant="secondary" disabled={blocked || pending} onClick={() =>
+            preview.action.kind === 'reverse' && run(preview.review, { ...preview.action, preserveConflicts: true })}>预演保留冲突</Button>}
+        {preview.result.wouldChange && !preview.result.conflicts.length &&
+          (preview.action.kind === 'restore' || preview.result.selections.length === 0 || preview.action.selection) &&
+          <Button variant="secondary" disabled={blocked || pending} onClick={() =>
+            run(preview.review, { ...preview.action, preview: false, operationId: crypto.randomUUID() })}>
+            {preview.action.kind === 'restore' ? '确认恢复' : '确认撤回'}
+          </Button>}
+      </div>}
+      {unsettled && <Button variant="secondary" disabled={blocked || pending || unsettled.inFlight}
+        onClick={() => run(undefined, { ...unsettled.action, receiptOnly: true }, unsettled.revision)}>补查本次回执</Button>}
+      {notice && <p role="status">{notice}</p>}
+    </>}
+  </section>;
+}

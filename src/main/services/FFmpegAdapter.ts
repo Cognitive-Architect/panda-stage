@@ -1,3 +1,5 @@
+import type { ReferenceMediaRange } from '../../shared/asset-import-api';
+import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
 import type { ReviewWork } from '../../shared/export-review';
 import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -96,6 +98,14 @@ export interface FFmpegDiagnostics {
   stderr?: string;
   cause?: unknown;
   cleanupError?: unknown;
+}
+
+/** Restrict decoding to the selected local file and an explicit demuxer. */
+function referenceVideoDemuxer(inputPath: string, allowGif: boolean): string[] {
+  const extension = path.extname(inputPath).toLowerCase();
+  if (allowGif && extension === '.gif') return ['-protocol_whitelist', 'file', '-f', 'gif', '-ignore_loop', '1', '-min_delay', '0'];
+  if (extension === '.webm') return ['-protocol_whitelist', 'file', '-f', 'matroska'];
+  return ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
 }
 
 export class FFmpegAdapterError extends Error {
@@ -713,8 +723,22 @@ export class FFmpegAdapter {
   ): Promise<MuxAudioMixResult> {
     const request = MuxAudioMixRequestSchema.parse(rawRequest);
     const videoPath = path.resolve(request.videoPath);
+    return { ...await this.renderAudioMix(request, videoPath, signal), videoPath };
+  }
+
+  async renderObservationSoundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+    const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
+    if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
+      throw new Error('Observation soundtrack requires a non-empty plan and a WAV output.');
+    }
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
+  }
+
+  private async renderAudioMix(request: Omit<MuxAudioMixRequest, 'videoPath' | 'overwrite'> & { overwrite: boolean }, videoPath: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
     const outputPath = path.resolve(request.outputPath);
-    await this.assertReadableInput(videoPath, 'video');
+    if (videoPath) await this.assertReadableInput(videoPath, 'video');
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, request.overwrite);
     if (signal?.aborted) {
@@ -756,7 +780,7 @@ export class FFmpegAdapter {
     }
 
     let versionLine: string | null = null;
-    if (audioInputs.length > 0) {
+    if (videoPath && audioInputs.length > 0) {
       const validation = path.extname(outputPath).toLowerCase() === '.webm'
         ? await this.validateWebmExecutable('libopus', signal) : await this.validateAudioMuxExecutable(signal);
       versionLine = validation.versionLine;
@@ -840,7 +864,6 @@ export class FFmpegAdapter {
 
     return {
       outputPath,
-      videoPath,
       audioMixPlan: request.audioMixPlan,
       elapsedMs: Math.round(performance.now() - startedAt),
       args,
@@ -851,11 +874,18 @@ export class FFmpegAdapter {
 
   /** Analyze a locally staged, already validated ISO media payload. */
   async probeFlaNativeVideo(videoPath: string, signal?: AbortSignal): Promise<FlaNativeVideoProbe> {
+    return this.probeDisplayFrames(videoPath, false, signal);
+  }
+
+  async probeReferenceVideo(videoPath: string, range?: ReferenceMediaRange, signal?: AbortSignal): Promise<FlaNativeVideoProbe> {
+    return this.probeDisplayFrames(videoPath, true, signal, range);
+  }
+
+  private async probeDisplayFrames(videoPath: string, allowGif: boolean, signal?: AbortSignal, range?: ReferenceMediaRange): Promise<FlaNativeVideoProbe> {
     const inputPath = path.resolve(videoPath);
     const probeSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
     await this.assertReadableInput(inputPath, 'video');
-    const format = path.extname(inputPath).toLowerCase() === '.webm' ? 'matroska' : 'mov';
-    const demuxer = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', format];
+    const demuxer = ['-v', 'error', ...referenceVideoDemuxer(inputPath, allowGif)];
     const probe = async <T>(options: readonly string[], parse: (result: unknown) => T): Promise<T> => {
       const args = [...demuxer, ...options, '-of', 'json', inputPath];
       if (probeSignal.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
@@ -877,12 +907,20 @@ export class FFmpegAdapter {
     const stream = await probe([
       '-show_entries',
       'stream=index,codec_type,codec_name,width,height,time_base,start_pts,duration_ts,nb_frames:stream_disposition=attached_pic:stream_side_data=rotation',
-    ], readFlaNativeVideoStream);
+    ], value => readFlaNativeVideoStream(value, allowGif, range));
+    const originSeconds = stream.startTick * stream.timeBase.numerator / stream.timeBase.denominator;
+    // ffprobe starts at an earlier keyframe when necessary. Validate and select
+    // the exact half-open display range afterwards, never expose preroll frames.
+    // Read a bounded decoder tail for reorder delay (B frames). The parser
+    // drops it from the authorised display interval, as it drops seek preroll.
+    const seekSeconds = originSeconds + (range?.startMs ?? 0) / 1000;
+    const intervals = range ? `${seekSeconds > 0 ? seekSeconds : ''}%${originSeconds + range.endMs / 1000 + 1}`
+      : '%+#' + (FLA_NATIVE_VIDEO_MAX_FRAMES + 1);
     return probe([
       '-select_streams', String(stream.streamIndex),
       '-max_pixels', String(FLA_NATIVE_VIDEO_MAX_PIXELS),
-      '-read_intervals', '%+#' + (FLA_NATIVE_VIDEO_MAX_FRAMES + 1),
-      '-show_entries', 'frame=best_effort_timestamp,pkt_duration',
+      '-read_intervals', intervals,
+      '-show_entries', allowGif ? 'frame=best_effort_timestamp,pkt_duration,duration' : 'frame=best_effort_timestamp,pkt_duration',
     ], (value) => readFlaNativeVideoFrames(value, stream));
   }
 
@@ -898,6 +936,7 @@ export class FFmpegAdapter {
       readonly maxFrames?: number;
       readonly streamIndex?: number;
       readonly expectedFrameCount?: number;
+      readonly referenceWindow?: { readonly seekSeconds: number; readonly firstTick: number; readonly endTick: number };
     },
     signal?: AbortSignal,
   ): Promise<{ readonly framePaths: readonly string[] }> {
@@ -911,28 +950,27 @@ export class FFmpegAdapter {
     if (signal?.aborted) {
       throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     }
-    const format = path.extname(inputPath).toLowerCase() === '.webm' ? 'matroska' : 'mov';
     const mapSpec =
       rawInput.streamIndex !== undefined &&
       Number.isInteger(rawInput.streamIndex) &&
       rawInput.streamIndex >= 0
         ? `0:${rawInput.streamIndex}`
         : '0:v:0';
+    const window = rawInput.referenceWindow;
+    const seek = window && window.seekSeconds > 0 && path.extname(inputPath).toLowerCase() !== '.gif'
+      ? ['-seek_timestamp', '1', '-ss', String(window.seekSeconds), '-noaccurate_seek'] : [];
     const args = [
       '-y',
       '-hide_banner',
       '-loglevel',
       'error',
-      '-protocol_whitelist',
-      'file',
-      '-enable_drefs',
-      '0',
-      '-f',
-      format,
+      ...referenceVideoDemuxer(inputPath, true),
+      ...(window ? ['-copyts', ...seek] : []),
       '-i',
       inputPath,
       '-map',
       mapSpec,
+      ...(window ? ['-vf', `select=gte(pts\\,${window.firstTick})*lt(pts\\,${window.endTick})`] : []),
       '-vsync',
       '0',
       '-frames:v',
@@ -1810,7 +1848,7 @@ export class FFmpegAdapter {
   }
 
   private buildMuxAudioMixArguments(request: {
-    videoPath: string;
+    videoPath?: string;
     audioInputs: Array<{
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
@@ -1827,8 +1865,7 @@ export class FFmpegAdapter {
       '-hide_banner',
       '-loglevel',
       'info',
-      '-i',
-      request.videoPath,
+      ...(request.videoPath ? ['-i', request.videoPath] : []),
     ];
     for (const input of request.audioInputs) {
       args.push('-i', input.sourcePath);
@@ -1857,7 +1894,7 @@ export class FFmpegAdapter {
         );
     const durationSamples = mixDurationMs * 48;
     const filters = request.audioInputs.map(({ clip, channels }, index) => {
-      const inputIndex = index + 1;
+      const inputIndex = index + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const channelDelays = Array.from(
         { length: channels },
@@ -1903,17 +1940,12 @@ export class FFmpegAdapter {
     args.push(
       '-filter_complex',
       filters.join(';'),
-      '-map',
-      '0:v:0',
+      ...(request.videoPath ? ['-map', '0:v:0', '-c:v', 'copy'] : []),
       '-map',
       '[mixed]',
-      '-c:v',
-      'copy',
       '-c:a',
-      webm ? 'libopus' : 'aac',
-      '-b:a',
-      '192k',
-      ...(webm ? [] : ['-movflags', '+faststart']),
+      request.videoPath ? (webm ? 'libopus' : 'aac') : 'pcm_s16le',
+      ...(request.videoPath ? ['-b:a', '192k', ...(webm ? [] : ['-movflags', '+faststart'])] : []),
       request.outputPath,
     );
     return args;

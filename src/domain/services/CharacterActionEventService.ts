@@ -141,7 +141,7 @@ export function upsertCharacterActionEvent(
       JSON.stringify(mask) === JSON.stringify(existing.mask)) return project;
 
   const name = values.name ?? existing?.name;
-  const event = TimelineEventSchema.parse({
+  const inputEvent = {
     ...existing,
     id: existing?.id ?? createId(),
     type: 'character-action',
@@ -167,7 +167,10 @@ export function upsertCharacterActionEvent(
     } : {}),
     ...('kind' in action && (values.weight ?? existing?.weight) !== undefined
       ? { weight: values.weight ?? existing?.weight } : {}),
-  });
+  };
+  // Optional values intentionally cleared above must be absent, not explicit
+  // undefined: rehearsal retains additions as a strict JSON object.
+  const event = TimelineEventSchema.parse(Object.fromEntries(Object.entries(inputEvent).filter(([, value]) => value !== undefined)));
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)
     : [...shot.timelineEvents, event];

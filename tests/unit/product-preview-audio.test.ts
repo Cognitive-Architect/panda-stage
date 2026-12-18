@@ -162,6 +162,13 @@ it('auditions only the latest selected-clip seek and clips playback at the trimm
   expect(context.sources[1]!.start).toHaveBeenCalledWith(10, 0.3, 0.12);
   abort.abort();
   expect(context.sources[1]!.stop).toHaveBeenCalledOnce();
+  const muted = new AbortController();
+  const mutedSamples = await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project },
+    { ...clip, muted: true }, muted.signal);
+  expect(mutedSamples?.buffer).toBeDefined();
+  await mutedSamples?.audition(700);
+  expect(context.sources).toHaveLength(2);
+  muted.abort();
   const next = new AbortController();
   const nextClip = project.shots[0]!.audioClips[1]!;
   await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project }, nextClip, next.signal);
@@ -983,7 +990,9 @@ describe('Product Preview Shot-local multi-clip mixer — #659', () => {
     expect(reader).toContain('resolveProductPreviewClockTime(anchor, sampledAtMs, durationMs)');
     expect(reader).toContain('playbackClockGenerationRef.current');
     const audioInputStart = overlay.indexOf('const audioInput = useMemo(');
-    const audioControllerStart = overlay.indexOf('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput);');
+    const audioControllerStart = overlay.indexOf('const audioController = useProductPreviewAudio(', audioInputStart);
+    expect(audioInputStart).toBeGreaterThanOrEqual(0);
+    expect(audioControllerStart).toBeGreaterThan(audioInputStart);
     const call = overlay.slice(audioInputStart, audioControllerStart);
     expect(call).not.toContain('activeDialogueId');
     expect(call).toContain('readMasterSnapshot');

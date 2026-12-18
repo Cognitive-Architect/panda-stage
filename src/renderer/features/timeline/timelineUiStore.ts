@@ -1,3 +1,4 @@
+import type { ActionReferenceSelection } from '../../../domain/models/actionReference';
 import { useSyncExternalStore } from 'react';
 import {
   isValidFrameTime,
@@ -124,7 +125,14 @@ function normalizeExposureFrameOrdinal(ordinal: number): number {
   return Number.isFinite(ordinal) ? Math.max(0, Math.trunc(ordinal)) : 0;
 }
 
+export type MotionSourceKeyJump = {
+  projectId: string; instanceId: number; revision: number; shotId: string; layerId: string;
+  eventId: string; actionId: string; loopIndex: number; sourceFrameTimeMs: number;
+  target: { partId: string } | { boneId: string };
+};
+
 export interface TimelineUiState {
+  motionSourceKeyJump?: MotionSourceKeyJump;
   characterMotionAutoKey: boolean;
   /** Transient reveal signal for focusing the current Part lane on Canvas re-click. */
   characterMotionRevealNonce: number;
@@ -159,6 +167,8 @@ export interface TimelineUiState {
   playbackLoopRange: TimelinePlaybackLoopRange | null;
   /** Explicitly focused layer track for prev/next key navigation without switching selection. */
   focusedTrackLayerId: string | null;
+  actionReferenceDraft: { readonly projectInstanceId: number; readonly selection: ActionReferenceSelection;
+    readonly hashes: readonly string[] } | null;
 }
 
 const INITIAL_STATE: TimelineUiState = {
@@ -180,6 +190,7 @@ const INITIAL_STATE: TimelineUiState = {
   expandedTracksByScope: {},
   playbackLoopRange: null,
   focusedTrackLayerId: null,
+  actionReferenceDraft: null,
 };
 
 /**
@@ -188,6 +199,9 @@ const INITIAL_STATE: TimelineUiState = {
  * write to the project snapshot, dirty flag, revision or History.
  */
 export class TimelineUiStore {
+  requestMotionSourceKeyJump(request: MotionSourceKeyJump | undefined): void {
+    this.patch({ motionSourceKeyJump: request });
+  }
   setCharacterMotionAutoKey(enabled: boolean): void { this.patch({ characterMotionAutoKey: enabled }); }
   revealCharacterMotionPart(): void { this.patch({ characterMotionRevealNonce: this.state.characterMotionRevealNonce + 1 }); }
   setLayerMotionAutoKey(enabled: boolean): void {
@@ -600,6 +614,10 @@ export class TimelineUiStore {
     );
   }
 
+  setActionReferenceDraft(actionReferenceDraft: TimelineUiState['actionReferenceDraft']): void {
+    this.patch({ actionReferenceDraft });
+  }
+
   clearPlaybackLoopRange(): void {
     if (this.state.playbackLoopRange === null) return;
     this.patch({ playbackLoopRange: null });
@@ -613,7 +631,8 @@ export class TimelineUiStore {
       this.state.flaGraphicInternalContext === null &&
       this.state.playbackLoopRange === null &&
       this.state.snapGuideTimeMs === null &&
-      this.state.focusedTrackLayerId === null
+      this.state.focusedTrackLayerId === null &&
+      this.state.motionSourceKeyJump === undefined
     ) {
       return;
     }
@@ -624,6 +643,7 @@ export class TimelineUiStore {
       playbackLoopRange: null,
       snapGuideTimeMs: null,
       focusedTrackLayerId: null,
+      motionSourceKeyJump: undefined,
     });
   }
 

@@ -1,3 +1,4 @@
+import { applyCharacterActionEventSourceMapping } from '../../src/domain/services/CharacterActionCopyService';
 import { randomUUID } from 'node:crypto';
 import { cp, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -199,25 +200,33 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
       projectId: old.doc.project.id, productionOrder: 0, label: '旧集', story: { start: 0, end: 1 } } });
     await sourceSeries({ action: 'save-resource', resource: { kind: 'character-action', id: 'reaction', episodeId: 'old',
       resourceId: action.id, status: 'used', recordedBy: '导演', suitability: '换角放置' } });
+    await sourceSeries({ action: 'link-episode', episode: { episodeId: 'next', projectRoot: next.doc.projectRoot,
+      projectId: next.doc.project.id, productionOrder: 1, label: '新集', story: { start: 1, end: 2 } } });
+    await sourceSeries({ action: 'approve-resource', resourceRecordId: 'reaction',
+      approval: { director: '导演', scope: { kind: 'series' } } });
     const provenance = (await sourceSeries({ action: 'locate-resource', resourceRecordId: 'reaction' })).historicalUseSource as Record<string, unknown>;
     const { seriesId, resourceRecordId, sourceProjectId, sourceRoot, sourceProjectUpdatedAt } = provenance;
     const sessionId = randomUUID();
-    const raw = DesktopAutomationRendererRequestSchema.parse({
+    const request = (sourceToken = selected.sourceToken, expectedRevision = 0) => DesktopAutomationRendererRequestSchema.parse({
       requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10_000,
       command: { name: 'resource.apply', session: { sessionId, projectId: next.project.id, instanceId: store.getProjectInstanceId() },
-        expectedRevision: 0, sourceToken: selected.sourceToken, resources: [{
+        expectedRevision, sourceToken, resources: [{
           kind: 'character-action', id: action.id, actionTarget: { characterId: next.actorId, partMap: { [old.partId]: next.partId } },
         }], historicalUse: { seriesId, resourceRecordId, sourceProjectId, sourceRoot, sourceProjectUpdatedAt,
           placement: { kind: 'character-action', shotId, layerId: target.layer.id, startMs: 0, endMs: 750, playbackRate: 2 } } },
     });
-    if (raw.command.name !== 'resource.apply') throw new Error();
-    expect(await authorizeDesktopHistoricalSource(raw.command, series)).toBe(true);
-    const result = await executeDesktopResourceCommand(raw, raw.command, { selectResourceSource: async () => { throw new Error('unused'); } }, {
-      preview: async params => importer.previewImport(params),
-      apply: async params => ProjectResourceImportApplyResponseSchema.parse({
-        ok: true, status: 'completed', ...await importer.importResources(params),
-      }),
-    }, async () => undefined, () => true);
+    const apply = async (raw: ReturnType<typeof request>) => {
+      if (raw.command.name !== 'resource.apply') throw new Error();
+      expect(await authorizeDesktopHistoricalSource(raw.command, series)).toBe(true);
+      const revision = store.getSnapshot()!.revision;
+      return executeDesktopResourceCommand(raw, raw.command, { selectResourceSource: async () => { throw new Error('unused'); } }, {
+        preview: async params => importer.previewImport(params),
+        apply: async params => ProjectResourceImportApplyResponseSchema.parse({
+          ok: true, status: 'completed', ...await importer.importResources(params),
+        }),
+      }, async () => undefined, () => store.getSnapshot()!.revision >= revision);
+    };
+    const result = await apply(request());
     if (!result.ok) throw new Error(result.message);
     expect(result).toMatchObject({ ok: true, data: { historicalUse: { status: 'applied', source: { resourceId: action.id },
       importedResourceId: expect.any(String), placementReceipt: { eventId: expect.any(String) },
@@ -236,8 +245,33 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
     expect(frame(shot, 125)?.localTimeMs).toBeCloseTo(250);
     expect(frame(normalShot, 125)?.localTimeMs).toBeCloseTo(125);
     expect(store.history.getSnapshot().undoCount).toBe(2);
-    expect(store.undo()).toBe(true);
-    expect(store.getSnapshot()!.project.shots.find(item => item.id === shotId)?.timelineEvents).toEqual([]);
+    if (placed?.type !== 'character-action') throw new Error('Missing placement');
+    await projects.save(next.doc.projectRoot, applied);
+    const reopen = async () => {
+      const current = (await projects.openReadOnly(next.doc.projectRoot)).project;
+      store.open(next.doc.projectRoot, current);
+      const source = await importer.selectSourceProject({ projectRoot: next.doc.projectRoot, project: current,
+        baseRevision: 0, openInstanceId: store.getProjectInstanceId()! }, alias, true);
+      if (!source.ok || source.status !== 'selected') throw new Error('Missing refreshed donor token');
+      return source.sourceToken;
+    };
+    expect(await apply(request(await reopen()))).toMatchObject({ ok: true, data: { changed: false, historicalUse: {
+      status: 'no-change', durable: true, placementReceipt: { eventId: placed.id },
+    } } });
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+    expect(await sourceSeries({ action: 'record-resource-use', resourceRecordId: 'reaction',
+      use: { episodeId: 'next', shotId, layerId: target.layer.id, eventId: placed.id } })).toMatchObject({
+      status: 'recorded', use: { sourceActionId: action.id, actionId: placed.actionId, eventId: placed.id },
+    });
+    const modified = applyCharacterActionEventSourceMapping(store.getSnapshot()!.project,
+      { shotId, layerId: target.layer.id, eventId: placed.id }, { sourceStartMs: 125, sourceEndMs: 375, reverse: true });
+    await projects.save(next.doc.projectRoot, modified);
+    expect(await apply(request(await reopen()))).toMatchObject({ ok: true, data: { changed: false, historicalUse: {
+      status: 'imported-not-applied', retryImport: false, importedResourceId: placed.actionId,
+    } } });
+    expect(store.getSnapshot()!.project.shots.find(item => item.id === shotId)?.timelineEvents).toMatchObject([
+      { id: placed.id, sourceStartMs: 125, sourceEndMs: 375, reverse: true },
+    ]);
     expect(await readFile(old.doc.projectFilePath)).toEqual(original);
   } finally {
     store.clear();

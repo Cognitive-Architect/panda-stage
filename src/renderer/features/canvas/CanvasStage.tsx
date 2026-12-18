@@ -1,3 +1,6 @@
+import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
+import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
+import { readCanvasControlColor } from './canvasControlColors';
 import { resolveCompositionDialogues } from '../../../domain/composition-playback';
 import { enterCompositionEditor } from '../../shell/compositionEditorContext';
 import './creativeStagePick.css';
@@ -75,7 +78,7 @@ import {
   type Project,
 } from '../../../domain';
 import {
-  Group,
+  Circle, Group, Line,
   Layer as KonvaLayer,
   Rect,
   Stage,
@@ -3699,6 +3702,19 @@ export function CanvasStage({
                   name="transformer-overlay-layer"
                   ref={configureEditorLayer}
                 >
+                  {!playbackActive && !displayCamera && !cameraTool && !activeScenePreview &&
+                    selectedStageLayer?.layer.contactMarks?.map(mark => {
+                      const matrix = characterEndEffectorLayerStageMatrix(selectedStageLayer.evaluated, { x: 0, y: 0 });
+                      const start = pointThroughContactMatrix(matrix, mark.start);
+                      const end = mark.end && pointThroughContactMatrix(matrix, mark.end);
+                      const stroke = readCanvasControlColor('action-primary');
+                      const unit = 1 / Math.max(0.05, transform.scale);
+                      return <Group key={mark.id} listening={false} name="scene-contact-mark">
+                        {end && <Line points={[start.x, start.y, end.x, end.y]} stroke={stroke} strokeWidth={2 * unit} />}
+                        <Circle x={start.x} y={start.y} radius={3 * unit} fill={stroke} />
+                        {end && <Circle x={end.x} y={end.y} radius={3 * unit} fill={stroke} />}
+                      </Group>;
+                    })}
                   {dynamicToolGuide && !playbackActive && !displayCamera && !cameraTool && !creativePick &&
                     <DynamicToolStageGuide guide={dynamicToolGuide} scale={transform.scale} />}
                   {activeStaticArray && !cameraTool && (!displayCamera || arrayProjection) && (

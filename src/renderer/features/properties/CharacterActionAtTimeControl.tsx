@@ -1,3 +1,4 @@
+import { AssetSequenceReference, AssetVideoReference } from '../assets/AssetVideoReference';
 import { useCallback, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   characterActionInstancePivotTargets,
@@ -61,6 +62,7 @@ export function CharacterActionAtTimeControl({
   // must never be offered here; same-layer copies stay selectable.
   const actions = allActions.filter((action) =>
     !('instanceScope' in action) || action.instanceScope?.layerId === layer.id);
+  const [referenceOpen, setReferenceOpen] = useState(false);
   const [selectedActionId, setSelectedActionId] = useState(actions[0]?.id ?? '');
   const [weightDraft, setWeightDraft] = useState<number | undefined>();
   const [blendDraft, setBlendDraft] = useState<CharacterActionBlendEdit | undefined>();
@@ -158,6 +160,18 @@ export function CharacterActionAtTimeControl({
     : actions;
   const selectedAction = filteredActions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ??
     filteredActions[0] ?? actions[0]!;
+  const captureSource = 'kind' in selectedAction ? selectedAction.captureSource : undefined;
+  const media = captureSource?.media;
+  const binding = media?.selection;
+  const sameSourceProject = captureSource?.projectId === project.id;
+  const captureVideo = binding?.kind === 'video' && sameSourceProject ? project.assets.find(asset =>
+    asset.id === binding.assetId && asset.kind === 'video' && asset.sha256 === media?.sourceHashes[0]) : undefined;
+  const captureStills = binding?.kind === 'stills' && sameSourceProject ? binding.assetIds.flatMap((id, i) => {
+    const asset = project.assets.find(item => item.id === id);
+    return asset?.kind === 'image' && asset.sha256 === media?.sourceHashes[i] ? [asset] : [];
+  }) : [];
+  const sourceShot = sameSourceProject ? project.shots.find(source => source.id === captureSource?.shotId) : undefined;
+  const captureProjectRoot = editorProjectStore.getSnapshot()?.projectRoot;
   const weight = 'kind' in selectedAction ? weightDraft : undefined;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
   const layeredDuration = 'kind' in selectedAction ? characterActionSourceExtentMs(selectedAction) : undefined;
@@ -389,6 +403,17 @@ export function CharacterActionAtTimeControl({
             {!filteredActions.length && <option value="">没有匹配动作</option>}
             {filteredActions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
           </select>
+          {captureSource && <details onToggle={event => setReferenceOpen(event.currentTarget.open)}>
+            <summary>原帧依据</summary>
+            <p>{sourceShot?.name ?? '历史镜头'} · 第 {captureSource.startFrame + 1}–{captureSource.endFrame + 1} 帧</p>
+            {referenceOpen && media && (captureVideo?.kind === 'video' && captureProjectRoot
+              ? <AssetVideoReference key={selectedAction.id} asset={captureVideo} projectRoot={captureProjectRoot}
+                range={[media.firstFrame, media.lastFrame]} region={binding?.region} />
+              : binding?.kind === 'stills' && captureStills.length === binding.assetIds.length && captureProjectRoot
+                ? <AssetSequenceReference key={selectedAction.id} assets={captureStills} projectRoot={captureProjectRoot}
+                  readback={{ fps: binding.fps, range: [media.firstFrame, media.lastFrame], region: binding.region }} />
+              : <p>已记录参考第 {media.firstFrame + 1}–{media.lastFrame + 1} 帧，当前不能定位同版源画面。</p>)}
+          </details>}
           {editing || adjusting ? <>
             <label>开始（毫秒） <input ref={startInput} aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
               disabled={layer.locked} value={startMs} onChange={(event) => { stopAudition(); setManualRange({ startMs: Number(event.target.value), endMs }); }} /></label>

@@ -112,6 +112,7 @@ export function registerProjectResourceImportIpcHandlers(
         return await dependencies.projectResourceImportService.selectSourceProject(
           request,
           sourceRoot,
+          true,
         );
       } catch (error) {
         return projectResourceImportInvoke.chooseSource.response.parse({

@@ -1,3 +1,4 @@
+import { GaitRhythmSourceSchema } from '../domain/models/gaitRhythm';
 import { BorrowedRigSchema } from '../domain/models/character';
 import { ImageAssetSchema } from '../domain/models/asset';
 import { z } from 'zod';
@@ -37,6 +38,7 @@ export const ProjectResourceImportSelectionSchema = z
     kind: ProjectResourceImportItemKindSchema,
     id: IdSchema,
     templateMode: z.enum(['instantiate', 'retain']).optional(),
+    gaitRhythmSource: GaitRhythmSourceSchema.optional(),
     dialogueOverrides: z.array(z.strictObject({
       dialogueId: IdSchema, text: z.string().trim().min(1).max(10_000),
       voice: z.enum(['keep', 'clear']),
@@ -49,6 +51,8 @@ export const ProjectResourceImportSelectionSchema = z
   })
   .strict().refine(item => item.templateMode === undefined || item.kind === 'shot-template',
     'templateMode applies only to Shot templates.')
+  .refine(item => item.gaitRhythmSource === undefined || item.kind === 'character-action',
+    'gaitRhythmSource applies only to Character Actions.')
   .refine(item => item.dialogueOverrides === undefined || item.kind === 'whole-shot',
     'dialogueOverrides applies only to complete Shots.')
   .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',
@@ -251,7 +255,8 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       motionPresetCount: NonNegativeIntSchema.optional(),
       actionRecipeCount: NonNegativeIntSchema.optional(),
       actionPlans: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema,
-        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional() })).optional(),
+        name: z.string(), partMap: z.record(IdSchema, IdSchema), boneMap: z.record(IdSchema, IdSchema).optional(),
+        reusedActionId: IdSchema.optional() })).optional(),
       retainedTemplateCount: NonNegativeIntSchema.optional(),
       instantiatedShotCount: NonNegativeIntSchema.optional(),
       retainedTemplates: z.array(z.strictObject({ sourceId: IdSchema,
@@ -363,7 +368,7 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       wholeShotResults: z.array(z.strictObject({ sourceId: IdSchema, targetId: IdSchema })).max(100).optional(),
       importedAnimationSegmentIds: z.array(IdSchema).optional(),
       importedMotionPresetIds: z.array(IdSchema).optional(),
-      importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema })).optional(),
+      importedActions: z.array(z.strictObject({ sourceId: IdSchema, characterId: IdSchema, actionId: IdSchema, reused: z.literal(true).optional() })).optional(),
       importedActionRecipeIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })

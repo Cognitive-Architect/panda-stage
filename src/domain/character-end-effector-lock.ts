@@ -87,6 +87,8 @@ export interface ApplyCharacterEndEffectorLocksInput {
   readonly stageToLocal?: AffineMatrix2D | null;
   /** Face/mouth/head-follow Parts can never be a lock target. */
   readonly protectedPartIds?: ReadonlySet<string>;
+  /** Explicitly protected ancestors for a scoped solve; default locks solve as usual. */
+  readonly frozenBoneIds?: ReadonlySet<string>;
   /** Shot time; when provided, `activeRange` is honored here as well. */
   readonly timeMs?: number;
   /** Optional explicit bend direction per lock id (+1 / -1). */
@@ -514,7 +516,7 @@ export function applyCharacterEndEffectorLocks(
   // lock that needs one of them must degrade instead of rotating it, otherwise
   // it silently moves an endpoint that was already solved (and whose residual
   // was measured against the older pose).
-  const frozenAncestors = new Set<string>();
+  const frozenAncestors = new Set(input.frozenBoneIds);
   const structuralReasons = new Map<string, CharacterEndEffectorResidualReason>();
   const restWorlds = restWorldMap(input.character);
 

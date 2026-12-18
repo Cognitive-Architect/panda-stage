@@ -55,6 +55,7 @@ import { AssetAudioPreview } from './AssetAudioPreview';
 import { AssetImagePreview } from './AssetImagePreview';
 import { AnimationDefinitionDetails } from './AnimationDefinitionDetails';
 import { AssetDetails } from './AssetDetails';
+import { AssetSequenceReference } from './AssetVideoReference';
 import { AssetGrid } from './AssetGrid';
 import { AssetInlineRename } from './AssetInlineRename';
 import type { AssetObjectCommand } from './AssetObjectMenu';
@@ -2071,12 +2072,16 @@ export function AssetLibrary({
                   if (itemId && openInlineRename(itemId)) { event.preventDefault(); event.stopPropagation(); }
                 } : undefined}
                 onClick={compactImport ? event => {
-                  if (!(event.target as Element).closest('.asset-browser-item, .asset-browser-batch, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
+                  if (!(event.target as Element).closest('.asset-browser-item, .asset-browser-batch, details, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
                 } : undefined}>
               {snapshot && !compactImport ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
                 snapshot={snapshot} images={visibleItems.flatMap((item) =>
                   item.kind === 'asset' && item.entry.asset.kind === 'image' ? [item.entry.asset] : [],
                 )} /> : null}
+              {snapshot && compactImport && mediaPreviewAvailable && batchImages && batchImages.length >= 2 && (
+                <AssetSequenceReference key={JSON.stringify([projectIdentity, batchImages.map(asset => asset.id)])}
+                  assets={batchImages} projectRoot={snapshot.projectRoot} />
+              )}
               {snapshot && compactImport && batchTarget === batchKey && batchImages?.length ?
                 <BatchImageControls key={batchKey} snapshot={snapshot} images={batchImages} onClose={() => {
                   setBatchTarget(null);
