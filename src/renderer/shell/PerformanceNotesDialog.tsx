@@ -1,4 +1,5 @@
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
+import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -198,6 +199,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
     <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy} onClick={onClose}>关闭</Button></header>
     {issue && <p role="alert">{issue}</p>}
+    <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId} />
     {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>

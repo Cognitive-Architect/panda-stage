@@ -2359,6 +2359,15 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    if (command.data.name === 'production.status') {
+      const window = options.getWindow();
+      if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
+      const { session: requested } = command.data;
+      const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+        readObservationScope(window, requested, undefined, resolve));
+      if (!scope.ok) return scope;
+      if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    }
     const bound = server.address();
     if (!bound || typeof bound === 'string') return failure('UNAVAILABLE', 'The formal rehearsal entry is unavailable.');
     // The workbench uses exactly the same scopes, render queue, and retained

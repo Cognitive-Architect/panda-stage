@@ -1524,9 +1524,16 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   prepareRehearsalConfirmation: z.literal(true).optional(),
 }).strict();
 
+// Read-only, same authenticated Project instance as the formal CLI feedback.
+export const DesktopProductionComparisonWorkbenchSchema = z.strictObject({
+  name: z.literal('production.status'), view: z.literal('feedback'), ...Scene,
+  operationId: z.uuid(), generation: z.uuid().optional(), compare: ProductionFeedbackComparisonSchema,
+});
+
 export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopRehearsalSchema,
   DesktopReferenceFootContactSchema,
+  DesktopProductionComparisonWorkbenchSchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore'),
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
