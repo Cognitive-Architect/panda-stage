@@ -8,7 +8,8 @@ import { resolveEffectiveRig, activeRiglessAppearance } from '../selectors/layer
 import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
 import { ProjectSchema, type Project, type Shot } from '../models';
-import { CharacterActionEventSchema, type CharacterActionEvent } from '../models/character-performance-event';
+import { CharacterActionEventSchema } from '../models/character-performance-event';
+import type { CharacterActionEvent } from '../models/timeline-event';
 import type { FootContact } from '../models/effectCue';
 import { ReferencePhaseEvidenceSchema, type ReferencePhasePick } from '../models/referencePhase';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
@@ -71,8 +72,9 @@ function checkedPhase(project: Project, pick: ReferencePhasePick) {
     asset.kind !== (selection.kind === 'video' ? 'video' : 'image'))) {
     unsupported('原片版本不符或素材缺失，不能沿用旧映射。');
   }
+  const layeredAction = action;
   function original(point: typeof source.start) {
-    const sample = resolveCharacterActionSourceSample(source.event, action!, point.timeMs);
+    const sample = resolveCharacterActionSourceSample(source.event, layeredAction, point.timeMs);
     const version = media!.sourceHashes[selection.kind === 'video' ? 0 : point.contact.source.frame];
     const sourceTimeMs = selection.startMs + (sample?.continuousSourceTimeMs ?? -1);
     const actual = selection.kind === 'video' && assets[0]?.kind === 'video'

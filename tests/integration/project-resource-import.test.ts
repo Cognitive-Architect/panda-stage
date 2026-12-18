@@ -1,3 +1,7 @@
+import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
+import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
+import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
+import { readImageSourceEvidence, readInstancePartSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import type { DesktopSeriesCommand } from '../../src/shared/desktop-automation-series-api';
@@ -2645,7 +2649,8 @@ describe('ProjectResourceImportService integration', () => {
     const projectService = new ProjectService();
     const projectRoot = path.join(tempDir, 'target.pandastage');
     const target = await projectService.create(projectRoot, { name: 'Capacity target' });
-    const existingBody = { ...body, id: randomUUID(), relativePath: 'assets/existing.png' };
+    const existingBody = { ...body, id: randomUUID(), relativePath: 'assets/existing.png',
+      importedImageOrigin: { projectId: source.sourceProject.id, assetId: body.id, version: sha256(TINY_PNG_A) } };
     const existingPath = path.join(projectRoot, existingBody.relativePath);
     await writeFile(existingPath, TINY_PNG_A);
     const project = ProjectSchema.parse({ ...target.project, assets: [existingBody] });
@@ -3007,6 +3012,7 @@ describe('ProjectResourceImportService integration', () => {
           usage: 'background',
           keywords: [],
           sha256: sha256(TINY_PNG_B),
+          importedImageOrigin: { projectId: source.sourceProject.id, assetId: source.bgAssetId, version: sha256(TINY_PNG_B) },
         },
       ],
     });
@@ -3049,6 +3055,7 @@ describe('ProjectResourceImportService integration', () => {
           usage: 'background',
           keywords: [],
           sha256: sha256(TINY_PNG_B),
+          importedImageOrigin: { projectId: source.sourceProject.id, assetId: source.bgAssetId, version: sha256(TINY_PNG_B) },
         },
       ],
     });
@@ -3097,6 +3104,7 @@ describe('ProjectResourceImportService integration', () => {
           usage: 'background',
           keywords: [],
           sha256: sha256(TINY_PNG_B),
+          importedImageOrigin: { projectId: source.sourceProject.id, assetId: source.bgAssetId, version: sha256(TINY_PNG_B) },
         },
       ],
     });
@@ -3339,3 +3347,111 @@ it('publishes the same ensemble recipe operation only once and transfers effect 
   const media = reopened.assets.find(row => row.id === effect.templateAssetId)!;
   expect(await readFile(path.join(destination.projectRoot, media.relativePath))).toEqual(TINY_PNG_A);
 });
+
+it('traces a used hand to the actual imported file and keeps local evidence versioned and out of portable releases (#1858)', async () => {
+  const source = await createSourceFixture(await makeTempDir('panda-rights-source-'));
+  const targetRoot = path.join(await makeTempDir('panda-rights-target-'), 'target.pandastage');
+  const projects = new ProjectService();
+  const target = await projects.create(targetRoot, { name: '第二集' });
+  const actor = source.sourceProject.characters[0]!;
+  if (actor.mode !== 'adaptive-parts') throw new Error('Missing adaptive actor');
+  const originalPartId = actor.parts[0]!.partId;
+  const image = (assetId: string) => ({ kind: 'image' as const, assetId, imageMapping: {
+    sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1,
+  } });
+  actor.parts[0] = { ...actor.parts[0]!, displayName: '右手', visualSource: image(source.propAssetId) };
+  const originalVersion = sha256(TINY_PNG_A);
+  await projects.save(source.sourceRoot, recordPartSourceEvidence(source.sourceProject, source.propAssetId, originalVersion,
+    { use: 'project-use', decision: 'allowed', author: '甲', basis: '本集保密协议', attribution: '原画：甲' }));
+  const library = new LocalResourceLibraryService(projects);
+  const catalog = await makeTempDir('panda-rights-library-');
+  const release = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: source.sourceRoot, characterId: actor.id });
+  const packageRoot = path.join(catalog, '.panda-resources', 'versions', release.version.id + '.pandastage');
+  expect(await readFile(path.join(packageRoot, 'project.json'), 'utf8')).not.toContain('本集保密协议');
+
+  // Local A has the same bytes as published B, but neither side has an
+  // applicable permission record in this Project yet. They may not alias.
+  const identical = await resourcesTestImage(projects, targetRoot, target.project, TINY_PNG_A);
+  const scope = { projectRoot: targetRoot, project: identical.project, baseRevision: 0, openInstanceId: 4 };
+  const readSnapshot = () => ({ ...scope, revision: 0 });
+  const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+  const picked = await runLibraryOperation({ library, resources, readSnapshot }, catalog, { kind: 'select', entryId: release.entry.id }, scope);
+  if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('Expected formal source');
+  const imported = await resources.importResources({ ...scope, sourceToken: picked.selection.sourceToken, resources: [{ kind: 'character', id: actor.id }], reuseIdenticalAssets: true });
+  const installed = imported.project.characters[0]!;
+  if (installed.mode !== 'adaptive-parts') throw new Error('Missing imported actor');
+  const partId = installed.parts[0]!.partId;
+  const withShot = new ShotService().create(imported.project, { name: '测试镜头', durationMs: 1000 });
+  const shotId = withShot.shots.at(-1)!.id;
+  const scene = new LayerService().createFromAdaptiveCharacter(withShot, shotId, installed.id, { x: 400, y: 300 });
+  const address = { shotId, layerId: scene.layer.id, partId, timeMs: 0 };
+  const initial = readInstancePartSourceEvidence(scene.project, address, 'project-use');
+  expect(initial).toMatchObject({ status: 'unknown', source: { projectId: source.sourceProject.id, assetId: source.propAssetId,
+    version: originalVersion }, partOrigin: { partId: originalPartId, library: { versionId: release.version.id } } });
+  if (!('assetId' in initial) || !initial.assetId) throw new Error('Expected live image source');
+  const assetId = initial.assetId;
+  expect(assetId).not.toBe(identical.assetId);
+  const localApproved = recordPartSourceEvidence(scene.project, identical.assetId, originalVersion,
+    { use: 'project-use', decision: 'allowed', basis: '仅授权本地原件' });
+  expect(readInstancePartSourceEvidence(localApproved, address, 'project-use').status).toBe('unknown');
+  const scoped = recordPartSourceEvidence(localApproved, assetId, originalVersion,
+    { use: 'external-distribution', decision: 'restricted', author: '甲', basis: '仅供内测' });
+  expect(readImageSourceEvidence(scoped, assetId, 'project-use').status).toBe('unknown');
+  const permitted = recordPartSourceEvidence(scoped, assetId, originalVersion,
+    { use: 'project-use', decision: 'allowed', basis: '第二集许可', conditions: '先署名' });
+  expect(readImageSourceEvidence(permitted, assetId, 'external-distribution').status).toBe('restricted');
+  expect(() => recordPartSourceEvidence(permitted, assetId, originalVersion, { use: 'adaptation', decision: 'allowed' })).toThrow(/依据/);
+  const replacement = await resourcesTestImage(projects, targetRoot, permitted);
+  const next = new CharacterPartInstanceService().replace(replacement.project, { ...address, source: image(replacement.assetId) });
+  await projects.save(targetRoot, next);
+  const reopened = (await projects.openReadOnly(targetRoot)).project;
+  const sameRead = readInstancePartSourceEvidence(reopened, address, 'project-use');
+  expect(sameRead).toMatchObject({ name: '下一个版本', status: 'unknown', alternatives: expect.arrayContaining([expect.objectContaining({ id: assetId })]) });
+  expect(readImageSourceEvidence(reopened, assetId, 'project-use')).toMatchObject({ status: 'allowed' });
+  const copy = await projects.saveAsCopy({ projectRoot: targetRoot, project: reopened, projectName: '交接副本',
+    parentDirectory: await makeTempDir('panda-rights-copy-'), revision: 0, openInstanceId: 1 }, () => {});
+  expect(copy.project.partSourceEvidence).toBeUndefined();
+  expect(readImageSourceEvidence(copy.project, assetId, 'project-use')).toMatchObject({ status: 'unknown' });
+  expect(await readFile(path.join(copy.projectRoot, 'project.json'), 'utf8')).not.toContain('第二集许可');
+  const changedSameId = { ...reopened, assets: reopened.assets.map(item => item.id === assetId ? { ...item, sha256: sha256(TINY_PNG_B) } : item) };
+  expect(readImageSourceEvidence(changedSameId, assetId, 'project-use')).toMatchObject({ status: 'unknown', history: [{ version: originalVersion }] });
+  editorProjectStore.open(targetRoot, reopened);
+  try {
+    const sessionId = randomUUID();
+    const reader = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => editorProjectStore.getSnapshot() });
+    const requestFor = (target: { kind: 'part' } & typeof address | { kind: 'asset'; assetId: string }) => DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { name: 'resource.part-source', session: { sessionId, projectId: reopened.id, instanceId: editorProjectStore.getProjectInstanceId() },
+        expectedRevision: editorProjectStore.getSnapshot()!.revision, use: 'project-use', target },
+    });
+    const read = async (target: Parameters<typeof requestFor>[0]) => {
+      const request = requestFor(target);
+      if (request.command.name !== 'resource.part-source') throw new Error('Expected native read command');
+      return readDesktopPartSource(request, request.command, { readCanvasImage: input => reader.read(input) });
+    };
+    expect(await read({ kind: 'part', ...address })).toMatchObject({ ok: true, data: { ...sameRead, fileVerified: true } });
+    const importedFile = reopened.assets.find(asset => asset.id === assetId)!;
+    const importedPath = path.join(targetRoot, importedFile.relativePath);
+    expect(await read({ kind: 'asset', assetId })).toMatchObject({ ok: true, data: { status: 'allowed', fileVerified: true } });
+    await rm(importedPath);
+    expect(await read({ kind: 'asset', assetId })).toMatchObject({ ok: true, data: { status: 'unknown', fileVerified: false, catalogDeclaration: {
+      declaration: { decision: 'allowed' },
+    } } });
+    await writeFile(importedPath, TINY_PNG_B);
+    const replaced = await read({ kind: 'asset', assetId });
+    expect(replaced).toMatchObject({ ok: true, data: { status: 'unknown', fileVerified: false } });
+    if (replaced.ok) expect(replaced.data.evidence).toBeUndefined();
+    expect(editorProjectStore.getSnapshot()?.dirty).toBe(false);
+  } finally { editorProjectStore.clear(); }
+});
+
+async function resourcesTestImage(projects: ProjectService, projectRoot: string, project: Project, bytes = TINY_PNG_B) {
+  const assetId = randomUUID(), relativePath = `assets/${assetId}.png`;
+  await writeFile(path.join(projectRoot, relativePath), bytes);
+  const next = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    id: assetId, relativePath, kind: 'image', name: '下一个版本', width: 1, height: 1,
+    mimeType: 'image/png', sha256: sha256(bytes), usage: 'character', keywords: [],
+  }] });
+  await projects.save(projectRoot, next);
+  return { project: next, assetId };
+}

@@ -1,3 +1,4 @@
+import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import type { ResourceLibraryMode, ResourceLibraryResourceKind } from '../../domain/models/importProvenance';
@@ -151,7 +152,13 @@ interface SelectionSession {
   library?: { entryId: string; versionId: string; characterId: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
-function canShareAssetIdentity(project: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+function canShareAssetIdentity(project: Project, sourceProject: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+  // Image provenance is part of its identity even before any owner notes
+  // exist. Identical pixels do not identify the same original work.
+  if (source.kind === 'image' && target.kind === 'image') {
+    const origin = imageSourceIdentity(sourceProject.id, source), copied = imageSourceIdentity(project.id, target);
+    if (!origin || !copied || origin.projectId !== copied.projectId || origin.assetId !== copied.assetId || origin.version !== copied.version) return false;
+  }
   const installed = project.libraryInstallations?.find(row => row.targetId === target.id && row.kind === target.kind);
   const direct = publication?.resource?.id === source.id &&
     (publication.resource.kind === 'audio' || publication.resource.kind === 'image');
@@ -594,7 +601,7 @@ export class ProjectResourceImportService {
       request.resources,
       request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
-      (source, candidate) => canShareAssetIdentity(target.project, session.library, source, candidate),
+      (source, candidate) => canShareAssetIdentity(target.project, session.sourceProject, session.library, source, candidate),
       !session.library && request.resources.length === 1 && request.resources[0]?.kind === 'character-action',
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
@@ -823,7 +830,7 @@ export class ProjectResourceImportService {
                 item.sha256,
               );
               for (const candidateAsset of candidates) {
-                if (!canShareAssetIdentity(current.project, session.library, item.sourceAsset, candidateAsset)) continue;
+                if (!canShareAssetIdentity(current.project, session.sourceProject, session.library, item.sourceAsset, candidateAsset)) continue;
                 const verified = await this.verifyReusableTargetAsset(
                   transaction.projectRoot,
                   candidateAsset,

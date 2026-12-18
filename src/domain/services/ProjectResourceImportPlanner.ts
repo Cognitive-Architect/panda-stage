@@ -1,3 +1,4 @@
+import { imageSourceIdentity } from '../models/partSourceEvidence';
 import { captureBorrowedGaitRhythms, sameGaitRhythmSource } from './CharacterGaitRhythm';
 import { MAX_BORROWED_GAIT_RHYTHMS, type GaitRhythm, type GaitRhythmSource } from '../models/gaitRhythm';
 import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from './BorrowedCharacterAction';
@@ -2470,6 +2471,10 @@ export function buildImportedProjectCandidate(options: {
         id: planned.targetId,
         relativePath: planned.targetRelativePath,
         ...(planned.sha256 ? { sha256: planned.sha256 } : {}),
+        ...(planned.sha256 ? { importedImageOrigin: imageSourceIdentity(sourceProject.id, sourceAsset, planned.sha256) } : {}),
+        ...(sourceAsset.derivedSource?.sourceAssetId ? { derivedSource: {
+          ...sourceAsset.derivedSource, sourceAssetId: assetIdMap.get(sourceAsset.derivedSource.sourceAssetId),
+        } } : {}),
         ...(sourceAsset.flaGraphicFrame
           ? {
               flaGraphicFrame: {

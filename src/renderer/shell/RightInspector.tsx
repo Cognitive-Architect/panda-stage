@@ -1,3 +1,4 @@
+import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { PropReboundControl } from '../features/properties/PropReboundControl';
 import type { Project } from '../../domain/models/project';
 import { SeatSupportControl } from '../features/properties/SeatSupportControl';
@@ -1155,6 +1156,9 @@ export function RightInspector({
         );
       })()}
       {layerInspectorActive && editingCharacterInstance && selectedPartId && <CharacterPartGraphicEntry suspended={editingSuspended} />}
+      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && snapshot && currentShot && selection.layer && selectedPartId &&
+        <PartSourceEvidenceDetails key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id, selectedPartId])}
+          project={snapshot.project} projectRoot={snapshot.projectRoot} address={{ shotId: currentShot.id, layerId: selection.layer.id, partId: selectedPartId, timeMs: motionUi.currentTimeMs }} />}
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && protectedInstancePart && (
         <p role="status">此部件由角色表情、口型或随头控制。</p>
       )}

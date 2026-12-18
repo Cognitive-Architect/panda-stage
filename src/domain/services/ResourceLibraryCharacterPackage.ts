@@ -1,3 +1,4 @@
+import { imageSourceIdentity } from '../models/partSourceEvidence';
 import { findActorResource } from './ProjectActorResourceTransfer';
 import { ProjectSchema, type Project } from '../models/project';
 import type { ResourceLibraryResourceKind } from '../../shared/resource-library-api';
@@ -18,7 +19,8 @@ export function packResourceLibraryCharacter(project: Project, characterId: stri
   return ProjectSchema.parse({
     schemaVersion: project.schemaVersion, id: versionId, name: character.name,
     width: project.width, height: project.height, fps: project.fps,
-    assets: closure.assets, animations: closure.animations, characters: [character],
+    assets: closure.assets.map(asset => asset.kind === 'image' && asset.sha256
+      ? { ...asset, importedImageOrigin: imageSourceIdentity(project.id, asset) } : asset), animations: closure.animations, characters: [character],
     voiceProfiles: closure.voiceProfiles, subtitleStyles: [project.subtitleStyles[0]!], shots: [],
     ...(motions?.length ? { universalMotions: motions } : {}),
     createdAt: timestamp, updatedAt: timestamp,
@@ -64,7 +66,8 @@ export function packLibraryResource(project: Project, resource: { kind: Resource
   return ProjectSchema.parse({
     schemaVersion: project.schemaVersion, id: versionId, name: item.name,
     width: project.width, height: project.height, fps: project.fps, shots, subtitleStyles,
-    assets: closure.assets, animations: closure.animations, characters: closure.characters, voiceProfiles: closure.voiceProfiles,
+    assets: closure.assets.map(asset => asset.kind === 'image' && asset.sha256
+      ? { ...asset, importedImageOrigin: imageSourceIdentity(project.id, asset) } : asset), animations: closure.animations, characters: closure.characters, voiceProfiles: closure.voiceProfiles,
     compositions: project.compositions?.filter(row => closure.compositionIds?.includes(row.id)),
     shotTakes: project.shotTakes?.filter(row => closure.wholeShotIds?.includes(row.shotId)),
     sharedScenes: project.sharedScenes?.filter(row => linkedScenes.has(row.id)),

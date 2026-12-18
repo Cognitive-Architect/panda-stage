@@ -1,3 +1,4 @@
+import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
@@ -192,6 +193,12 @@ export function useDesktopAutomation(state: EditorState): void {
         if (retained) send(retained);
         else if (actions) void reconcileGenesisProduction(request, actions).then(send, unavailable);
         else unavailable();
+        return;
+      }
+      if (request.command.name === 'resource.part-source') {
+        void readDesktopPartSource(request, request.command, window.pandaStage.assets).then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        });
         return;
       }
       if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {

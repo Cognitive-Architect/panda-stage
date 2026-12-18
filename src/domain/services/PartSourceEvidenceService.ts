@@ -1,0 +1,89 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
+import { isFlaGraphicDefinition } from '../models/animation';
+import type { ImageAsset } from '../models/asset';
+import type { CharacterPartVisualSource } from '../models/character';
+import { imageSourceIdentity, PartSourceEvidenceInputSchema, type PartSourceEvidenceInput, type PartSourceUse } from '../models/partSourceEvidence';
+import type { Project } from '../models/project';
+
+function imageSourceEvidence(project: Project, asset: ImageAsset, use: PartSourceUse) {
+  const notes = (project.partSourceEvidence ?? []).filter(row =>
+    row.projectId === project.id && row.assetId === asset.id && row.declaration.use === use);
+  const current = notes.filter(row => row.version === asset.sha256).at(-1);
+  const library = project.libraryInstallations?.find(row => row.kind === 'image' && row.targetId === asset.id);
+  return { assetId: asset.id, name: asset.name, status: current?.declaration.decision ?? 'unknown' as const,
+    source: imageSourceIdentity(project.id, asset), derivedSource: asset.derivedSource,
+    ...(library ? { library: { entryId: library.entryId, versionId: library.versionId } } : {}),
+    ...(current ? { evidence: current } : {}),
+    history: notes.filter(row => row !== current).slice(-20).reverse(),
+  };
+}
+
+export function readImageSourceEvidence(project: Project, assetId: string, use: PartSourceUse) {
+  const asset = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.id === assetId);
+  if (!asset) throw new Error('找不到原始图片。');
+  return imageSourceEvidence(project, asset, use);
+}
+
+export function readPartSourceEvidence(project: Project, source: CharacterPartVisualSource, use: PartSourceUse) {
+  if (source.kind === 'image') return readImageSourceEvidence(project, source.assetId, use);
+  const graphic = project.animations.find(animation => animation.id === source.animationId);
+  // An editable Graphic may contain several separately authored drawing/raster
+  // sources. No one dependency grants permission for the whole component.
+  return { name: graphic?.name ?? '图形部件', status: 'unknown' as const, history: [],
+    ...(graphic && isFlaGraphicDefinition(graphic) ? {
+      graphicSource: { name: graphic.source.basename, symbol: graphic.source.targetName, version: graphic.source.sha256 },
+      graphicOrigin: graphic.importProvenance,
+    } : {}),
+  };
+}
+
+export type PartSourceAddress = { shotId: string; layerId: string; partId: string; timeMs: number };
+
+export function readInstancePartSourceEvidence(project: Project, address: PartSourceAddress, use: PartSourceUse) {
+  const { shotId, layerId, partId, timeMs } = address;
+  const shot = project.shots.find(item => item.id === shotId);
+  const layer = shot?.layers.find(item => item.id === layerId);
+  if (!shot || layer?.source.kind !== 'character' || timeMs > shot.durationMs) throw new Error('找不到此时刻的角色实例。');
+  const characterId = layer.source.characterId;
+  const definition = project.characters.find(item => item.id === characterId);
+  const evaluated = evaluateShotAtTime(shot, timeMs, project).layers.find(item => item.id === layerId);
+  const visual = evaluated && resolveLayerVisualParts(project, shot, evaluated, timeMs, undefined, { omitTemporalEffects: true })
+    .parts.find(part => 'characterPartId' in part.source && part.source.characterPartId === partId);
+  const active = visual?.source;
+  if (!visual || !active || !('characterPartId' in active)) throw new Error('这个时刻没有可核对的独立部件。');
+  const source = active.kind === 'adaptive-part' ? { kind: 'image' as const, assetId: active.assetId }
+    : { kind: 'fla-graphic' as const, animationId: active.animationId };
+  const provenance = definition?.importProvenance;
+  const importedPartId = provenance?.partIdMap && Object.entries(provenance.partIdMap).find(([, target]) => target === partId)?.[0];
+  const partOrigin = importedPartId && provenance ? { partId: importedPartId, characterId: provenance.sourceDefinitionId,
+    projectId: provenance.sourceProjectId, library: provenance.library } : undefined;
+  const evidence = source.kind === 'image' ? readImageSourceEvidence(project, source.assetId, use)
+    : readPartSourceEvidence(project, source, use);
+  return { ...evidence, partId, sourceKind: source.kind, visible: visual.visible !== false && visual.opacity !== 0,
+    ...(partOrigin ? { partOrigin } : {}),
+    ...(visual.flaGraphic ? { graphicAssetIds: visual.flaGraphic.resourceAssetIds } : {}),
+    alternatives: permittedPartSourceAlternatives(project, use, source.kind === 'image' ? source.assetId : undefined) };
+}
+
+export function permittedPartSourceAlternatives(project: Project, use: PartSourceUse, excludedId?: string) {
+  const allowedIds = new Set((project.partSourceEvidence ?? []).filter(row =>
+    row.projectId === project.id && row.declaration.use === use && row.declaration.decision === 'allowed').map(row => row.assetId));
+  return project.assets.flatMap(asset => asset.kind !== 'image' || asset.id === excludedId || !allowedIds.has(asset.id) ? []
+    : imageSourceEvidence(project, asset, use).status === 'allowed' ? [{ id: asset.id, name: asset.name }] : []).slice(0, 20);
+}
+
+export function recordPartSourceEvidence(
+  project: Project, assetId: string, expectedVersion: string, input: PartSourceEvidenceInput,
+  recordedAt = new Date().toISOString(),
+): Project {
+  const asset = project.assets.find(item => item.kind === 'image' && item.id === assetId);
+  if (!asset || asset.sha256 !== expectedVersion) throw new Error('原件版本已经变化，重新核对以后再记录。');
+  const declaration = PartSourceEvidenceInputSchema.parse(input);
+  const notes = project.partSourceEvidence ?? [];
+  const last = [...notes].reverse().find(row => row.projectId === project.id && row.assetId === assetId && row.version === expectedVersion &&
+    row.declaration.use === declaration.use);
+  if (last && JSON.stringify(last.declaration) === JSON.stringify(declaration)) return project;
+  if (notes.length >= 4096) throw new Error('此工程已达到许可记录上限。');
+  return { ...project, partSourceEvidence: [...notes, { projectId: project.id, assetId, version: expectedVersion, recordedAt, declaration }] };
+}

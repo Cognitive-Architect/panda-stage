@@ -1,3 +1,4 @@
+import { ImportedImageOriginSchema } from './partSourceEvidence';
 import { z } from 'zod';
 import {
   IdSchema,
@@ -129,6 +130,7 @@ const ImageAssetV22Schema = z
     flaGraphicFrame: FlaGraphicFrameSchema.optional(),
     /** Non-destructive provenance for converted (WebP/SVG) or AutoRig split/inpainted PNGs. */
     derivedSource: ImageDerivedSourceSchema.optional(),
+    importedImageOrigin: ImportedImageOriginSchema.optional(),
   })
   .strict()
   .superRefine((asset, context) => {

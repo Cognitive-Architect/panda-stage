@@ -1,3 +1,4 @@
+import { PartSourceEvidenceSchema } from './partSourceEvidence';
 import { SeriesTemplateStateSchema } from './seriesTemplate';
 import { ShotSplitReceiptSchema } from './shotStructure';
 import { EditorialSequenceSchema } from './editorialSequence';
@@ -45,6 +46,8 @@ const ProjectDataSchema = z
     height: z.literal(PROJECT_HEIGHT),
     fps: z.literal(PROJECT_FPS),
     assets: z.array(AssetSchema),
+    /** Internal notes deliberately omitted by native resource packs and cross-project imports. */
+    partSourceEvidence: z.array(PartSourceEvidenceSchema).max(4096).optional(),
     animations: z.array(ProjectAnimationDefinitionSchema),
     characters: z.array(CharacterSchema),
     voiceProfiles: z.array(VoiceProfileSchema),

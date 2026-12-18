@@ -1,3 +1,4 @@
+import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
@@ -964,6 +965,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     libraryDirectory: DesktopLocalProjectPathSchema, operation: ResourceLibraryOperationSchema }),
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
     includeWholeShots: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('resource.part-source'), ...Scene, expectedRevision: TimeMsSchema,
+    use: PartSourceUseSchema, target: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
+      z.strictObject({ kind: z.literal('part'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(), timeMs: TimeMsSchema }),
+    ]) }),
   z.strictObject({ name: z.literal('resource.preview'), ...ResourceSelection }),
   z.strictObject({ name: z.literal('resource.apply'), ...ResourceSelection,
     historicalUse: z.strictObject({ seriesId: z.string().min(1).max(128), resourceRecordId: z.string().min(1).max(128),

@@ -1,3 +1,6 @@
+import { verifyPartSourceFile } from './verifyPartSourceFile';
+import { PartSourceEvidenceDetails } from './PartSourceEvidenceDetails';
+import { recordPartSourceEvidence } from '../../../domain/services/PartSourceEvidenceService';
 import { LocalResourceLibraryDialog } from './LocalResourceLibraryDialog';
 import { GenesisCompletionPanel } from './GenesisCompletionPanel';
 import { GenesisVisualControls } from '../properties/GenesisVisualControls';
@@ -732,6 +735,19 @@ export function AssetLibrary({
     authoritativeReferences.length > 0
       ? authoritativeReferences
       : localReferences;
+
+  const selectedSourceEvidence = snapshot && selectedAsset?.kind === 'image' ? <PartSourceEvidenceDetails
+    key={JSON.stringify([projectIdentity, selectedAsset.id])}
+    project={snapshot.project} projectRoot={snapshot.projectRoot} source={{ kind: 'image', assetId: selectedAsset.id }}
+    disabled={busy || editorProjectStore.isAssetDeletePending(selectedAsset.id)}
+    save={async (assetId, version, input) => {
+      const before = editorProjectStore.getSnapshot();
+      if (projectInstanceId !== editorProjectStore.getProjectInstanceId() || snapshot.projectRoot !== before?.projectRoot) throw new Error('工程已切换。');
+      if (!await verifyPartSourceFile(window.pandaStage?.assets, before.projectRoot, assetId, version)) throw new Error('文件不存在或已换版，未保存记录。');
+      editorProjectStore.editProject(project => recordPartSourceEvidence(project, assetId, version, input), {
+        label: '记录素材许可依据', guard: { snapshot: before, projectInstanceId, onStale: () => new Error('工程已修改，请重新核对。') },
+      });
+    }} /> : undefined;
 
   const latestSelectedAssetIdRef = useRef(selectedAssetId);
   latestSelectedAssetIdRef.current = selectedAssetId;
@@ -2232,6 +2248,7 @@ export function AssetLibrary({
             <AssetDetails
               key={`${projectIdentity}:${selectedAsset?.id ?? 'empty'}`}
               asset={selectedAsset}
+              sourceEvidence={selectedSourceEvidence}
               busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
               metadataEditingDisabled={selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id)}
               onCancelEdit={() => void closeSelectedDetails(true, true)}
@@ -2327,6 +2344,7 @@ export function AssetLibrary({
               <AssetDetails
                 key={selectedAsset.id}
                 asset={selectedAsset}
+                sourceEvidence={selectedSourceEvidence}
                 busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
                 metadataEditingDisabled={editorProjectStore.isAssetDeletePending(selectedAsset.id)}
                 onCancelEdit={() => void closeSelectedDetails(true, true)}
