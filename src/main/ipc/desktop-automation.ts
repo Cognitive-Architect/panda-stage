@@ -1,5 +1,5 @@
-import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, productionRestartState, recoveryAliasesExist, productionRoot, savedProductionProject,
-  verifyProductionRecoveryProof, type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
+import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject,
+  type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
@@ -831,34 +831,7 @@ export async function startDesktopAutomation(options: {
   async function readRestartEvidence(journal: ProductionRecoveryJournal, activeRoot: string, projectId: string) {
     if (await productionRoot(activeRoot) !== journal.root || projectId !== journal.projectId) return null;
     const project = await savedProductionProject(activeRoot, projectId);
-    const steps = new Map<string, ProductionStepReceipt>();
-    const units = await Promise.all(journal.units.map(async row => {
-      const verified = row.state === 'settled' && row.step && row.proof && recoveryAliasesExist(row.step, project) &&
-        await verifyProductionRecoveryProof(row.proof, project,
-        reviewId => directorReviews.get(projectId, activeRoot, reviewId));
-      // Only records validated by the original native writer are ever seeded.
-      const prior = row.step;
-      const state = verified ? 'verified' : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' : row.state;
-      if (state === 'verified' && prior) steps.set(row.id, prior);
-      else if (state !== 'pending') steps.set(row.id, { id: row.id,
-        status: state === 'verified' ? 'unknown' : state });
-      const output = row.proof?.kind === 'copy' ? { kind: 'copy', projectRoot: row.proof.root, jobId: row.proof.jobId }
-        : row.proof?.kind === 'export' ? { kind: 'export', outputPath: row.proof.file, jobId: row.proof.jobId } : undefined;
-      return { id: row.id, state, ...(verified && prior ? { step: prior, ...(output ? { output } : {}) } : {}),
-        ...(row.original ? { original: row.original } : {}) };
-
-    }));
-    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
-    const canContinue = new Set(units.filter(row => row.state === 'verified' && row.step?.status === 'succeeded').map(row => row.id));
-    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
-      if (units.find(row => row.id === unit.id)?.state !== 'pending' ||
-          unit.dependsOn?.some(id => !canContinue.has(id))) return [];
-      canContinue.add(unit.id);
-      return [unit.id];
-    });
-    return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
-      status: productionRestartState(journal.status, units, eligible.length),
-      units, eligible }, steps };
+    return inspectProductionRestart(journal, project, reviewId => directorReviews.get(projectId, activeRoot, reviewId));
   }
 
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],

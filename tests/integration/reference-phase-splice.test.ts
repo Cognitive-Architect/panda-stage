@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
-import type { CharacterActionEvent } from '../../src/domain/models/character-performance-event';
+import type { CharacterActionEvent } from '../../src/domain/models/timeline-event';
 import type { FootContact } from '../../src/domain/models/effectCue';
 import type { ReferencePhasePick } from '../../src/domain/models/referencePhase';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';

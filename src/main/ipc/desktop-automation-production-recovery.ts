@@ -119,7 +119,7 @@ export async function productionCopyProof(root: string, projectId: string, jobId
 }
 
 export function productionRestartState(status: ProductionRecoveryJournal['status'],
-  units: readonly { state: string; step?: ProductionRecoveryStep }[], eligibleCount: number) {
+  units: readonly { state: string; step?: ProductionRecoveryStep }[], eligibleCount: number): 'cancelled' | 'unknown' | 'interrupted' | 'completed' | 'partial' {
   if (status === 'cancelled') return 'cancelled';
   if (units.some(row => row.state === 'unknown')) return 'unknown';
   if (eligibleCount) return 'interrupted';
@@ -153,4 +153,37 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
   } catch {
     return false; // Missing evidence cannot make one of the writes eligible to replay.
   }
+}
+
+/** Read-only view shared with the native series rough-cut checklist. */
+export async function inspectProductionRestart(journal: ProductionRecoveryJournal, project: Project,
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>) {
+    const steps = new Map<string, ProductionRecoveryStep>();
+    const units = await Promise.all(journal.units.map(async row => {
+      const verified = row.state === 'settled' && row.step && row.proof && recoveryAliasesExist(row.step, project) &&
+        await verifyProductionRecoveryProof(row.proof, project,
+        readDirector);
+      // Only records validated by the original native writer are ever seeded.
+      const prior = row.step;
+      const state = verified ? 'verified' as const : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' as const : row.state;
+      if (state === 'verified' && prior) steps.set(row.id, prior);
+      else if (state !== 'pending') steps.set(row.id, { id: row.id,
+        status: state === 'verified' ? 'unknown' : state });
+      const output = row.proof?.kind === 'copy' ? { kind: 'copy', projectRoot: row.proof.root, jobId: row.proof.jobId }
+        : row.proof?.kind === 'export' ? { kind: 'export', outputPath: row.proof.file, jobId: row.proof.jobId } : undefined;
+      return { id: row.id, state, ...(verified && prior ? { step: prior, ...(output ? { output } : {}) } : {}),
+        ...(row.original ? { original: row.original } : {}) };
+
+    }));
+    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
+    const canContinue = new Set(units.filter(row => row.state === 'verified' && row.step?.status === 'succeeded').map(row => row.id));
+    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
+      if (units.find(row => row.id === unit.id)?.state !== 'pending' ||
+          unit.dependsOn?.some(id => !canContinue.has(id))) return [];
+      canContinue.add(unit.id);
+      return [unit.id];
+    });
+    return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
+      status: productionRestartState(journal.status, units, eligible.length),
+      units, eligible }, steps };
 }

@@ -66,6 +66,15 @@ export const SeriesBatchContinueSchema = z.strictObject({
   batchId: z.uuid(), episodeId: z.uuid(), operationId: z.uuid(),
   expectedProjectUpdatedAt: z.string().min(1).max(80), input: SeriesScriptInputSchema,
 });
+const SeriesPropFillSchema = z.strictObject({
+  batchId: z.uuid(), episodeId: z.uuid(), expectedProjectUpdatedAt: z.string().min(1).max(80),
+  shotId: z.uuid(), block: z.number().int().positive(), item: z.number().int().nonnegative(), assetId: z.uuid(),
+});
+const SeriesPropFillReceiptSchema = z.strictObject({
+  episodeId: z.uuid(), shotId: z.uuid(), layerId: z.uuid().optional(), savedAt: z.string(),
+  assetId: z.uuid(), label: z.string(), preview: z.string(), placement: z.enum(['retain-transform', 'add-missing']),
+});
+export type SeriesPropFillReceipt = z.infer<typeof SeriesPropFillReceiptSchema>;
 export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan'), value: SeriesBatchSubmissionSchema.extend({
     brief: SeriesProductionBriefSchema,
@@ -74,6 +83,11 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(),
+    operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional() }),
+  z.strictObject({ kind: z.literal('preview-prop'), value: SeriesPropFillSchema }),
+  z.strictObject({ kind: z.literal('fill-prop'), value: SeriesPropFillSchema.extend({ preview: z.string().regex(/^[0-9a-f]{64}$/u) }) }),
+  z.strictObject({ kind: z.literal('preview-continue'), value: SeriesBatchContinueSchema }),
   z.strictObject({ kind: z.literal('inspect-episode'), batchId: z.uuid(), episodeId: z.uuid() }),
   z.strictObject({ kind: z.literal('continue'), value: SeriesBatchContinueSchema }),
 ]);
@@ -93,8 +107,37 @@ export const SeriesEpisodeEditingSchema = z.strictObject({
   recordings: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
 });
 export type SeriesEpisodeEditing = z.infer<typeof SeriesEpisodeEditingSchema>;
+export const SeriesCutGapSchema = z.strictObject({
+  kind: z.enum(['voice', 'prop', 'cast', 'background', 'performance', 'scene']),
+  status: z.enum(['missing', 'silent-draft', 'substitute', 'decision', 'unchecked']),
+  label: z.string().max(500), detail: z.string().max(500).optional(), shotId: z.uuid().optional(), layerId: z.uuid().optional(), dialogueId: z.uuid().optional(),
+  block: z.number().int().positive().optional(), item: z.number().int().nonnegative().optional(),
+  substituteAssetId: z.uuid().optional(), position: z.strictObject({ x: z.number(), y: z.number() }).optional(),
+});
+export type SeriesCutGap = z.infer<typeof SeriesCutGapSchema>;
+const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
+  episodeId: z.uuid(), name: z.string(), state: EpisodeResult.shape.state,
+  recovery: z.enum(['resume-local', 'verify-first', 'not-pending']),
+  cut: z.strictObject({ projectRoot: z.string(), projectId: z.uuid(), savedAt: z.string(),
+    kind: z.literal('editable-rough-cut'), shotIds: z.array(z.uuid()).min(1) }).optional(),
+  coverage: z.enum(['tracked', 'unverified']),
+  gaps: z.array(SeriesCutGapSchema), omittedGaps: z.number().int().nonnegative().optional(),
+  localProps: z.array(z.strictObject({ id: z.uuid(), name: z.string() })).optional(),
+})), localProviderCalls: z.literal(0), untrackedSpend: z.literal('unknown'),
+  restart: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid(),
+    status: z.enum(['unverified', 'completed', 'partial', 'unknown', 'interrupted', 'cancelled']),
+    units: z.array(z.strictObject({ id: z.string(), state: z.enum(['verified', 'unknown', 'pending', 'failed', 'cancelled']),
+      shotIds: z.array(z.uuid()).optional(), jobId: z.uuid().optional() })), eligible: z.array(z.string()) })),
+});
+export type SeriesCutReview = z.infer<typeof SeriesCutReview>;
+const SeriesContinuePreview = z.strictObject({ episodeId: z.uuid(), savedAt: z.string(),
+  rows: z.array(z.strictObject({ kind: z.enum(['shot', 'dialogue', 'performance']), label: z.string(), status: z.string(),
+    shotId: z.uuid().nullable(), targetId: z.uuid().nullable(), details: z.array(z.string()).optional() })),
+  hasConflicts: z.boolean(), changed: z.boolean(),
+});
+export type SeriesContinuePreview = z.infer<typeof SeriesContinuePreview>;
 export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(),
-  episodes: z.array(EpisodeResult), planning: SeriesProductionPlanSchema.optional(), editing: SeriesEpisodeEditingSchema.optional() });
+  episodes: z.array(EpisodeResult), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional() });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),
   z.strictObject({ ok: z.literal(false), message: z.string() }),

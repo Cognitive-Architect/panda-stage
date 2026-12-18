@@ -4444,8 +4444,11 @@ export function EditorShell(): React.JSX.Element {
               void switchToRecentProject(root, focus.projectId).then(result => {
                 const opened = editorProjectStore.getSnapshot();
                 if (result.status !== 'opened' || opened?.projectRoot !== root || opened.project.id !== focus.projectId) return;
-                if (opened.project.shots.some(shot => shot.id === focus.shotId)) shotStore.select(focus.shotId);
-                else setStatus('优先镜头已不在该工程，请重新核对安排。');
+                const shot = opened.project.shots.find(item => item.id === focus.shotId);
+                if (!shot) { setStatus('原镜头已不在该工程，请重新核对粗剪。'); return; }
+                shotStore.select(shot.id);
+                if (focus.layerId && shot.layers.some(layer => layer.id === focus.layerId)) selectionStore.select(focus.layerId);
+                else if (focus.layerId) setStatus('原替代物已变化，请查看本镜头后重新核对。');
               }).catch(error => setStatus(projectOpenErrorMessage(error)));
             }} /></> : undefined}
         />

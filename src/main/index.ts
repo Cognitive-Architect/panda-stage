@@ -557,7 +557,7 @@ async function initialize(): Promise<void> {
     },
   });
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'));
   const seriesContinuity = createDesktopAutomationSeries({
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,

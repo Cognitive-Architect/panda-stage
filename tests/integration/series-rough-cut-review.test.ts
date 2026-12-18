@@ -1,0 +1,150 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { createProductionRecoveryStore, productionRoot } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
+import { SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
+
+it('reopens two editable rough cuts, previews a conflicting line without writing, and fills only exact missing assets', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'series-cut-review-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(dir, 'Pilot', { name: 'Pilot' });
+    const voice = { id: randomUUID(), name: '本地补录', kind: 'audio' as const, durationMs: 1000,
+      relativePath: 'assets/pickup.wav', mimeType: 'audio/wav' };
+    const wav = Buffer.alloc(16_044);
+    wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+    wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+    await writeFile(path.join(pilot.projectRoot, voice.relativePath), wav);
+    const prop = { id: randomUUID(), name: '工资条', kind: 'image' as const, mimeType: 'image/png',
+      relativePath: 'assets/pay.png', width: 1, height: 1, usage: 'prop' as const, keywords: [] };
+    const white = { ...prop, id: randomUUID(), name: '临时白纸', relativePath: 'assets/white.png' };
+    const png = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.from([255, 255, 255, 255]) });
+    await writeFile(path.join(pilot.projectRoot, white.relativePath), png);
+    const project = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: [...pilot.project.assets, voice, white] })).project;
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [
+        { id: randomUUID(), label: '待录', kind: 'voice' as const, dialogueOrdinal: 1, required: true },
+        { id: randomUUID(), label: '临时白纸', kind: 'prop' as const, defaultId: white.id, required: true },
+      ] };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project, revision: 0,
+      parentDirectory: dir, templateName: 'Proof series', series });
+    const batch = { batchId: randomUUID(), parentDirectory: dir, templateRoot: template.projectRoot };
+    const lines = ['开门以后', '工资条不见了'];
+    const script = (index: number, line = lines[index]!) => `镜头：${index ? '工资条' : '门口'}\n时长：3s\n对白：\n旁白：${line}\n---\n镜头：手改对照\n时长：2s` +
+      (index ? '\n道具：工资条' : '');
+    const journal = path.join(dir, 'series-production');
+    let work = new SeriesProductionService(journal, projects, undefined, undefined, dir);
+    await work.command({ kind: 'submit', value: { ...batch, episodes: ['谁敢管我', '谁动了我的工资条'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+        productionOrder: index + 1, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: script(index), allowPartial: true, ...(index ? {
+        audioByOrdinal: { '1': { audioAssetId: voice.id } },
+        scene: { '2': { props: { '0': { kind: 'image' as const, assetId: white.id } } } },
+      } : {}) },
+    })) } });
+    await work.settled(batch.batchId);
+    work = new SeriesProductionService(journal, projects, undefined, undefined, dir);
+    const first = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId }));
+    const [ep1, ep2] = first.review!.episodes;
+    expect(ep1!.cut?.shotIds).toHaveLength(2);
+    expect(ep2!.cut?.shotIds).toHaveLength(2);
+    expect(ep1!.gaps).toContainEqual(expect.objectContaining({ kind: 'voice', status: 'silent-draft', shotId: ep1!.cut!.shotIds[0], dialogueId: expect.any(String) }));
+    const gap = ep1!.gaps.find(item => item.kind === 'voice')!;
+    const propGap = ep2!.gaps.find(item => item.kind === 'prop')!;
+    expect(propGap).toMatchObject({ status: 'substitute', shotId: ep2!.cut!.shotIds[1], label: '工资条', layerId: expect.any(String) });
+    const operationId = randomUUID(), ep1Cut = ep1!.cut!, ep2Cut = ep2!.cut!;
+    await createProductionRecoveryStore(dir).write({
+      version: 1, operationId, signature: 'test fixture', root: await productionRoot(ep1Cut.projectRoot),
+      projectId: ep1Cut.projectId, baseRevision: 0, status: 'active', plan: { units: [
+        { id: 'missing-ack', script: { version: 1, shots: [{ name: '不可重发' }] } },
+        { id: 'waits', dependsOn: ['missing-ack'], script: { version: 1, shots: [{ name: '不可启动' }] } },
+        { id: 'independent', script: { version: 1, shots: [{ name: '尚未启动' }] } },
+      ] }, units: [{ id: 'missing-ack', state: 'in-flight' }, { id: 'waits', state: 'pending' }, { id: 'independent', state: 'pending' }],
+    });
+    const review = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId, operations: [
+      { episodeId: ep1!.episodeId, operationId }, { episodeId: ep2!.episodeId, operationId },
+    ] })).review!;
+    expect(review.restart[0]).toMatchObject({ status: 'unknown', eligible: ['independent'] });
+    expect(review.restart[1]).toMatchObject({ status: 'unverified', eligible: [] });
+    expect(review.localProviderCalls).toBe(0);
+
+    const ep1Saved = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    const edited = await projects.save(ep1Cut.projectRoot, { ...ep1Saved, updatedAt: new Date().toISOString(),
+      shots: ep1Saved.shots.map((shot, index) => index ? { ...shot, name: '保住这处镜头手改' } : { ...shot,
+        dialogues: shot.dialogues.map(line => ({ ...line, text: '手调过的原句' })),
+      }) });
+    const rework = (line: string, id = randomUUID()) => ({
+      batchId: batch.batchId, episodeId: ep1!.episodeId, operationId: id, expectedProjectUpdatedAt: edited.project.updatedAt,
+      input: { script: script(0, line).split('\n---\n')[0]!, allowPartial: false, audioByOrdinal: { '1': { audioAssetId: voice.id } },
+        update: { sourceId: first.episodes[0]!.sourceId!, blocks: { '1': gap.shotId! }, dialogues: { '1': gap.dialogueId! },
+          scope: { shotIds: [gap.shotId!], dialogueIds: [gap.dialogueId!], properties: ['dialogue'], operationId: id } },
+      },
+    });
+    const file = path.join(ep1Cut.projectRoot, 'project.json');
+    const savedBytes = await readFile(file);
+    const conflict = await work.command({ kind: 'preview-continue', value: rework('冲突的建议台词') });
+    expect(conflict.continuation?.hasConflicts).toBe(true);
+    expect(await readFile(file)).toEqual(savedBytes);
+    const fix = rework('手调过的原句');
+    const preview = await work.command({ kind: 'preview-continue', value: fix });
+    expect(preview.continuation).toMatchObject({ hasConflicts: false, changed: true });
+    await work.command({ kind: 'continue', value: fix });
+    await work.settled(batch.batchId);
+    const revised = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    expect(revised.shots[0]!.dialogues[0]).toMatchObject({ id: gap.dialogueId, text: '手调过的原句', audioClipId: expect.any(String) });
+    expect(revised.shots[1]!.name).toBe('保住这处镜头手改');
+    const afterBytes = await readFile(file);
+    await work.command({ kind: 'continue', value: fix }); // Same operation does not duplicate clips.
+    await work.settled(batch.batchId);
+    expect(await readFile(file)).toEqual(afterBytes);
+
+    const ep2Saved = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    await writeFile(path.join(ep2Cut.projectRoot, prop.relativePath), png);
+    const position = { x: 321, y: 145 };
+    const editProp = async (offset: number) => (await projects.save(ep2Cut.projectRoot, {
+      ...ep2Saved, updatedAt: new Date().toISOString(), assets: [...ep2Saved.assets, prop],
+      shots: ep2Saved.shots.map(shot => shot.id !== propGap.shotId ? shot :
+        { ...shot, layers: shot.layers.map(layer => layer.id !== propGap.layerId ? layer : { ...layer, ...position, x: position.x + offset }) }),
+    })).project;
+    const manuallyPositioned = await editProp(0);
+    const propValue = { batchId: batch.batchId, episodeId: ep2!.episodeId, shotId: propGap.shotId!,
+      block: propGap.block!, item: propGap.item!, expectedProjectUpdatedAt: manuallyPositioned.updatedAt, assetId: prop.id };
+    const propPreview = await work.command({ kind: 'preview-prop', value: propValue });
+    expect(propPreview.propFill).toMatchObject({ layerId: propGap.layerId, placement: 'retain-transform' });
+    const later = await editProp(15);
+    await expect(work.command({ kind: 'fill-prop', value: { ...propValue, preview: propPreview.propFill!.preview } })).rejects.toThrow();
+    const latest = { ...propValue, expectedProjectUpdatedAt: later.updatedAt };
+    const refreshed = await work.command({ kind: 'preview-prop', value: latest });
+    await work.command({ kind: 'fill-prop', value: { ...latest, preview: refreshed.propFill!.preview } });
+    const filledProp = (await projects.openReadOnly(ep2Cut.projectRoot)).project.shots[1]!.layers.find(layer => layer.id === propGap.layerId);
+    expect(filledProp).toMatchObject({ x: 336, y: 145, source: { kind: 'asset', assetId: prop.id } });
+    const final = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId }));
+    expect(final.review!.episodes[0]!.gaps.some(item => item.kind === 'voice')).toBe(false);
+    expect(final.review!.episodes[1]!.gaps.some(item => item.kind === 'prop')).toBe(false);
+    const muted = await projects.save(ep1Cut.projectRoot, { ...revised, shots: revised.shots.map((shot, index) => index
+      ? shot : { ...shot, audioClips: shot.audioClips.map(clip => ({ ...clip, muted: true as const })) }) });
+    const again = await new SeriesProductionService(journal, projects).command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(again.review!.episodes[0]).toMatchObject({ cut: { savedAt: muted.project.updatedAt } });
+    expect(again.review!.episodes[0]!.gaps).toContainEqual(expect.objectContaining({
+      dialogueId: gap.dialogueId, status: 'decision', detail: expect.stringContaining('静音'),
+    }));
+
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('counts gaps outside the bounded review instead of calling them checked', async () => {
+  const { captureRoughCutGaps } = await import('../../src/main/services/SeriesRoughCutEvidence');
+  const { buildProject } = await import('../unit/domain/testProject');
+  const { planScriptPerformance } = await import('../../src/domain/scene/scriptPerformancePlanner');
+  const script = '镜头：待录\n时长：180s\n对白：\n' + Array.from({ length: 130 }, (_, i) => `旁白：第 ${i + 1} 句。`).join('\n');
+  const result = captureRoughCutGaps(planScriptPerformance(buildProject(), script));
+  expect(result.gaps).toHaveLength(120);
+  expect(result.omitted).toBe(10);
+});
