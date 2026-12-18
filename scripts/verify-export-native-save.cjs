@@ -1,7 +1,11 @@
+if (process.platform !== 'win32') {
+  throw new Error('Native Save As verification requires an interactive Windows desktop.');
+}
+
 const { rejects } = require('node:assert/strict');
 const { app, dialog, ipcMain } = require('electron');
 const { createHash, randomUUID } = require('node:crypto');
-const { existsSync, readFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } = require('node:fs');
 const fsp = require('node:fs/promises');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
@@ -17,11 +21,32 @@ const { collectExportPreparationMedia } = require('../dist-electron/domain/expor
 const { listShotRuntimeImageAssets } = require('../dist-electron/domain/selectors/temporalRender.js');
 const { generateIssue816Fixtures, loadIssue816Fixtures } = require('./issue816-fixtures.cjs');
 
-const baseDirectory =
-  process.env.PANDA_STAGE_ISSUE816_ROOT ??
-  'D:\\PandaStage-Acceptance\\issue816-dl01';
+function canonicalOutputBase(directory) {
+  const absolute = path.resolve(directory);
+  try {
+    return realpathSync(absolute);
+  } catch (error) {
+    const parent = path.dirname(absolute);
+    if (error.code !== 'ENOENT' || parent === absolute) throw error;
+    return path.join(canonicalOutputBase(parent), path.basename(absolute));
+  }
+}
+
+const existingFixtureRoot = process.env.PANDA_STAGE_ISSUE816_FIXTURE_ROOT;
+const baseDirectory = canonicalOutputBase(
+  process.env.PANDA_STAGE_ISSUE816_ROOT ?? 'D:\\PandaStage-Acceptance\\issue816-dl01',
+);
+if (existingFixtureRoot) {
+  const relative = path.relative(realpathSync(existingFixtureRoot), baseDirectory);
+  if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
+    throw new Error('Native-save output root must be outside the reused fixture directory.');
+  }
+}
 process.env.VITE_DEV_SERVER_URL = '';
-app.setPath('userData', path.join(baseDirectory, 'electron-user-data'));
+mkdirSync(baseDirectory, { recursive: true });
+const runRoot = mkdtempSync(path.join(baseDirectory, 'native-save-'));
+const preparationRoot = path.join(runRoot, 'frozen-preparations');
+app.setPath('userData', path.join(runRoot, 'electron-user-data'));
 app.on('window-all-closed', () => {});
 
 const pause = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -160,7 +185,7 @@ function createRendererService() {
       return verifiedReader.read(...args);
     },
   };
-  const fileStore = new NodeExportPreparationFileStore();
+  const fileStore = new NodeExportPreparationFileStore(preparationRoot);
   exportPreparationService = new ExportPreparationService({
     getCurrentProjectSnapshot: (projectRoot) => {
       if (!trackedSnapshot || path.resolve(projectRoot) !== path.resolve(fixtureProjectRoot)) return null;
@@ -257,6 +282,7 @@ function clickNativeSaveDialog(
   createTargetPath = '',
   createTargetContent = '',
   overwritePromptScreenshotPath = '',
+  selectedFileName = '',
 ) {
   return new Promise((resolve, reject) => {
     const child = spawn('powershell.exe', [
@@ -268,6 +294,7 @@ function clickNativeSaveDialog(
       '-ScreenshotPath', screenshotPath,
       '-TargetProcessId', String(process.pid),
       ...(createTargetPath ? ['-CreateTargetPath', createTargetPath, '-CreateTargetContent', createTargetContent] : []),
+      ...(selectedFileName ? ['-SelectedFileName', selectedFileName] : []),
       ...(overwritePromptScreenshotPath ? ['-OverwritePromptScreenshotPath', overwritePromptScreenshotPath] : []),
     ], {
       windowsHide: true,
@@ -311,7 +338,7 @@ function clickNativeOverwriteConfirmation(action, screenshotPath) {
 
 async function copyCandidateEvidence(candidate, evidenceRoot) {
   const mediaRoot = path.join(
-    new NodeExportPreparationFileStore().rootDirectory,
+    new NodeExportPreparationFileStore(preparationRoot).rootDirectory,
     candidate.snapshotId,
   );
   const destination = path.join(evidenceRoot, 'F01', 'candidate', candidate.snapshotId);
@@ -488,62 +515,67 @@ async function runF05(fixture, evidenceRoot) {
 
   const conflict = cases.outputConflict;
   const conflictProject = ProjectSchema.parse(JSON.parse(await fsp.readFile(path.join(conflict.projectRoot, 'project.json'), 'utf8')));
-  const conflictFile = conflict.targetPath;
+  const conflictFile = path.join(outputRoot, 'existing-user-movie.mp4');
   const initialContent = conflict.initialContent ?? 'OWNER EXISTING OUTPUT v1';
-  await fsp.writeFile(conflictFile, Buffer.from(initialContent, 'utf8'));
-  const conflictInitial = await fsp.readFile(conflictFile);
-  assert(hash(conflictInitial) === conflict.initialSha256, 'Output conflict fixture did not reset to its recorded baseline.');
-  const conflictService = new ExportPreparationService({
-    getCurrentProjectSnapshot: (requestedRoot) =>
-      path.resolve(requestedRoot) === path.resolve(conflict.projectRoot)
-        ? { project: conflictProject, revision: 5, dirty: true, openInstanceId: 11 }
-        : null,
-    fileStore: new NodeExportPreparationFileStore(path.join(fixture.root, 'F05', 'temp', 'output-conflict')),
-  });
-  const conflictRequest = {
-    projectRoot: conflict.projectRoot,
-    projectId: conflictProject.id,
-    projectName: conflictProject.name,
-    openInstanceId: 11,
-  };
-  const declined = await conflictService.selectOutput(conflictRequest, conflictFile, async () => false);
-  assert(declined.status === 'cancelled', 'Declining the F05 overwrite did not cancel.');
-  assert((await fsp.readFile(conflictFile)).equals(conflictInitial), 'Declining the F05 overwrite changed the target.');
-  let confirmedPath;
-  const conflictSelection = await conflictService.selectOutput(conflictRequest, conflictFile, async (canonicalPath) => {
-    confirmedPath = canonicalPath;
-    return true;
-  });
-  assert(confirmedPath && path.resolve(confirmedPath) === path.resolve(conflictFile), 'F05 did not confirm the controlled target identity.');
-  assert(conflictSelection.status === 'selected', 'Could not select existing conflict target.');
-  const replacement = Buffer.from('OWNER REPLACEMENT OUTPUT v2 with a different identity and length');
-  await fsp.writeFile(conflictFile, replacement);
-  const conflictResult = await conflictService.prepare({
-    selectionId: conflictSelection.selectionId,
-    attemptId: randomUUID(),
-    projectRoot: conflict.projectRoot,
-    projectId: conflictProject.id,
-    openInstanceId: 11,
-    revision: 5,
-    dirty: true,
-    cameraMode: 'static',
-    project: conflictProject,
-  });
-  const conflictAfter = await fsp.readFile(conflictFile);
-  assert(conflictResult.status === 'BLOCK' && conflictResult.issues[0].code === 'OUTPUT_TARGET_CHANGED', 'Changed output target was not blocked.');
-  assert(hash(conflictAfter) === hash(replacement), 'Target guard changed the user output.');
-  cases.outputConflict.replacementSha256 = hash(replacement);
-  f05Results.outputConflict = {
-    status: conflictResult.status,
-    issueCodes: conflictResult.issues.map((item) => item.code),
-    initialSha256: hash(conflictInitial),
-    replacementSha256: hash(conflictAfter),
-    targetUnchangedByPreparation: hash(conflictAfter) === hash(replacement),
-  };
-  await conflictService.dispose();
+  const conflictInitial = Buffer.from(initialContent, 'utf8');
+  assert(hash(conflictInitial) === conflict.initialSha256, 'Output conflict fixture baseline does not match its recorded digest.');
+  const conflictHandle = await fsp.open(conflictFile, 'wx');
+  try {
+    await conflictHandle.writeFile(conflictInitial);
+    const conflictService = new ExportPreparationService({
+      getCurrentProjectSnapshot: (requestedRoot) =>
+        path.resolve(requestedRoot) === path.resolve(conflict.projectRoot)
+          ? { project: conflictProject, revision: 5, dirty: true, openInstanceId: 11 }
+          : null,
+      fileStore: new NodeExportPreparationFileStore(path.join(fixture.root, 'F05', 'temp', 'output-conflict')),
+    });
+    const conflictRequest = {
+      projectRoot: conflict.projectRoot,
+      projectId: conflictProject.id,
+      projectName: conflictProject.name,
+      openInstanceId: 11,
+    };
+    const declined = await conflictService.selectOutput(conflictRequest, conflictFile, async () => false);
+    assert(declined.status === 'cancelled', 'Declining the F05 overwrite did not cancel.');
+    assert((await fsp.readFile(conflictFile)).equals(conflictInitial), 'Declining the F05 overwrite changed the target.');
+    let confirmedPath;
+    const conflictSelection = await conflictService.selectOutput(conflictRequest, conflictFile, async (canonicalPath) => {
+      confirmedPath = canonicalPath;
+      return true;
+    });
+    assert(confirmedPath && path.resolve(confirmedPath) === path.resolve(conflictFile), 'F05 did not confirm the controlled target identity.');
+    assert(conflictSelection.status === 'selected', 'Could not select existing conflict target.');
+    const replacement = Buffer.from('OWNER REPLACEMENT OUTPUT v2 with a different identity and length');
+    // Keep the exclusive-create handle so a pathname replacement cannot redirect this write.
+    await conflictHandle.write(replacement, 0, replacement.length, 0);
+    await conflictHandle.truncate(replacement.length);
+    const conflictResult = await conflictService.prepare({
+      selectionId: conflictSelection.selectionId,
+      attemptId: randomUUID(),
+      projectRoot: conflict.projectRoot,
+      projectId: conflictProject.id,
+      openInstanceId: 11,
+      revision: 5,
+      dirty: true,
+      cameraMode: 'static',
+      project: conflictProject,
+    });
+    const conflictAfter = await fsp.readFile(conflictFile);
+    assert(conflictResult.status === 'BLOCK' && conflictResult.issues[0].code === 'OUTPUT_TARGET_CHANGED', 'Changed output target was not blocked.');
+    assert(hash(conflictAfter) === hash(replacement), 'Target guard changed the user output.');
+    cases.outputConflict.replacementSha256 = hash(replacement);
+    f05Results.outputConflict = {
+      status: conflictResult.status,
+      issueCodes: conflictResult.issues.map((item) => item.code),
+      initialSha256: hash(conflictInitial),
+      replacementSha256: hash(conflictAfter),
+      targetUnchangedByPreparation: hash(conflictAfter) === hash(replacement),
+    };
+    await conflictService.dispose();
+  } finally {
+    await conflictHandle.close();
+  }
 
-  const fixtureFilePath = path.join(fixture.root, 'F05', 'fixtures.json');
-  await fsp.writeFile(fixtureFilePath, JSON.stringify({ generatedAt: new Date().toISOString(), cases }, null, 2), 'utf8');
   await fsp.writeFile(path.join(evidenceRoot, 'F05', 'results.json'), JSON.stringify(f05Results, null, 2), 'utf8');
   return f05Results;
 }
@@ -567,10 +599,9 @@ async function runF06(fixture, evidenceRoot) {
 }
 
 async function run() {
-  const existingFixtureRoot = process.env.PANDA_STAGE_ISSUE816_FIXTURE_ROOT;
   const fixture = existingFixtureRoot
-    ? await loadIssue816Fixtures(path.resolve(existingFixtureRoot))
-    : await generateIssue816Fixtures(path.resolve(baseDirectory));
+    ? await loadIssue816Fixtures(path.resolve(existingFixtureRoot), runRoot)
+    : await generateIssue816Fixtures(runRoot);
   fixtureRoot = fixture.root;
   fixtureProjectRoot = fixture.f01Root;
   fixtureProject = ProjectSchema.parse(JSON.parse(await fsp.readFile(path.join(fixtureProjectRoot, 'project.json'), 'utf8')));
@@ -607,11 +638,14 @@ async function run() {
 
     const beforeEdit = await rendererJs('window.__pandaStageIssue816Acceptance.inspect()');
     await waitForTrackedOpenInstance(beforeEdit.openInstanceId);
-    const edited = await rendererJs('window.__pandaStageIssue816Acceptance.editUnsavedFixture()');
+    const originalSubtitle = beforeEdit.project.shots[0].dialogues[0]?.text;
+    const edited = await rendererJs('window.__pandaStageIssue816Acceptance.editUnsavedFixture("DL-01 首次字幕编辑")');
+    const capturedSubtitle = edited.project.shots[0].dialogues[0]?.text;
+    assert(typeof capturedSubtitle === 'string' && capturedSubtitle !== originalSubtitle, 'Acceptance edit did not change the subtitle.');
     assert(edited.dirty === true && edited.revision === beforeEdit.revision + 1, 'Acceptance edit did not enter the dirty EditorProjectStore revision.');
     assert(edited.undoCount === beforeEdit.undoCount + 1, 'Acceptance edit did not create its expected single History entry.');
     const persistedProject = ProjectSchema.parse(JSON.parse(await fsp.readFile(path.join(fixtureProjectRoot, 'project.json'), 'utf8')));
-    assert(persistedProject.shots[0].dialogues[0]?.text !== 'DL-01 未保存字幕验收', 'Fixture edit unexpectedly reached project.json.');
+    assert(persistedProject.shots[0].dialogues[0]?.text === originalSubtitle, 'Fixture edit unexpectedly reached project.json.');
 
     const beforeCancel = await rendererJs('window.__pandaStageIssue816Acceptance.inspect()');
     const pendingCancel = rendererJs('window.__pandaStageIssue816Acceptance.prepare()');
@@ -643,10 +677,9 @@ async function run() {
         afterCancel.undoCount === beforeCancel.undoCount,
     }, null, 2), 'utf8');
 
-    const overwriteOutputPath = path.join(
-      fixtureProjectRoot,
-      defaultExportFileName(fixtureProject.name),
-    );
+    // Keep the overwrite probe apart from the untouched default output used by the other dialogs.
+    const overwriteFileName = 'native-overwrite-probe.mp4';
+    const overwriteOutputPath = path.join(fixtureProjectRoot, overwriteFileName);
     const overwriteSentinelText = `Issue #818 overwrite target ${randomUUID()}`;
     const overwriteSentinel = Buffer.from(overwriteSentinelText, 'utf8');
     assert(!existsSync(overwriteOutputPath), 'The controlled overwrite target already exists before the F01 overwrite check.');
@@ -660,6 +693,7 @@ async function run() {
         overwriteOutputPath,
         overwriteSentinelText,
         path.join(evidenceRoot, 'F01', 'native-system-overwrite-cancel-case.png'),
+        overwriteFileName,
       );
       await clickNativeOverwriteConfirmation(
         'overwrite-cancel',
@@ -684,6 +718,7 @@ async function run() {
         '',
         '',
         path.join(evidenceRoot, 'F01', 'native-system-overwrite-confirm-case.png'),
+        overwriteFileName,
       );
       await clickNativeOverwriteConfirmation(
         'overwrite-confirm',
@@ -718,6 +753,7 @@ async function run() {
         confirmStatus: overwritePrepared.status,
         editorStateUnchanged: true,
         preparationWroteOutput: false,
+        targetRetainedInRunDirectory: true,
       }, null, 2), 'utf8');
       await exportPreparationService.discard(undefined, overwriteCandidate.snapshotId);
       confirmedOverwriteCandidateId = null;
@@ -725,7 +761,7 @@ async function run() {
       if (confirmedOverwriteCandidateId) {
         await exportPreparationService.discard(undefined, confirmedOverwriteCandidateId).catch(() => undefined);
       }
-      await fsp.rm(overwriteOutputPath, { force: true });
+      // Never unlink by pathname: the marker may not have been created, or may have been replaced.
     }
 
     const beforePreparation = await rendererJs('window.__pandaStageIssue816Acceptance.inspect()');
@@ -738,7 +774,7 @@ async function run() {
     assert(candidate.projectId === fixtureProject.id, 'Candidate project identity differs from the opened editor Project.');
     assert(candidate.openInstanceId === beforePreparation.openInstanceId, 'Candidate captured a different EditorProjectStore instance.');
     assert(candidate.revision === beforePreparation.revision && candidate.dirtyAtCapture === true, 'Candidate did not capture the real dirty revision.');
-    assert(candidate.project.shots[0].dialogues[0]?.text === 'DL-01 未保存字幕验收', 'Candidate omitted the unsaved subtitle.');
+    assert(candidate.project.shots[0].dialogues[0]?.text === capturedSubtitle, 'Candidate omitted the unsaved subtitle.');
     const candidateCharacter = candidate.project.shots[0].layers.find((layer) => layer.source.kind === 'character');
     const editedCharacter = beforePreparation.project.shots[0].layers.find((layer) => layer.source.kind === 'character');
     assert(candidateCharacter?.x === editedCharacter?.x && candidateCharacter?.y === editedCharacter?.y, 'Candidate omitted unsaved character position.');
@@ -768,7 +804,7 @@ async function run() {
     const replacementSourceBytes = Buffer.from(originalSourceBytes);
     replacementSourceBytes[replacementSourceBytes.length - 1] ^= 0xff;
     const frozenCopyPath = path.join(
-      new NodeExportPreparationFileStore().rootDirectory,
+      new NodeExportPreparationFileStore(preparationRoot).rootDirectory,
       candidate.snapshotId,
       frozenMedia.contentRelativePath,
     );
@@ -828,10 +864,10 @@ async function run() {
     assert(editorAfterSave.revision === candidate.revision && editorAfterSave.dirty === false, 'Saving after capture changed the Project revision or left it dirty.');
     assert(editorAfterSave.undoCount === afterPreparation.undoCount, 'Saving after capture changed History.');
     const persistedAfterSave = ProjectSchema.parse(JSON.parse(await fsp.readFile(path.join(fixtureProjectRoot, 'project.json'), 'utf8')));
-    assert(persistedAfterSave.shots[0].dialogues[0]?.text === candidate.project.shots[0].dialogues[0]?.text, 'Saving after capture did not persist the captured unsaved subtitle to the original Project.');
+    assert(persistedAfterSave.shots[0].dialogues[0]?.text === capturedSubtitle, 'Saving after capture did not persist the captured unsaved subtitle to the original Project.');
     const persistedCharacter = persistedAfterSave.shots[0].layers.find((layer) => layer.id === candidateCharacter?.id);
     assert(persistedCharacter?.x === candidateCharacter?.x && persistedCharacter?.y === candidateCharacter?.y, 'Saving after capture did not persist the captured unsaved character position.');
-    assert(candidate.project.shots[0].dialogues[0]?.text === 'DL-01 未保存字幕验收', 'Saving the original Project changed the candidate subtitle.');
+    assert(candidate.project.shots[0].dialogues[0]?.text === capturedSubtitle, 'Saving the original Project changed the candidate subtitle.');
     assert(hash(Buffer.from(JSON.stringify(candidate.project))) === candidateProjectHashBeforeSave, 'Saving the original Project changed the in-memory candidate.');
     const candidateProjectEvidenceAfterSave = await fsp.readFile(candidateProjectEvidencePath);
     assert(candidateProjectEvidenceAfterSave.equals(candidateProjectEvidenceBeforeSave), 'Saving the original Project changed the frozen candidate evidence file.');
@@ -849,12 +885,18 @@ async function run() {
       candidateEvidenceFileUnchanged: candidateProjectEvidenceAfterSave.equals(candidateProjectEvidenceBeforeSave),
       persistedUnsavedSubtitleAndPosition: true,
     }, null, 2), 'utf8');
-    await exportPreparationService.discard(undefined, candidate.snapshotId);
-
-    const editAfterCapture = await rendererJs('window.__pandaStageIssue816Acceptance.editUnsavedFixture()');
-    assert(editAfterCapture.revision === candidate.revision + 1, 'Could not create the post-capture edit.');
-    assert(candidate.project.shots[0].dialogues[0]?.text === 'DL-01 未保存字幕验收', 'Post-capture edits changed the frozen candidate subtitle.');
+    const editAfterCapture = await rendererJs('window.__pandaStageIssue816Acceptance.editUnsavedFixture("DL-01 冻结后的不同字幕")');
+    assert(editAfterCapture.revision === candidate.revision + 1 && editAfterCapture.dirty, 'Could not create the post-capture dirty edit.');
+    assert(editAfterCapture.undoCount === editorAfterSave.undoCount + 1, 'Post-capture edit did not create its expected single History entry.');
+    const laterSubtitle = editAfterCapture.project.shots[0].dialogues[0]?.text;
+    assert(typeof laterSubtitle === 'string' && laterSubtitle !== capturedSubtitle, 'The post-capture edit did not change the live subtitle.');
+    const laterCharacter = editAfterCapture.project.shots[0].layers.find((layer) => layer.id === candidateCharacter?.id);
+    assert(laterCharacter && (laterCharacter.x !== candidateCharacter?.x || laterCharacter.y !== candidateCharacter?.y), 'The post-capture edit did not move the live character.');
+    assert(candidate.project.shots[0].dialogues[0]?.text === capturedSubtitle, 'Post-capture edits changed the frozen candidate subtitle.');
     assert(candidateCharacter?.x === editedCharacter?.x && candidateCharacter?.y === editedCharacter?.y, 'Post-capture edits changed the frozen candidate position.');
+
+    assert((await fsp.readFile(candidateProjectEvidencePath)).equals(candidateProjectEvidenceBeforeSave), 'Post-capture edit changed the frozen candidate evidence file.');
+    await exportPreparationService.discard(undefined, candidate.snapshotId);
 
     const previousAttemptId = await rendererJs('window.__pandaStageIssue816Acceptance.lastAttemptId');
     await rendererJs('window.__pandaStageIssue816Acceptance.lastMainResponse = null');
@@ -892,7 +934,7 @@ async function run() {
     assert(mainResponse?.status === 'BLOCK' && mainResponse.issues.some((item) => item.code === 'PROJECT_SESSION_CHANGED'), 'Main did not reject the stale same-path request.');
     const mainSessionDiagnostic = exportPreparationService.getDiagnostics(mainResponse.diagnosticId);
     assert(mainSessionDiagnostic.some((item) => item.includes('open instance changed')), 'Main did not record a technical diagnostic for the stale same-path request.');
-    assert(!existsSync(path.join(new NodeExportPreparationFileStore().rootDirectory, activeSnapshotId)), 'Stale asynchronous preparation left a frozen media directory.');
+    assert(!existsSync(path.join(new NodeExportPreparationFileStore(preparationRoot).rootDirectory, activeSnapshotId)), 'Stale asynchronous preparation left a frozen media directory.');
     await fsp.mkdir(path.join(evidenceRoot, 'F05'), { recursive: true });
     await fsp.writeFile(path.join(evidenceRoot, 'F05', 'same-path-reopen.json'), JSON.stringify({
       staleResult,
@@ -901,7 +943,7 @@ async function run() {
       priorInstanceId: candidate.openInstanceId,
       reopenedInstanceId: reopened.openInstanceId,
       staleSnapshotId: activeSnapshotId,
-      staleSnapshotCleaned: !existsSync(path.join(new NodeExportPreparationFileStore().rootDirectory, activeSnapshotId)),
+      staleSnapshotCleaned: !existsSync(path.join(new NodeExportPreparationFileStore(preparationRoot).rootDirectory, activeSnapshotId)),
     }, null, 2), 'utf8');
 
     const f05 = await runF05(fixture, evidenceRoot);
@@ -924,6 +966,7 @@ async function run() {
     };
     result.f05 = Object.fromEntries(Object.entries(f05).map(([name, item]) => [name, item.issueCodes ?? item.status]));
     result.f06 = {
+      evidenceSource: existingFixtureRoot ? 'reused-fixture-receipt' : 'generated-this-run',
       withinBytes: f06.within.actualTotalBytes,
       boundaryBytes: f06.boundary.actualTotalBytes,
       aggregateOverBytes: f06.aggregateOver.actualTotalBytes,

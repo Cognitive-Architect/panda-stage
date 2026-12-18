@@ -2,16 +2,15 @@
 /**
  * One-source real Windows/Electron C4 routing probe.
  *
- * The probe uses the production inspection preload API and, only for a
- * successful zero-raster inspection, the production V2-R catalog API. It
- * records bounded metadata, then backs out without calling any commit API.
+ * The probe observes production inspection and catalog calls from the unified
+ * workbench, then backs out without calling any commit API.
  */
 
 'use strict';
 
 const { app, BrowserWindow } = require('electron');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { openEmptyFlaProject } = require('./lib/verification-fla-fixture.cjs');
 const { tmpdir } = require('node:os');
@@ -31,6 +30,10 @@ function parseArgs(argv) {
     } else if (value === '--original-sha256') {
       args.originalSha256 = argv[index + 1];
       index += 1;
+    } else if (value === '--expect-raster') {
+      args.expectedRaster = true;
+    } else if (value === '--expect-graphical') {
+      args.expectedGraphical = true;
     } else if (value === '--user-data') {
       args.userData = argv[index + 1];
       index += 1;
@@ -110,7 +113,7 @@ function observeProductionCalls() {
   return observation;
 }
 
-async function inspectAndRoute(userData, observation) {
+async function inspectAndRoute(userData, observation, expectations) {
   const window = await waitForMainWindow();
   const { projectRoot } = await openEmptyFlaProject(window, userData, 'C4 inspection ' + Date.now(), waitForSelector);
   const projectPath = join(projectRoot, 'project.json');
@@ -127,12 +130,18 @@ async function inspectAndRoute(userData, observation) {
   const inspection = observation.inspection;
   if (!inspection?.ok) throw new Error('Unified workbench did not record a successful production inspection.');
   const catalog = observation.catalogs.find(item => item.id === inspection.sessionId && item.ok);
-  if (catalog?.targetCount > 0 && workbench.snapshotCount + workbench.sequenceCount === 0) {
-    const graphRows = [candidate('snapshot'), candidate('sequence')].join(', ');
+  const requiredRows = [];
+  if (expectations.expectedRaster && workbench.rasterCount === 0) requiredRows.push(candidate('raster'));
+  if ((expectations.expectedGraphical || catalog?.targetCount > 0) &&
+      workbench.snapshotCount + workbench.sequenceCount === 0) {
+    requiredRows.push([candidate('snapshot'), candidate('sequence')].join(', '));
+  }
+  if (requiredRows.length > 0) {
     const more = `${unifiedReview} [data-testid="fla-c03-candidate-grid"] > .fla-c03-more-candidates button`;
     await window.webContents.executeJavaScript(`(async () => {
       const deadline = Date.now() + 20_000;
-      while (Date.now() < deadline && !document.querySelector(${JSON.stringify(graphRows)})) {
+      const requiredRows = ${JSON.stringify(requiredRows)};
+      while (Date.now() < deadline && requiredRows.some(selector => !document.querySelector(selector))) {
         const button = document.querySelector(${JSON.stringify(more)});
         if (!button || button.disabled) return;
         button.click();
@@ -144,6 +153,7 @@ async function inspectAndRoute(userData, observation) {
   await window.webContents.executeJavaScript(`document.querySelector(${JSON.stringify(unifiedReview + ' [data-testid="fla-review-cancel"]')}).click()`);
   await waitForExpression(window, `!document.querySelector('[data-testid="fla-review-session"]')`);
   await waitForSelector(window, '[data-testid="asset-browser-view"]');
+  const editorAfter = await readEditor();
   return {
     ok: true,
     route: workbench.integratedReviewVisible ? 'unified' : 'blocked',
@@ -152,8 +162,9 @@ async function inspectAndRoute(userData, observation) {
     mediaCount: inspection.ir.media.length,
     catalog: catalog ?? null,
     releaseAccepted: observation.releases.some(item => item.id === inspection.sessionId && item.accepted),
-    projectMutation: before === sha256(projectPath) && editorBefore &&
-      JSON.stringify(editorBefore) === JSON.stringify(await readEditor()) ? 'NONE' : 'CHANGED',
+    projectMutation: before !== sha256(projectPath) ? 'CHANGED' :
+      !editorBefore || !editorAfter ? 'UNKNOWN' :
+        JSON.stringify(editorBefore) === JSON.stringify(editorAfter) ? 'NONE' : 'CHANGED',
   };
 }
 
@@ -161,27 +172,44 @@ async function main() {
   const args = parseArgs(process.argv.slice(1));
   if (!args.source) throw new Error('--source is required');
   const sourcePath = resolve(args.source);
-  if (!existsSync(sourcePath)) throw new Error(`FLA source is missing: ${sourcePath}`);
-  const userData = args.userData ? resolve(args.userData) : mkdtempSync(join(tmpdir(), 'panda-c4-profile-'));
-  mkdirSync(userData, { recursive: true });
-  app.setPath('userData', userData);
-  process.env.VITE_DEV_SERVER_URL = '';
-  process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
-  const observation = observeProductionCalls();
-  require('../dist-electron/main/index.js');
-
-  const sourceSha256Before = sha256(sourcePath);
-  const response = await inspectAndRoute(userData, observation);
-  // Do not tear down Main while it still awaits the normal hidden-window handshake.
-  const readyDeadline = Date.now() + 30_000;
-  while (!observation.hiddenReady && Date.now() < readyDeadline) await delay(50);
-  if (!observation.hiddenReady) throw new Error('Export renderer startup handshake did not finish.');
-  const sourceSha256After = sha256(sourcePath);
+  let originalSha256 = args.originalSha256?.toLowerCase() ?? null;
+  let sourceSha256Before = null;
+  let sourceSha256After = null;
+  let response;
+  try {
+    sourceSha256Before = sha256(sourcePath);
+    originalSha256 ??= sourceSha256Before;
+    if (sourceSha256Before !== originalSha256) throw new Error('C4 source does not match the expected SHA-256.');
+    const userData = args.userData ? resolve(args.userData) : mkdtempSync(join(tmpdir(), 'panda-c4-profile-'));
+    mkdirSync(userData, { recursive: true });
+    app.setPath('userData', userData);
+    process.env.VITE_DEV_SERVER_URL = '';
+    process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourcePath;
+    const observation = observeProductionCalls();
+    require('../dist-electron/main/index.js');
+    response = await inspectAndRoute(userData, observation, args);
+    // Do not tear down Main while it still awaits the normal hidden-window handshake.
+    const readyDeadline = Date.now() + 30_000;
+    while (!observation.hiddenReady && Date.now() < readyDeadline) await delay(50);
+    if (!observation.hiddenReady) throw new Error('Export renderer startup handshake did not finish.');
+  } catch (error) {
+    response = { ...response, ok: false, error: sourceSha256Before === null ? 'C4 source could not be read.' :
+      sourceSha256Before !== originalSha256 ? 'C4 source hash drift.' : 'C4 product probe failed.' };
+    process.stderr.write(`${error.stack || error.message}\n`);
+  }
+  try {
+    sourceSha256After = sha256(sourcePath);
+  } catch (error) {
+    process.stderr.write(`Could not hash the C4 source after the probe: ${error.message}\n`);
+  }
   const result = {
-    originalSha256: String(args.originalSha256 || sourceSha256Before).toLowerCase(),
+    originalSha256,
     sourceSha256Before,
     sourceSha256After,
-    sourceHashInvariance: sourceSha256Before === sourceSha256After ? 'PASS' : 'FAIL',
+    sourceHashInvariance: [sourceSha256Before, sourceSha256After, response.trace?.originalSourceSha256 ?? null]
+      .some(hash => hash !== null && hash !== originalSha256) ? 'FAIL' :
+      sourceSha256Before === null || sourceSha256After === null ||
+        (response.ok && !response.trace?.originalSourceSha256) ? 'UNKNOWN' : 'PASS',
     sourceBasename: sourcePath.split(/[\\/]/u).pop(),
     parserPath: 'real Electron Main -> C3 strict/recovery -> isolated parser -> C4 unified workbench and target directory',
     response,

@@ -1618,7 +1618,7 @@ export function EditorShell(): React.JSX.Element {
         };
       },
       saveCurrentProject: () => session.saveCurrentProject(),
-      editUnsavedFixture: async () => {
+      editUnsavedFixture: async (subtitleText = 'DL-02 未保存字幕验收') => {
         const snapshot = editorProjectStore.getSnapshot();
         if (!snapshot) throw new Error('No active Project for issue 816 fixture.');
         const project = structuredClone(snapshot.project);
@@ -1631,7 +1631,7 @@ export function EditorShell(): React.JSX.Element {
         if (shot.dialogues.length > 0) {
           shot.dialogues[0] = {
             ...shot.dialogues[0]!,
-            text: 'DL-02 未保存字幕验收',
+            text: subtitleText,
           };
         } else {
           const character = project.characters[0];
@@ -1648,7 +1648,7 @@ export function EditorShell(): React.JSX.Element {
             subtitleStyleId: shot.defaultSubtitleStyleId,
             startMs: 250,
             endMs: Math.min(1_500, shot.durationMs),
-            text: 'DL-02 未保存字幕验收',
+            text: subtitleText,
           });
         }
         layer.x += 37;

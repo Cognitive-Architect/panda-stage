@@ -29,6 +29,7 @@ const readDelayMs = Number(process.env.PANDA_STAGE_ISSUE884_AUDIO_READ_DELAY_MS 
 const STARTUP_READ_TARGETS = 2;
 const SHORT_CUE_START_MS = 350;
 const SHORT_CUE_END_MS = 430;
+const SHORT_CUE_OFFSET_MS = 120;
 const CANCEL_CUE_START_MS = 900;
 const SHOT_BOUNDARY_MS = 1_000;
 
@@ -38,6 +39,18 @@ try { app.setPath('userData', path.join(runRoot, 'electron-user-data')); } catch
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function isFullShortCueStart([, offsetSeconds, durationSeconds], offsetMs, lengthMs) {
+  return Math.abs(offsetSeconds * 1_000 - offsetMs) < 1 &&
+    Math.abs(durationSeconds * 1_000 - lengthMs) < 1;
+}
+
+function countShortCueStarts(sources, bufferKey) {
+  const sourceEndMs = SHORT_CUE_OFFSET_MS + SHORT_CUE_END_MS - SHORT_CUE_START_MS;
+  return sources.reduce((total, source) => total + source.startCalls.filter(call =>
+    call.bufferKey === bufferKey && call.args[1] * 1_000 >= SHORT_CUE_OFFSET_MS - 1 &&
+    call.args[1] * 1_000 < sourceEndMs).length, 0);
 }
 
 function delay(milliseconds) {
@@ -126,7 +139,7 @@ function createFixture(projectRoot) {
     assetId: cueAssetId,
     startMs: SHORT_CUE_START_MS,
     endMs: SHORT_CUE_END_MS,
-    offsetMs: 120,
+    offsetMs: SHORT_CUE_OFFSET_MS,
     volume: 0.5,
   };
   const cancelCue = {
@@ -306,6 +319,19 @@ async function installNativeProbe(window) {
     const NativeAudioContext = window.AudioContext;
     if (!NativeAudioContext) throw new Error('Native AudioContext is unavailable.');
     const probe = window.__issue884Au02 = { contexts: [], sources: [], decodes: [], playbackStartedAtMs: null, rafCount: 0 };
+    const bufferKeys = new WeakMap();
+    const audioBufferKey = (buffer) => {
+      if (!buffer) return null;
+      let key = bufferKeys.get(buffer);
+      if (key === undefined) {
+        const samples = buffer.getChannelData(0);
+        // Identify fixture PCM even if the browser independently decodes it again.
+        key = JSON.stringify([buffer.length, buffer.sampleRate, buffer.numberOfChannels,
+          ...[0.11, 0.27, 0.61, 0.93].map(fraction => samples[Math.floor(samples.length * fraction)])]);
+        bufferKeys.set(buffer, key);
+      }
+      return key;
+    };
     const readOverlay = () => document.querySelector('[data-testid="product-preview-overlay"]');
     const recordPlayback = () => {
       const overlay = readOverlay();
@@ -348,7 +374,7 @@ async function installNativeProbe(window) {
       createBufferSource() {
         const source = super.createBufferSource();
         const contextInfo = this.__issue884ContextInfo;
-        const record = { contextInfo, startCount: 0, stopCount: 0, startArgs: null,
+        const record = { contextInfo, startCount: 0, stopCount: 0, startArgs: null, startCalls: [],
           contextTimeAtStartCall: null, previewTimeAtStartCallMs: null, wallTimeAtStartCallMs: null,
           stoppedBeforeScheduledStart: false, contextTimeAtStopMs: null, ended: false, endedAtContextTime: null };
         const start = source.start.bind(source);
@@ -360,7 +386,9 @@ async function installNativeProbe(window) {
           record.contextTimeAtStartCall = this.currentTime;
           record.previewTimeAtStartCallMs = Number(overlay?.dataset.previewTime ?? 0);
           record.wallTimeAtStartCallMs = Date.now();
-          return start(...args);
+          const result = start(...args);
+          record.startCalls.push({ args, bufferKey: audioBufferKey(source.buffer) });
+          return result;
         };
         source.stop = (...args) => {
           record.stopCount += 1;
@@ -397,7 +425,7 @@ async function readState(window) {
         createdInPreview: item.createdInPreview, sampleRate: item.context.sampleRate, rms: (() => { const samples = new Float32Array(item.analyser.fftSize);
           item.analyser.getFloatTimeDomainData(samples); return Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length); })() })) ?? [],
       sources: probe?.sources.map((item) => ({ startCount: item.startCount, stopCount: item.stopCount,
-        startArgs: item.startArgs, contextTimeAtStartCall: item.contextTimeAtStartCall,
+        startArgs: item.startArgs, startCalls: item.startCalls, contextTimeAtStartCall: item.contextTimeAtStartCall,
         previewTimeAtStartCallMs: item.previewTimeAtStartCallMs, wallTimeAtStartCallMs: item.wallTimeAtStartCallMs,
         stoppedBeforeScheduledStart: item.stoppedBeforeScheduledStart, contextTimeAtStopMs: item.contextTimeAtStopMs,
         ended: item.ended, endedAtContextTime: item.endedAtContextTime })) ?? [],
@@ -562,7 +590,7 @@ async function run() {
     audioReads.playGate = null;
     await waitFor(window,
       `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'true' &&
-        window.__issue884Au02?.sources.filter(source => source.startCount > 0).length === 2`,
+        window.__issue884Au02?.sources.filter(source => source.startCount > 0).length >= 2`,
       'Prepared first line and short SFX did not start after the audio gate.');
     const afterGate = await readState(window);
     const readsAfterFirstPlay = audioReads.records.length;
@@ -600,14 +628,18 @@ async function run() {
     audioReads.phase = 'warm';
     assert(afterGate.warning === null, `Unexpected Preview warning after successful startup: ${afterGate.warning}.`);
 
+    const isFullCue = args => isFullShortCueStart(args, SHORT_CUE_OFFSET_MS, SHORT_CUE_END_MS - SHORT_CUE_START_MS);
+    const shortCueSource = (source) => source.previewTimeAtStartCallMs < SHORT_CUE_START_MS &&
+      source.startCalls.some(call => isFullCue(call.args));
+    const shortCueSourceExpression = `source => source.previewTimeAtStartCallMs < ${SHORT_CUE_START_MS} &&
+      source.startCalls.some(call => (${isFullShortCueStart.toString()})(call.args, ${SHORT_CUE_OFFSET_MS}, ${SHORT_CUE_END_MS - SHORT_CUE_START_MS}))`;
     await waitFor(window,
-      `window.__issue884Au02?.sources.some(source => source.startCount === 1 &&
-        Math.abs(Number(source.startArgs?.[2]) - 0.08) < 0.001 && source.previewTimeAtStartCallMs < ${SHORT_CUE_START_MS})`,
+      `window.__issue884Au02?.sources.some(${shortCueSourceExpression})`,
       'The prepared 80ms short SFX was not scheduled at startup.');
     const initialState = await readState(window);
-    const shortCue = initialState.sources.find((source) => source.startCount === 1 &&
-      Math.abs(Number(source.startArgs?.[2]) - 0.08) < 0.001 && source.previewTimeAtStartCallMs < SHORT_CUE_START_MS);
+    const shortCue = initialState.sources.find(shortCueSource);
     assert(shortCue, 'Could not identify the startup short cue source.');
+    const shortCueBufferKey = shortCue.startCalls.find(call => isFullCue(call.args)).bufferKey;
     const shortLeadMs = (Number(shortCue.startArgs[0]) - shortCue.contextTimeAtStartCall) * 1_000;
     receipt.shortCueGap = { cueStartMs: SHORT_CUE_START_MS, cueEndMs: SHORT_CUE_END_MS,
       sourceStartCount: shortCue.startCount, scheduledLeadMs: shortLeadMs,
@@ -628,13 +660,11 @@ async function run() {
     await resumeRenderer(debuggerSession);
     debuggerSession = null;
     await waitFor(window,
-      `(() => { const cue = window.__issue884Au02?.sources.find(source => source.startCount === 1 &&
-        Math.abs(Number(source.startArgs?.[2]) - 0.08) < 0.001 && source.previewTimeAtStartCallMs < ${SHORT_CUE_START_MS});
+      `(() => { const cue = window.__issue884Au02?.sources.find(${shortCueSourceExpression});
         return cue?.ended === true && Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewTime ?? -1) >= ${SHORT_CUE_END_MS}; })()`,
       'Native short cue did not finish through the controlled renderer update gap.');
     const afterGap = await readState(window);
-    const resumedShortCue = afterGap.sources.find((source) => source.startCount === 1 &&
-      Math.abs(Number(source.startArgs?.[2]) - 0.08) < 0.001 && source.previewTimeAtStartCallMs < SHORT_CUE_START_MS);
+    const resumedShortCue = afterGap.sources.find(shortCueSource);
     const previewGapMs = afterGap.previewTimeMs - pausedAtStart.previewTimeMs;
     receipt.shortCueGap = { ...receipt.shortCueGap, rendererPauseMs, audioContextAdvanceMs,
       rafCallbacksDuringPause: pausedAtEnd.rafCount - pausedAtStart.rafCount,
@@ -642,20 +672,23 @@ async function run() {
       previewTimeBeforeGapMs: pausedAtStart.previewTimeMs, previewTimeAfterGapMs: afterGap.previewTimeMs,
       previewGapMs, nativeEnded: resumedShortCue?.ended ?? false,
       nativeEndTimeSeconds: resumedShortCue?.endedAtContextTime ?? null,
-      stopCount: resumedShortCue?.stopCount ?? null, startCount: resumedShortCue?.startCount ?? null,
-      missed: false, duplicates: Math.max(0, afterGap.sources.filter((source) => source.startCount === 1 &&
-        Math.abs(Number(source.startArgs?.[2]) - 0.08) < 0.001 &&
-        source.previewTimeAtStartCallMs < SHORT_CUE_START_MS).length - 1) };
+      stopCount: resumedShortCue?.stopCount ?? null };
     assert(rendererPauseMs >= 400 && audioContextAdvanceMs >= 400 && previewGapMs >= 350 && pausedAtStart.previewTimeMs < SHORT_CUE_END_MS &&
       afterGap.previewTimeMs >= SHORT_CUE_END_MS, 'Controlled rAF/render gap did not cross the complete short cue window.');
     assert(pausedAtEnd.rafCount === pausedAtStart.rafCount,
       'Renderer rAF callback ran while the controlled debugger pause was active.');
-    assert(resumedShortCue?.ended && !resumedShortCue.stoppedBeforeScheduledStart && resumedShortCue.startCount === 1,
-      'Native short cue was stopped, missed, or scheduled more than once during the renderer gap.');
+    assert(resumedShortCue?.ended && !resumedShortCue.stoppedBeforeScheduledStart,
+      'Native short cue was stopped or missed during the renderer gap.');
 
     await click(window, '[data-testid="product-preview-play-pause"]');
     await waitFor(window, `document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewPlaying === 'false'`,
       'Preview did not pause before future-source cancellation.');
+    const firstPlayEnd = await readState(window);
+    const shortCueStartCount = countShortCueStarts(firstPlayEnd.sources, shortCueBufferKey);
+    receipt.shortCueGap = { ...receipt.shortCueGap, startCount: shortCueStartCount,
+      missed: shortCueStartCount === 0, duplicates: Math.max(0, shortCueStartCount - 1) };
+    assert(shortCueStartCount === 1,
+      `Native short cue must start exactly once in the first playback window (observed ${shortCueStartCount}).`);
     await seek(window, 600);
     await click(window, '[data-testid="product-preview-play-pause"]');
     await waitFor(window,

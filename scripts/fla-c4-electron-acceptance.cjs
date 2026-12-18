@@ -8,7 +8,7 @@
 
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } = require('node:fs');
+const { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const JSZip = require('jszip');
 
@@ -71,11 +71,13 @@ function directoryNames(root) {
     .sort();
 }
 
-function runProbe({ sourcePath, originalSha256, userData, logBase, repoRoot, electronPath, probeScript }) {
+function runProbe({ sourcePath, control, userData, logBase, repoRoot, electronPath, probeScript }) {
   const child = spawnSync(electronPath, [
     probeScript,
     '--source', sourcePath,
-    '--original-sha256', originalSha256,
+    '--original-sha256', control.sha256,
+    ...(control.expectedMediaCount > 0 ? ['--expect-raster'] : []),
+    ...(control.expectedGraphical ? ['--expect-graphical'] : []),
     '--user-data', userData,
   ], {
     cwd: repoRoot,
@@ -98,13 +100,22 @@ function runProbe({ sourcePath, originalSha256, userData, logBase, repoRoot, ele
 
 function bounded(control, probe) {
   const response = probe.result?.response;
+  const sourceSha256Before = probe.result?.sourceSha256Before ?? null;
+  const sourceSha256After = probe.result?.sourceSha256After ?? null;
+  const sourceSha256Inspected = response?.trace?.originalSourceSha256 ?? null;
+  const sourceHashInvariance = [sourceSha256Before, sourceSha256After, sourceSha256Inspected]
+    .some(hash => hash !== null && hash !== control.sha256) ? 'FAIL' :
+    sourceSha256Before === null || sourceSha256After === null || (response?.ok && sourceSha256Inspected === null) ? 'UNKNOWN' : 'PASS';
   return {
     id: control.id,
     basename: control.basename,
     originalSha256: control.sha256,
     processExitCode: probe.processExitCode,
     timedOut: probe.timedOut,
-    sourceHashInvariance: probe.result?.sourceHashInvariance ?? 'UNKNOWN',
+    sourceSha256Before,
+    sourceSha256After,
+    sourceSha256Inspected,
+    sourceHashInvariance,
     route: response?.route ?? 'blocked',
     mediaCount: response?.mediaCount ?? null,
     recoveryApplied: response?.trace?.recoveryApplied ?? false,
@@ -131,11 +142,17 @@ async function makeNoTargetFla(outPath) {
 function unifiedControlPassed(control, { expectedMediaCount, recovered, expectedGraphical }) {
   if (control?.processExitCode !== 0 || control.route !== 'unified' || control.mediaCount !== expectedMediaCount ||
       control.recoveryApplied !== recovered || !control.catalog?.ok || !Number.isInteger(control.catalog.targetCount) ||
-      control.projectMutation !== 'NONE' || control.sourceHashInvariance !== 'PASS' || !control.releaseAccepted ||
+      control.projectMutation !== 'NONE' || control.sourceHashInvariance !== 'PASS' ||
+      control.sourceSha256Inspected !== control.originalSha256 || !control.releaseAccepted ||
       !control.workbench?.integratedReviewVisible || control.workbench.f3Present || control.workbench.stageAPresent || control.workbench.successInterstitialPresent) return false;
   return (control.workbench.rasterCount > 0) === (expectedMediaCount > 0) &&
     (control.workbench.snapshotCount + control.workbench.sequenceCount > 0) === expectedGraphical &&
     (control.catalog.targetCount > 0) === expectedGraphical;
+}
+
+function summarizeStatus(observations, field, failed, passed) {
+  return observations.some(item => item[field] === failed) ? failed :
+    observations.every(item => item[field] === passed) ? passed : 'UNKNOWN';
 }
 
 async function main() {
@@ -174,12 +191,9 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
   const results = [];
   for (const control of CONTROLS) {
     const sourcePath = join(root, control.basename);
-    if (!existsSync(sourcePath)) throw new Error(`Required C4 control is missing: ${control.basename}`);
-    const actualHash = sha256(readFileSync(sourcePath));
-    if (actualHash !== control.sha256) throw new Error(`Hash drift for ${control.basename}: ${actualHash}`);
     const probe = runProbe({
       sourcePath,
-      originalSha256: actualHash,
+      control,
       userData: join(userDataRoot, control.id),
       logBase: join(logsDir, control.id),
       repoRoot,
@@ -194,7 +208,7 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
     const sourcePath = join(root, control.basename);
     const probe = runProbe({
       sourcePath,
-      originalSha256: control.sha256,
+      control,
       userData: join(userDataRoot, `${control.id}-repeat`),
       logBase: join(logsDir, `${control.id}-repeat`),
       repoRoot,
@@ -211,7 +225,11 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
         first?.catalog?.targetCount === repeated.catalog?.targetCount &&
         first?.mediaCount === repeated.mediaCount &&
         first?.recoveryApplied === repeated.recoveryApplied,
+      sourceSha256Before: repeated.sourceSha256Before,
+      sourceSha256After: repeated.sourceSha256After,
+      sourceSha256Inspected: repeated.sourceSha256Inspected,
       sourceHashInvariance: repeated.sourceHashInvariance,
+      projectMutation: repeated.projectMutation,
       releaseAccepted: repeated.releaseAccepted,
       passed: unifiedControlPassed(repeated, control),
     });
@@ -229,7 +247,7 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
   };
   const noTargetProbe = runProbe({
     sourcePath: noTargetPath,
-    originalSha256: noTargetHash,
+    control: noTargetControl,
     userData: join(userDataRoot, 'synthetic-no-target'),
     logBase: join(logsDir, 'synthetic-no-target'),
     repoRoot,
@@ -242,6 +260,8 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
   const strictRaster = results.find((item) => item.id === 'strict-raster');
   const recoveredRaster = results.find((item) => item.id === 'recovered-raster');
   const structureFirst = results.find((item) => item.id === 'recovered-structure-first');
+  const observations = [...results, ...repeats, noTarget];
+  const projectMutationBeforeConfirm = summarizeStatus(observations, 'projectMutation', 'CHANGED', 'NONE');
   const receipt = {
     schemaVersion: 'fla-v1.5-c4-electron-acceptance/2',
     execution: {
@@ -249,7 +269,7 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
       sourceRootRecorded: false,
       privateVisualBytesRecorded: false,
       parserPath: 'real Electron unified FLA workbench, production inspection and target directory',
-      projectMutation: 'NONE: no V1, snapshot, or sequence commit API called',
+      projectMutation: projectMutationBeforeConfirm,
     },
     controls: results,
     repeats,
@@ -260,9 +280,9 @@ async function runAcceptance(root, out, receiptFd, outputRoot) {
       gateC: unifiedControlPassed(structureFirst, CONTROLS[2]) ? 'PASS' : 'FAIL',
       gateD: unifiedControlPassed(noTarget, noTargetControl) && noTarget.catalog.targetCount === 0 ? 'PASS' : 'FAIL',
       gateE: repeats.every((item) => item.deterministicRoute && item.passed) && JSON.stringify(namesBefore) === JSON.stringify(namesAfter) ? 'PASS' : 'FAIL',
-      sourceHashInvariance: results.every((item) => item.sourceHashInvariance === 'PASS') ? 'PASS' : 'FAIL',
+      sourceHashInvariance: summarizeStatus(observations, 'sourceHashInvariance', 'FAIL', 'PASS'),
       sourceDirectoryArtifacts: JSON.stringify(namesBefore) === JSON.stringify(namesAfter) ? 'NONE' : 'CHANGED',
-      projectMutationBeforeConfirm: 'NONE',
+      projectMutationBeforeConfirm,
       maintainerHumanAcceptance: 'PENDING',
     },
   };
