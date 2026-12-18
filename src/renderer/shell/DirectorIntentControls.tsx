@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { z } from 'zod';
-import type { Project, Shot } from '../../domain/models';
+import type { CharacterActionEvent, Project, Shot } from '../../domain/models';
 import { DirectorIntentLabels, type IntentInput } from '../../shared/director-intent-rehearsal-api';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { Button } from '../ui';
@@ -82,7 +82,7 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
               <option value="keep">不改</option><option value="still">静住</option><option value="slower">降频</option><option value="prop">换独立道具</option>
             </select></label>
             {(row.microKind === 'still' || row.microKind === 'slower') && <label>单独微动作<select value={row.microEvent} onChange={e => update(reading, { microEvent: e.target.value })}>
-              <option value="">请选择</option>{shot.timelineEvents.filter(item => item.type === 'character-action' && item.layerId === layer?.id && item.id !== event?.id)
+              <option value="">请选择</option>{shot.timelineEvents.filter((item): item is CharacterActionEvent => item.type === 'character-action' && item.layerId === layer?.id && item.id !== event?.id)
                 .map(item => <option key={item.id} value={item.id}>{item.name ?? '动作'} · {item.startMs} ms</option>)}</select></label>}
             {row.microKind === 'prop' && <>
               <label>独立道具<select value={row.propLayerId} onChange={e => update(reading, { propLayerId: e.target.value })}><option value="">选择道具图层</option>

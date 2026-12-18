@@ -11,7 +11,7 @@ const overlaps = (a: { startMs: number; endMs: number }, b: { startMs: number; e
 
 export function planDirectorIntentTrials(project: Project, input: IntentInput) {
   const shot = project.shots.find(row => row.id === input.shotId);
-  const event = shot?.timelineEvents.find(row => row.type === 'character-action' && row.id === input.eventId);
+  const event = shot?.timelineEvents.find((row): row is CharacterActionEvent => row.type === 'character-action' && row.id === input.eventId);
   const actorLayer = shot?.layers.find(row => row.id === event?.layerId);
   const characterId = actorLayer?.source.kind === 'character' ? actorLayer.source.characterId : undefined;
   const actor = project.characters.find(row => row.id === characterId);

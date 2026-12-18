@@ -33,13 +33,14 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
       }) });
     } catch (cause) { setMessage(cause instanceof Error ? cause.message : '无法准备屈膝试演。'); }
   };
+  const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = draft?.snapshot === snapshot ? draft.result : undefined;
   return <details className="animation-curve-fields"><summary>屈膝试演与单处补图</summary>
     <fieldset disabled={suspended || applying}>
       <label>试演部位<select value={side} onChange={event => { setSide(event.currentTarget.value === 'R' ? 'R' : 'L'); wipe(); }}>
         <option value="L">左膝</option><option value="R">右膝</option>
       </select></label>
-      <NumericField label="屈膝角度" min={-100} max={100} step={1} value={String(angle)} onCommit={value => { setAngle(value); wipe(); }} />
+      <NumericField label="屈膝角度" scrubLabel="拖动调节屈膝角度" scope={controlScope + ":KneeAuditionControl:angle"} min={-100} max={100} step={1} value={String(angle)} onCommit={value => { setAngle(value); wipe(); }} />
       <label>对比装配<select value={donor} onChange={event => { setDonor(event.currentTarget.value); wipe(); }}>
         <option value="">只看原装配</option>
         {snapshot.project.characters.filter(row => row.mode === 'adaptive-parts' && row.id !== characterId)

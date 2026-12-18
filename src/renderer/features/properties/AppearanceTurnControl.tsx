@@ -70,6 +70,7 @@ export function AppearanceTurnControl({ snapshot, shot, layer, suspended, onPrev
     catch (cause) { setFailure(cause instanceof Error ? cause.message : '换向未完成。'); }
   };
 
+  const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = prepared?.snapshot === snapshot ? prepared.result : undefined;
   const labels = (rows: typeof bones) => rows.map(row => ({ id: row.id, label: row.name ?? row.semanticSlot ?? '骨骼' }));
   return <details className="animation-curve-fields">
@@ -83,12 +84,12 @@ export function AppearanceTurnControl({ snapshot, shot, layer, suspended, onPrev
         <Pick label="持握手" choices={labels(hands)} value={values.hand} choose={hand => change({ hand })} />
         <Pick label="已有挂接的握点" choices={props} value={values.prop} choose={prop => change({ prop })} />
         <Pick label="视线目标" choices={eligible.map(row => ({ id: row.id, label: row.name }))} value={values.target} choose={target => change({ target })} />
-        <NumericField label="至恢复点帧数" value={String(values.duration)} min={1} max={120} step={1}
+        <NumericField label="至恢复点帧数" scrubLabel="拖动调节至恢复点帧数" scope={controlScope + ":AppearanceTurnControl:duration"} value={String(values.duration)} min={1} max={120} step={1}
           onCommit={duration => change({ duration: Math.round(duration) })} />
         <details><summary>校准头部朝向</summary>
-          <NumericField label="转前头部局部方向" value={String(values.front)} min={-180} max={180} step={1}
+          <NumericField label="转前头部局部方向" scrubLabel="拖动调节转前头部局部方向" scope={controlScope + ":AppearanceTurnControl:front"} value={String(values.front)} min={-180} max={180} step={1}
             onCommit={front => change({ front })} />
-          <NumericField label="转后头部局部方向" value={String(values.side)} min={-180} max={180} step={1}
+          <NumericField label="转后头部局部方向" scrubLabel="拖动调节转后头部局部方向" scope={controlScope + ":AppearanceTurnControl:side"} value={String(values.side)} min={-180} max={180} step={1}
             onCommit={side => change({ side })} />
         </details>
       </>}

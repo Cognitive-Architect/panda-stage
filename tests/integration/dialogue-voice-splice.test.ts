@@ -100,7 +100,7 @@ it.skipIf(!hasFfmpeg)('uses formal WAV renders for fixed/ripple without moving t
     const normalApply = { kind: 'apply' as const, mode: 'ripple' as const, input };
     const realFile = path.join(projectRoot, assets[0]!.relativePath);
     const tampered = Buffer.from(recordings[0]!.bytes);
-    tampered[tampered.length - 4] ^= 1;
+    tampered[tampered.length - 4] = tampered[tampered.length - 4]! ^ 1;
     await writeFile(realFile, tampered);
     await expect(prepareVerifiedDialogueSplice(editor, normalApply, { readAudio: request => realMedia.read(request) }, () => true))
       .rejects.toThrow('已缺失、变动或无法核验');

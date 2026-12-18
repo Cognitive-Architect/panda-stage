@@ -87,7 +87,7 @@ function cameraTrack(project: Project, location: ReturnType<typeof locate>, angl
     if (!sample) throw new Error('请求的机位缺失；请改选现有机位或先补拍。');
     const pose = sample(sourceTimeMs) ?? { centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0 };
     // The first frame defines the held opening lens. There is no audio cut here.
-    return { centerX: pose.centerX, centerY: pose.centerY, zoom: pose.zoom, rotationDeg: pose.rotationDeg,
+    return { centerX: pose.centerX, centerY: pose.centerY, zoom: pose.zoom, rotationDeg: pose.rotationDeg ?? 0,
       timeMs: keyTimeMs, interpolationToNext: 'step' };
   });
   return { track: { mode: 'manual' as const, keys }, ordered, sourceCameraDigest };

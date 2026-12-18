@@ -1070,6 +1070,7 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
   const frameObservation = {
     reviewComparison: () => undefined,
     readReviewStill: async () => undefined,
+    readSavedStill: async () => undefined,
     requestSaved: vi.fn(),
     has: (jobId: string) => jobId === observed.jobId,
     whenSettled: () => Promise.resolve(),

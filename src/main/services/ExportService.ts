@@ -1,8 +1,6 @@
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
-import { reachableCompositionShots, resolveCompositionAudioClips } from '../../domain/composition-playback';
-import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
-import type { Project } from '../../domain/models/project';
+import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';

@@ -51,7 +51,7 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     const image = encodeRgbaPng({ width: 16, height: 16, data: Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : 18) });
     const pictures: FrozenExportInput['media'] = [...new Set(shots[0]!.layers.flatMap(layer =>
       layer.source.kind === 'asset' ? [layer.source.assetId] : []))].map(assetId => ({
-      assetId, kind: 'image', mimeType: 'image/png', bytes: image,
+      assetId, kind: 'image', mimeType: 'image/png', bytes: Uint8Array.from(image),
     }));
     const generateTone = async (frequency: number) => {
       const target = path.join(root, frequency + '.wav');
@@ -69,11 +69,11 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
         capture(request.frameIndex, request.shotId);
         const { width, height } = dimensions;
         const data = Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : (i + 7 * request.frameIndex) % 256);
-        return { ...request, width, height, pngBytes: encodeRgbaPng({ width, height, data }) };
+        return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data })) };
       },
       cancelJob: () => false,
     };
-    const deliver = async (name: string, edit: Project, sound: Uint8Array | undefined, vertical = false) => {
+    const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: audioId, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;

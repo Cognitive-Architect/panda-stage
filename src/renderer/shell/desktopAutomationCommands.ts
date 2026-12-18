@@ -1733,7 +1733,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!previewDraft(change.project, command.shotId)) return fail('COMMAND_FAILED', 'Select the requested shot and close any existing preview first.');
       return outcome(current.revision, { command: command.name, ...change.target });
     }
-    if (isAutoRigDesktopCommand(command)) {
+    if (command.name === 'character.knee-audition.apply' || isAutoRigDesktopCommand(command)) {
       return fail('COMMAND_FAILED', 'AutoRig commands must execute through the async automation pipeline.');
     }
     return commitOne(command);

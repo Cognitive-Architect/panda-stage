@@ -374,7 +374,9 @@ export function AssetImportPanel({
       : null;
 
   const [psdMessage, setPsdMessage] = useState('');
+  const psdBridge = window.pandaStage?.autorig;
   const importPsd = async () => {
+    if (!psdBridge) return;
     const live = editorProjectStore.getEditingSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
     const shotId = shotStore.getCurrentShotId();
@@ -385,7 +387,7 @@ export function AssetImportPanel({
       const lease = editorProjectStore.acquireProjectOperationLease({ projectRoot: live.projectRoot,
         projectId: live.project.id, revision: live.revision, openInstanceId });
       try {
-        const result = await window.pandaStage.autorig.importLayeredPsd({ projectRoot: live.projectRoot,
+        const result = await psdBridge.importLayeredPsd({ projectRoot: live.projectRoot,
           project: live.project, shotId, baseRevision: live.revision, openInstanceId, operationId: crypto.randomUUID() });
         if (!result) return;
         editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '导入 PSD 分层角色');
@@ -425,7 +427,7 @@ export function AssetImportPanel({
             startMs: Math.round(referenceStart * 1000), endMs: Math.round(referenceEnd * 1000),
           })}>选择参考文件</button>
         </details>
-        {window.pandaStage?.autorig?.importLayeredPsd && <div className="asset-import-actions">
+        {psdBridge && <div className="asset-import-actions">
           <button className="asset-import-fla-button" type="button" disabled={!snapshot || busy}
             onClick={() => void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
             <span>导入分层 PSD 角色</span></button>
