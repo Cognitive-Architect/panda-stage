@@ -554,3 +554,13 @@ For a multi-person video reference, both extraction commands accept optional `re
 保存为独立的原生序列及竖屏包装，保留原横屏、它的混音、字幕、镜头和原剪辑。正式包装、画幅预览与导出共用裁切位置。复查时可分别播放原横屏和竖屏；不足处可明确选用至多 8 秒的一段现有镜头、说明要澄清的细节并审批，试播带前后文的竖屏后才采纳。跨切字幕／混音或混音曲线妨碍无损换位时不自动插镜。保存重开后，可单撤未被手改的补镜并还原其后合法的时间偏移；别处已做的合法调整保留。继续延长或换机位仍在独立竖屏中用现有镜头和引用编辑完成。
 
 Agent 用 `editorial.vertical-cut`（`session/expectedRevision/action`）。`fork.plan` 传 `request:{sourceSequenceId,leftId,rightId,name,framing:{fit,cropPosition,subtitleAnchorY},intent,before,after,cues}`；`before/after` 包含方向、视线、出入画和可选文本阶段及道具，`cues` 每条为 `{side,kind,box:{x,y,width,height}}`。可选 `preview:true`。`fork.apply` 用同一项目实例、会话、修订和 request 所绑定的 `expectedPlanDigest`。`insert.plan/apply` 同样检查已选版本，request 含 `sequenceId,shotId,takeId?,sourceInMs,sourceOutMs,clarifies,approved:true`。`review` 可带 `preview:true`，以 `portrait:false` 回看原横屏。`remove-insert` 传 `sequenceId,occurrenceId,confirm:true`，只撤这一项。
+
+### 同一表演的三版摄影试剪（M36）
+
+在作品序列的「同表演试剪三版」选择准确的一次出镜，并选择现有的全景／反应／手部机位。同一镜头的其他出镜不会被当作这一次。没有反应或手部机位时，可保留已有全景，不能把别的演员或动作冒充同一表演。喜剧、悬疑、热血是供比较的镜头编排，非自动审美判断；可晚切、在已有机位停住，或保留长镜头。三版只新增摄影演法与原生序列：画面切点写为普通的可编辑相机保持键，不切开音频／字幕引用。已有声音先入、对白偏移及声音切点仍按原钟；试剪的有意声画错开只作为导演说明记录，不另剪或移动音轨。
+
+预览内用三个版本按钮，仍用一个播放头和原录音；切换视觉不重新开始声音。按「写入当前帧机位」只写确切引用的近邻原画格，重叠转场和另一次出镜不写。已打开的预览继续播放打开时版本，下次打开可复核新切点。保存后的三版可回调切点或进入常规相机／序列编辑；原演法、原剪辑、原录音和字幕不改。若源时钟、演员、声音或引用已变化，同步比较明确拒绝，不猜同名镜头。
+
+Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three.plan` request 为 `sourceSequenceId/occurrenceId/name/angles/variants`，可传 `preview:true`。angles 是已存在的 `{angle:"wide"|"reaction"|"hand",takeId?}`；variants 各含 `mood:"comedy"|"suspense"|"action"`、`firstAngle`、`cuts:[{sourceTimeMs,angle}]` 及可选 `soundNotes:[{kind:"sound-first"|"picture-first"|"hold",sourceTimeMs,note}]`。正好三版，各类型一次。 `three.apply` 带同一 request 和当前工程/会话/修订的 `expectedDigest`；未采纳的计划不写工程。
+
+`inspect` 传 `sequenceId`，可传共同钟 `atMs` 和 `preview:true`；回执包括原长度、每版原画格与共同钟的切点、现有声画说明及准确的可写位置。`cut.apply` 的 request 是 `{sequenceId,occurrenceId,atMs,angle,replaceSourceTimeMs?}`，可用已确认的原切点时刻做回调。保留共用的录音与过渡时钟；自动回调只写所选切点，不会覆盖已手修或被其他序列复用的摄影片段；原批准机位变化后拒绝回调，须重新核对或使用正式相机键；方案当前是原位演法时，用正式相机键改当前镜头。

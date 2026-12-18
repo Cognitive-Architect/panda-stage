@@ -1,5 +1,6 @@
 import { CameraBorrowReceiptSchema } from './cameraBorrow';
 import { VerticalCutReceiptSchema } from './verticalCut';
+import { SceneCutReceiptSchema } from './editorialCameraCut';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from './editorialPresentation';
 import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
@@ -40,6 +41,7 @@ export const EditorialSequenceSchema = z.strictObject({
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
   cameraBorrow: CameraBorrowReceiptSchema.optional(),
   verticalCut: VerticalCutReceiptSchema.optional(),
+  cameraCut: SceneCutReceiptSchema.optional(),
   exchange: z.strictObject({ rate: z.number().finite().positive().max(1000), tracks: z.array(z.strictObject({
     id: z.string(), kind: z.enum(['Video', 'Audio']), name: NameSchema, primary: z.boolean(),
   })).max(128) }).optional(),

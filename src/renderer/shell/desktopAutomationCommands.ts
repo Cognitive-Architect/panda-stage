@@ -3,6 +3,7 @@ import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
+import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../domain/services/EditorialCameraCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -882,6 +883,34 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const view = action.preview ? verticalCutPreview(project, plan.sequenceId, true) : undefined;
       return { ok: true, data: { status: 'planned', ...receipt, planDigest: digest, revision: current.revision,
         previewed: !!view && previewDraft(view.project, view.shotId, 'project', view.geometry) } };
+    }
+    if (command.name === 'editorial.camera-cut') {
+      const { action } = command;
+      if (action.kind === 'cut.apply') {
+        const { project, ...receipt } = editSceneCut(current.project, action.request);
+        editorProjectStore.updateProject(project, '写入摄影切点');
+        return outcome(current.revision, { ...receipt, status: 'applied' });
+      }
+      if (action.kind === 'inspect') {
+        const comparison = loadSceneCutComparison(current.project, action.sequenceId);
+        return { ok: true, data: { ...comparison,
+          ...(action.atMs !== undefined && { location: locateSceneCut(current.project, action.sequenceId, action.atMs) }),
+          previewed: !!action.preview && previewDraft(editorialView(current.project, action.sequenceId), comparison.shotId, 'project',
+            { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: action.atMs ?? comparison.startMs }),
+          revision: current.revision } };
+      }
+      const digest = sceneCutPlanDigest(current.revision, action.request, command.session);
+      if (action.kind === 'three.apply' && action.expectedDigest !== digest)
+        return fail('REVISION_CONFLICT', '试剪范围有变，请重新检查。');
+      const { project, ...receipt } = planSceneCuts(current.project, action.request);
+      if (action.kind === 'three.apply') {
+        editorProjectStore.updateProject(project, '保存三版摄影试剪');
+        return outcome(current.revision, { ...receipt, status: 'applied' });
+      }
+      const comparison = loadSceneCutComparison(project, receipt.sequenceIds[0]);
+      return { ok: true, data: { ...receipt, status: 'planned', comparison, planDigest: digest, revision: current.revision,
+        previewed: !!action.preview && previewDraft(editorialView(project, receipt.sequenceIds[0]), receipt.shotId, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: comparison.startMs }) } };
     }
     if (command.name === 'editorial.presentation') {
       const { action } = command, project = current.project;

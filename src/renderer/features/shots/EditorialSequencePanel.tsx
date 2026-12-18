@@ -1,4 +1,5 @@
 import { VerticalCutPanel } from './VerticalCutPanel';
+import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
@@ -118,6 +119,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
           </li>;
         })}</ol>
         <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}
           saveCaptions={cues => catchEdit(model => saveSequenceSubtitles(model, active.id, cues), '保存作品字幕')}

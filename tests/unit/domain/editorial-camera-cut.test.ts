@@ -1,0 +1,143 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { ProjectSchema } from '../../../src/domain';
+import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../../src/domain/services/EditorialCameraCutService';
+import { editShotTake } from '../../../src/domain/services/ShotTakeService';
+import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
+import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { prepareShotCamera } from '../../../src/domain/shot-camera';
+import { resolveExportScope } from '../../../src/shared/export-types';
+import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
+import { saveAndReopenProject } from '../../helpers/saveAndReopenProject';
+import { sceneCameraCutFixture } from '../../helpers/sceneCameraCutFixture';
+
+it('keeps the original occurrence clock, transition lanes, source performance, subtitle and native audio schedule over all three native edits', async () => {
+  const { base, input, previousId, targetId } = sceneCameraCutFixture();
+  const result = planSceneCuts(base, input);
+  expect(result.project.shots).toEqual(base.shots);
+  expect(result.project.editorialSequences![0]).toEqual(base.editorialSequences![0]);
+  const reopened = await saveAndReopenProject(result.project);
+  const group = loadSceneCutComparison(reopened, result.sequenceIds[0]);
+  expect(group.variants.map(row => row.mood)).toEqual(['comedy', 'suspense', 'action']);
+  expect(group.durationMs).toBe(4500);
+  expect(group.variants[0]!.soundNotes[0]).toMatchObject({ kind: 'sound-first' });
+  const sound = (id: string) => {
+    const view = editorialView(reopened, id);
+    return selectExportAudioGroups(view, resolveExportScope(view, { kind: 'sequence', sequenceId: id }));
+  };
+  const originalSound = sound(input.sourceSequenceId);
+  expect(originalSound.some(row => row.clips.length)).toBe(true);
+  for (const id of result.sequenceIds) {
+    const view = editorialView(reopened, id);
+    expect(sound(id)).toEqual(originalSound);
+    expect(view.editorialSequences!.find(row => row.id === id)?.subtitleCues).toEqual(base.editorialSequences![0]!.subtitleCues);
+    const locations = [800, 1150, 1580, 1600, 2300, 4300].map(ms => mapProjectTime(view, ms));
+    expect(locations.map(row => [row.occurrenceId, row.shotLocalTimeMs, row.transition?.outgoingOccurrenceId])).toEqual(
+      [800, 1150, 1580, 1600, 2300, 4300].map(ms => {
+        const old = mapProjectTime(editorialView(reopened, input.sourceSequenceId), ms);
+        return [old.occurrenceId, old.shotLocalTimeMs, old.transition?.outgoingOccurrenceId];
+      }));
+    expect(locations[0]!.occurrenceId).toBe(previousId);
+    expect(locations[1]!.transition).toMatchObject({ kind: 'dissolve', outgoingOccurrenceId: previousId });
+    expect(locations[2]!.occurrenceId).toBe(targetId);
+  }
+  const samples = result.sequenceIds.map(id => {
+    const view = editorialView(reopened, id);
+    const sample = mapProjectTime(view, 1675);
+    return prepareShotCamera(view, sample.shot!, 'static')(sample.shotLocalTimeMs)?.zoom;
+  });
+  expect(samples).toEqual([1.2, 1, 1.65]);
+  expect(editorialClock(editorialView(reopened, result.sequenceIds[0])).durationMs).toBe(group.durationMs);
+});
+
+it('does not mark another appearance of the same Shot or a mixed transition, and retimes just one declared native cut after reopen', async () => {
+  const { base, input, previousId, targetId } = sceneCameraCutFixture();
+  const result = planSceneCuts(base, input);
+  const reopened = await saveAndReopenProject(result.project), sequenceId = result.sequenceIds[0];
+  expect(locateSceneCut(reopened, sequenceId, 800)).toMatchObject({ occurrenceId: previousId, editable: false });
+  expect(locateSceneCut(reopened, sequenceId, 1150)).toMatchObject({ occurrenceId: targetId, editable: false });
+  expect(() => editSceneCut(reopened, { sequenceId, occurrenceId: targetId, atMs: 800, angle: 'wide' })).toThrow('不在另一次');
+  expect(locateSceneCut(reopened, sequenceId, 1724)).toMatchObject({
+    occurrenceId: targetId, editable: true, cutSourceTimeMs: 1125, cutAtMs: 1725,
+  });
+  const moved = editSceneCut(reopened, { sequenceId, occurrenceId: targetId, atMs: 1724, angle: 'reaction', replaceSourceTimeMs: 1000 });
+  expect(moved.sourceTimeMs).toBe(1125);
+  const summary = loadSceneCutComparison(moved.project, sequenceId);
+  expect(summary.variants[0]!.cuts[0]).toMatchObject({ sourceTimeMs: 1125, atMs: 1725 });
+  expect(summary.variants[2]!.cuts).toEqual([]);
+  expect(moved.project.shots).toEqual(base.shots);
+  expect(moved.project.editorialSequences![0]).toEqual(base.editorialSequences![0]);
+  expect(moved.project.editorialSequences![2]).toEqual(reopened.editorialSequences![2]);
+});
+
+it('rejects an alternate performance or a changed same-project transport anchor and supports Agent plan/play/apply', () => {
+  const { base, input, targetId } = sceneCameraCutFixture(), plan = planSceneCuts(base, input);
+  const wrong = structuredClone(plan.project);
+  wrong.editorialSequences![1]!.occurrences[1]!.dialogueOffsetMs = 90;
+  expect(() => loadSceneCutComparison(ProjectSchema.parse(wrong), plan.sequenceIds[0])).toThrow('引用、源时钟、录音或演员');
+  const nonCamera = structuredClone(base);
+  nonCamera.shotTakes![0]!.takes[1]!.overrides.push({ path: [{ field: 'durationMs' }], value: 3800 });
+  expect(() => planSceneCuts(nonCamera, input)).toThrow('不同的表演');
+  editorProjectStore.open('three-cuts.pandastage', base);
+  try {
+    const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+    const session = { sessionId, projectId: base.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, expectedRevision = before.revision) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'editorial.camera-cut', session, expectedRevision, action },
+    }), (project, _shot, mode, geometry) => mode === 'project' && geometry?.startTimeMs === 1100 && !!project.activeEditorialSequenceId);
+    const inspected = run({ kind: 'three.plan', request: input, preview: true });
+    expect(inspected).toMatchObject({ ok: true, data: { status: 'planned', previewed: true, occurrenceId: targetId } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(run({ kind: 'three.apply', request: { ...input, name: '未检查另一份' }, expectedDigest: sceneCutPlanDigest(before.revision, input, session) })).toMatchObject({ ok: false });
+    const applied = run({ kind: 'three.apply', request: input, expectedDigest: sceneCutPlanDigest(before.revision, input, session) });
+    if (!applied.ok) throw new Error(applied.message);
+    const id = (applied.data.sequenceIds as string[])[0];
+    const now = editorProjectStore.getSnapshot()!;
+    expect(run({ kind: 'inspect', sequenceId: id, atMs: 1675 }, now.revision)).toMatchObject({
+      ok: true, data: { location: { occurrenceId: targetId, editable: true } },
+    });
+    expect(run({ kind: 'cut.apply', request: { sequenceId: id, occurrenceId: targetId, atMs: 1725, angle: 'reaction' } }, now.revision))
+      .toMatchObject({ ok: true, data: { status: 'applied', sourceTimeMs: 1125 } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(now.project);
+  } finally { editorProjectStore.clear(); }
+});
+
+
+it('refuses to rebase the current editable take through inactive overrides', () => {
+  const { base, input, targetId } = sceneCameraCutFixture();
+  const created = planSceneCuts(base, input), sequenceId = created.sequenceIds[0];
+  const active = editShotTake(created.project, created.shotId, { kind: 'switch', takeId: created.receipts[0]!.takeId });
+  const before = mapProjectTime(editorialView(active, sequenceId), 1725).shot?.camera;
+  expect(before).toBeDefined();
+  expect(() => editSceneCut(active, { sequenceId, occurrenceId: targetId, atMs: 1725, angle: 'hand', replaceSourceTimeMs: 1000 }))
+    .toThrow('直接改原生相机键');
+  expect(mapProjectTime(editorialView(active, sequenceId), 1725).shot?.camera).toEqual(before);
+  expect(loadSceneCutComparison(active, sequenceId).variants[0]!.cuts[0]?.sourceTimeMs).toBe(1000);
+});
+
+it('retimes one of two keys without touching the other and refuses a changed originally approved lens', () => {
+  const { base, input, targetId } = sceneCameraCutFixture();
+  const created = planSceneCuts(base, input), sequenceId = created.sequenceIds[0];
+  const getCamera = (project: typeof base) => mapProjectTime(editorialView(project, sequenceId), 1725).shot?.camera;
+  const request = { sequenceId, occurrenceId: targetId, atMs: 1725, angle: 'reaction' as const, replaceSourceTimeMs: 1000 };
+  const before = getCamera(created.project)!;
+  const edited = getCamera(editSceneCut(created.project, request).project)!;
+  expect(edited.keys.map(row => row.timeMs)).toEqual([0, 1125, 1500]);
+  expect(edited.keys[0]).toEqual(before.keys[0]);
+  expect(edited.keys[2]).toEqual(before.keys[2]);
+
+  // Widening the live source would change the closing wide cut, although the generated native take is unchanged.
+  const changed = structuredClone(created.project);
+  changed.shots[0]!.camera = { mode: 'manual', keys: [
+    { timeMs: 0, centerX: 700, centerY: 540, zoom: 1.12, rotationDeg: 0, interpolationToNext: 'step' },
+  ] };
+  const revised = ProjectSchema.parse(changed);
+  expect(getCamera(revised)).toEqual(before);
+  expect(() => editSceneCut(revised, request)).toThrow('来源机位已改变');
+  expect(getCamera(revised)).toEqual(before);
+});

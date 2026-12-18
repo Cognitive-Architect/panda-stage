@@ -41,3 +41,41 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders ducking and recover
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30000);
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders one identical real soundtrack across three editable camera cuts without replaying the repeated source', async () => {
+  const { sceneCameraCutFixture } = await import('../helpers/sceneCameraCutFixture');
+  const { planSceneCuts } = await import('../../src/domain/services/EditorialCameraCutService');
+  const { editorialView } = await import('../../src/domain/selectors/editorialClock');
+  const { rangeGainEnvelope, selectExportAudioGroups } = await import('../../src/domain/selectors/editorialMix');
+  const { resolveExportScope } = await import('../../src/shared/export-types');
+  const { readFile } = await import('node:fs/promises');
+  const { base, input } = sceneCameraCutFixture(), cut = planSceneCuts(base, input);
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-camera-cut-mix-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg', probe = process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe';
+    const source = path.join(directory, 'sync.wav');
+    // A chirp makes accidental restart at a camera switch distinguishable.
+    await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'aevalsrc=sin(2*PI*(180*t+90*t*t)):s=48000:d=4', source]);
+    const adapter = new FFmpegAdapter({ ffmpegPath: executable, ffprobePath: probe });
+    async function render(id: string) {
+      const view = editorialView(cut.project, id);
+      const scope = resolveExportScope(view, { kind: 'sequence', sequenceId: id });
+      const clips = selectExportAudioGroups(view, scope).flatMap(group => group.clips.map(clip => ({
+        clipId: clip.id, assetId: clip.assetId, role: clip.role, sourcePath: source,
+        startMs: clip.startMs + group.startMs - scope.startMs, endMs: clip.endMs + group.startMs - scope.startMs,
+        offsetMs: clip.offsetMs, volume: clip.volume,
+        ...(clip.gainEnvelope ? { gainEnvelope: rangeGainEnvelope(clip.gainEnvelope,
+          group.startMs + clip.startMs, group.startMs + clip.endMs, group.startMs + clip.startMs) } : {}),
+        ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+        ...(clip.reverse ? { reverse: clip.reverse } : {}),
+        ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
+      })));
+      const file = path.join(directory, id + '.wav');
+      await adapter.renderObservationSoundtrack(buildFormalExportAudioMixPlan(scope.durationMs, clips), file, new AbortController().signal);
+      return readFile(file);
+    }
+    const original = await render(input.sourceSequenceId);
+    expect(original.byteLength).toBeGreaterThan(80_000);
+    for (const version of cut.sequenceIds) expect(await render(version)).toEqual(original);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);
