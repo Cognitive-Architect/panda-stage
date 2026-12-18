@@ -361,6 +361,33 @@ export class ProjectResourceImportService {
     });
   }
 
+  /** Opens only the current saved project or a previously approved source-root selection. */
+  async readSavedCameraBorrowSource(projectRoot: string, sourceToken?: string, videoAssetId?: string): Promise<Project> {
+    const root = this.pathService.resolve(projectRoot);
+    if (!sourceToken) {
+      const source = (await this.projectService.openReadOnly(root)).project;
+      if (videoAssetId) {
+        const video = source.assets.find(row => row.kind === 'video' && row.id === videoAssetId);
+        const path = video && await resolveProjectAssetPath(root, video.relativePath);
+        if (!path || !video?.sha256 || (await this.hashService.hashFile(path)).hex !== video.sha256) {
+          throw new Error('参考片已缺失或换版，请重新导入核对后再借用。');
+        }
+      }
+      return source;
+    }
+    const session = this.getSelection(sourceToken);
+    if (!session || session.appearanceImages || session.library || !this.pathService.same(session.targetRoot, root)) {
+      throw new Error('摄影来源选择已失效，请重新选择原工程。');
+    }
+    this.assertTargetSnapshot(root, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
+    if (source.id !== session.sourceProject.id || this.getSelection(sourceToken) !== session) {
+      throw new Error('原工程身份已变更，请重新选择。');
+    }
+    this.assertTargetSnapshot(root, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    return source;
+  }
+
   async readResourceVisual(request: ProjectResourceImportVisualRequest): Promise<ProjectResourceImportVisualResponse> {
     const target = this.pathService.resolve(request.projectRoot);
     const session = this.getSelection(request.sourceToken);

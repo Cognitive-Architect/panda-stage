@@ -1,4 +1,5 @@
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
+import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planPropHandoff } from '../../domain/services/PropHandoffService';
@@ -595,6 +596,43 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return editorProjectStore.getSnapshot()!.revision;
       },
     });
+    if (command.name === 'editorial.camera-borrow') {
+      const { action } = command;
+      if (action.kind === 'inspect') {
+        const sequence = current.project.editorialSequences?.find(row => row.id === action.sequenceId);
+        const receipt = sequence?.cameraBorrow;
+        if (!sequence || !receipt) return fail('NOT_FOUND', '没有保存的摄影借用回执。');
+        const previewed = action.preview ? previewDraft({ ...current.project, activeEditorialSequenceId: sequence.id }, receipt.targetShotId,
+          'project', { ...receipt.targetSize, fit: receipt.targetFit === 'crop' ? 'cover' : 'contain' }) : false;
+        return { ok: true, data: { sequenceId: sequence.id, name: sequence.name, receipt, occurrences: sequence.occurrences,
+          previewed, revision: current.revision } };
+      }
+      const reference = request.cameraBorrowReference;
+      if (action.kind === 'source' || !reference || reference.provenance.kind !== action.source.kind) {
+        return fail('INVALID_REQUEST', '未获得已核对的保存来源，请重新选择。');
+      }
+      const planDigest = cameraBorrowPlanDigest(reference, action.target, current.revision, command.session);
+      if (action.kind === 'apply' && action.expectedPlanDigest !== planDigest) {
+        return fail('REVISION_CONFLICT', '来源、目标或画幅已变更；请重新检查同一摄影方案。');
+      }
+      const selection = action.source, identity = reference.provenance;
+      if (selection.kind === 'manual-video' && (identity.kind !== 'manual-video' ||
+          !current.project.assets.some(asset => asset.id === selection.assetId && asset.kind === 'video' &&
+            asset.sha256 === identity.sha256))) {
+        return fail('REVISION_CONFLICT', '手标对应的视频版本已变化。');
+      }
+      const plan = planCameraBorrow(current.project, reference, action.target);
+      if (plan.status === 'unmatched') return { ok: true, data: { ...plan, revision: current.revision } };
+      const { project, ...receipt } = plan;
+      if (action.kind === 'plan') {
+        const output = action.target.output;
+        const preview = action.previewInEditor ? previewDraft({ ...project, activeEditorialSequenceId: plan.sequenceId },
+          action.target.shotId, 'project', output && { width: output.width, height: output.height, fit: output.fit === 'crop' ? 'cover' : 'contain' }) : false;
+        return { ok: true, data: { ...receipt, planDigest, previewed: preview, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '借鉴取景与切点');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
     if (command.name === 'motion.template.plan' || command.name === 'motion.template.apply') {
       const { shotId, layerId, edit } = command;
       const project = edit.kind === 'expression'

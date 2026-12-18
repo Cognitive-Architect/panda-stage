@@ -1,4 +1,5 @@
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
+import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { DoorGripControl } from '../features/properties/DoorGripControl';
 import { PropHandoffControl } from '../features/properties/PropHandoffControl';
@@ -1240,6 +1241,8 @@ export function RightInspector({
     <>
       {inspectorHeading}
       <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      {snapshot && <CameraBorrowControl key={currentShot.id} snapshot={snapshot} shot={currentShot}
+        timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />}
       {snapshot ? (
         <SharedSceneInspectorSection
           snapshot={snapshot}

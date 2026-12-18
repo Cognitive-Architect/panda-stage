@@ -1,3 +1,4 @@
+import { CameraBorrowReceiptSchema } from './cameraBorrow';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from './editorialPresentation';
 import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
@@ -36,6 +37,7 @@ export const EditorialSequenceSchema = z.strictObject({
   audioMix: EditorialAudioMixSchema.optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
+  cameraBorrow: CameraBorrowReceiptSchema.optional(),
   exchange: z.strictObject({ rate: z.number().finite().positive().max(1000), tracks: z.array(z.strictObject({
     id: z.string(), kind: z.enum(['Video', 'Audio']), name: NameSchema, primary: z.boolean(),
   })).max(128) }).optional(),

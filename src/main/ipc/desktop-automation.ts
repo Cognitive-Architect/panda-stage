@@ -1,5 +1,7 @@
 import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
+import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
+import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
@@ -330,6 +332,7 @@ export async function startDesktopAutomation(options: {
   };
   openRehearsalObservation?: (filePath: string) => Promise<string>;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
+  readSavedCameraBorrowSource?: (projectRoot: string, sourceToken?: string, videoAssetId?: string) => Promise<import('../../domain').Project>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
@@ -2377,6 +2380,33 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'editorial.camera-borrow' && command.action.kind !== 'inspect') {
+        const read = options.readSavedCameraBorrowSource;
+        if (!read || command.session.sessionId !== sessionId) {
+          reply(failure('UNAVAILABLE', '摄影来源或项目会话不可用。')); return;
+        }
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const token = action.kind === 'source' ? action.sourceToken
+            : action.source.kind === 'saved-camera' ? action.source.sourceToken : undefined;
+          const videoAssetId = action.kind !== 'source' && action.source.kind === 'manual-video' ? action.source.assetId : undefined;
+          void read(scope.root, token, videoAssetId).then(saved => {
+            if (!token && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
+            if (socket.destroyed) return;
+            if (action.kind === 'source') {
+              reply({ ok: true, data: cameraBorrowCatalog(saved) }); return;
+            }
+            const reference = cameraBorrowReference(saved, action.source);
+            if (action.kind === 'apply' && action.expectedPlanDigest !==
+                cameraBorrowPlanDigest(reference, action.target, command.expectedRevision, command.session)) {
+              reply(failure('REVISION_CONFLICT', '来源、目标或画幅已变更；请重新检查同一摄影方案。')); return;
+            }
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, undefined, undefined, undefined, reference);
+          }).catch(error => reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 800))));
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
         const { observeAfter, candidateId, acceptPartialMedia } = command.action;
         if (command.session.sessionId !== sessionId) {
@@ -2499,7 +2529,8 @@ export async function startDesktopAutomation(options: {
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true,
-        bindLateDirector?: (requestId: string, senderId: number) => void): void {
+        bindLateDirector?: (requestId: string, senderId: number) => void,
+        cameraBorrowReference?: CameraBorrowReference): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, bindLateDirector
@@ -2534,6 +2565,7 @@ export async function startDesktopAutomation(options: {
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),
             ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
+            ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

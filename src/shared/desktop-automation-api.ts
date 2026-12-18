@@ -1,4 +1,5 @@
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
+import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { PropHandoffSchema } from '../domain/models/propHandoff';
@@ -815,7 +816,16 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,
+  expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('source'), sourceToken: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid(), preview: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('plan'), source: CameraBorrowSourceSchema, target: CameraBorrowTargetSchema, previewInEditor: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('apply'), source: CameraBorrowSourceSchema, target: CameraBorrowTargetSchema,
+      expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
+  ]) });
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
+  DesktopCameraBorrowSchema,
   DesktopRehearsalSchema,
   characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('impact.rework.plan'),
@@ -1558,6 +1568,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   productionMediaImport: z.literal(true).optional(),
   productionRecoveryRequestId: z.uuid().optional(),
   directEditOperationId: z.uuid().optional(),
+  cameraBorrowReference: CameraBorrowReferenceSchema.optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
@@ -1570,6 +1581,7 @@ export const DesktopProductionComparisonWorkbenchSchema = z.strictObject({
 });
 
 export const DesktopRehearsalWorkbenchCommandSchema = z.union([
+  DesktopCameraBorrowSchema,
   DesktopRehearsalSchema,
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,

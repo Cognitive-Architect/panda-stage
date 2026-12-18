@@ -8,6 +8,17 @@
 
 `node $PandaCli capabilities` 列出当前版本注册的命令及其类型；`node $PandaCli help dialogue.update` 返回该命令的 JSON Schema。结果包含已注册命令的当前可用性、受限原因或未知状态；示例不含凭据。能查询命令不表示已打开工程，也不保证每个对象、时间点或工作模式都允许执行；正式校验仍在应用内。除行内 JSON 和 stdin（`-`）外，参数可以通过 `--params-file <UTF-8 JSON 文件>` 提供。当前脚本仍需要 Node.js。
 
+## 只借取景与切点（M38）
+
+在相机检查器的「只借取景与切点」读取当前工程的保存版，或由原有工程选择器选另一保存工程。选三段连续硬切和其中一个事件标记，再为新戏选准确的对应标记；明确选择当前帧也可手动对齐。已有授权并导入保存的视频可手标三处取景和两个切点：这是创作者的手标时间与景别，不是自动识别。Main 读取保存来源；外片缺失或实际文件摘要与登记版本不符则不借用。
+
+只建一个相机方案和一条独立的三段原生剪辑，原镜头、角色、动作、对白和已有剪辑均不变。取景围绕新戏相机的事件中心，用相对运镜和选定预览／输出画幅重构，不抄旧画面的绝对像素。竖屏或方形裁切不会改工程画布，保存的方案记录画幅；正式导出时使用相同输出画幅。密集运镜为目标时钟上的可编辑取样，密度与时间碰撞可能合并样点，不是源关键帧一一复制。占位、倒放或叠化不冒充两个硬切。选择已有剪辑引用时，非零对白偏移、混音、字幕、呈现或范围覆盖，以及不能保持原播放时钟的分段，都保留为未配对，须另选无冲突范围；不会无声丢弃。没有匹配或切点超出段落时返回未配对原因和原切点偏移；可另选标记、区间或用手动位置。保存后可在检查器查看来源并原速回放；要改运镜，切到新摄影镜头方案，用常规相机键编辑。
+
+Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
+- `action.kind:"source"` 读取保存版可选三段、事件目录；跨工程传原有选择器发的 `sourceToken`。
+- `kind:"plan"` 传 `source` 和 `target`；可填 `previewInEditor:true`。保存来源 `source:{kind:"saved-camera",sourceToken?,sequenceId?,firstId,anchorEntryId,markerId}` 选择三段的首段、原锚事件所在的段和事件。无序列时用默认镜头顺序，段标识是镜头 ID。外片 `source:{kind:"manual-video",assetId,authorizedReference:true,startMs,endMs,eventMs,cuts:[a,b],labels:[a,b,c],samples:[a,b,c]}` 每处手标 `{timeMs,u,v,zoom,rotationDeg}`；三个时间为段首和两个切点。
+- `target:{shotId,sequenceId?,occurrenceId?,markerId?,manualTargetMs?,output?}`；选择现有引用需同时给序列和引用 ID，事件与手调位置二选一。用 `output:{width,height,fit:"fit"|"crop"}` 指定新画幅，省略为舞台画幅。先看 `unmatched` 原因或 `planned` 合成回执。 `kind:"apply"` 带同一来源、目标及计划的 `expectedPlanDigest` 才写入；来源、目标事件、引用或画幅有变化都须重新预览。 `kind:"inspect"` 用 `sequenceId` 查看落盘来源与切点，选填 `preview:true` 可重放已保存方案。
+
 ## 连续交互：常驻 CLI
 
 把同一个安装版启动器作为子进程启动：`panda-live.cmd --session-file <当前会话文件> stream`。一次性调用保持原样。向 stdin 逐行写 UTF-8 JSON，从 stdout 逐行读取 `{id,result,timing?}`；等返回同一 id 后再推进依赖操作。输入 EOF 正常退出。每行一个正式命令，不向 stdin 写凭据。

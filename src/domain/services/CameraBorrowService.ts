@@ -1,0 +1,212 @@
+import { fitExportRectangle } from '../../shared/export-output-profile';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import {
+  CameraBorrowReferenceSchema, CameraBorrowTargetSchema, type CameraBorrowReference, type CameraBorrowSource, type CameraBorrowTarget,
+} from '../models/cameraBorrow';
+import { assertShotEditable } from '../models/shotFinal';
+import type { Project } from '../models/project';
+import type { Shot } from '../models/shot';
+import type { ShotCameraKey } from '../models/shotCamera';
+import { prepareShotCamera } from '../shot-camera';
+import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
+import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
+import { resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { saveEditorialSequence } from './EditorialSequenceService';
+
+type Sample = CameraBorrowReference['segmentSamples'][number][number];
+const fingerprint = (data: unknown) => bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(data))));
+const bounded = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
+const normalizedRotation = (deg: number) => ((deg % 360 + 540) % 360) - 180;
+const idOf = (span: EditorialSpan) => span.occurrence?.id ?? span.shot.id;
+const inSource = (span: EditorialSpan, timeMs: number) =>
+  timeMs >= span.sourceInMs && timeMs < span.sourceOutMs;
+
+/** Approval is bound to the same verified source, target clock and open editor snapshot. */
+export function cameraBorrowPlanDigest(reference: CameraBorrowReference, target: CameraBorrowTarget,
+  revision: number, session: { sessionId: string; projectId: string; instanceId: number }): string {
+  const { sessionId, projectId, instanceId } = session;
+  return fingerprint({ contract: 'camera-borrow-plan-1', source: reference.referenceDigest,
+    target: CameraBorrowTargetSchema.parse(target), revision, sessionId, projectId, instanceId });
+}
+
+export function cameraBorrowCatalog(saved: Project) {
+  const ids = [undefined, ...(saved.editorialSequences ?? []).map(row => row.id)];
+  return { projectId: saved.id, projectName: saved.name, updatedAt: saved.updatedAt, sequences: ids.slice(0, 25).map(sequenceId => {
+    const sequence = saved.editorialSequences?.find(row => row.id === sequenceId);
+    const { spans } = editorialClock(editorialView(saved, sequenceId));
+    return { sequenceId, label: sequence?.name ?? '默认镜头顺序', entries: spans.slice(0, 128).map(span => ({
+      id: idOf(span), shotId: span.shot.id, label: span.shot.name, startMs: span.startMs, endMs: span.endMs,
+      markers: (span.shot.timelineMarkers ?? []).filter(row => inSource(span, row.timeMs)).slice(0, 40)
+        .map(({ id, name, timeMs }) => ({ id, name, timeMs })),
+    })) };
+  }) };
+}
+
+export function cameraBorrowReference(saved: Project, input: CameraBorrowSource): CameraBorrowReference {
+  const ready = (value: Omit<CameraBorrowReference, 'referenceDigest'>) =>
+    CameraBorrowReferenceSchema.parse({ ...value, referenceDigest: fingerprint(value) });
+  if (input.kind === 'manual-video') {
+    const clip = saved.assets.find(row => row.id === input.assetId && row.kind === 'video');
+    if (clip?.kind !== 'video' || !clip.sha256 || !clip.width || !clip.height ||
+      input.endMs > (clip.durationMs ?? 0) || input.samples[0].timeMs !== input.startMs ||
+      input.samples[1].timeMs !== input.cuts[0] || input.samples[2].timeMs !== input.cuts[1]) {
+      throw new Error('请选择已保存、可核对版本的授权视频；三处手标分别对应开始与两个切点。');
+    }
+    return ready({ provenance: { kind: 'manual-video', assetId: clip.id, assetName: clip.name, sha256: clip.sha256 },
+      size: { width: clip.width, height: clip.height }, startMs: input.startMs, endMs: input.endMs, anchorMs: input.eventMs,
+      cuts: input.cuts, labels: input.labels, segmentSamples: [[input.samples[0]], [input.samples[1]], [input.samples[2]]] });
+  }
+  const view = editorialView(saved, input.sequenceId);
+  const { spans } = editorialClock(view);
+  const index = spans.findIndex(span => idOf(span) === input.firstId);
+  const section = index < 0 ? [] : spans.slice(index, index + 3);
+  const [a, b, c] = section;
+  const range = saved.editorialSequences?.find(row => row.id === input.sequenceId)?.range;
+  if (!a || !b || !c || a.endMs !== b.startMs || b.endMs !== c.startMs ||
+      section.some(span => span.reverse || span.transitionMs || span.occurrence?.exchange?.gap ||
+        !!span.occurrence?.dialogueOffsetMs && (span.shot.camera?.mode === 'speaker-focus' || span.shot.camera?.mode === 'hybrid')) ||
+      spans[index + 3]?.transitionMs || range && (a.startMs < range.startMs || c.endMs > range.endMs)) {
+    throw new Error('请选择原序列中实际放映的连续三段，不含占位、重叠、倒放或范围外画面；带对白偏移的自动跟拍需先确认。');
+  }
+  const anchorSpan = section.find(span => idOf(span) === input.anchorEntryId);
+  const anchor = anchorSpan?.shot.timelineMarkers?.find(marker => marker.id === input.markerId);
+  if (!anchorSpan || !anchor || !inSource(anchorSpan, anchor.timeMs)) throw new Error('原标记不在选中三段的实际放映范围内。');
+  const sampleSpan = (span: EditorialSpan): Sample[] => {
+    const camera = prepareShotCamera(saved, span.shot, 'static');
+    const interior = (span.shot.camera?.keys ?? []).filter(key => key.timeMs > span.sourceInMs && key.timeMs < span.sourceOutMs - 1);
+    if (interior.length > 20) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
+    const authored = new Set([span.sourceInMs, Math.floor((span.sourceInMs + span.sourceOutMs) / 2),
+      ...interior.flatMap(key => [key.timeMs - 1, key.timeMs]), span.sourceOutMs - 1]);
+    if (authored.size > 24) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
+    const projected = new Map<number, Sample>();
+    for (const ms of [...authored].sort((x, y) => x - y)) {
+      const sample = camera(ms);
+      const timeMs = Math.round(editorialTimeForSource(span, ms));
+      if (timeMs >= span.endMs) continue;
+      projected.set(timeMs, { timeMs, u: (sample?.centerX ?? saved.width / 2) / saved.width,
+        v: (sample?.centerY ?? saved.height / 2) / saved.height, zoom: sample?.zoom ?? 1,
+        rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0) });
+    }
+    return [...projected.values()];
+  };
+  return ready({ provenance: { kind: 'saved-camera', projectId: saved.id, projectName: saved.name, updatedAt: saved.updatedAt,
+    sequenceId: input.sequenceId, firstId: input.firstId, anchorEntryId: input.anchorEntryId, markerId: input.markerId },
+    size: { width: saved.width, height: saved.height }, startMs: a.startMs, endMs: c.endMs, anchorMs: Math.round(editorialTimeForSource(anchorSpan, anchor.timeMs)),
+    cuts: [b.startMs, c.startMs],
+    ...(anchor.footContact && { sourceFoot: { side: anchor.footContact.side, phase: anchor.footContact.phase } }), anchors: [idOf(a), idOf(b), idOf(c)],
+    labels: [a.shot.name, b.shot.name, c.shot.name], segmentSamples: [sampleSpan(a), sampleSpan(b), sampleSpan(c)] });
+}
+
+/** Construct only a new camera-only take and a three-occurrence native editorial draft.
+ * The target Shot, its other takes, assets, clips, and prior sequences are not changed. */
+export function planCameraBorrow(project: Project, reference: CameraBorrowReference, target: CameraBorrowTarget,
+  createId = () => crypto.randomUUID()) {
+  const original = project.shots.find(row => row.id === target.shotId);
+  if (!original || original.sharedSceneLink) throw new Error('请选择可留独立摄影方案的目标镜头。');
+  assertShotEditable(project, original.id);
+  const targetSequence = target.sequenceId ? project.editorialSequences?.find(row => row.id === target.sequenceId) : undefined;
+  const targetSpans = targetSequence ? editorialClock(editorialView(project, targetSequence.id)).spans : [];
+  const targetSpan = target.occurrenceId ? targetSpans.find(row => row.occurrence?.id === target.occurrenceId && row.shot.id === original.id) : undefined;
+  const performance: Shot = targetSpan?.shot ?? original;
+  const marker = performance.timelineMarkers?.find(row => row.id === target.markerId);
+  const sourceIn = targetSpan?.sourceInMs ?? 0, sourceOut = targetSpan?.sourceOutMs ?? original.durationMs;
+  const rate = targetSpan?.rate ?? 1;
+  const requestedAnchor = marker?.timeMs ?? target.manualTargetMs;
+  const targetAnchor = marker?.timeMs ?? (target.manualTargetMs === undefined ? undefined
+    : resolveTimelineFrameTime(target.manualTargetMs, original.durationMs, project.fps));
+  const remaining = { sourceAnchorMs: reference.anchorMs, cutOffsetsMs: reference.cuts.map(ms => ms - reference.anchorMs),
+    sourceOrder: reference.labels, range: { startMs: sourceIn, endMs: sourceOut }, framing: 'relative-to-target' };
+  const unmatched = (reason: string) => ({ status: 'unmatched' as const, reason, ...remaining });
+  if (target.occurrenceId && (!targetSpan || targetSpan.reverse || targetSpan.transitionMs ||
+      targetSpan.occurrence?.exchange?.gap || targetSpans[targetSpan.index + 1]?.transitionMs)) {
+    return unmatched('目标引用已失效，或含占位、倒放、重叠转场；请选择原有向前的单段。');
+  }
+  if (targetSpan?.occurrence?.dialogueOffsetMs || targetSequence?.audioMix || targetSequence?.subtitleCues?.length ||
+      targetSequence?.presentations?.length || targetSequence?.range) {
+    return unmatched('该剪辑有对白偏移、混音、字幕、呈现或范围覆盖；暂不自动拆分，以免改变新戏的声音或播放范围。');
+  }
+  if (requestedAnchor === undefined || requestedAnchor < sourceIn || requestedAnchor >= sourceOut ||
+      targetAnchor === undefined || targetAnchor < sourceIn || targetAnchor >= sourceOut || target.markerId && !marker)
+    return unmatched('目标中没有明确匹配事件；请选择同一事件的本地标记，或手动指定目标帧。');
+  if (marker && reference.sourceFoot && (!marker.footContact || marker.footContact.side !== reference.sourceFoot.side ||
+      marker.footContact.phase !== reference.sourceFoot.phase)) {
+    return unmatched('新标记与原片落脚的侧别或阶段不同；保留未配对项，可选择对应标记或手调。');
+  }
+  const clock = (ms: number) => targetAnchor + (ms - reference.anchorMs) * rate;
+  const quantize = (ms: number) => resolveTimelineFrameTime(ms, original.durationMs, project.fps);
+  const proposed = reference.cuts.map(clock);
+  if (proposed.some(ms => ms <= sourceIn || ms >= sourceOut)) return unmatched('映射后至少一个切点超出选段；可改选目标段、事件或手调切点。');
+  const [cutA, cutB] = proposed.map(quantize) as [number, number];
+  if (!(sourceIn < cutA && cutA < cutB && cutB < sourceOut)) return unmatched('切点落在同一输出帧或边界；请为两个切点留出空间。');
+  const targetCamera = prepareShotCamera(project, performance, 'static')(targetAnchor);
+  const center = { x: targetCamera?.centerX ?? project.width / 2, y: targetCamera?.centerY ?? project.height / 2 };
+  const relativeBase = reference.segmentSamples[0][0]!;
+  const output = target.output ?? { width: project.width, height: project.height, fit: 'fit' as const };
+  const projection = fitExportRectangle(project.width, project.height, output.width, output.height, output.fit);
+  const visibleWidth = Math.min(project.width, output.width / projection.scale);
+  const visibleHeight = Math.min(project.height, output.height / projection.scale);
+  const commonScale = Math.min(visibleWidth / reference.size.width, visibleHeight / reference.size.height);
+  const aspectChanged = reference.size.width * output.height !== reference.size.height * output.width;
+  const starts = [sourceIn, cutA, cutB], ends = [cutA, cutB, sourceOut];
+  // Split only at exact editorial millisecond boundaries. A rounded split
+  // may otherwise reset sub-millisecond rate phase or add/remove a tick.
+  const parentDuration = Math.max(1, Math.round((sourceOut - sourceIn) / rate));
+  const deltas = [cutA, cutB].map(value => (value - sourceIn) / rate);
+  const splitDuration = starts.reduce((sum, start, index) => sum + Math.max(1, Math.round((ends[index]! - start) / rate)), 0);
+  if (deltas.some(delta => Math.abs(delta - Math.round(delta)) > 1e-8) || splitDuration !== parentDuration) {
+    return unmatched('现有速率下两个切点不能保持原播放时钟；请选择可整分的标记或手调位置。');
+  }
+  const keys: ShotCameraKey[] = [];
+  let skippedSamples = 0;
+  reference.segmentSamples.forEach((samples, index) => {
+    const first = starts[index]!, stop = ends[index]!;
+    const poses = new Map<number, Sample>([[first, samples[0]!]]);
+    for (const sample of samples.slice(1)) {
+      const mapped = quantize(clock(sample.timeMs));
+      if (mapped > first && mapped < stop) {
+        if (poses.has(mapped)) skippedSamples++;
+        poses.set(mapped, sample);
+      } else skippedSamples++;
+    }
+    const segment = [...poses.entries()].sort(([a], [b]) => a - b);
+    for (const [i, [timeMs, sample]] of segment.entries()) {
+      keys.push({ timeMs, centerX: center.x + bounded((sample.u - relativeBase.u) * reference.size.width * commonScale, -project.width, project.width),
+        centerY: center.y + bounded((sample.v - relativeBase.v) * reference.size.height * commonScale, -project.height, project.height),
+        zoom: bounded(sample.zoom, .05, 20),
+        rotationDeg: normalizedRotation((targetCamera?.rotationDeg ?? 0) + sample.rotationDeg - relativeBase.rotationDeg),
+        interpolationToNext: i === segment.length - 1 ? 'step' : 'linear' });
+    }
+  });
+  if (!keys.length) return unmatched('没有可写入的影像构图。');
+  if (keys[0]!.timeMs !== 0) keys.unshift({ ...keys[0]!, timeMs: 0, interpolationToNext: 'step' });
+  // Only the dedicated native take receives these ordinary editable Camera keys.
+  const currentSet = project.shotTakes?.find(row => row.shotId === original.id);
+  const takeId = createId(), liveId = currentSet?.activeId ?? createId(), sequenceId = createId();
+  const prefix = '借鉴摄影 · ' + original.name.slice(0, 48);
+  const takeNames = new Set(currentSet?.takes.map(row => row.name));
+  let name = prefix;
+  for (let n = 2; takeNames.has(name); n++) name = prefix + ' ' + n;
+  const staged: Shot = { ...performance, camera: { mode: 'manual', keys } };
+  const set = { shotId: original.id, activeId: liveId, takes: [...(currentSet?.takes ?? [{ id: liveId, name: '原版', overrides: [] }]),
+    { id: takeId, name, overrides: shotTakeOverrides(original, staged) }] };
+  // Verify the formal Take resolver, not just the staged object.
+  const appliedTake = readShotTake(original, set.takes.at(-1)!.overrides);
+  if (appliedTake.camera?.keys.length !== keys.length) throw new Error('无法保存可编辑摄影键。');
+  const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id), set] };
+  const occurrences = starts.map((sourceInMs, index) => ({
+    id: createId(), shotId: original.id, takeId, sourceInMs, sourceOutMs: ends[index]!, ...(rate !== 1 && { rate }),
+  }));
+  const placements = placeEditorialOccurrences(occurrences);
+  if (placements[1]?.startMs !== Math.round(deltas[0]!) || placements[2]?.startMs !== Math.round(deltas[1]!) ||
+      placements.at(-1)?.endMs !== parentDuration) return unmatched('正式剪辑时钟未能保持，不生成草稿。');
+  const next = saveEditorialSequence(withTake, { id: sequenceId, name, occurrences, cameraBorrow: {
+    source: reference.provenance, referenceDigest: reference.referenceDigest, sourceSize: reference.size,
+    targetSize: { width: output.width, height: output.height }, targetFit: output.fit, sourceAnchorMs: reference.anchorMs, sourceCuts: reference.cuts,
+    targetAnchorMs: targetAnchor, targetCuts: [cutA, cutB], targetShotId: original.id, takeId, targetMarkerId: marker?.id,
+    targetOccurrenceId: target.occurrenceId, sourceEntryIds: reference.anchors, sourceLabels: reference.labels, alignment: marker ? 'exact-event' : 'manual', framing: 'relative-to-target',
+  } });
+  return { status: 'planned' as const, project: next, sequenceId, takeId, referenceDigest: reference.referenceDigest,
+    targetCuts: [cutA, cutB], targetAnchorMs: targetAnchor, aspectChanged, skippedSamples, ...remaining };
+}

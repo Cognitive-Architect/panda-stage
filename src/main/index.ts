@@ -1220,6 +1220,7 @@ async function initialize(): Promise<void> {
           return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
         }
       },
+      readSavedCameraBorrowSource: (root, token, video) => projectResourceImportService.readSavedCameraBorrowSource(root, token, video),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')
