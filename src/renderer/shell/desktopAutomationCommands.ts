@@ -1,3 +1,4 @@
+import { planPropRebound } from '../../domain/services/PropReboundService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -597,6 +598,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'prop.rebound.plan' || command.name === 'prop.rebound.apply') {
+      const plan = planPropRebound(current.project, { shotId: command.shotId, ...command.input });
+      if (plan.status === 'constraint') return { ok: true, data: { ...plan, revision: current.revision } };
+      const { project, ...receipt } = plan;
+      if (command.name === 'prop.rebound.plan') return { ok: true, data: { ...receipt, revision: current.revision } };
+      editorProjectStore.updateProject(project, '编排道具单次接触');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'character.steps.apply') {
       const next = planCharacterSteps(current.project, command);

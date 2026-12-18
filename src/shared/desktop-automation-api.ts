@@ -1,5 +1,6 @@
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
+import { PropReboundInputSchema } from '../domain/models/propRebound';
 import { MAX_GAIT_STEPS } from '../domain/models/gaitRhythm';
 import { FootContactObservationSchema, MAX_REFERENCE_FOOT_ANCHORS, ReferenceFootAnchorSchema, ReferenceShoeAnchorsSchema } from '../domain/models/footContactObservation';
 import { LayerContactKindSchema, LayerContactPointSchema } from '../domain/models/layerContactMark';
@@ -808,6 +809,10 @@ export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsa
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
   characterSteps.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('prop.rebound.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: PropReboundInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: PropReboundInputSchema.omit({ shotId: true }) }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),

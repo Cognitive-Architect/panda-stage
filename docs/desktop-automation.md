@@ -51,6 +51,9 @@
 
 Agent 使用同一 `rehearsal.start / derive` 操作 `foot-contact.rehearse`，传 `shotId / markerId / sourceEventId / footBoneId / heelLiftDeg / delayFrames`，支撑面在其他图层时传 `supportLayerId`，沿已画的地面线时还传 `supportMarkId`。达不到的版本不会清空可用候选，回执列出减量方案或未找到可行版本。开始时声明 `allowSharedDefinitions: true`，用原版与候选真实预览；采纳前显式复核角色动作库影响，再传 `authorizeSharedImpact: true`。原动作、其他循环及其他镜头不写入。
 
+道具单次回弹（M23）在检查器的「道具飞行与回弹」与 `prop.rebound.plan` / `prop.rebound.apply` 共用。先用画布接触标记在桌上画支撑线、在盘上标落点（线标记取中点）。命令传 `session / expectedRevision / shotId / input`；`input` 包含 `layerId / startFrame / releaseDelayFrames / landingFrame / plate:{layerId,markId} / reaction / weight / elasticity / friction / holdFrames`，可选 `table:{layerId,markId} / lockedContactFrame / keepHold / reactionDelayFrames / replaceInside`。帧号从 0 起，`reaction` 支持 `graze / block / impact / rebound / pass-through`。只处理显式目标：没点名的物件不碰撞，桌面异深度不强制接触。只读计划返脱手、接触、回弹顶点、落盘帧及该落点；时间不足返回排布建议，不改变锁定拍或自动让步。按同一工程修订明确应用后，对象位移键可照常编辑、保存和撤销；选段已有位移键须显式允许替换，绑定对白的键不覆盖。回执的实际接触帧可给下游声画联动使用，本命令不生成声音。
+
+
 ## 正式画面观察
 
 `observe.frames` 支持最多 12 个样本和可选 `region:{x,y,width,height}`。区域用输出像素坐标，软件先按正式动画、镜头、遮罩和字幕合成，再从完整像素裁切；不会把孤立图层冒充场景。对照已有已完成观察时传 `compareToJobId`，保持同一工程实例、镜头、帧序列、机位模式、输出尺寸及区域；回执配对实际文件和求值状态。旧图已释放就标不可用，当前图不会冒充旧图。对照和区域是观察功能，不改变正式导出。

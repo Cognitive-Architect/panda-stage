@@ -1,3 +1,4 @@
+import { PropReboundControl } from '../features/properties/PropReboundControl';
 import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
@@ -914,6 +915,8 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl
