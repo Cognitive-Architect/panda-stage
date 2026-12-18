@@ -1,3 +1,4 @@
+import { SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve } from './series-assembly-api';
 import { z } from 'zod';
 import { CharacterActionEventSchema } from '../domain/models/character-performance-event';
 
@@ -165,7 +166,7 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query, ...voiceActions]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -181,6 +182,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
   scope: z.strictObject({ kind: z.literal('work'), episodeId: id }), excluded: z.boolean(),
 });
 export const WorkbenchPerformanceCommandSchema = z.union([
+  SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve,
   projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
   previewRemoval, clearPerformance, workbenchQuery, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);

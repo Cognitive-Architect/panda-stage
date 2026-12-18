@@ -1,4 +1,5 @@
 import { SeriesVoicePanel } from './SeriesVoicePanel';
+import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
 import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
@@ -205,6 +206,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
+      <SeriesAssemblyPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision, shotId])}
+        project={snapshot.project} shotId={shotId} editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesIdentityPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesVoicePanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}

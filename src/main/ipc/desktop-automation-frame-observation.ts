@@ -1275,6 +1275,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
         samples: { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion });
     },
+    async readSavedStill(jobId: string) {
+      const job = jobs.get(jobId);
+      if (!job?.saved) return;
+      await job.completion;
+      if (job.status !== 'completed' || job.frames?.length !== 1) return;
+      const bytes = await readCapturedFrame(job, job.frames[0]!.path);
+      return bytes && `data:image/png;base64,${bytes.toString('base64')}`;
+    },
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const batch = batches.get(jobId);
       if (batch?.mode !== 'continuous' || batch.scope.root !== root || batch.revision !== expectedRevision ||

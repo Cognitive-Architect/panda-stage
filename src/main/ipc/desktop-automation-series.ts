@@ -21,6 +21,9 @@ import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
 import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
+import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
+import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
+import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
 const ProjectionSchema = z.strictObject({
@@ -44,6 +47,7 @@ const SeriesStoreSchema = z.strictObject({
   series: z.array(z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
+    assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
   })),
 });
 type Store = z.infer<typeof SeriesStoreSchema>;
@@ -384,7 +388,7 @@ function statusOf(resource: Resource): Resource['status'] {
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
-  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
+  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill'>>;
   exportUsesJobId?: (jobId: string) => boolean;
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
@@ -397,6 +401,7 @@ export function createDesktopAutomationSeries(options: {
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
+  const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, options.userData);
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
   let tail: Promise<unknown> = Promise.resolve();
   const read = async () => await readBoundedJsonFile(filename, MAX_STORE_BYTES, SeriesStoreSchema, 'Series continuity') ??
@@ -433,6 +438,7 @@ export function createDesktopAutomationSeries(options: {
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
       command.action === 'identity-list' || command.action === 'preview-identity-split' ||
+      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' ||
       (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
@@ -532,6 +538,11 @@ export function createDesktopAutomationSeries(options: {
       } else if (isIdentityOperation(command)) {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
         if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
+      } else if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
+        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+        if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
+          (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
+          return reject('请在当前已保存的分集中核对组合。');
       } else if (!forTarget) {
         const recordId = 'resourceRecordId' in command ? command.resourceRecordId : null;
         const resourceEpisode = command.action === 'save-resource' ? command.resource.episodeId :
@@ -596,6 +607,111 @@ export function createDesktopAutomationSeries(options: {
           };
         }),
       });
+    }
+    if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
+      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+      const active = series.episodes.find(row => row.episodeId === command.episodeId);
+      if (!active) return reject('当前分集未关联系列。');
+      const rows = series.assemblies ?? [];
+      const prior = 'recordId' in command ? rows.find(row => row.id === command.recordId) : undefined;
+      if (command.action === 'list-assemblies') return ok({ assemblies: rows.slice().reverse() });
+      if (command.action === 'withdraw-assembly') {
+        if (!prior || prior.episodeId !== active.episodeId) return reject('只有原分集可撤回这个组合。');
+        if (prior.status !== 'withdrawn') {
+          prior.status = 'withdrawn';
+          await save(store, workbench);
+        }
+        return ok({ status: prior.status, historicalEvidenceRetained: true });
+      }
+      const directory = await library.knownDirectory();
+      const entries = directory ? await library.list(directory, { includeRetired: true }).catch(() => []) : [];
+      const lookup = (id: string, versionId: string) => {
+        const entry = entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
+        return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+      };
+      const readPinned = async (episode: Episode) => {
+        const root = await realpath(episode.projectRoot).catch(() => undefined);
+        const before = root && await projectFileVersion(root).catch(() => undefined);
+        const checked = await verify(episode);
+        return before && checked.status === 'verified' && checked.root === root && before === await projectFileVersion(root).catch(() => undefined)
+          ? { ...checked, version: before } : undefined;
+      };
+      if (command.action === 'observe-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
+        if (!source || !captured || command.timeMs < captured.selection.startMs || command.timeMs >= captured.selection.endMs)
+          return reject('请选择保存的实演片段内的时刻。');
+        const observed = await observeSaved(source, { jobId: command.jobId, timeMs: command.timeMs, shotId: captured.selection.shotId }, async (project, root) => {
+          const current = await inspectSavedAssembly(project, root, captured.selection, lookup);
+          return current?.evidenceHash === captured.projection.evidenceHash &&
+            await verifySavedAssemblyMedia(project, root, captured.selection.shotId);
+        });
+        if (!workbench || !observed.ok) return observed;
+        const png = await options.frameObservation?.readSavedStill?.(command.jobId);
+        if (!matchedEditor(workbench)) return reject('工程已切换，重新打开场记。');
+        return png ? ok({ png }) : reject('保存的画面暂不可用，仍可阅读原有场记和否决理由。');
+      }
+      const checked = await readPinned(active);
+      if (!checked) return reject('读取当前已保存的工程失败。');
+      const projection = await inspectSavedAssembly(checked.project, checked.root, command.selection, lookup);
+      if (!projection) return reject('选择镜头中已保存的演员、布景、独立道具、同一演员的动作和对白录音；试演区间最长 5 秒。');
+      const reviewHash = assemblyHash([command.selection, projection, checked.version]);
+      if (command.action === 'inspect-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const old = source && await readPinned(source);
+        const latest = old && prior && await inspectSavedAssembly(old.project, old.root, prior.selection, lookup);
+        const recommendation = prior && compareAssembly(latest ?? prior.projection, projection, prior.status === 'approved' && !!latest);
+        if (recommendation && prior && latest) for (const part of recommendation) {
+          const then = prior.projection.parts.find(row => row.kind === part.kind);
+          const now = latest.parts.find(row => row.kind === part.kind);
+          if (part.status === 'retain' && then?.version !== now?.version) {
+            part.status = 'retest'; part.reason = '旧认可绑定的确切组件版本已经变化。';
+          }
+          if (part.status === 'retain' && part.kind === 'action' &&
+            (prior.projection.fitHash !== latest.fitHash || !prior.projection.stageBounds)) {
+            part.status = 'retest'; part.reason = '原认可绑定的旧场几何或触点已经变化，需重试动作。';
+          }
+          if (part.status === 'retain' && now?.medium.some(row => !row.bytes)) {
+            part.status = 'retest'; part.reason = '旧实演对应的原件已不可核对。';
+          }
+        }
+        if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined) ||
+          (old && old.version !== await projectFileVersion(old.root).catch(() => undefined)) ||
+          (workbench && !matchedEditor(workbench))) return reject('核对期间工程已变更，请重试。');
+        const selectedTrial = !prior || (recommendation?.find(row => row.kind === 'action')?.status === 'retest' &&
+          recommendation.every(row => !['actor', 'prop'].includes(row.kind) || row.status === 'retain' ||
+            (row.status === 'retest' && projection.parts.find(part => part.kind === row.kind)?.medium.every(media =>
+              media.bytes && media.use === 'allowed' && !media.conditions))));
+        const trial = selectedTrial ? retryAssemblyContact(checked.project, command.selection) : undefined;
+        const conditionsHash = prior?.status === 'approved' && latest ? assemblyHash({
+          recordId: prior.id, recordedConditions: prior.conditions, original: prior.projection,
+          latest, target: reviewHash, episodeId: active.episodeId,
+        }) : undefined;
+        if (conditionsHash && command.confirmedConditionsHash !== conditionsHash) {
+          for (const part of recommendation ?? []) if (part.status === 'retain') {
+            part.status = 'confirm-conditions';
+            part.reason = '已有对应项；先明确确认旧场记中的人工条件适用于本工程，不能自动沿用。';
+          }
+        }
+        return ok({ projection, reviewHash, recommendation, historical: prior, conditionsHash, trial, wroteProject: false });
+      }
+      if (prior || rows.length >= 128 || command.reviewHash !== reviewHash)
+        return reject('组合标识已存在、场记已满或工程已变化；请重新核对保存版本。');
+      const alternatives = [];
+      for (const item of command.alternatives) {
+        const other = await inspectSavedAssembly(checked.project, checked.root, item.selection, lookup);
+        if (!other) return reject('落选实演必须同样关联到已保存的确切表演。');
+        alternatives.push({ ...item, projection: other, trial: item.selection.calibration &&
+          retryAssemblyContact(checked.project, item.selection) });
+      }
+      if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined)) return reject('保存期间工程已变化。');
+      const record = { id: command.recordId, episodeId: active.episodeId, selection: command.selection, projection,
+        status: command.approve ? 'approved' as const : 'recorded' as const,
+        director: command.director, reason: command.reason, conditions: command.conditions, alternatives,
+        trial: command.selection.calibration && retryAssemblyContact(checked.project, command.selection) };
+      series.assemblies = [...rows, record];
+      await save(store, workbench);
+      return ok({ record, wroteProject: false });
     }
     if (command.action === 'observe-history') {
       const episode = series.episodes.find(item => item.episodeId === command.episodeId);
@@ -882,7 +998,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
-    matchEvidence?: (project: Project) => boolean): Promise<DesktopAutomationResult> {
+    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
     }
@@ -898,9 +1014,10 @@ export function createDesktopAutomationSeries(options: {
     }
     const shot = pinned.project.shots.find(item => item.id === request.shotId);
     if (!shot || request.timeMs >= shot.durationMs) return reject('Choose a shot and time inside the saved episode.');
-    if (matchEvidence && !matchEvidence(pinned.project)) {
+    if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
+    if (version !== await projectFileVersion(root).catch(() => undefined)) return reject('画面核对期间工程发生变化。');
     if (options.exportUsesJobId?.(request.jobId)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
