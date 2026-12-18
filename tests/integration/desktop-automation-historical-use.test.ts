@@ -252,7 +252,7 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
       store.open(next.doc.projectRoot, current);
       const source = await importer.selectSourceProject({ projectRoot: next.doc.projectRoot, project: current,
         baseRevision: 0, openInstanceId: store.getProjectInstanceId()! }, alias, true);
-      if (source.status !== 'selected') throw new Error('Missing refreshed donor token');
+      if (!source.ok || source.status !== 'selected') throw new Error('Missing refreshed donor token');
       return source.sourceToken;
     };
     expect(await apply(request(await reopen()))).toMatchObject({ ok: true, data: { changed: false, historicalUse: {

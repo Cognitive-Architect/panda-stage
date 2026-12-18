@@ -416,7 +416,7 @@ describe('ProjectResourceImportService integration', () => {
     const importer = new ProjectResourceImportService({ projectService: projects,
       getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
     const chosen = await importer.selectSourceProject(scope, source.sourceRoot, true);
-    if (chosen.status !== 'selected') throw new Error('Expected source selection');
+    if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected source selection');
     const imported = await importer.importResources({ ...scope, sourceToken: chosen.sourceToken,
       resources: [{ kind: 'character-action', id: actionId,
         actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] });
@@ -450,7 +450,7 @@ describe('ProjectResourceImportService integration', () => {
     const retry = new ProjectResourceImportService({ projectService: projects,
       getCurrentProjectSnapshot: () => ({ project: reloaded, revision: 1, openInstanceId: 8 }) });
     const secondSource = await retry.selectSourceProject(retryScope, source.sourceRoot, true);
-    if (secondSource.status !== 'selected') throw new Error('Expected source selection');
+    if (!secondSource.ok || secondSource.status !== 'selected') throw new Error('Expected source selection');
     const retryRequest = { ...retryScope, sourceToken: secondSource.sourceToken,
       resources: [{ kind: 'character-action' as const, id: actionId,
         actionTarget: { characterId: targetActor.id, partMap: { [sourcePart]: targetPart } } }] };
@@ -485,9 +485,12 @@ describe('ProjectResourceImportService integration', () => {
     const newestImport = new ProjectResourceImportService({ projectService: projects,
       getCurrentProjectSnapshot: () => ({ project: newest, revision: 2, openInstanceId: 8 }) });
     const thirdSource = await newestImport.selectSourceProject(newestScope, source.sourceRoot, true);
-    if (thirdSource.status !== 'selected') throw new Error('Expected updated source selection');
+    if (!thirdSource.ok || thirdSource.status !== 'selected') throw new Error('Expected updated source selection');
     const versionRequest = { ...retryRequest, ...newestScope, sourceToken: thirdSource.sourceToken };
-    expect(newestImport.previewImport(versionRequest).actionPlans?.[0]?.reusedActionId).toBeUndefined();
+    const versionPlan = newestImport.previewImport(versionRequest);
+    expect(versionPlan.ok).toBe(true);
+    if (!versionPlan.ok) throw new Error('Expected a new version import plan');
+    expect(versionPlan.actionPlans?.[0]?.reusedActionId).toBeUndefined();
     const newVersion = await newestImport.importResources(versionRequest);
     const nextId = newVersion.importedActions![0]!.actionId;
     expect(nextId).not.toBe(targetId);
@@ -505,11 +508,14 @@ describe('ProjectResourceImportService integration', () => {
     const mixedImporter = new ProjectResourceImportService({ projectService: projects,
       getCurrentProjectSnapshot: () => ({ project: afterVersion, revision: 3, openInstanceId: 8 }) });
     const mixedSource = await mixedImporter.selectSourceProject(mixedScope, source.sourceRoot, true);
-    if (mixedSource.status !== 'selected') throw new Error('Expected mixed source selection');
+    if (!mixedSource.ok || mixedSource.status !== 'selected') throw new Error('Expected mixed source selection');
     const image = mixedSource.items.find(item => item.kind === 'image' && item.supported)!;
     const mixedRequest = { ...mixedScope, sourceToken: mixedSource.sourceToken,
       resources: [...retryRequest.resources, { kind: 'image' as const, id: image.id }] };
-    expect(mixedImporter.previewImport(mixedRequest).actionPlans?.[0]?.reusedActionId).toBeUndefined();
+    const mixedPlan = mixedImporter.previewImport(mixedRequest);
+    expect(mixedPlan.ok).toBe(true);
+    if (!mixedPlan.ok) throw new Error('Expected mixed import plan');
+    expect(mixedPlan.actionPlans?.[0]?.reusedActionId).toBeUndefined();
     const mixed = await mixedImporter.importResources(mixedRequest);
     const mixedId = mixed.importedActions![0]!.actionId;
     expect(mixedId).not.toBe(nextId);
