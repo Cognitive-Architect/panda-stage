@@ -1,0 +1,156 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/structured-script-input';
+import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import type { Project } from '../../domain/models/project';
+import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
+import { ProjectService } from '../services/ProjectService';
+import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
+
+const maxBytes = 512 * 1024;
+const UnitState = z.enum(['pending', 'in-flight', 'unknown', 'failed', 'cancelled', 'settled']);
+const FileIdentity = z.strictObject({ size: z.string(), mtime: z.string(), ctime: z.string(), inode: z.string(), device: z.string() });
+const Proof = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('no-change') }),
+  z.strictObject({ kind: z.literal('director'), reviewId: z.uuid(), sessionId: z.uuid(), instanceId: z.number(),
+    beforeRevision: z.number(), afterRevision: z.number() }),
+  z.strictObject({ kind: z.literal('shots'), ids: z.array(z.uuid()).min(1).max(64) }),
+  z.strictObject({ kind: z.literal('copy'), root: z.string(), projectId: z.uuid(), jobId: z.uuid(),
+    identity: FileIdentity, contentDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('export'), file: z.string(), identity: FileIdentity, jobId: z.uuid() }),
+]);
+export type ProductionRecoveryProof = z.infer<typeof Proof>;
+const UnitId = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
+const Step = z.object({
+  id: UnitId, status: z.enum(['succeeded', 'partial', 'failed', 'blocked', 'unknown', 'cancelled', 'running']),
+  revision: z.number().int().nonnegative().optional(),
+  shotIds: z.array(z.uuid()).max(64).optional(),
+  shotAliases: z.record(UnitId, z.uuid()).optional(),
+  slotAliases: z.record(UnitId, ProductionSavedSlotSchema).optional(),
+  directorReviewId: z.uuid().optional(),
+  copyJobId: z.uuid().optional(), exportJobId: z.uuid().optional(),
+});
+export type ProductionRecoveryStep = z.infer<typeof Step>;
+const journalSchema = z.strictObject({
+  version: z.literal(1), operationId: z.uuid(), generation: z.uuid().optional(), signature: z.string(),
+  root: z.string(), projectId: z.uuid(), baseRevision: z.number().int().nonnegative(),
+  // This is an explicitly retained plan and checkpoint, not an executable disk queue.
+  plan: ProductionScriptSchema.refine(plan => typeof plan !== 'string'),
+  status: z.enum(['active', 'stopped', 'cancelled']),
+  units: z.array(z.strictObject({ id: UnitId, state: UnitState,
+    step: Step.optional(), proof: Proof.optional(),
+    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
+}).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
+  new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
+    plan.units[index]?.id === row.id && (!row.step || row.step.id === row.id)), 'Production checkpoint does not match its original unit plan.');
+export type ProductionRecoveryJournal = z.infer<typeof journalSchema>;
+const projects = new ProjectService();
+
+export async function productionRoot(projectRoot: string) {
+  const root = await realpath(projectRoot);
+  return process.platform === 'win32' ? root.toLowerCase() : root;
+}
+
+export function createProductionRecoveryStore(userData: string) {
+  const writes = new Map<string, Promise<void>>();
+  function file(operationId: string) {
+    return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
+  }
+  return {
+    read: async (operationId: string) => {
+      const result = await readBoundedJsonFile(file(operationId), maxBytes, journalSchema, 'Production recovery checkpoint');
+      if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
+      return result;
+    },
+    write: (journal: ProductionRecoveryJournal) => {
+      const targetPath = file(journal.operationId);
+      const snapshot = journalSchema.parse(journal);
+      const previous = writes.get(journal.operationId);
+      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
+        writeDurableJsonFile(snapshot, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Production recovery checkpoint' }));
+      writes.set(journal.operationId, pending);
+      const release = () => { if (writes.get(journal.operationId) === pending) writes.delete(journal.operationId); };
+      void pending.then(release, release);
+      return pending;
+    },
+  };
+}
+
+export async function productionOutputIdentity(file: string): Promise<z.infer<typeof FileIdentity>> {
+  const entry = await lstat(file, { bigint: true });
+  if (!entry.isFile() || entry.size === 0n) throw Error('Formal output is missing or not a regular file.');
+  return { size: String(entry.size), mtime: String(entry.mtimeNs), ctime: String(entry.ctimeNs),
+    inode: String(entry.ino), device: String(entry.dev) };
+}
+
+export async function savedProductionProject(root: string, projectId: string) {
+  const { project } = await projects.openReadOnly(root);
+  if (project.id !== projectId) throw Error('Original saved Project no longer matches.');
+  return project;
+}
+
+export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Project) {
+  const shots = new Map(project.shots.map(shot => [shot.id, shot]));
+  return Object.values(step.shotAliases ?? {}).every(id => shots.has(id)) &&
+    Object.values(step.slotAliases ?? {}).every(({ shotId, layerId, binding }) => {
+      const source = shots.get(shotId)?.layers.find(layer => layer.id === layerId)?.source;
+      if (binding.kind === 'cast') return source?.kind === 'character' && source.characterId === binding.characterId &&
+        source.expressionId === binding.expressionId && project.characters.some(actor => actor.id === binding.characterId);
+      if (binding.kind === 'image') return source?.kind === 'asset' && source.assetId === binding.assetId &&
+        project.assets.some(asset => asset.id === binding.assetId && asset.kind === 'image');
+      return source?.kind === 'animation' && source.animationId === binding.animationId &&
+        project.animations.some(animation => animation.id === binding.animationId);
+    });
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
+
+export async function productionCopyProof(root: string, projectId: string, jobId: string): Promise<Extract<ProductionRecoveryProof, { kind: 'copy' }>> {
+  const canonical = await productionRoot(root);
+  const file = path.join(canonical, PROJECT_FILE_NAME);
+  const identity = await productionOutputIdentity(file);
+  const project = await savedProductionProject(canonical, projectId);
+  if (digest(await productionOutputIdentity(file)) !== digest(identity)) throw Error('The native copy changed during verification.');
+  return { kind: 'copy', root: canonical, projectId, jobId, identity, contentDigest: digest(project) };
+}
+
+export function productionRestartState(status: ProductionRecoveryJournal['status'],
+  units: readonly { state: string; step?: ProductionRecoveryStep }[], eligibleCount: number) {
+  if (status === 'cancelled') return 'cancelled';
+  if (units.some(row => row.state === 'unknown')) return 'unknown';
+  if (eligibleCount) return 'interrupted';
+  return units.every(row => row.state === 'verified' && row.step?.status === 'succeeded') ? 'completed' : 'partial';
+}
+
+export async function verifyProductionRecoveryProof(proof: ProductionRecoveryProof, project: Project,
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>): Promise<boolean> {
+  try {
+    switch (proof.kind) {
+      case 'no-change': return true; // Recorded, authenticated no-op; not an inferred equal value.
+      case 'director': {
+        const receipt = await readDirector(proof.reviewId);
+        const capture = receipt.capture;
+        return receipt.changes.length > 0 && capture?.sessionId === proof.sessionId && capture.instanceId === proof.instanceId &&
+          capture.beforeRevision === proof.beforeRevision && capture.afterRevision === proof.afterRevision &&
+          receipt.changes.every(change => {
+            const current = readRehearsalValue(project, change.path);
+            return change.after === undefined ? current.value === undefined : current.found && digest(current.value) === digest(change.after);
+          });
+      }
+      case 'shots': return proof.ids.every(id =>
+        project.shots.some(shot => shot.id === id) && project.genesisScriptSources?.some(source => source.shots.some(shot => shot.shotId === id)));
+      case 'copy': {
+        const current = await productionCopyProof(proof.root, proof.projectId, proof.jobId);
+        return current.root === proof.root && current.contentDigest === proof.contentDigest &&
+          digest(current.identity) === digest(proof.identity);
+      }
+      case 'export': return digest(await productionOutputIdentity(proof.file)) === digest(proof.identity);
+    }
+  } catch {
+    return false; // Missing evidence cannot make one of the writes eligible to replay.
+  }
+}

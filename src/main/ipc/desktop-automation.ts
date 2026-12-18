@@ -1,3 +1,5 @@
+import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, productionRestartState, recoveryAliasesExist, productionRoot, savedProductionProject,
+  verifyProductionRecoveryProof, type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
@@ -70,6 +72,8 @@ type ProductionReceipt = {
   unitDetails?: Map<string, ProductionUnitDetail[]>;
   cancelRequested?: true;
   cancelled?: true;
+  recovery?: ProductionRecoveryJournal;
+  recoveredSteps?: Map<string, ProductionStepReceipt>;
 };
 type UnitReceiptSpec = {
   id: string;
@@ -179,7 +183,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'series.continuity') return { status: 'conditional', reason: 'EXPLICIT_SERIES_SCOPE_REQUIRED' };
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
-  if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
+  if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
@@ -342,6 +346,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
+  const recoveryStore = createProductionRecoveryStore(options.userData);
+  const recoveryReservations = new Set<string>();
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
@@ -441,6 +447,8 @@ export async function startDesktopAutomation(options: {
     return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision, status,
       ...(job.generation ? { generation: job.generation } : {}),
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}),
+      ...(job.recovery ? { durable: true, recoveryUnits: job.recovery.units.map(({ id, state, original }) =>
+        ({ id, state, ...(original ? { original } : {}) })) } : {}),
       ...(status === 'unknown' && job.write ? { recoveryTarget: {
         kind: job.write.kind, revision: job.write.revision, unitId: job.write.unit?.id,
         ...('jobId' in job.write ? { jobId: job.write.jobId, destination: job.write.destination } : { requestId: job.write.requestId, ...('source' in job.write ? { source: job.write.source } : {}), projectRoot: job.write.projectRoot }),
@@ -450,7 +458,7 @@ export async function startDesktopAutomation(options: {
 
   function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand | DirectBatchCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
     productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases'], unit?: ProductionScriptUnit) {
-    const requestId = randomUUID();
+    const requestId = unit && job.recovery?.units.find(row => row.id === unit.id)?.original?.requestId || randomUUID();
     const isBatch = command.name === 'batch';
     job.write = { kind: isBatch ? 'batch' : 'genesis', requestId, senderId: target.webContents.id, revision: command.expectedRevision ?? job.revision, ...(unit ? { unit: productionReceiptSpec(unit) } : {}) };
     const timeoutMs = isBatch ? DESKTOP_AUTOMATION_TIMEOUT_MS : PRODUCTION_SCRIPT_TIMEOUT_MS;
@@ -554,7 +562,7 @@ export async function startDesktopAutomation(options: {
   }
 
   function checkedProjectRoot(result: DesktopAutomationResult, requested: ProductionReceipt['session'], revision?: number):
-    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string } {
+    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean } {
     if (!result.ok) return result;
     const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
       project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
@@ -566,13 +574,13 @@ export async function startDesktopAutomation(options: {
     if (revision !== undefined && state.data.revision !== revision) {
       return failure('REVISION_CONFLICT', 'The Project revision changed; query the editor before retrying.');
     }
-    return { ok: true, root: state.data.project.root };
+    return { ok: true, root: state.data.project.root, dirty: state.data.desktopAvailability.dirty };
   }
 
   // Desktop state establishes the real root; the observation service checks
   // the same revision against its synchronized Main snapshot before reading.
   function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number | undefined,
-    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string }) => void) {
+    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }) => void) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project scope.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
@@ -787,6 +795,72 @@ export async function startDesktopAutomation(options: {
     return proof.settlement;
   }
 
+  async function settleRecoveryUnit(job: ProductionReceipt, unit: ProductionScriptUnit, step: ProductionStepReceipt,
+    result: DesktopAutomationResult, beforeRevision: number) {
+    const journal = job.recovery;
+    if (!journal) return;
+    const row = journal.units.find(item => item.id === unit.id)!;
+    row.step = { ...step };
+    if (!result.ok || step.status === 'failed') {
+      row.state = !result.ok && result.outcomeUnknown ? 'unknown' : 'failed';
+    } else {
+      const shots = step.shotIds;
+      const copy = z.object({ projectRoot: z.string(), projectId: z.uuid() }).safeParse(result.data.copy);
+      const output = ProductionMediaDelivery.safeParse(result.data.output);
+      let proof: ProductionRecoveryProof | undefined;
+      if ('saveCopy' in unit && copy.success && step.copyJobId) {
+        try { proof = await productionCopyProof(copy.data.projectRoot, copy.data.projectId, step.copyJobId); }
+        catch { /* No exact saved copy evidence. Never replay the unit. */ }
+      } else if ('exportMedia' in unit && output.success && step.exportJobId) {
+        try { proof = { kind: 'export', file: output.data.outputPath, identity: await productionOutputIdentity(output.data.outputPath), jobId: step.exportJobId }; }
+        catch { /* No exact output evidence. Never replay the unit. */ }
+      } else if ('revise' in unit || 'script' in unit) {
+        if (result.data.changed === false) proof = { kind: 'no-change' };
+        else if ('revise' in unit && step.directorReviewId && step.revision !== undefined) proof = {
+          kind: 'director', reviewId: step.directorReviewId, sessionId: job.session.sessionId, instanceId: job.session.instanceId,
+          beforeRevision, afterRevision: step.revision,
+        };
+        else if ('script' in unit && shots?.length) proof = { kind: 'shots', ids: shots };
+      }
+      row.state = proof ? 'settled' : 'unknown';
+      row.proof = proof;
+    }
+    await recoveryStore.write(journal);
+  }
+
+  async function readRestartEvidence(journal: ProductionRecoveryJournal, activeRoot: string, projectId: string) {
+    if (await productionRoot(activeRoot) !== journal.root || projectId !== journal.projectId) return null;
+    const project = await savedProductionProject(activeRoot, projectId);
+    const steps = new Map<string, ProductionStepReceipt>();
+    const units = await Promise.all(journal.units.map(async row => {
+      const verified = row.state === 'settled' && row.step && row.proof && recoveryAliasesExist(row.step, project) &&
+        await verifyProductionRecoveryProof(row.proof, project,
+        reviewId => directorReviews.get(projectId, activeRoot, reviewId));
+      // Only records validated by the original native writer are ever seeded.
+      const prior = row.step;
+      const state = verified ? 'verified' : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' : row.state;
+      if (state === 'verified' && prior) steps.set(row.id, prior);
+      else if (state !== 'pending') steps.set(row.id, { id: row.id,
+        status: state === 'verified' ? 'unknown' : state });
+      const output = row.proof?.kind === 'copy' ? { kind: 'copy', projectRoot: row.proof.root, jobId: row.proof.jobId }
+        : row.proof?.kind === 'export' ? { kind: 'export', outputPath: row.proof.file, jobId: row.proof.jobId } : undefined;
+      return { id: row.id, state, ...(verified && prior ? { step: prior, ...(output ? { output } : {}) } : {}),
+        ...(row.original ? { original: row.original } : {}) };
+
+    }));
+    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
+    const canContinue = new Set(units.filter(row => row.state === 'verified' && row.step?.status === 'succeeded').map(row => row.id));
+    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
+      if (units.find(row => row.id === unit.id)?.state !== 'pending' ||
+          unit.dependsOn?.some(id => !canContinue.has(id))) return [];
+      canContinue.add(unit.id);
+      return [unit.id];
+    });
+    return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
+      status: productionRestartState(journal.status, units, eligible.length),
+      units, eligible }, steps };
+  }
+
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
     job: ProductionReceipt) {
     const steps: ProductionStepReceipt[] = [];
@@ -795,6 +869,15 @@ export async function startDesktopAutomation(options: {
     let revision = job.revision;
     const outcomes = new Map<string, ProductionStepReceipt['status']>();
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
+    const checkpointUnavailable = () => {
+      job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+        message: 'The original production checkpoint could not be saved. Check this operation before continuing.' };
+    };
+    function finish(result: DesktopAutomationResult) {
+      if (!job.recovery) { job.result = result; return; }
+      job.recovery.status = job.cancelRequested ? 'cancelled' : 'stopped';
+      void recoveryStore.write(job.recovery).then(() => { job.result = result; }, checkpointUnavailable);
+    }
     function stop(index: number, result?: Extract<DesktopAutomationResult, { ok: false }>) {
       const status = job.cancelRequested ? 'cancelled' : 'blocked';
       for (const unit of units.slice(index)) steps.push({ id: unit.id, status,
@@ -802,12 +885,18 @@ export async function startDesktopAutomation(options: {
           ? 'Earlier unit has an unknown write outcome. Verify its saved Project before continuing.'
           : result.message } : {}) });
       if (status === 'cancelled') job.cancelled = true;
-      job.result = result ?? { ok: true, data: summarize() };
+      finish(result ?? { ok: true, data: summarize() });
     }
     function advance(from: number): void {
       if (job.cancelRequested) { stop(from); return; }
       for (let index = from; index < units.length; index++) {
         const unit = units[index]!;
+        const recovered = job.recoveredSteps?.get(unit.id);
+        if (recovered) {
+          steps.push(recovered);
+          outcomes.set(unit.id, recovered.status);
+          continue;
+        }
         const observe = 'observe' in unit ? unit.observe : undefined;
         const producer = observe ? steps.find(entry => entry.id === observe.unitId) : undefined;
         const aliases = producer?.shotAliases;
@@ -839,9 +928,22 @@ export async function startDesktopAutomation(options: {
           steps.push({ id: unit.id, status: 'blocked', dependency });
           continue;
         }
+        const row = job.recovery?.units.find(item => item.id === unit.id);
+        if (row?.state === 'pending' && job.recovery) {
+          row.state = 'in-flight';
+          row.original = 'script' in unit || 'revise' in unit ? { requestId: randomUUID() } : { jobId: randomUUID() };
+          // Persist the original identity before any call that can write. If
+          // no trusted result arrives, this row can never be resent on restart.
+          void recoveryStore.write(job.recovery).then(() => {
+            if (job.cancelRequested) { row.state = 'cancelled'; stop(index); return; }
+            if (status !== null) advance(index);
+          }, checkpointUnavailable);
+          return;
+        }
         const step: ProductionStepReceipt = { id: unit.id, status: 'running' };
         steps.push(step);
         job.write = undefined;
+        const beforeUnitRevision = revision;
         const onOutcome = (result: DesktopAutomationResult) => {
           if (result.ok) {
             const actual = result.data.revision;
@@ -862,13 +964,17 @@ export async function startDesktopAutomation(options: {
             step.message = result.message;
             // A stale/paused editor or uncertain save is global to this
             // job. Do not issue further writes until its owner checks state.
-            if (result.outcomeUnknown || result.code !== 'COMMAND_FAILED' && result.code !== 'BUDGET_EXHAUSTED') {
+          }
+          const proceed = () => {
+            if (!result.ok && (result.outcomeUnknown || result.code !== 'COMMAND_FAILED' && result.code !== 'BUDGET_EXHAUSTED')) {
               stop(index + 1, result);
               return;
             }
-          }
-          outcomes.set(unit.id, step.status);
-          if (status !== null) advance(index + 1);
+            outcomes.set(unit.id, step.status);
+            if (status !== null) advance(index + 1);
+          };
+          if (job.recovery) void settleRecoveryUnit(job, unit, step, result, beforeUnitRevision).then(proceed, checkpointUnavailable);
+          else proceed();
         };
         if ('script' in unit) {
           const scene: NonNullable<ScriptApplyCommand['scene']> = {};
@@ -895,7 +1001,7 @@ export async function startDesktopAutomation(options: {
           readObservationScope(target, job.session, beforeRevision, scope => {
             if (job.cancelRequested) { step.status = 'cancelled'; stop(index + 1); return; }
             if (!scope.ok) { onOutcome(scope); return; }
-            const requestId = randomUUID();
+            const requestId = row?.original?.requestId ?? randomUUID();
             const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
             const timer = setTimeout(() => complete(requestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
               message: 'No revision receipt arrived. Check the original Project and do not replay this unit.' }), DESKTOP_AUTOMATION_TIMEOUT_MS);
@@ -941,7 +1047,7 @@ export async function startDesktopAutomation(options: {
             onOutcome(failure('COMMAND_FAILED', 'Formal export is unavailable.'));
             return;
           }
-          const jobId = randomUUID();
+          const jobId = row?.original?.jobId ?? randomUUID();
           const matches = (data: Record<string, unknown>) => data.jobId === jobId &&
             data.projectId === job.session.projectId && data.instanceId === job.session.instanceId && data.revision === revision;
           const unknown = () => {
@@ -1025,7 +1131,7 @@ export async function startDesktopAutomation(options: {
             onOutcome(failure('COMMAND_FAILED', 'Native Project copy is unavailable.'));
             return;
           }
-          const jobId = randomUUID();
+          const jobId = row?.original?.jobId ?? randomUUID();
           readObservationScope(target, job.session, revision, scope => {
             if (job.cancelRequested) {
               step.status = 'cancelled'; stop(index + 1); return;
@@ -1052,10 +1158,9 @@ export async function startDesktopAutomation(options: {
             }, unknown);
           });
         } else if (!observedShot || !options.frameObservation) {
-          step.status = 'failed';
-          step.message = !observedShot ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.';
-          outcomes.set(unit.id, step.status);
-          continue;
+          onOutcome(failure('COMMAND_FAILED', !observedShot
+            ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.'));
+          return;
         } else {
           const jobs = options.frameObservation;
           const jobId = randomUUID();
@@ -1089,9 +1194,9 @@ export async function startDesktopAutomation(options: {
         }
         return;
       }
-      job.result = steps.some(step => step.status === 'succeeded' || step.status === 'partial')
+      finish(steps.some(step => step.status === 'succeeded' || step.status === 'partial')
         ? { ok: true, data: summarize() }
-        : failure('COMMAND_FAILED', 'No production unit succeeded. Inspect the unit receipts.');
+        : failure('COMMAND_FAILED', 'No production unit succeeded. Inspect the unit receipts.'));
     }
     advance(0);
   }
@@ -1125,7 +1230,7 @@ export async function startDesktopAutomation(options: {
     let inputBytes = 0;
     let persistent = false;
 
-    function parseLine(chunk: Buffer): void {
+    async function parseLine(chunk: Buffer): Promise<void> {
       const prefixBytes = inputBytes;
       const requestBytes = prefixBytes + chunk.byteLength;
       if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
@@ -1381,6 +1486,130 @@ export async function startDesktopAutomation(options: {
           status: upload.chunks.length === count ? 'ready' : 'uploading' } });
         return;
       }
+      if (command.name === 'production.resume' || command.name === 'production.submit' || command.name === 'edit.submit' ||
+          command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        const { operationId } = command;
+        const live = production.get(productionKey(operationId, 'generation' in command ? command.generation : undefined));
+        const sameLive = live && sameProductionSession(live.session, command.session);
+        const durableSubmit = command.name === 'production.submit' && command.durable;
+        const start = durableSubmit || command.name === 'production.resume';
+        const historical = (command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') &&
+          (!sameLive || command.name === 'production.cancel' && live.recovery && live.result);
+        const submitted = (command.name === 'production.submit' || command.name === 'edit.submit') && !sameLive;
+        const reserved = start || submitted || (historical && command.name === 'production.cancel');
+        if ((reserved || historical) && recoveryReservations.has(operationId)) {
+          reply(failure('UNAVAILABLE', 'This production checkpoint is being opened. Check the original operation.'));
+          return;
+        }
+        // Start/legacy submission races on the same identity are serialized
+        // before any read of the durable owner, not after inspecting the file.
+        if (reserved) recoveryReservations.add(operationId);
+        let journal: ProductionRecoveryJournal | null = null;
+        try {
+          if (start || historical || submitted) journal = await recoveryStore.read(operationId);
+        } catch {
+          recoveryReservations.delete(operationId);
+          reply(failure('UNAVAILABLE', 'The production checkpoint cannot be read. Do not resend the original operation.'));
+          return;
+        }
+        if (durableSubmit && sameLive && journal) {
+          const signature = createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex');
+          recoveryReservations.delete(operationId);
+          reply(journal.signature === signature ? describeProduction(operationId, live)
+            : failure('INVALID_REQUEST', 'This operationId is already bound to different production input.'));
+          return;
+        }
+        const recovering = (historical && journal) || start;
+        if (recovering) {
+          if (!readyWindow || status === null || live && !live.result) {
+            recoveryReservations.delete(operationId);
+            reply(failure('UNAVAILABLE', 'The current editor or production operation is not ready.'));
+            return;
+          }
+          if ((start && 'generation' in command && command.generation) || (!journal && command.name !== 'production.submit')) {
+            recoveryReservations.delete(operationId);
+            reply(failure('INVALID_REQUEST', 'Use an original durable operation without a session generation.'));
+            return;
+          }
+          const expectedRevision = start && 'expectedRevision' in command ? command.expectedRevision : undefined;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            void (async () => {
+              try {
+                if (!scope.ok) { reply(scope); return; }
+                const plan = journal?.plan ?? (command.name === 'production.submit' ? command.script : null);
+                const units = plan && typeof plan !== 'string' && 'units' in plan ? orderedProductionUnits(plan.units) : null;
+                if (!units || units.some(unit => !('script' in unit || 'revise' in unit || 'saveCopy' in unit || 'exportMedia' in unit))) {
+                  reply(failure('INVALID_REQUEST', 'Durable production accepts native script, revision, copy and export units only.'));
+                  return;
+                }
+                const evidence = journal ? await readRestartEvidence(journal, scope.root, command.session.projectId) : null;
+                if (journal && !evidence) { reply(failure('NOT_FOUND', 'The checkpoint belongs to a different Project or root.')); return; }
+                if (command.name === 'production.status' || command.name === 'production.reconcile') {
+                  if (command.name === 'production.status' && (command.unit || command.view)) {
+                    reply(failure('INVALID_REQUEST', 'Read the durable operation summary after reopening.'));
+                  } else reply({ ok: true, data: evidence!.data });
+                  return;
+                }
+                if (command.name === 'production.cancel') {
+                  journal!.status = 'cancelled';
+                  await recoveryStore.write(journal!);
+                  reply({ ok: true, data: { ...evidence!.data, status: 'cancelled', eligible: [] } });
+                  return;
+                }
+                if (journal && command.name !== 'production.resume') {
+                  reply(failure('INVALID_REQUEST', 'This operation already has a durable plan. Read it or explicitly resume its outstanding units.'));
+                  return;
+                }
+                if (status === null || production.size >= PRODUCTION_RECEIPT_LIMIT ||
+                    [...production.values()].some(job => job !== live && !job.result)) {
+                  reply(failure('UNAVAILABLE', 'Another production operation is still active or the editor is closing.'));
+                  return;
+                }
+                if (command.name === 'production.resume' && (scope.dirty || !evidence?.data.eligible.length)) {
+                  reply(failure('UNAVAILABLE', scope.dirty
+                    ? 'Save the current Project before resuming from the original saved evidence.'
+                    : 'Nothing is proven eligible to continue. Check the original operation; no write was repeated.'));
+                  return;
+                }
+                if (!journal && command.name === 'production.submit') {
+                  if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
+                    reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
+                    return;
+                  }
+                  journal = { version: 1, operationId, root: await productionRoot(scope.root), projectId: command.session.projectId,
+                    signature: createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex'),
+                    baseRevision: command.expectedRevision, plan: { units }, status: 'active',
+                    units: units.map(unit => ({ id: unit.id, state: 'pending' })) };
+                }
+                if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');
+                journal.status = 'active';
+                const job: ProductionReceipt = { signature: journal.signature, session: command.session, revision: expectedRevision,
+                  submittedAt: performance.now(), recovery: journal, recoveredSteps: evidence?.steps };
+                production.set(productionKey(operationId), job);
+                try { await recoveryStore.write(journal); }
+                catch (error) { production.delete(productionKey(operationId)); throw error; }
+                if (status === null) return;
+                runProductionUnits(readyWindow, operationId, units, job);
+                reply(describeProduction(operationId, job));
+              } catch {
+                reply(failure('UNAVAILABLE', 'The original checkpoint or saved Project could not be verified. No unproven unit was replayed.'));
+              } finally {
+                recoveryReservations.delete(operationId);
+              }
+            })();
+          });
+          return;
+        }
+        if (reserved) recoveryReservations.delete(operationId);
+        if (journal && submitted) {
+          reply(failure('INVALID_REQUEST', 'This operation already has a durable plan. Use status/reconcile and explicitly resume outstanding units.'));
+          return;
+        }
+      }
       if (command.name === 'edit.submit' || command.name === 'production.submit' || command.name === 'production.status' || command.name === 'production.cancel' || command.name === 'production.reconcile') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
@@ -1423,6 +1652,11 @@ export async function startDesktopAutomation(options: {
                 step.message = settled.message;
               }
             }
+            const savedPlan = prior.recovery?.plan;
+            const originalUnit = unit && savedPlan && typeof savedPlan !== 'string' ? savedPlan.units.find(item => item.id === unit.id) : undefined;
+            if (originalUnit && step && prior.recovery?.status !== 'cancelled') {
+              void settleRecoveryUnit(prior, originalUnit, step, settled, proof.revision).catch(() => undefined);
+            }
             prior.result = prior.steps?.some(entry => entry.status === 'succeeded' || entry.status === 'partial')
               ? { ok: true, data: { hasIssues: prior.steps.some(entry => entry.status !== 'succeeded'),
                 revision: Math.max(prior.revision, ...prior.steps.map(entry => entry.revision ?? prior.revision)) } }
@@ -1458,6 +1692,14 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+            if (prior.recovery) {
+              prior.recovery.status = 'cancelled';
+              try { await recoveryStore.write(prior.recovery); }
+              catch {
+                reply(failure('UNAVAILABLE', 'Stop was requested, but its durable checkpoint could not be saved.'));
+                return;
+              }
+            }
             if (prior.activeExportJobId) options.exportJobs?.inspect({ name: 'job.cancel', jobId: prior.activeExportJobId });
             if (prior.activeImportRequestId && pending.get(prior.activeImportRequestId)?.fileCommand) {
               complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
