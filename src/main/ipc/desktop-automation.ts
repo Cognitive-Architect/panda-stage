@@ -1,19 +1,21 @@
+import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
-import { RehearsalDraftSchema, RehearsalObservationSourceSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
+import { RehearsalDraftSchema, RehearsalObservationSourceSchema, RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { createDirectorReviewStore, directorReviewLocators } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { createServer, type Socket } from 'node:net';
+import { createConnection, createServer, type Socket } from 'node:net';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -1922,7 +1924,7 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name === 'rehearsal' && (command.action.kind === 'retain' || command.action.kind === 'resume' || command.action.kind === 'discard-draft')) {
+      if (command.name === 'rehearsal' && (command.action.kind === 'retain' || command.action.kind === 'resume' || command.action.kind === 'discard-draft' || command.action.kind === 'list-drafts')) {
         const action = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
@@ -1943,14 +1945,19 @@ export async function startDesktopAutomation(options: {
               try {
                 const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
                 if (saved === 'collision') return failure('REVISION_CONFLICT', 'This draft ID already belongs to different candidate data in this Project.');
+                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
                 return { ok: true, data: { status: 'retained', draftId: draft.data.id, revision: result.data.revision,
-                  reused: saved === 'existing' } };
+                  reused: saved === 'existing', ...retainedRehearsalCoverage(stored) } };
               } catch {
                 return failure('COMMAND_FAILED', 'Could not retain the rehearsal draft. No formal Project edit was made.');
               }
             });
+          } else if (action.kind === 'list-drafts') {
+            void rehearsalDrafts.list(command.session.projectId, scope.root, action.offset, action.limit).then(
+              drafts => reply({ ok: true, data: { status: 'retained-drafts', ...drafts } }),
+              () => reply(failure('COMMAND_FAILED', 'Could not list the retained rehearsal drafts.')));
           } else if (action.kind === 'resume') {
-            void rehearsalDrafts.get(command.session.projectId, scope.root, action.draftId).then(draft => {
+            void rehearsalDrafts.inspect(command.session.projectId, scope.root, action.draftId).then(draft => {
               if (!socket.destroyed) dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, draft);
             }, () => reply(failure('NOT_FOUND', 'No readable rehearsal draft belongs to this Project and root.')));
           } else {
@@ -1961,9 +1968,8 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name === 'rehearsal' && command.action.kind === 'confirm' &&
-          (command.action.directorNote || command.action.observeAfter)) {
-        const { directorNote, observeAfter } = command.action;
+      if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
+        const { directorNote, observeAfter, candidateId, acceptPartialMedia } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -1972,36 +1978,62 @@ export async function startDesktopAutomation(options: {
         readObservationScope(readyWindow, command.session, beforeRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
-          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
-            if (!result.ok) return result;
-            const { directorReceipt, ...data } = result.data;
-            if (data.status !== 'confirmed') return { ok: true, data };
-            // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
-            if (observeAfter && typeof data.revision === 'number') {
-              try {
-                const job = options.exportJobs?.has(observeAfter.jobId) ? undefined :
-                  options.frameObservation?.request({ ...observeAfter, name: 'observe.frames',
-                    session: command.session, expectedRevision: data.revision }, scope.root);
-                data.observation = job?.ok ? job.data : { status: 'unavailable', jobId: observeAfter.jobId,
-                  message: job?.message ?? 'Frame observation is unavailable or the job ID is in use.' };
-              } catch {
-                data.observation = { status: 'unavailable', jobId: observeAfter.jobId };
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async prepared => {
+            if (!prepared.ok || prepared.data.status !== 'confirmation-draft-ready') return prepared;
+            const draft = RehearsalDraftSchema.safeParse(prepared.data.retainedDraft);
+            if (!draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
+                draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
+                prepared.data.revision !== beforeRevision) {
+              return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
+            }
+            let stored: RehearsalDraft;
+            try {
+              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+              if (saved === 'collision') return failure('REVISION_CONFLICT', 'The retained candidate has a different revision. Retain it explicitly or derive a new candidate.');
+              stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
+            } catch {
+              return failure('COMMAND_FAILED', 'Could not retain this candidate. Nothing was applied; the rehearsal is still available.');
+            }
+            const coverage = retainedRehearsalCoverage(stored);
+            if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
+              return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
+                message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
+            }
+            if (socket.destroyed) return;
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+              if (!result.ok) return result;
+              const { directorReceipt, ...data } = result.data;
+              if (data.status !== 'confirmed') return { ok: true, data };
+              data.retainedDraftId = draft.data.id;
+              Object.assign(data, coverage);
+              // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
+              if (observeAfter && typeof data.revision === 'number') {
+                try {
+                  const job = options.exportJobs?.has(observeAfter.jobId) ? undefined :
+                    options.frameObservation?.request({ ...observeAfter, name: 'observe.frames',
+                      session: command.session, expectedRevision: data.revision }, scope.root);
+                  data.observation = job?.ok ? job.data : { status: 'unavailable', jobId: observeAfter.jobId,
+                    message: job?.message ?? 'Frame observation is unavailable or the job ID is in use.' };
+                } catch {
+                  data.observation = { status: 'unavailable', jobId: observeAfter.jobId };
+                }
               }
-            }
-            if (!directorNote || !data.changed) return { ok: true, data };
-            const verified = DirectorReceiptSchema.safeParse(directorReceipt);
-            if (verified.success) {
-              try {
-                const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
-                  sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
-                } });
-                await directorReviews.save(command.session.projectId, scope.root, withCapture);
-                return { ok: true, data: { ...data, directorReviewId: verified.data.id, directorReviewStatus: 'recorded' } };
-              } catch { /* The Editor already committed; do not report it as a failed write. */ }
-            }
-            return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
-              warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
-          });
+              if (!directorNote || !data.changed) return { ok: true, data };
+              const verified = DirectorReceiptSchema.safeParse(directorReceipt);
+              if (verified.success) {
+                try {
+                  const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
+                    sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
+                  } });
+                  await directorReviews.save(command.session.projectId, scope.root, withCapture);
+                  return { ok: true, data: { ...data, directorReviewId: verified.data.id, directorReviewStatus: 'recorded' } };
+                } catch { /* The Editor already committed; do not report it as a failed write. */ }
+              }
+              return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
+                warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
+            });
+            return undefined;
+          }, undefined, undefined, undefined, undefined, true);
         });
         return;
       }
@@ -2022,9 +2054,9 @@ export async function startDesktopAutomation(options: {
 
       function dispatch(target: BrowserWindow, command: DesktopAutomationRendererRequest['command'],
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
-        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult>,
+        projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
-        rehearsalDraft?: RehearsalDraft): void {
+        rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, command.name === 'asset.delete'
@@ -2043,7 +2075,7 @@ export async function startDesktopAutomation(options: {
           onComplete: (result, fromRenderer) => {
             if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
             if (!projectResult) { reply(result); return; }
-            void Promise.resolve().then(() => projectResult(result)).then(reply,
+            void Promise.resolve().then(() => projectResult(result)).then(value => { if (value) reply(value); },
               () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
@@ -2054,6 +2086,7 @@ export async function startDesktopAutomation(options: {
             ...(productionRecoveryRequestId ? { productionRecoveryRequestId } : {}),
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),
+            ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
@@ -2086,6 +2119,66 @@ export async function startDesktopAutomation(options: {
     throw error;
   }
 
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO, async (event, value: unknown) => {
+    const parsed = RetainedRehearsalImageRequestSchema.safeParse(value);
+    const missing = (assetId: string) => ({ ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED',
+      assetId, message: 'This historical audio version is unavailable.' } });
+    const window = options.getWindow();
+    if (!trustedSender(event) || !parsed.success || !window || parsed.data.session.sessionId !== sessionId) {
+      return missing('unavailable');
+    }
+    const { session, revision, draftId, assetId, sha256 } = parsed.data;
+    return new Promise(resolve => readObservationScope(window, session, revision, scope => {
+      if (!scope.ok) { resolve(missing(assetId)); return; }
+      void rehearsalDrafts.readAudio(session.projectId, scope.root, draftId, assetId, sha256).then(
+        result => resolve(AssetPreviewAudioReadResponseSchema.safeParse(result).data ?? missing(assetId)),
+        () => resolve(missing(assetId)));
+    }));
+  });
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, async (event, value: unknown) => {
+    const parsed = RetainedRehearsalImageRequestSchema.safeParse(value);
+    const missing = (assetId: string) => ({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING',
+      assetId, message: 'This historical image version is unavailable.' } });
+    const window = options.getWindow();
+    if (!trustedSender(event) || !parsed.success || !window || parsed.data.session.sessionId !== sessionId) {
+      return missing('unavailable');
+    }
+    const { session, revision, draftId, assetId, sha256 } = parsed.data;
+    return new Promise(resolve => readObservationScope(window, session, revision, scope => {
+      if (!scope.ok) { resolve(missing(assetId)); return; }
+      void rehearsalDrafts.readImage(session.projectId, scope.root, draftId, assetId, sha256).then(
+        result => resolve(AssetCanvasImageReadResponseSchema.safeParse(result).data ?? missing(assetId)),
+        () => resolve(missing(assetId)));
+    }));
+  });
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
+    const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
+    if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    const bound = server.address();
+    if (!bound || typeof bound === 'string') return failure('UNAVAILABLE', 'The formal rehearsal entry is unavailable.');
+    // The workbench uses exactly the same scopes, render queue, and retained
+    // draft transaction as the CLI. The transport credential stays in Main.
+    return new Promise<DesktopAutomationResult>(resolve => {
+      const client = createConnection({ host: '127.0.0.1', port: bound.port });
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      client.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS * 3, () => client.destroy());
+      client.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES * 8) { client.destroy(); return; }
+        chunks.push(chunk);
+      });
+      client.once('error', () => resolve(failure('UNAVAILABLE', 'The formal rehearsal entry disconnected.')));
+      client.once('close', () => resolve(failure('UNAVAILABLE', 'The formal rehearsal response was incomplete.')));
+      client.once('connect', () => client.write(JSON.stringify({
+        protocol: DESKTOP_AUTOMATION_PROTOCOL, credential: secret.toString('hex'), command: command.data,
+      }) + '\n'));
+      client.once('end', () => {
+        try { resolve(DesktopAutomationResultSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')))); }
+        catch { resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.')); }
+      });
+    });
+  });
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
     value === undefined && trustedSender(event) ? status : null);
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, async (event, value: unknown) => {
@@ -2111,6 +2204,9 @@ export async function startDesktopAutomation(options: {
   return () => {
     status = null;
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE);
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT);
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);

@@ -1,12 +1,14 @@
-import { cp, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import type { Project } from '../../src/domain/models/project';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -21,11 +23,12 @@ it('explicitly keeps a native Project draft across a server restart without expo
   const copy = path.join(dir, 'copy.pandastage');
   const projects = new ProjectService();
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let preview: Project | undefined;
   const senderFrame = { routingId: 2 };
   const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
-      const result = executeDesktopAutomation(request, () => false);
+      const result = executeDesktopAutomation(request, project => { preview = project; return true; });
       if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
         hasProject: true, dirty: false, paused: false, busy: false,
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
@@ -41,7 +44,37 @@ it('explicitly keeps a native Project draft across a server restart without expo
   };
   try {
     const initial = await projects.create(root, { name: '原始工程' });
-    const project = new ShotService().create(initial.project, { name: '原镜头', durationMs: 3000 });
+    const shotOnly = new ShotService().create(initial.project, { name: '原镜头', durationMs: 3000 });
+    const oldPng = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const newPng = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
+    const assetId = randomUUID();
+    const asset = { kind: 'image' as const, id: assetId, name: '同名背景', relativePath: 'assets/background.png',
+      mimeType: 'image/png' as const, width: 2, height: 2, usage: 'background' as const, keywords: [], sha256: createHash('sha256').update(oldPng).digest('hex') };
+    const backgroundId = randomUUID();
+    const wav = (sample: number) => {
+      const bytes = Buffer.alloc(1644);
+      bytes.write('RIFF'); bytes.writeUInt32LE(1636, 4); bytes.write('WAVEfmt ', 8);
+      bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+      bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28);
+      bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34); bytes.write('data', 36);
+      bytes.writeUInt32LE(1600, 40); bytes.writeInt16LE(sample, 44);
+      return bytes;
+    };
+    const oldWav = wav(500);
+    const newWav = wav(-1000);
+    const audio = { id: randomUUID(), kind: 'audio' as const, name: '同期对白', relativePath: 'assets/dialogue.wav',
+      mimeType: 'audio/wav', durationMs: 100, sha256: createHash('sha256').update(oldWav).digest('hex') };
+    const project: Project = { ...shotOnly, assets: [asset, audio], shots: [{ ...shotOnly.shots[0]!,
+      audioClips: [{ id: randomUUID(), name: '对白', assetId: audio.id, role: 'dialogue', startMs: 0, endMs: 100,
+        offsetMs: 0, volume: 1 }],
+      backgroundLayerId: backgroundId, layers: [{ id: backgroundId, name: '背景', source: { kind: 'asset', assetId },
+        x: 0, y: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, depth: 0, opacity: 1, visible: true, locked: false, anchor: 'center', zIndex: 0, flipX: false }],
+    }] };
+    const assetFile = path.join(root, asset.relativePath);
+    await mkdir(path.dirname(assetFile), { recursive: true });
+    await writeFile(assetFile, oldPng);
+    const audioFile = path.join(root, audio.relativePath);
+    await writeFile(audioFile, oldWav);
     const shotId = project.shots[0]!.id;
     await projects.save(root, project);
     const documentFile = path.join(root, 'project.json');
@@ -51,13 +84,22 @@ it('explicitly keeps a native Project draft across a server restart without expo
     const readState = async () => (await run('query', { target: { kind: 'project' } })).data;
     const submit = async (action: object) => {
       const { session, revision } = await readState();
-      return (await run('rehearsal', { session, action: { ...action, expectedRevision: revision } })).data;
+      return (await run('rehearsal', { session, action: { ...action, ...('kind' in action && action.kind === 'derive' ? {} : { expectedRevision: revision }) } })).data;
     };
     const begin = await submit({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
       { label: '备选标题', operations: [{ name: 'shot.rename', shotId, title: '候选镜头' },
         { name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } }] },
       { label: '不兼容备选', operations: [{ name: 'shot.rename', shotId, title: '另一标题' }] },
     ] });
+    const browser = (channel: string, command: unknown) => {
+      const matches = ipc.handle.mock.calls.filter(([name]) => name === channel);
+      return matches.at(-1)![1]({ sender, senderFrame }, command);
+    };
+    const byWorkbench = async (action: object) => {
+      const { session, revision } = await readState();
+      return browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal', session, action: { ...action, expectedRevision: revision } });
+    };
+    expect(await byWorkbench({ kind: 'list-drafts' })).toMatchObject({ ok: true, data: { summaries: [] } });
     const draftId = randomUUID();
     const retain = { kind: 'retain', setId: begin.setId, candidateId: begin.candidates[0].id, draftId };
     const { session, revision } = await readState();
@@ -87,7 +129,7 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(retained).toMatchObject({ status: 'retained', draftId, revision: begin.revision, reused: true });
     expect(retained).not.toHaveProperty('retainedDraft');
     await expect(submit({ ...retain, candidateId: begin.candidates[1].id })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
-    expect(await readdir(path.dirname(storedFile))).toEqual([draftId + '.json']);
+    expect((await readdir(path.dirname(storedFile))).sort()).toEqual([draftId + '.json', 'images'].sort());
     expect(JSON.parse(await readFile(storedFile, 'utf8'))).toEqual(stored);
     const oldClient = await submit({ kind: 'retain', setId: begin.setId, candidateId: begin.candidates[1].id });
     expect(oldClient).toMatchObject({ status: 'retained', draftId: expect.any(String), reused: false });
@@ -112,12 +154,118 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 
     editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => ({ ...shot, name: '不同的人工精修' })) }), '人工编辑');
-    expect(await submit({ kind: 'resume', draftId: retained.draftId })).toMatchObject({ status: 'conflict' });
+    const historical = await submit({ kind: 'resume', draftId: retained.draftId });
+    expect(historical).toMatchObject({ status: 'resumed', rebaseConflicts: expect.any(Array) });
+    expect(historical.rebaseConflicts).not.toHaveLength(0);
+    const historyState = await readState();
+    expect(await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal', session: historyState.session,
+      action: { kind: 'preview', setId: historical.setId, candidateId: historical.candidate.id, shotId },
+    })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots[0]?.name).toBe('候选镜头');
+    const different = await submit({ kind: 'derive', setId: historical.setId, candidateId: historical.candidate.id,
+      variant: { label: '从旧版继续', operations: [{ name: 'shot.rename', shotId, title: '旧版的派生候选' }] } });
+    expect(await submit({ kind: 'confirm', setId: different.setId, candidateId: different.candidate.id }))
+      .toMatchObject({ status: 'conflict' });
+    const fork = await submit({ kind: 'retain', setId: different.setId, candidateId: different.candidate.id });
+    expect(fork).toMatchObject({ status: 'retained', fullScopedBaseline: true });
+    close();
+    run = await connect();
+    const resumedFork = await submit({ kind: 'resume', draftId: fork.draftId });
+    expect(resumedFork).toMatchObject({ status: 'resumed', rebaseConflicts: expect.any(Array) });
+    const forkState = await readState();
+    expect(await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal', session: forkState.session,
+      action: { kind: 'preview', setId: resumedFork.setId, candidateId: resumedFork.candidate.id, shotId },
+    })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots[0]?.name).toBe('旧版的派生候选');
+    expect(await submit({ kind: 'confirm', setId: resumedFork.setId, candidateId: resumedFork.candidate.id }))
+      .toMatchObject({ status: 'conflict' });
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('不同的人工精修');
     expect(editorProjectStore.undo()).toBe(true);
-    expect(await submit({ kind: 'confirm', setId: resumed.setId, candidateId: resumed.candidate.id })).toMatchObject({ status: 'confirmed', changed: true });
+    const resumedAgain = await submit({ kind: 'resume', draftId: retained.draftId });
+    const confirmed = await submit({ kind: 'confirm', setId: resumedAgain.setId, candidateId: resumedAgain.candidate.id });
+    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String) });
     expect(editorProjectStore.getSnapshot()!.project).toMatchObject({ name: later.name, shots: [{ name: '候选镜头', camera: { mode: 'manual' } }] });
-    expect(editorProjectStore.undo()).toBe(true);
-    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('原镜头');
+    const changedImage = { ...asset, sha256: createHash('sha256').update(newPng).digest('hex') };
+    await writeFile(assetFile, newPng);
+    const changedAudio = { ...audio, sha256: createHash('sha256').update(newWav).digest('hex') };
+    await writeFile(audioFile, newWav);
+    await projects.save(root, { ...editorProjectStore.getSnapshot()!.project, assets: [changedImage, changedAudio] });
+    close();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const { data: reopened } = await byWorkbench({ kind: 'resume', draftId: confirmed.retainedDraftId });
+    expect(reopened).toMatchObject({ status: 'resumed', candidate: { label: '备选标题' }, missingImageIds: [] });
+    expect(await byWorkbench({ kind: 'list-drafts' })).toMatchObject({ ok: true, data: { summaries: expect.arrayContaining([
+      expect.objectContaining({ id: confirmed.retainedDraftId, label: '备选标题', retainedForConfirmation: true }),
+    ]) } });
+    const reopenedState = await readState();
+    expect(await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal',
+      session: reopenedState.session, action: { kind: 'preview', setId: reopened.setId, candidateId: reopened.candidate.id, shotId },
+    })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.assets.find(row => row.id === asset.id)?.sha256).toBe(asset.sha256);
+    expect(preview?.assets.find(row => row.id === audio.id)?.sha256).toBe(audio.sha256);
+    const readRetainedAudio = (sha256: string) => browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO, {
+      session: reopenedState.session, revision: reopenedState.revision, draftId: confirmed.retainedDraftId,
+      assetId: audio.id, sha256,
+    });
+    const historicalAudio = await readRetainedAudio(audio.sha256);
+    expect(historicalAudio).toMatchObject({ ok: true, mimeType: 'audio/wav' });
+    expect(Buffer.from(historicalAudio.bytes)).toEqual(oldWav);
+    expect(await readRetainedAudio(changedAudio.sha256)).toMatchObject({ ok: false });
+    expect(await readFile(audioFile)).toEqual(newWav);
+    const oldImage = await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, {
+      session: reopenedState.session, revision: reopenedState.revision, draftId: confirmed.retainedDraftId,
+      assetId, sha256: asset.sha256,
+    });
+    expect(oldImage.ok).toBe(true);
+    expect(Buffer.from(oldImage.bytes)).toEqual(Buffer.from(oldPng));
+    expect(await readFile(assetFile)).toEqual(Buffer.from(newPng));
+    // The same-name replacement can also change the direct layer reference,
+    // even if the prior image still exists in the library.
+    const replacementId = randomUUID();
+    const beforeReplacement = editorProjectStore.getSnapshot()!.project;
+    const replacement = { ...changedImage, id: replacementId };
+    const replacementProject = { ...beforeReplacement, assets: [changedImage, replacement, changedAudio],
+      shots: beforeReplacement.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => ({
+        ...layer, source: { kind: 'asset' as const, assetId: replacementId },
+      })) })) };
+    await projects.save(root, replacementProject);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const afterReplacement = await readState();
+    const recovered = await submit({ kind: 'resume', draftId: confirmed.retainedDraftId });
+    expect(await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, { name: 'rehearsal',
+      session: afterReplacement.session, action: { kind: 'preview', setId: recovered.setId, candidateId: recovered.candidate.id, shotId },
+    })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId: replacementId });
+    const derived = await submit({ kind: 'derive', setId: recovered.setId, candidateId: recovered.candidate.id,
+      variant: { label: '继续改这一项', operations: [{ name: 'shot.rename', shotId, title: '新版本' }] } });
+    expect(derived.candidate).toMatchObject({ changed: 1, label: '继续改这一项' });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('候选镜头');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    // A corrupt cached version is not relabeled as a preserved image and no
+    // current version is substituted when an old preview asks for those bytes.
+    const redBlob = path.join(draftsDirectory, draftScope!, 'images', asset.sha256);
+    await writeFile(redBlob, 'not the archived PNG');
+    const damaged = await submit({ kind: 'resume', draftId: confirmed.retainedDraftId });
+    expect(damaged).toMatchObject({ status: 'resumed', missingImageIds: [assetId] });
+    expect(await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, {
+      session: afterReplacement.session, revision: afterReplacement.revision, draftId: confirmed.retainedDraftId,
+      assetId, sha256: asset.sha256,
+    })).toMatchObject({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' } });
+    // A new candidate requires an explicit decision when its actual source
+    // cannot be preserved; the warning must precede the formal edit.
+    await unlink(assetFile);
+    const incomplete = await submit({ kind: 'start', goal: '缺件', shotIds: [shotId], variants: [
+      { label: '缺件候选', operations: [{ name: 'shot.rename', shotId, title: '缺件后采纳' }] },
+    ] });
+    const accept = { kind: 'confirm', setId: incomplete.setId, candidateId: incomplete.candidates[0].id };
+    expect(await submit(accept)).toMatchObject({ status: 'retention-incomplete', missingImageIds: [replacementId] });
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('候选镜头');
+    expect(await submit({ ...accept, acceptPartialMedia: true })).toMatchObject({ status: 'confirmed', changed: true,
+      missingImageIds: [replacementId] });
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('缺件后采纳');
 
     expect(await submit({ kind: 'discard-draft', draftId: retained.draftId })).toMatchObject({ status: 'discarded' });
     await expect(submit({ kind: 'resume', draftId: retained.draftId })).rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });

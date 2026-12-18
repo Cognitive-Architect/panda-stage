@@ -1,4 +1,6 @@
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
+import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalWorkbench } from './RehearsalWorkbench';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
@@ -1086,6 +1088,8 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectNameTouched, setNewProjectNameTouched] = useState(false);
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
+  const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
@@ -1147,6 +1151,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    setRetainedRehearsalPreview(undefined);
     genesisPreviewShotRef.current = null;
   };
   useEffect(
@@ -3497,6 +3502,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    setRetainedRehearsalPreview(undefined);
     genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
@@ -3915,9 +3921,10 @@ export function EditorShell(): React.JSX.Element {
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
       },
     },
-    previewDraft: (project, shotId, range, geometry) => {
+    previewDraft: (project, shotId, range, geometry, retained) => {
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
+      setRetainedRehearsalPreview(retained);
       openDraftPreview(project);
       return true;
     },
@@ -4074,6 +4081,7 @@ export function EditorShell(): React.JSX.Element {
                       resourceCommands.current?.importAssets(kind);
                     }}
                     onPreview={openProductPreview} onExport={onExportVideo}
+                    onRehearsal={() => setRehearsalOpen(true)}
                     onOpenTool={openCreativeTool}
                     playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
                     onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
@@ -4228,6 +4236,12 @@ export function EditorShell(): React.JSX.Element {
           </PendingDialoguePlacementProvider>
           </CanvasPropertyPreviewProvider>
           </ActionWorkbenchContext.Provider>
+          {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
+            <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
+              visible={!productPreviewOpen} characters={projectSnapshot.project.characters}
+              shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
+              onClose={() => setRehearsalOpen(false)} />
+          )}
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
@@ -4249,6 +4263,7 @@ export function EditorShell(): React.JSX.Element {
               onHandoffReady={commitProductPreviewSurface}
               project={projectSnapshot.project}
               draftProject={productPreviewDraft}
+              retainedRehearsal={retainedRehearsalPreview}
               layerEffectPreview={!productPreviewDraft &&
                 layerEffectPreview?.projectInstanceId === openInstanceId &&
                 layerEffectPreview?.revision === projectSnapshot.revision

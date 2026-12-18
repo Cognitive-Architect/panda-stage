@@ -784,7 +784,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('subtitle.style.edit'), styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
-const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopRehearsalSchema,
   DesktopDirectorCommandSchema,
@@ -1480,7 +1480,14 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   directEditOperationId: z.uuid().optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
+  prepareRehearsalConfirmation: z.literal(true).optional(),
 }).strict();
+
+export const DesktopRehearsalWorkbenchCommandSchema = z.union([
+  DesktopRehearsalSchema,
+  z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
+]);
+export type DesktopRehearsalWorkbenchCommand = z.infer<typeof DesktopRehearsalWorkbenchCommandSchema>;
 
 export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),

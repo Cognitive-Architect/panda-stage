@@ -735,6 +735,20 @@ function rebaseSharedCollection(change: RehearsalChange, actual: unknown): { val
     merged.map(id => touched.has(id) ? next.get(id) : live.get(id)) };
 }
 
+/** Assemble a read-only historical projection. The Save/Confirm path still
+ * compares its actual candidate delta against the live Project. */
+export function restoreRehearsalProjection(current: Project, beforeShots: readonly Shot[],
+  changes: readonly RehearsalChange[]): Project {
+  const byId = new Map(beforeShots.map(shot => [shot.id, shot]));
+  let baseline = { ...current, shots: current.shots.map(shot => byId.get(shot.id) ?? shot) };
+  for (const change of invertRehearsalChanges(changes)) {
+    if (isSharedDefinitionPath(change.path) && lookup(baseline, change.path).found) {
+      baseline = writeAt(baseline, change.path, change.after) as Project;
+    }
+  }
+  return baseline;
+}
+
 export function applyRehearsalChanges(current: Project, changes: readonly RehearsalChange[],
   options: { requireSemanticBaseline?: boolean; allowSharedDefinitions?: boolean; allowSharedScenes?: boolean; skipConflicts?: boolean } = {}) {
   let project = current;

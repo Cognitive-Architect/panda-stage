@@ -1,4 +1,3 @@
-import type { Project } from '../../domain';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
 
@@ -11,7 +10,7 @@ const receipts = new Map<string, Receipt>();
 const MAX_RECEIPTS = 256;
 
 export function executeDesktopAutomationEdit(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean): DesktopAutomationResult {
+  previewDraft: Parameters<typeof executeDesktopAutomation>[1]): DesktopAutomationResult {
   const { command, directEditOperationId } = request;
   const result = executeDesktopAutomation(request, previewDraft);
   if (directEditOperationId && command.name === 'batch' && (result.ok || !result.outcomeUnknown)) {

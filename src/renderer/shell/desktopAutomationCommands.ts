@@ -1,3 +1,4 @@
+import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { exportEditorialOtio, importEditorialOtio } from '../../domain/editorial/otio';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
   saveSequenceSubtitles, writeSrt } from '../../domain/services/EditorialPresentationService';
@@ -400,7 +401,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -491,7 +492,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { status: 'reversed', reviewId: saved.id, ...(groups && { groups }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current, verifiedDraft: request.rehearsalDraft,
+      current, verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
@@ -541,7 +542,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: previewDraft,
+      preview: (project, shotId, retained) => previewDraft(project, shotId, undefined, undefined, retained),
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;

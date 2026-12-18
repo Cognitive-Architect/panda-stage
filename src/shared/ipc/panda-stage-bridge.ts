@@ -1,3 +1,7 @@
+import type { AssetPreviewAudioReadResponse } from '../asset-preview-audio-api';
+import type { RetainedRehearsalImageRequest } from '../desktop-automation-rehearsal-api';
+import type { AssetCanvasImageReadResponse } from '../asset-canvas-image-api';
+import type { DesktopAutomationResult, DesktopRehearsalWorkbenchCommand } from '../desktop-automation-api';
 import type { ContractInvoke, ContractResponse } from './invoke-contract';
 import type { appInvoke } from './invoke/app';
 import type { projectInvoke } from './invoke/project';
@@ -44,6 +48,9 @@ export type Unsubscribe = () => void;
  */
 export interface PandaStageBridge {
   readonly desktopAutomation: {
+    readRehearsalAudio(request: RetainedRehearsalImageRequest): Promise<AssetPreviewAudioReadResponse>;
+    readRehearsalImage(request: RetainedRehearsalImageRequest): Promise<AssetCanvasImageReadResponse>;
+    rehearsal(command: DesktopRehearsalWorkbenchCommand): Promise<DesktopAutomationResult>;
     status(): Promise<DesktopAutomationStatus>;
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
     respond(response: DesktopAutomationRendererResponse): void;

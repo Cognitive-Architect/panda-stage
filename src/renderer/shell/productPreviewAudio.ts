@@ -2174,18 +2174,18 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioTransportOptions): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
   useEffect(() => {
-    const transport = new ProductPreviewAudioTransport({ onWarning: setWarning });
+    const transport = new ProductPreviewAudioTransport({ ...source, onWarning: setWarning });
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
-  }, []);
+  }, [source]);
   useEffect(() => {
     if (input) transportRef.current?.sync(input);
     else transportRef.current?.cancelPlaybackImmediately();
-  }, [input]);
+  }, [input, source]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
     if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);

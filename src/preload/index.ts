@@ -1,3 +1,6 @@
+import { AssetCanvasImageReadResponseSchema } from '../shared/asset-canvas-image-api';
+import { AssetPreviewAudioReadResponseSchema } from '../shared/asset-preview-audio-api';
+import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automation-rehearsal-api';
 /**
  * Main-window preload bridge (C01-E, #1628).
  *
@@ -24,6 +27,8 @@ import {
 } from '../shared/asset-import-api';
 import {
   DesktopAutomationImportGrantSchema,
+  DesktopAutomationResultSchema,
+  DesktopRehearsalWorkbenchCommandSchema,
   DesktopAutomationRendererRequestSchema,
   DesktopAutomationRendererResponseSchema,
   DesktopAutomationStatusSchema,
@@ -69,6 +74,15 @@ const cancelMouthPoseAnalysis = invokeContract(assetsInvoke.cancelMouthPoseAnaly
 
 const pandaStageApi = {
   desktopAutomation: {
+    readRehearsalAudio: async value => AssetPreviewAudioReadResponseSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO, RetainedRehearsalImageRequestSchema.parse(value),
+    )),
+    readRehearsalImage: async value => AssetCanvasImageReadResponseSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, RetainedRehearsalImageRequestSchema.parse(value),
+    )),
+    rehearsal: async value => DesktopAutomationResultSchema.parse(await ipcRenderer.invoke(
+      IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, DesktopRehearsalWorkbenchCommandSchema.parse(value),
+    )),
     importAssets: async (request: unknown) => assetsInvoke.importDropped.response.parse(
       await ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, DesktopAutomationImportGrantSchema.parse(request)),
     ),

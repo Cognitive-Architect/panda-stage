@@ -1,0 +1,218 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { z } from 'zod';
+import type { Shot } from '../../domain/models/shot';
+import type { Project } from '../../domain/models/project';
+import { useTimelineUi } from '../features/timeline/timelineUiStore';
+import type { DesktopRehearsalSchema, DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
+import { Button } from '../ui';
+import './rehearsal-workbench.css';
+
+type Command = z.infer<typeof DesktopRehearsalSchema>;
+type Action = Command['action'];
+type Candidate = { id: string; label: string; version: number; changed: number };
+type Draft = { id: string; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
+const PAGE_SIZE = 20;
+type Run = (action: Action) => Promise<Record<string, unknown>>;
+
+export function RehearsalWorkbench({ projectId, shot, characters, revision, visible, onClose }: {
+  projectId: string; shot: Shot; characters: Project['characters']; revision: number; visible: boolean; onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [discardId, setDiscardId] = useState<string>();
+  const [session, setSession] = useState<Command['session']>();
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [unreadable, setUnreadable] = useState(0);
+  const [setId, setSetId] = useState<string>();
+  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const { currentTimeMs } = useTimelineUi();
+  const parts = shot.layers.flatMap(layer => {
+    if (layer.locked || layer.source.kind !== 'character') return [];
+    const source = layer.source;
+    const actor = characters.find(character => character.id === source.characterId);
+    return actor?.mode === 'adaptive-parts' ? actor.parts.map(part => ({
+      key: layer.id + ':' + part.id, layerId: layer.id, partId: part.id, label: layer.name + ' / ' + part.name,
+    })) : [];
+  });
+  const [dialogueId, setDialogueId] = useState(shot.dialogues[0]?.id ?? '');
+  const selectedDialogue = shot.dialogues.find(row => row.id === dialogueId);
+  const selectedPart = parts.find(row => row.key === dialogueId);
+  const [text, setText] = useState(selectedDialogue?.text ?? shot.name);
+  const [label, setLabel] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState(false);
+  const [partialCandidateId, setPartialCandidateId] = useState<string>();
+  const validInput = Boolean(text.trim()) && (!selectedPart || Number.isFinite(Number(text)));
+
+  useLayoutEffect(() => {
+    const current = dialog.current!;
+    if (!visible) return;
+    current.showModal();
+    return () => current.close();
+  }, [visible]);
+  useEffect(() => {
+    let active = true;
+    void window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } }).then(reply => {
+      if (!active) return;
+      if (!reply.ok) throw Error(reply.message);
+      const found = reply.data.session as Command['session'] | undefined;
+      if (!found || found.projectId !== projectId) throw Error('工程已切换，请重开排练。');
+      setSession(found);
+    }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
+    return () => { active = false; };
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    void window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
+      kind: 'list-drafts', expectedRevision: revision, offset, limit: PAGE_SIZE,
+    } }).then(reply => {
+      if (!active) return;
+      if (!reply.ok) throw Error(reply.message);
+      setDrafts(reply.data.summaries as Draft[]);
+      setTotal(Number(reply.data.total ?? 0));
+      setUnreadable(Number(reply.data.unreadableCount ?? 0));
+    }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
+    return () => { active = false; };
+  }, [revision, session, offset]);
+
+  function handle(task: (run: Run) => Promise<void>) {
+    if (!session || pending) return;
+    setPending(true);
+    setError('');
+    setNotice('');
+    const run: Run = async action => {
+      const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
+      if (!result.ok) throw Error(result.message);
+      if (result.data.status === 'conflict') throw Error(Array.isArray(result.data.mediaChangedIds)
+        ? '候选使用旧素材。仍可预览和派生；须用当前素材重新试演才能采纳。' : '候选与当前工程有冲突，正式工程未改动。');
+      if (result.data.status === 'authorization-required') throw Error('候选会影响共享内容，需另行审阅。');
+      return result.data;
+    };
+    void task(run).catch(reason => setError(String(reason.message ?? reason))).finally(() => setPending(false));
+  }
+
+  async function refresh(run: Run) {
+    const data = await run({ kind: 'list-drafts', expectedRevision: revision, offset, limit: PAGE_SIZE });
+    setDrafts(data.summaries as Draft[]);
+    setTotal(Number(data.total ?? 0));
+    setUnreadable(Number(data.unreadableCount ?? 0));
+    if (offset && offset >= Number(data.total ?? 0)) setOffset(Math.max(0, offset - PAGE_SIZE));
+  }
+
+  function reportCoverage(data: Record<string, unknown>) {
+    const missing = Array.isArray(data.missingImageIds) ? data.missingImageIds.length : 0;
+    const missingAudio = Array.isArray(data.missingAudioIds) ? data.missingAudioIds.length : 0;
+    const unpinned = Number(data.unfrozenMediaCount ?? 0);
+    const warnings = [
+      missing || data.mediaScopeIncomplete ? '部分历史图片未留存，预览不会换用现版。' : undefined,
+      missingAudio ? `${missingAudio} 项历史音频不可用，预览不会换用现版。` : undefined,
+      unpinned ? `${unpinned} 项历史音视频未冻结。` : undefined,
+      data.fullScopedBaseline === false ? '本次只留差异；后续有重叠修改时不能完整恢复旧景。' : undefined,
+    ].filter(Boolean);
+    if (warnings.length) setNotice(warnings.join(''));
+  }
+  function derive(run: Run, parent?: Candidate) {
+    return (async () => {
+      const operation: z.infer<typeof DesktopRehearsalOperationSchema> = selectedPart
+        ? { name: 'character.part.keyframe', shotId: shot.id, layerId: selectedPart.layerId, partId: selectedPart.partId,
+          edit: { kind: 'upsert', timeMs: Math.trunc(currentTimeMs), values: { 'transform.rotationDeg': Number(text) } } }
+        : selectedDialogue
+          ? { name: 'dialogue.update', shotId: shot.id, dialogueId: selectedDialogue.id, text }
+          : { name: 'shot.rename', shotId: shot.id, title: text };
+      const variant = { label: label.trim() || '临时试演', operations: [operation] };
+      const data = parent && setId
+        ? await run({ kind: 'derive', setId, candidateId: parent.id, variant })
+        : await run({ kind: 'start', expectedRevision: revision, shotIds: [shot.id], goal: '排练 ' + shot.name.slice(0, 120), variants: [variant] });
+      const created = (data.candidate ?? (data.candidates as Candidate[] | undefined)?.[0]) as Candidate | undefined;
+      if (!created) throw Error('未取得排练候选。');
+      const newSetId = String(data.setId);
+      setSetId(newSetId);
+      setCandidates(parent ? previous => [...previous, created] : [created]);
+      if (label.trim() && created.changed) {
+        reportCoverage(await run({ kind: 'retain', setId: newSetId, candidateId: created.id, expectedRevision: revision }));
+        await refresh(run);
+      }
+    })();
+  }
+
+  return <dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
+    onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
+    <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
+    <div className="rehearsal-workbench-edit">
+      <label>试演对象 <select value={dialogueId} onChange={e => {
+        setDialogueId(e.target.value);
+        setText(parts.some(part => part.key === e.target.value) ? '0' : shot.dialogues.find(row => row.id === e.target.value)?.text ?? shot.name);
+      }}><option value="">镜头标题</option>{shot.dialogues.map((row, index) =>
+        <option key={row.id} value={row.id}>{index + 1} · {row.text.slice(0, 36)}</option>)}{parts.map(part =>
+        <option key={part.key} value={part.key}>{part.label}</option>)}</select></label>
+      <label>{selectedPart ? '为当前帧设转角（度）' : selectedDialogue ? '候选对白' : '候选标题'}
+        <input type={selectedPart ? 'number' : 'text'} step={selectedPart ? 'any' : undefined} maxLength={selectedDialogue ? 8000 : 120}
+        value={text} onChange={e => setText(e.target.value)} /></label>
+      <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
+        value={label} onChange={e => setLabel(e.target.value)} /></label>
+      <Button disabled={!session || pending || !validInput} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+    </div>
+    {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
+      {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
+        <span>{candidate.label} · v{candidate.version}</span>
+        <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
+          await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
+        })}>预览</Button>
+        <Button variant="secondary" disabled={pending || !validInput} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
+        <Button variant="secondary" disabled={pending || !candidate.changed} onClick={() => handle(async run => {
+          reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
+          await refresh(run);
+        })}>留存</Button>
+        {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
+          onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
+        <Button disabled={pending || !candidate.changed} onClick={() => handle(async run => {
+          const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
+            ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}) });
+          if (confirmed.status === 'retention-incomplete') {
+            setPartialCandidateId(candidate.id);
+            reportCoverage(confirmed);
+            await refresh(run);
+            return;
+          }
+          setPartialCandidateId(undefined);
+          setNotice(confirmed.changed ? '已采纳；原候选可从留存中找回。' : '这版没有需要修改的内容。');
+          reportCoverage(confirmed);
+        })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : '采纳'}</Button>
+      </div>)}
+    </section>}
+    <section aria-label="已留存候选"><h3>已留存候选</h3>
+      {!drafts.length && <p>暂无留存。</p>}
+      {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>
+        <span>{draft.label}{draft.retainedForConfirmation ? ' · 采纳前留存' : ''}</span>
+        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => handle(async run => {
+          const data = await run({ kind: 'resume', draftId: draft.id, expectedRevision: revision });
+          if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
+          setCandidates([data.candidate as Candidate]);
+          setSetId(String(data.setId));
+          if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
+          reportCoverage(data);
+        })}>找回</Button>
+        {discardId === draft.id ? <>
+          <span>影响 {draft.shotIds.length} 个镜头的排练留存及 {draft.pinnedImageCount} 张历史图片、{draft.pinnedAudioCount ?? 0} 项历史音频的引用；保留正式镜头。</span>
+          <Button variant="secondary" onClick={() => setDiscardId(undefined)}>取消</Button>
+          <Button variant="danger" disabled={pending} onClick={() => handle(async run => {
+            await run({ kind: 'discard-draft', draftId: draft.id, expectedRevision: revision });
+            setDiscardId(undefined);
+            await refresh(run);
+          })}>确认移除</Button>
+        </> : <Button variant="secondary" disabled={pending} onClick={() => setDiscardId(draft.id)}>移除</Button>}
+      </div>)}
+      {unreadable > 0 && <p>本页有 {unreadable} 份留存无法读取。</p>}
+      {total > PAGE_SIZE && <div className="rehearsal-workbench-row">
+        <Button variant="secondary" disabled={pending || offset === 0} onClick={() => setOffset(offset - PAGE_SIZE)}>上一页</Button>
+        <span>{offset + 1}–{Math.min(offset + PAGE_SIZE, total)} / {total}</span>
+        <Button variant="secondary" disabled={pending || offset + PAGE_SIZE >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>下一页</Button>
+      </div>}
+    </section>
+    {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
+  </dialog>;
+}

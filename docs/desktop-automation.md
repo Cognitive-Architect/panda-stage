@@ -14,7 +14,7 @@
 
 1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
 2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。
-3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
+3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / list-drafts / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
 4. 空闲断线后，只读可重连原服务。服务停止或凭据失效时，回执会给出 `recovery` 和已验证的在线会话列表（不含凭据）。同一个 stream 可发送 `{"id":"list","command":{"name":"sessions"}}`，再用 `{"id":"verify","command":{"name":"inspect-session","sessionId":"<id>"}}` 只读核对工程，最后用 `{"id":"bind","command":{"name":"bind","sessionId":"<id>","projectId":"<id>","instanceId":1}}` 显式重新绑定。三个 ID 都匹配才切换，真正的业务查询失败原样返回。写入回执丢失时有 `outcomeUnknown`、原线上的 `wireRequestId`（有正式 `operationId` 时也返回），不得当成“没有执行”，须先用原 operationId 或正式状态/回执核对。
 
 5. 要持续接收正式任务回执，同一 stream 可发送 `{"id":"export-watch","command":{"name":"watch","status":{"name":"job.status","jobId":"<id>"}}}`；也支持传入含原 `session / operationId / generation?` 的 `production.status` 摘要。普通响应确认开始观察；之后用同一个 `id` 单独输出 `{event:"receipt",state,result}`。每次只报告正式状态变化，`progress` 包含实际进度字段（若正式回执有提供），`settled` 原样携带完成、失败、部分成功、取消或未知的回执。`unavailable` 或 `expired` 是观察结束，不等于任务失败；按原身份直接查询或调用正式 `production.reconcile`。观察不会阻塞前台命令或重放请求；最多 4 个活跃观察，默认每 500 ms 查询、5 分钟到期。发送 `{"id":"stop","command":{"name":"unwatch","watchId":"export-watch"}}`、重新绑定或关闭 stdin 均可释放观察，不会取消正式任务。
@@ -43,7 +43,11 @@
 
 ## 非破坏性排练
 
-`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异。可以排练图层变换、转身、表情、分件、脸部与骨骼键、动作、对白、口型和相机等原生操作。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象；用 `discard-draft` 删除已保存的草稿。新素材须先正式导入。
+`rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异。可以排练图层变换、转身、表情、分件、脸部与骨骼键、动作、对白、口型和相机等原生操作。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象。用 `list-drafts` 查当前本机工程的候选和涉及镜头；`discard-draft` 只移除排练留存，不回滚正式镜头。确认时先在 Main 留存该次差异，再再次核对当前修订和授权后应用；返回 `retainedDraftId`。留存失败不会提交。重开后即使该差异已在正式镜头，也可找回为可继续派生的候选。工作台的「视图 → 排练」用了相同的派生、留存、找回和确认流程。
+
+候选留存检查所涉镜头的已保存位图和 SVG 来源。按内容摘要复用有界图片副本；同名贴图更新时，旧候选仍按旧摘要显示，不改正式工程当前素材。在有界范围内也保留镜头起点。后来编辑与采纳冲突时，仍可打开旧版继续派生；正式确认只允许没有冲突的变化。有大镜头只留差异时，回执标明无法完整恢复旧景。
+
+留存、确认、找回及旧版预览回执分别列出缺失图片、未冻结的音视频、超限或缺少镜头起点。缺件不会偷偷换用当前素材。确认前发现缺件会返回 `retention-incomplete`；候选仍在，工程未改。接受列出的限制时才以 `acceptPartialMedia: true` 确认。旧版预览中未冻结的音视频不会冒充历史实录。已更换素材的历史候选可预览和派生，要用当前素材重新试演才可采纳。现行实时观察读取当前素材，不能替代历史预览。新素材须先正式导入。
 
 组合时向 `combine.picks` 传 `candidateId` 和差异 `paths`，或用 `scope` 按 `shotIds / layerIds / collections / timeRange` 选取。两种选法互斥，时间段按毫秒左闭右开，终点必须晚于起点。移动的关键帧要同时选中原位置和新位置。每个选择可附 `retime`，例如 `{"anchorMs":500,"scale":1.2,"offsetMs":250,"transitionEasing":"ease-in"}`。默认报告冲突，显式选 `conflictPolicy: "skip-conflicts" / "prefer-first" / "prefer-last"` 或按 `resolutions: [{path,winnerCandidateId}]` 处理。无冲突内容仍须确认才生效。已有配音的对白可整体平移，共用的录音会分出独立片段。改变录音时长或拆开对白锚点会返回冲突。
 

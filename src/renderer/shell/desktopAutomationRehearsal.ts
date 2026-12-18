@@ -1,7 +1,8 @@
 import { ProjectSchema } from '../../domain';
-import { RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview } from './desktopAutomationDirector';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Project } from '../../domain/models/project';
 import {
   analyzeRehearsalSharedImpact,
@@ -11,6 +12,7 @@ import {
   rehearsalChanges,
   rehearsalSharedSceneDependencyConflicts,
   retimeRehearsalChanges,
+  restoreRehearsalProjection,
   type RehearsalChange,
   type RehearsalScopeOptions,
   type RehearsalSelector,
@@ -20,7 +22,7 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
-type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number };
+type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[]; cost: number; retained?: RehearsalDraft };
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -29,8 +31,9 @@ type Set = {
 type Editor = {
   current: { project: Project; revision: number };
   verifiedDraft?: RehearsalDraft;
+  prepareConfirmation?: true;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string) => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview) => boolean;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -59,8 +62,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const cost = JSON.stringify(changes).length * 2 + 256;
     const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
+    const retained = parents.length === 1 ? parents[0]?.retained : undefined;
+    const inheritedImages = retained?.imageLayerSources?.filter(source => {
+      const actual = project.shots.find(shot => shot.id === source.shotId)?.layers.find(layer => layer.id === source.layerId)?.source;
+      return actual?.kind === 'asset' && actual.assetId === source.assetId;
+    });
     const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
-      parentIds: parents.map(parent => parent.id), project, changes, cost };
+      parentIds: parents.map(parent => parent.id), project, changes, cost,
+      retained: retained ? { ...retained, imageLayerSources: inheritedImages } : undefined };
     set.candidates.set(candidate.id, candidate);
     return candidate;
   }
@@ -90,7 +99,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
-    if (action.kind === 'discard-draft') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };
+    if (action.kind === 'discard-draft' || action.kind === 'list-drafts') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };
 
     if (action.kind === 'resume') {
       const draft = editor.verifiedDraft;
@@ -109,17 +118,35 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       };
       const changes = draft.changes.map(change => ({ ...change, before: change.before, after: change.after }));
       const rebased = applyRehearsalChanges(editor.current.project, changes, { requireSemanticBaseline: true, ...scopeOptions });
-      if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
-      if (rebased.project === editor.current.project) return result({ status: 'already-present', draftId: draft.id, revision: editor.current.revision });
-      // Validate the authored data through the native Project schema, without installing it in the Editor.
-      const verifiedProject = ProjectSchema.parse(rebased.project);
+      let presentation = rebased.project;
+      let base = editor.current.project;
+      if (draft.baselineShots) {
+        const historical = restoreRehearsalProjection(editor.current.project, draft.baselineShots, changes);
+        const projection = applyRehearsalChanges(historical, changes, { requireSemanticBaseline: true, ...scopeOptions });
+        if (projection.conflicts.length) return result({ status: 'conflict', conflicts: projection.conflicts,
+          reason: 'historical-context-unavailable', revision: editor.current.revision });
+        presentation = projection.project;
+        base = !rebased.conflicts.length && rebased.project === editor.current.project ? presentation : historical;
+      } else if (rebased.conflicts.length) {
+        return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+      }
+      // Validate the visual candidate, including versions no longer present in
+      // the live catalog, without ever installing this snapshot in the Editor.
+      const pinned = new Map([...draft.images ?? [], ...draft.audio ?? []].map(asset => [asset.id, asset]));
+      function parseProjection(project: Project) {
+        const ids = new Set(project.assets.map(asset => asset.id));
+        return ProjectSchema.parse({ ...project, assets: [...project.assets, ...[...pinned.values()].filter(asset => !ids.has(asset.id))] });
+      }
+      const verifiedProject = parseProjection(presentation);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
-        revision: editor.current.revision, base: editor.current.project, scopeOptions, candidates: new Map() };
+        revision: editor.current.revision, base: parseProjection(base), scopeOptions, candidates: new Map() };
       const candidate = makeCandidate(set, draft.label, verifiedProject, []);
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
+      candidate.retained = draft;
       sets.set(set.id, set);
-      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base) });
+      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base),
+        ...retainedRehearsalCoverage(draft), rebaseConflicts: rebased.conflicts });
     }
 
     const set = sets.get(action.setId);
@@ -128,6 +155,75 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const candidate = set.candidates.get(id);
       if (!candidate) throw new Error('Candidate not found in this rehearsal.');
       return candidate;
+    };
+    function projectWithRetainedImages(candidate: Candidate) {
+      const captured = new Map([...candidate.retained?.images ?? [], ...candidate.retained?.audio ?? []].map(asset => [asset.id, asset]));
+      if (!captured.size) return candidate.project;
+      const layerAssets = new Map(candidate.retained?.imageLayerSources?.map(source => [
+        source.shotId + '/' + source.layerId, source.assetId,
+      ]));
+      return {
+        ...candidate.project,
+        assets: [...candidate.project.assets.filter(asset => !captured.has(asset.id)), ...captured.values()],
+        shots: candidate.project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
+          const retainedAssetId = layerAssets.get(shot.id + '/' + layer.id);
+          return retainedAssetId && layer.source.kind === 'asset'
+            ? { ...layer, source: { ...layer.source, assetId: retainedAssetId } } : layer;
+        }) })),
+      };
+    }
+    const scopedShotIds = set.shotIds;
+    function changedMedia(candidate: Candidate): string[] {
+      if (!candidate.retained?.images?.length && !candidate.retained?.audio?.length) return [];
+      const current = new Map(editor.current.project.assets.map(asset => [asset.id, asset.sha256]));
+      const view = projectWithRetainedImages(candidate);
+      const scoped = view.shots.filter(shot => scopedShotIds.includes(shot.id));
+      const used = new Set(collectExportPreparationMedia({ ...view, shots: scoped }).map(({ asset }) => asset.id));
+      const versions = [...candidate.retained.images ?? [], ...candidate.retained.audio ?? []].filter(image => used.has(image.id) && current.get(image.id) !== image.sha256).map(image => image.id);
+      for (const source of candidate.retained.imageLayerSources ?? []) {
+        const actual = editor.current.project.shots.find(shot => shot.id === source.shotId)?.layers.find(layer => layer.id === source.layerId)?.source;
+        if (actual?.kind !== 'asset' || actual.assetId !== source.assetId) versions.push(source.assetId);
+      }
+      return [...new Set(versions)];
+    }
+    const retainedDraft = (candidate: Candidate, changes: RehearsalChange[], draftId: string, beforeConfirmation = false, baseline = editor.current.project) => {
+      // Scope the capture to assets actually used in the candidate's Shots,
+      // not every library item in the Project.
+      const view = projectWithRetainedImages(candidate);
+      const shots = view.shots.filter(shot => set.shotIds.includes(shot.id));
+      const media = collectExportPreparationMedia({ ...view, shots });
+      const allImages = media.flatMap(({ asset }) => asset.kind === 'image' ? [asset] : []);
+      const allAudio = media.flatMap(({ asset }) => asset.kind === 'audio' && (asset.mimeType === 'audio/mpeg' || asset.mimeType === 'audio/wav') ? [asset] : []);
+      const audio = allAudio.slice(0, 128);
+      const pinnedAudioIds = new Set(audio.map(asset => asset.id));
+      const unfrozenMedia = media.flatMap(({ asset }) => asset.kind !== 'image' && !pinnedAudioIds.has(asset.id) ? [{
+        id: asset.id, kind: asset.kind, name: asset.name.slice(0, 240),
+      }] : []);
+      const images = allImages.slice(0, 128);
+      const assetIds = new Set(images.map(image => image.id));
+      const layerSources = shots.flatMap(shot => shot.layers.flatMap(layer =>
+        layer.source.kind === 'asset' && assetIds.has(layer.source.assetId)
+          ? [{ shotId: shot.id, layerId: layer.id, assetId: layer.source.assetId }] : []));
+      const baselineShots = baseline.shots.filter(shot => set.shotIds.includes(shot.id));
+      // Do not turn a large snapshot into a global edit gate. The delta and
+      // source references can still be retained, but historical rebuilding
+      // across conflicts then needs a smaller retained range.
+      const keepBaseline = JSON.stringify(baselineShots).length * 4 <= MAX_REHEARSAL_DRAFT_BYTES / 2;
+      return RehearsalDraftSchema.parse({
+        version: 1, id: draftId, projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion,
+        goal: set.goal, label: candidate.label, shotIds: set.shotIds,
+        ...(set.scopeOptions.allowSharedDefinitions ? { allowSharedDefinitions: true } : {}),
+        ...(set.scopeOptions.allowSharedScenes ? { allowSharedScenes: true } : {}),
+        changes, source: { candidateId: candidate.id, candidateVersion: candidate.version },
+        ...(keepBaseline ? { baselineShots } : {}),
+        ...(images.length ? { images } : {}),
+        ...(audio.length ? { audio } : {}),
+        ...(layerSources.length ? { imageLayerSources: layerSources.slice(0, 128) } : {}),
+        ...(allImages.length > 128 || layerSources.length > 128 ? { imageManifestTruncated: true } : {}),
+        ...(allImages.length > 128 ? { omittedImageCount: allImages.length - images.length } : {}),
+        ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
+        ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
+      });
     };
     switch (action.kind) {
       case 'derive':
@@ -153,6 +249,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'REVISION_CONFLICT', message: 'Rebase the rehearsal on the current revision before rendering candidates.' };
         }
         if (!set.shotIds.includes(action.shotId)) return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        if (action.candidateIds.some(id => {
+          const candidate = find(id);
+          const retained = candidate.retained;
+          return changedMedia(candidate).length > 0 || !!retained?.imageManifestTruncated || !!retained?.unfrozenMediaCount ||
+            !!retained?.missingImageIds?.length || !!retained?.missingAudioIds?.length;
+        })) {
+          return { ok: false, code: 'COMMAND_FAILED', message: 'Use the retained candidate preview for historical media. The live observation uses current source assets.' };
+        }
         return result({ status: 'observation-ready', setId: set.id, shotId: action.shotId, revision: set.revision,
           variants: action.candidateIds.map(id => {
             const { label, version, changes } = find(id);
@@ -351,33 +455,51 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       case 'preview': {
         const candidate = find(action.candidateId);
-        if (!set.shotIds.includes(action.shotId) || !editor.preview(candidate.project, action.shotId)) {
+        const retained = candidate.retained;
+        const imageIds = new Set(retained?.images?.map(image => image.id));
+        const view = projectWithRetainedImages(candidate);
+        const unavailable = new Set(retained?.unfrozenMedia?.map(asset => asset.id));
+        const mediaListIncomplete = (retained?.unfrozenMediaCount ?? 0) > unavailable.size;
+        const historicalAudioUnavailable = !!retained?.missingAudioIds?.length || mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'audio') === true;
+        const historicalVideoUnavailable = mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'video') === true;
+        const preview = historicalVideoUnavailable ? { ...view,
+          assets: view.assets.filter(asset => asset.kind !== 'video' || (!mediaListIncomplete && !unavailable.has(asset.id))),
+        } : view;
+        if (!set.shotIds.includes(action.shotId) || !editor.preview(preview, action.shotId, retained ? {
+          draftId: retained.id, revision: editor.current.revision, session, imageIds,
+          unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable, historicalAudioUnavailable,
+        } : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
-        return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId });
+        return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
+          ...(retained ? retainedRehearsalCoverage(retained) : {}) });
       }
       case 'retain': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
         const current = editor.current.project;
-        const rebased = applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
-        if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
-        const changes = rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions);
+        // A branch from a retained version is archival, not a mutation of
+        // the newer edit. Keep its original baseline even when those edits
+        // would make formal confirmation conflict.
+        const historical = candidate.retained?.baselineShots !== undefined;
+        const baseline = historical ? set.base : current;
+        const anchored = historical ? { project: candidate.project, conflicts: [] } :
+          applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
+        if (anchored.conflicts.length) return result({ status: 'conflict', conflicts: anchored.conflicts, revision: editor.current.revision });
+        const changes = rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
-        const retainedDraft = RehearsalDraftSchema.parse({
-          version: 1, id: action.draftId ?? crypto.randomUUID(), projectId: session.projectId, projectSchemaVersion: current.schemaVersion,
-          goal: set.goal, label: candidate.label, shotIds: set.shotIds,
-          ...(set.scopeOptions.allowSharedDefinitions ? { allowSharedDefinitions: true } : {}),
-          ...(set.scopeOptions.allowSharedScenes ? { allowSharedScenes: true } : {}),
-          changes,
-          source: { candidateId: candidate.id, candidateVersion: candidate.version },
-        });
-        return result({ status: 'draft-ready', retainedDraft, revision: editor.current.revision });
+        const draft = retainedDraft(candidate, changes, action.draftId ?? crypto.randomUUID(), false, baseline);
+        if (historical && !draft.baselineShots) return result({ status: 'conflict', reason: 'historical-context-unavailable',
+          message: 'The historical branch cannot be retained without its scoped before-state.', revision: editor.current.revision });
+        return result({ status: 'draft-ready', retainedDraft: draft, revision: editor.current.revision });
       }
       case 'confirm': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
         const current = editor.current.project;
+        const mediaChangedIds = changedMedia(candidate);
+        if (mediaChangedIds.length) return result({ status: 'conflict', revision: editor.current.revision, mediaChangedIds,
+          message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
@@ -403,6 +525,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             sharedImpact,
             message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
           });
+        }
+        if (editor.prepareConfirmation) {
+          if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
+            revision: editor.current.revision, changed: false });
+          const changes = rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions);
+          return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision,
+            retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
         const directorReceipt = action.directorNote && rebased.project !== editor.current.project
           ? prepareDirectorReview(editor.current.project, rebased.project, set.shotIds, action.directorNote, set.scopeOptions)
