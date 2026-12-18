@@ -1,0 +1,99 @@
+import { useState } from 'react';
+import type { z } from 'zod';
+import type { Project } from '../../domain/models/project';
+import type { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
+import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
+import { Button } from '../ui';
+
+type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
+type Impact = Pick<ReturnType<typeof planShotArtworkReturn>, 'rows' | 'dimensions' | 'referenceOnly'> & { revision: number };
+type Run = (action: Action) => Promise<Record<string, unknown>>;
+
+export function ShotArtworkReturnControls({ assets, revision, pending, handle }: {
+  assets: Project['assets']; revision: number; pending: boolean;
+  handle: (task: (run: Run) => Promise<void>) => void;
+}) {
+  const [source, setSource] = useState('');
+  const [replacement, setReplacement] = useState('');
+  const [storedImpact, setImpact] = useState<Impact>();
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [review, setReview] = useState<{ setId: string; candidateId: string; originalId: string; seen: string[]; partialMedia?: true }>();
+  const [notice, setNotice] = useState('');
+  const images = assets.filter(asset => asset.kind === 'image' && asset.sha256);
+  const input = { originalAssetId: source, replacementAssetId: replacement };
+  const reset = () => { setImpact(undefined); setReview(undefined); setChosen([]); setNotice(''); };
+  const impact = storedImpact?.revision === revision ? storedImpact : undefined;
+  const shotRows = new Map<string, Impact['rows']>();
+  for (const row of impact?.rows ?? []) {
+    const rows = shotRows.get(row.shotId) ?? [];
+    rows.push(row);
+    shotRows.set(row.shotId, rows);
+  }
+  const key = (row: Impact['rows'][number]) => row.shotId + '/' + row.layerId + '/' + (row.partId ?? '');
+  const selected = [...shotRows].filter(([, rows]) => rows.some(row => chosen.includes(key(row)))).map(([id]) => id);
+  const toggle = (rows: Impact['rows'], checked: boolean) => {
+    setReview(undefined);
+    setNotice('');
+    const keys = rows.filter(row => !row.blocked).map(key);
+    setChosen(checked ? [...new Set([...chosen, ...keys])] : chosen.filter(id => !keys.includes(id)));
+  };
+  const options = (except: string) => images.filter(asset => asset.id !== except)
+    .map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>);
+
+  return <details>
+    <summary>新画稿回旧镜</summary>
+    <div className="rehearsal-workbench-row">
+      <label>原画 <select value={source} disabled={pending} onChange={event => { reset(); setSource(event.target.value); }}>
+        <option value="">选择图片</option>{options(replacement)}
+      </select></label>
+      <label>新画稿 <select value={replacement} disabled={pending} onChange={event => { reset(); setReplacement(event.target.value); }}>
+        <option value="">选择图片</option>{options(source)}
+      </select></label>
+      <Button variant="secondary" disabled={pending || !source || !replacement} onClick={() => handle(async run => {
+        reset();
+        const result = await run({ kind: 'artwork-return-impact', expectedRevision: revision, input });
+        setImpact(result as unknown as Impact);
+      })}>查找同源镜头</Button>
+    </div>
+    {impact && <p>{impact.rows.length ? '画幅 ' + impact.dimensions.old.join(' × ') + ' → ' +
+      impact.dimensions.new.join(' × ') + '。看片时核对朝向、遮挡、关节和握点。' : '没有可在此入口换源的同源镜头。'}</p>}
+    {[...shotRows].map(([id, rows]) => <div className="rehearsal-workbench-row" key={id}>
+      <label><input type="checkbox" checked={rows.some(row => !row.blocked) && rows.every(row => row.blocked || chosen.includes(key(row)))}
+        disabled={pending || !rows.some(row => !row.blocked)}
+        onChange={event => toggle(rows, event.target.checked)} /> {rows[0]?.shotName}</label>
+      <div>{rows.map(row => row.blocked ? <small key={key(row)}>{row.label}：{row.blocked}</small>
+        : <label key={key(row)}><input type="checkbox" checked={chosen.includes(key(row))} disabled={pending}
+            onChange={event => toggle([row], event.target.checked)} /> {row.label}</label>)}</div>
+      {review && selected.includes(id) && (['原画', '新画稿'] as const).map(label => <Button key={label} variant="secondary"
+        disabled={pending} onClick={() => handle(async run => {
+          const reply = await run({ kind: 'preview', setId: review.setId, candidateId: label === '原画' ? review.originalId : review.candidateId, shotId: id });
+          if (reply.status !== 'previewed') throw Error('画布不能播放该候选。');
+          if (label === '新画稿' && !review.seen.includes(id)) setReview({ ...review, seen: [...review.seen, id] });
+        })}>{label}</Button>)}
+    </div>)}
+    {impact?.referenceOnly.map(shot => <small key={shot.shotId}>{shot.shotName}：仅引用，原样保留</small>)}
+    {impact && selected.length > 0 && !review && <Button variant="secondary" disabled={pending || selected.length > 32}
+      onClick={() => handle(async run => {
+        const result = await run({ kind: 'start', expectedRevision: revision, shotIds: selected,
+          goal: '让新画稿回到选中旧镜', variants: [{ label: '新画稿', operations: selected.map(shotId => ({ name: 'shot.artwork-return', shotId, input: { ...input,
+              targets: shotRows.get(shotId)!.filter(row => chosen.includes(key(row))).map(({ layerId, partId }) => ({ layerId, partId })),
+            } })) }] });
+        const [original, candidate] = result.candidates as { id: string }[];
+        if (!original || !candidate) throw Error('未建立原画与新画稿试演。');
+        setReview({ setId: String(result.setId), candidateId: candidate.id, originalId: original.id, seen: [] });
+      })}>建立试演</Button>}
+    {impact && review && <Button disabled={pending || review.seen.length !== selected.length} onClick={() => handle(async run => {
+      const result = await run({ kind: 'confirm', expectedRevision: revision, setId: review.setId, candidateId: review.candidateId,
+        ...(review.partialMedia && { acceptPartialMedia: true }) });
+      if (result.status === 'retention-incomplete') {
+        setReview({ ...review, partialMedia: true });
+        setNotice('有其他声音或画面不能写入历史留档。确认继续会采用新画稿，其他素材保持现状。');
+        return;
+      }
+      if (result.directorReviewStatus !== 'recorded') throw Error(result.changed
+        ? '已采用，但返工回执未记录。不要重复提交。' : '未采用。请检查图片可用性。');
+      setNotice('已采用。保存后可从指定镜头的返工回执单独撤回。');
+    })}>{review.partialMedia ? '接受留档缺项并采用' : '采用所选 ' + selected.length + ' 镜'}</Button>}
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}

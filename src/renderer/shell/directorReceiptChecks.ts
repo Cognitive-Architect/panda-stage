@@ -10,7 +10,8 @@ export const directorReceiptScope = ({ sessionId, projectId, instanceId }: Comma
 
 export const directorReceiptEditKey = ({ sessionId, projectId, instanceId }: Command['session'], action: DirectorReviewEdit) =>
   JSON.stringify([sessionId, projectId, instanceId, action.kind, action.reviewId,
-    action.kind === 'reverse' && action.selection ? directorSelectionKey(action.selection) : null]);
+    action.kind === 'reverse' && action.selection ? directorSelectionKey(action.selection) : null,
+    action.kind === 'reverse' && action.groups ? action.groups.map(group => group.shotId + ':' + group.kind).sort() : null]);
 
 /** The open project's EditorShell owns these transient checks, not the rehearsal panel. */
 export function createDirectorReceiptChecks(instanceId: number | null) {

@@ -1,6 +1,7 @@
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { DirectorIntentControls } from './DirectorIntentControls';
+import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -651,6 +652,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </div>}
     </section>
     {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
+    {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
+      assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;

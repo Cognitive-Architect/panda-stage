@@ -2169,11 +2169,32 @@ export async function startDesktopAutomation(options: {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           const action = command.action;
+          const verifyArtworkReverse = async (receipt: DirectorReceipt): Promise<boolean> => {
+            if (!receipt.artworkVersions?.length || (action.kind !== 'reverse' && action.kind !== 'restore')) return true;
+            const groups = action.kind === 'reverse' ? action.groups : undefined;
+            const selection = action.kind === 'reverse' ? action.selection : undefined;
+            const selectedShots = selection && new Set(receipt.changes.flatMap((change, index) => {
+              const [, owner] = change.path;
+              const same = change.sources?.some(source => source.candidateId === selection.candidateId &&
+                source.candidateVersion === selection.candidateVersion) &&
+                (receipt.sourceSelectionIds?.[index] ?? undefined) === selection.selectionId;
+              return same && owner && 'id' in owner ? [owner.id] : [];
+            }));
+            const sources = receipt.artworkVersions.filter(({ shotId }) =>
+              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId)) &&
+              (!selectedShots || selectedShots.has(shotId)));
+            try {
+              // Both reverse and restore invert their respective actual persisted
+              // diff. A reverse receipt already swaps these version fingerprints.
+              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sources.map(source => source.before));
+              return true;
+            } catch { return false; }
+          };
           if (edit?.operationId) {
             const operationId = edit.operationId;
             const root = scope.root;
             const projectId = command.session.projectId;
-            const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts } : {};
+            const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts, groups: edit.groups } : {};
             const revisionOf = { kind: edit.kind, reviewId: edit.reviewId, ...choice };
             const key = JSON.stringify([projectId, root, operationId]);
             const signature = JSON.stringify(revisionOf);
@@ -2230,6 +2251,9 @@ export async function startDesktopAutomation(options: {
               if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
               if (!saved) return failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.');
+              if (!await verifyArtworkReverse(saved)) return failure('COMMAND_FAILED', '将恢复的画稿缺失或内容已变；正式工程未改动。');
+              // The renderer verifies the original command revision and editor
+              // instance again when dispatch reaches the live editing queue.
               if (socket.destroyed) return failure('UNAVAILABLE', 'No live requester remains.');
               return new Promise(resolve => dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, response => {
                 resolve(response);
@@ -2255,9 +2279,14 @@ export async function startDesktopAutomation(options: {
             );
             return;
           }
-          void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(receipt => {
+          void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(async receipt => {
             if (socket.destroyed) return;
             if (action.kind === 'reverse' || action.kind === 'restore') {
+              if (!await verifyArtworkReverse(receipt)) {
+                reply(failure('COMMAND_FAILED', '将恢复的画稿缺失或内容已变；正式工程未改动。'));
+                return;
+              }
+              if (socket.destroyed) return;
               dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
               return;
             }
@@ -2441,6 +2470,12 @@ export async function startDesktopAutomation(options: {
                 prepared.data.revision !== beforeRevision) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
+            try {
+              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
+                draft.data.artworkVersions?.flatMap(version => [version.before, version.after]));
+            } catch {
+              return failure('COMMAND_FAILED', '新画稿缺失、旧画稿不可恢复或入库内容已变；请检查来源后重新试演。');
+            }
             let stored: RehearsalDraft;
             try {
               const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
@@ -2450,6 +2485,10 @@ export async function startDesktopAutomation(options: {
               return failure('COMMAND_FAILED', 'Could not retain this candidate. Nothing was applied; the rehearsal is still available.');
             }
             const coverage = retainedRehearsalCoverage(stored);
+            if (stored.artworkVersions?.some(({ after }) => !stored.images?.some(asset =>
+              asset.id === after.id && asset.sha256 === after.sha256) || coverage.missingImageIds.includes(after.id))) {
+              return failure('COMMAND_FAILED', '换源所用的新画稿缺失或内容已变；请重新导入后试演。');
+            }
             if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
               return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
@@ -2465,7 +2504,7 @@ export async function startDesktopAutomation(options: {
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
-              if (verified.success) {
+              if (verified.success && JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
                 try {
                   const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
                     sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,

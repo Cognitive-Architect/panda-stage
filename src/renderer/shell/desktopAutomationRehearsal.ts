@@ -1,13 +1,14 @@
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
+import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import type { RepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -36,7 +37,7 @@ type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'reh
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  followingPaths: RehearsalSelector[][]; cost: number; retained?: RehearsalDraft; combined?: true };
+  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; retained?: RehearsalDraft; combined?: true };
 
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
@@ -192,7 +193,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>()) {
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = []) {
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
@@ -200,6 +201,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
     const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
       parentIds: parents.map(parent => parent.id), project, changes, followingPaths, cost,
+      artworkVersions: [...new Map([...parents.flatMap(parent => parent.artworkVersions), ...artworkVersions]
+        .filter(({ shotId }) => changes.some(({ path: [, owner] }) => owner && 'id' in owner && shotId === owner.id))
+        .map(row => [JSON.stringify(row), row])).values()],
       retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
     set.candidates.set(candidate.id, candidate);
     return candidate;
@@ -238,8 +242,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
     const project = followEffectCues(base, direct);
+    const artworkVersions = variant.operations.flatMap(operation => {
+      if (operation.name !== 'shot.artwork-return') return [];
+      const version = (id: string) => {
+        const asset = base.assets.find(row => row.id === id && row.kind === 'image');
+        if (!asset?.sha256) throw new Error('画稿的来源校验已失效。');
+        return { id, sha256: asset.sha256 };
+      };
+      return [{ shotId: operation.shotId, before: version(operation.input.originalAssetId),
+        after: version(operation.input.replacementAssetId) }];
+    });
     if (project === direct && !parent?.followingPaths.length) {
-      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined);
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions);
     }
     const explicit = changeKeys(rehearsalChanges(base, direct, set.shotIds, set.scopeOptions));
     const inherited = pathKeys(parent?.followingPaths ?? []);
@@ -248,10 +262,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const key = pathKey(change.path);
       if (!explicit.has(key)) inherited.add(key);
     }
-    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited);
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions);
   }
 
   try {
+    if (action.kind === 'artwork-return-impact') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新检查画稿。' };
+      const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input);
+      return result({ rows, referenceOnly, dimensions, referenceCount, revision: editor.current.revision });
+    }
     if (action.kind === 'repair-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新确认对象范围。' };
       const context = repairSource(editor.current.project, action.scope);
@@ -433,7 +452,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
         revision: editor.current.revision, scopeOptions, candidates: new Map() };
       const limitations: string[] = [];
-      const hasLocalSteps = action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse'));
+      const hasLocalSteps = action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
       for (const variant of action.variants) {
         try {
@@ -524,7 +543,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ...(draft.unfrozenMedia ?? []).filter(asset => asset.kind === 'audio').map(asset => asset.id),
         ]),
         candidates: new Map() };
-      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources), pathKeys(draft.followingPaths ?? []));
+      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources), pathKeys(draft.followingPaths ?? []), draft.artworkVersions);
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
       if (draft.repairReadOnly) set.repairReadOnly = true;
@@ -659,7 +678,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const unfrozenMedia = media.flatMap(({ asset }) => asset.kind !== 'image' && !pinnedAudioIds.has(asset.id) ? [{
         id: asset.id, kind: asset.kind, name: asset.name.slice(0, 240),
       }] : []);
-      const images = allImages.slice(0, 128);
+      // Required artwork must survive the bounded native media manifest.
+      const requiredArtworkIds = candidate.artworkVersions.map(row => row.after.id);
+      const required = new Set(requiredArtworkIds);
+      const images = (required.size ? [...allImages.filter(asset => required.has(asset.id)),
+        ...allImages.filter(asset => !required.has(asset.id))] : allImages).slice(0, 128);
       const assetIds = new Set(images.map(image => image.id));
       const layerSources = imageLayerBindings(shots, assetIds);
       const baselineShots = baseline.shots.filter(shot => set.shotIds.includes(shot.id));
@@ -679,6 +702,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : {}),
         ...(keepBaseline ? { baselineShots } : {}),
         ...(images.length ? { images } : {}),
+        ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
         ...(audio.length ? { audio } : {}),
         ...(layerSources.length ? { imageLayerSources: layerSources.slice(0, 128) } : {}),
         ...(allImages.length > 128 || layerSources.length > 128 ? { imageManifestTruncated: true } : {}),
@@ -1188,6 +1212,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'repair-authorization-required', ...repairReceipt(),
             message: '试修须仍在同一授权窗口，由导演审阅改善后明确采纳；没有绕过正式留存。' });
         }
+        if (candidate.artworkVersions.length && (set.revision !== editor.current.revision ||
+            current.shots.some(shot => candidate.changes.some(({ path: [, owner] }) => owner && 'id' in owner &&
+              owner.id === shot.id) && artworkReturnShotBlock(current, shot)))) {
+          return result({ status: 'conflict', revision: editor.current.revision, message: '画稿试演的镜头范围已变化，请重新预演。' });
+        }
         const mediaChangedIds = changedMedia(candidate);
         if (mediaChangedIds.length) return result({ status: 'conflict', revision: editor.current.revision, mediaChangedIds,
           message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
@@ -1225,10 +1254,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision,
             retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label : candidate.combined ? candidate.label : undefined);
+        const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
+          candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
+          ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
           changes: withSources(preparedReceipt.changes, candidate.changes) }, current, rebased.project, candidate.followingPaths);
         if (directorReceipt && new TextEncoder().encode(JSON.stringify(directorReceipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
           throw new Error('Split the combined review into smaller selections before confirming.');

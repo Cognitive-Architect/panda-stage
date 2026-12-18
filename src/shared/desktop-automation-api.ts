@@ -53,7 +53,7 @@ import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
-import { makeDesktopRehearsalSchema, RehearsalDraftSchema } from './desktop-automation-rehearsal-api';
+import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
@@ -817,6 +817,10 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
   dialogueCreateStep, dialogueEditStep, footContactStep,
+  z.strictObject({ name: z.literal('shot.artwork-return'), shotId: z.uuid(),
+    input: ShotArtworkReturnInputSchema.extend({
+      targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
+    }) }),
   z.strictObject({ name: z.literal('character.seat-support'), shotId: z.uuid(), input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
     sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),

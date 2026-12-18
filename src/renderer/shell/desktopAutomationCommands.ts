@@ -1,5 +1,6 @@
 import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
+import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
@@ -531,7 +532,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           // follow-through, before any history change or project revision.
           directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
             { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
-            { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts } });
+            { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
+          const artworkVersions = saved.artworkVersions?.filter(({ shotId }) =>
+            directorRevisionReceipt?.changes.some(({ path: [, owner] }) => owner && 'id' in owner && owner.id === shotId))
+            .map(({ shotId, before, after }) => ({ shotId, before: after, after: before }));
+          if (artworkVersions?.length) directorRevisionReceipt = { ...directorRevisionReceipt, artworkVersions };
         } } : {}) });
       return outcome(current.revision, { status: action.kind === 'restore' ? 'restored' : 'reversed', reviewId: saved.id,
         ...(groups && { groups }), ...(selection && { selection }),
@@ -544,6 +549,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'shot.artwork-return': {
+            checkAsset(operation.input.originalAssetId);
+            checkAsset(operation.input.replacementAssetId);
+            const proposal = planShotArtworkReturn(project, operation.input, operation.shotId);
+            if (proposal.project === project) throw new Error('该镜头没有可安全换源的部件，请重查影响范围。');
+            return proposal.project;
+          }
           case 'character.seat-support':
             return planSeatSupport(project, { shotId: operation.shotId, ...operation.input }).project;
           case 'foot-contact.rehearse':

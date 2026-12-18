@@ -13,6 +13,14 @@ import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutp
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
+export const ArtworkVersionSchema = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
+export const ShotArtworkVersionsSchema = z.strictObject({
+  shotId: z.uuid(), before: ArtworkVersionSchema, after: ArtworkVersionSchema,
+});
+export type ShotArtworkVersions = z.infer<typeof ShotArtworkVersionsSchema>;
+export const ShotArtworkReturnInputSchema = z.strictObject({
+  originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
+});
 const TimeMsSchema = z.number().int().nonnegative();
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
@@ -57,6 +65,7 @@ export const RehearsalDraftSchema = z.strictObject({
   missingAudioIds: z.array(z.uuid()).max(128).optional(),
   imageLayerSources: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid() })).max(128).optional(),
   missingImageIds: z.array(z.uuid()).max(128).optional(),
+  artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   imageManifestTruncated: z.literal(true).optional(),
   omittedImageCount: z.int().nonnegative().optional(),
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
@@ -198,6 +207,7 @@ export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSou
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),

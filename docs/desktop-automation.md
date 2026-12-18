@@ -95,6 +95,10 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 ## 非破坏性排练
 
+「视图 → 排练 → 新画稿回旧镜」从本项目已入库的原画和新图查引用，按镜头勾选，也可只勾一个部件。分别试播原画和新稿，核对尺寸、朝向、遮挡、关节和握点；工具保留原坐标、蒙版、挂接及时间轴，不自动识别新画的解剖或视觉遮挡。普通图层须等尺寸；可兼容的分件图片保持原裁切比例和编排，像素绑定、私有画稿、换装事件、定稿、共享场景和已有独立方案原样保留，可改用合尺寸替代图另做局部试演。原资源与已导出的文件不会被覆盖。
+
+Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,input:{originalAssetId,replacementAssetId}}` 取得同一影响清单。再用 `start` 声明选中的镜头清单和一个候选；每镜一个 `shot.artwork-return` 操作，包含 `shotId` 与上述 `input`，可加 `targets:[{layerId,partId?}]` 指定镜内部件。使用同一套正式 `preview / confirm`，返回自动记录的 `directorReviewId`；两侧画稿实际文件都不能缺失或与入库内容不符，即使允许其他历史素材缺失也不例外。保存重开后，进入指定镜头的「采纳历史 → 预览撤回 → 只预览撤回本镜」；Agent 用 `director.review / reverse` 的 `groups:[{shotId,kind:"content"}]`，先预览，再附新 `operationId` 确认。复用 `restore` 和原撤回回执恢复此次实际撤回，不回滚另一镜或原画定义。撤回与恢复均核对将重新呈现的文件与回执指纹，缺失或改写则不动正式工程。
+
 ### 限定范围的脚部复查与试修（M18）
 
 连续观察回执的 `reviewGroups` 把同一镜头、已识别的脚骨支撑、接触声音轨或对象疑点放在一起，保留每版的可回跳帧、缺帧和窗口外未查范围。人工记录不会因为对象或类别相同就推断同因，仍逐条保留。求值线索不是像素、听感或创作改善结论；从原速带声对照核查本镜、前镜收尾和后镜开头。
