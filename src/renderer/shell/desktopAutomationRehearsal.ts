@@ -44,10 +44,9 @@ const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 let boundProject: Command['session'] | undefined;
 
-/** A delta-only draft has no full before-Shot, but the image manifest still
- * pins the final asset binding of each surviving direct image layer. Restore
- * the untouched bindings on both sides so they do not become editable deltas. */
-function restoreDeltaImageBindings(base: Project, projection: Project, sources: NonNullable<RehearsalDraft['imageLayerSources']>) {
+/** Restore the retained image binding on both sides when the candidate
+ * did not author a source change, so it does not become an editable delta. */
+function restoreRetainedImageBindings(base: Project, projection: Project, sources: NonNullable<RehearsalDraft['imageLayerSources']>) {
   const bindings = new Map(sources.map(({ shotId, layerId, assetId }) => [shotId + '/' + layerId, assetId]));
   const projectedShots = new Map(projection.shots.map(shot => [shot.id, shot]));
   const restore = (project: Project, isBase: boolean): Project => ({
@@ -177,11 +176,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (rebased.conflicts.length) {
           return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
         }
-        if (draft.imageLayerSources?.length) {
-          const restored = restoreDeltaImageBindings(base, presentation, draft.imageLayerSources);
-          base = restored.base;
-          presentation = restored.projection;
-        }
+      }
+      if (draft.imageLayerSources?.length) {
+        // The manifest is authoritative even for older re-retained drafts
+        // whose full baseline was written with the live image binding.
+        const restored = restoreRetainedImageBindings(base, presentation, draft.imageLayerSources);
+        base = restored.base;
+        presentation = restored.projection;
       }
       // Validate the visual candidate, including versions no longer present in
       // the live catalog, without ever installing this snapshot in the Editor.
@@ -556,13 +557,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // the newer edit. Keep its original baseline even when those edits
         // would make formal confirmation conflict.
         const historical = candidate.retained?.baselineShots !== undefined;
-        const baseline = historical ? set.base : current;
+        // Delta-only parents may still pin a direct image in their before-
+        // state. Restore that binding before applying the child's authored
+        // changes; never overlay the parent manifest on a new source edit.
+        const baselineImageSources = set.retainedOrigin?.imageLayerSources?.filter(({ shotId, layerId, assetId }) => {
+          const before = set.base.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.source;
+          return before?.kind === 'asset' && before.assetId === assetId;
+        });
+        const baseline = historical ? set.base : baselineImageSources?.length
+          ? restoreRetainedImageBindings(current, current, baselineImageSources).base
+          : current;
         const anchored = historical ? { project: candidate.project, conflicts: [] } :
-          applyRehearsalChanges(current, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
+          applyRehearsalChanges(baseline, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
         if (anchored.conflicts.length) return result({ status: 'conflict', conflicts: anchored.conflicts, revision: editor.current.revision });
         const changes = rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
-        const draft = retainedDraft(candidate, changes, action.draftId ?? crypto.randomUUID(), false, baseline);
+        const draft = retainedDraft({ ...candidate, project: anchored.project }, changes, action.draftId ?? crypto.randomUUID(), false, baseline);
         if (historical && !draft.baselineShots) return result({ status: 'conflict', reason: 'historical-context-unavailable',
           message: 'The historical branch cannot be retained without its scoped before-state.', revision: editor.current.revision });
         return result({ status: 'draft-ready', retainedDraft: draft, revision: editor.current.revision });

@@ -398,15 +398,69 @@ it('explicitly keeps a native Project draft across a server restart without expo
       .toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
     expect(mediaSource?.imageIds).toEqual(new Set([assetId]));
+    // Retention across generations must not depend on whether a newer live
+    // Shot now fits in the full baseline budget.
+    const persistChild = (setId: string, candidateId: string) =>
+      submit({ kind: 'retain', setId, candidateId });
+    const largeChild = await persistChild(pickedOldTitle.setId, pickedOldTitle.candidate.id);
+    expect(largeChild).toMatchObject({ status: 'retained', fullScopedBaseline: false, missingImageIds: [] });
+    const live = editorProjectStore.getSnapshot()!.project;
+    await projects.save(root, { ...live, shots: live.shots.map(shot => ({ ...shot, timelineMarkers: [] })) });
+    close();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const parentOfSmallChild = await submit({ kind: 'resume', draftId: delta.draftId });
+    expect(parentOfSmallChild).toMatchObject({ status: 'resumed', fullScopedBaseline: false });
+    const smallDerived = await submit({ kind: 'derive', setId: parentOfSmallChild.setId, candidateId: parentOfSmallChild.candidate.id,
+      variant: { label: '小起点子候选', operations: [{ name: 'shot.rename', shotId, title: '后来试演的标题' }] } });
+    const smallChild = await persistChild(smallDerived.setId, smallDerived.candidate.id);
+    expect(smallChild).toMatchObject({ status: 'retained', fullScopedBaseline: true, missingImageIds: [] });
+    const storedChild = JSON.parse(await readFile(path.join(draftsDirectory, draftScope!, smallChild.draftId + '.json'), 'utf8'));
+    expect(storedChild.baselineShots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+    expect(storedChild.imageLayerSources).toEqual([{ shotId, layerId: backgroundId, assetId }]);
+    expect(storedChild.changes).toHaveLength(2);
+    const freshSource = await submit({ kind: 'derive', setId: parentOfSmallChild.setId, candidateId: smallDerived.candidate.id,
+      variant: { label: '明确换用现版素材', operations: [{ name: 'c02.batch', operation: {
+        kind: 'replace-layer-source', targets: [{ shotId, layerId: backgroundId }],
+        replacement: { kind: 'asset', assetId: liveReplacement.id },
+      } }] } });
+    expect(freshSource.candidate).toMatchObject({ changed: 3 });
+    const freshChild = await persistChild(freshSource.setId, freshSource.candidate.id);
+    expect(freshChild).toMatchObject({ status: 'retained', fullScopedBaseline: true, missingImageIds: [] });
+    close();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
     const liveBefore = editorProjectStore.getSnapshot();
     const diskBefore = await readFile(documentFile);
-    for (const id of [fromDelta.candidate.id, pickedOldTitle.candidate.id]) {
-      expect(await submit({ kind: 'confirm', setId: fromDelta.setId, candidateId: id }))
+    const reopenedChildState = await readState();
+    for (const child of [largeChild, smallChild]) {
+      const reopenedChild = await submit({ kind: 'resume', draftId: child.draftId });
+      expect(reopenedChild).toMatchObject({ status: 'resumed', fullScopedBaseline: child.fullScopedBaseline,
+        candidate: { changed: 2 } });
+      expect(await byWorkbench({ kind: 'preview', setId: reopenedChild.setId, candidateId: reopenedChild.candidate.id, shotId }))
+        .toMatchObject({ ok: true, data: { status: 'previewed' } });
+      expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
+      expect(mediaSource?.imageIds).toEqual(new Set([assetId]));
+      const bytes = await browser(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_IMAGE, {
+        session: reopenedChildState.session, revision: reopenedChildState.revision, draftId: child.draftId,
+        assetId, sha256: largeAsset.sha256,
+      });
+      expect(bytes.ok).toBe(true);
+      expect(Buffer.from(bytes.bytes)).toEqual(Buffer.from(largePng));
+      expect(await submit({ kind: 'confirm', setId: reopenedChild.setId, candidateId: reopenedChild.candidate.id }))
         .toMatchObject({ status: 'conflict', revision: 0, mediaChangedIds: [assetId] });
     }
     expect(editorProjectStore.getSnapshot()).toBe(liveBefore);
     expect(editorProjectStore.getSnapshot()?.project.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId: liveReplacement.id });
     expect(await readFile(documentFile)).toEqual(diskBefore);
+    const reopenedFresh = await submit({ kind: 'resume', draftId: freshChild.draftId });
+    expect(reopenedFresh).toMatchObject({ status: 'resumed', candidate: { changed: 3 } });
+    expect(await byWorkbench({ kind: 'preview', setId: reopenedFresh.setId, candidateId: reopenedFresh.candidate.id, shotId }))
+      .toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId: liveReplacement.id });
+    expect(mediaSource?.imageIds).toEqual(new Set([liveReplacement.id]));
+    expect(await submit({ kind: 'confirm', setId: reopenedFresh.setId, candidateId: reopenedFresh.candidate.id }))
+      .toMatchObject({ status: 'confirmed', changed: true, revision: 1 });
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });
