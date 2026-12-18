@@ -102,3 +102,47 @@ it('preserves the original marker across suspension and allows only an explicit,
     vi.unstubAllGlobals();
   }
 });
+
+it.each(['side first', 'occurrence first'] as const)('saves a new right-foot contact at occurrence two (%s)', async order => {
+  const project = buildProject();
+  const duration = project.shots[0]!.durationMs;
+  editorProjectStore.open('foot-contact-new', project);
+  shotStore.select(IDS.shot);
+  timelineUiStore.seek(frameTimeMs(20), duration);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const side = () => act(() => {
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="左右脚"]')!;
+    select.value = 'right';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const occurrence = () => act(() => {
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="动作次数"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '2');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(() => root.render(createElement(FootContactControls, {
+      shot: project.shots[0]!, layerId: IDS.layerChar, onClose() {}, onPick() {},
+    })));
+    if (order === 'side first') { await side(); await occurrence(); }
+    else { await occurrence(); await side(); }
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="动作次数"]')!.value).toBe('2');
+    const save = [...host.querySelectorAll('button')].find(button => button.textContent === '保存标定')!;
+    await act(() => timelineUiStore.seek(frameTimeMs(21), duration));
+    expect(save.disabled).toBe(true);
+    await act(() => [...host.querySelectorAll('button')].find(button => button.textContent === '回 F20')!.click());
+    expect(save.disabled).toBe(false);
+    await act(() => save.click());
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+    expect(reopened.shots[0]!.timelineMarkers).toMatchObject([
+      { timeMs: frameTimeMs(20), footContact: { side: 'right', occurrence: 2, source: { frame: 20 } } },
+    ]);
+  } finally {
+    await act(() => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

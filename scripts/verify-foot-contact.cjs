@@ -1,5 +1,5 @@
 // Focused Electron verification of the Timeline/stage and authenticated desktop entry.
-/* global document, PointerEvent */
+/* global document, HTMLInputElement, PointerEvent */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -108,15 +108,46 @@ async function run() {
   const current = await cli('state');
   await cli('effects.marker.foot-contact', { session, expectedRevision: current.project.revision, shotId,
     edit: { ...phaseEdit.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id } });
+  await cli('navigate', { session, shotId, layerId, timeMs: 833 });
+  assert(await js(() => {
+    const selection = document.querySelector('select[aria-label="落脚标记"]');
+    if (!selection) return false;
+    selection.value = '';
+    selection.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }));
+  assert(await js(() => {
+    const side = document.querySelector('select[aria-label="左右脚"]');
+    if (!side) return false;
+    side.value = 'right';
+    side.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }));
+  assert(await js(() => {
+    const occurrence = document.querySelector('input[aria-label="动作次数"]');
+    if (!occurrence || occurrence.disabled) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(occurrence, '2');
+    occurrence.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }));
+  await wait(() => button('保存标定'), 'save a new foot contact after changing side and occurrence');
   await cli('project.save', lifecycle(await cli('state')));
   await cli('project.close', lifecycle(await cli('state')));
   const closed = await cli('sessions');
   await cli('project.open', { sessionId: closed.sessions[0]?.sessionId ?? session.sessionId, expected: null, projectRoot });
-  await wait(async () => (await marker()).markers.length, 'marker on reopened project');
-  const reopened = (await marker()).markers[0];
+  const restored = await wait(async () => {
+    const { markers } = await marker();
+    return markers.length === 2 && markers;
+  }, 'both markers on reopened project');
+  const reopened = restored.find(row => row.id === ui.id);
+  assert(reopened);
   assert.equal(reopened.id, ui.id);
   assert.equal(reopened.footContact.side, 'right');
   assert.deepEqual(reopened.footContact.source, ui.footContact.source);
+  const newContact = restored.find(row => row.id !== ui.id);
+  assert.equal(newContact.timeMs, 833);
+  assert.equal(newContact.footContact.side, 'right');
+  assert.equal(newContact.footContact.occurrence, 2);
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(saved.shots[0].timelineEvents, project.shots[0].timelineEvents);
   process.stdout.write('PASS Timeline canvas points, authenticated correction, save/reopen and untouched action keys\n');

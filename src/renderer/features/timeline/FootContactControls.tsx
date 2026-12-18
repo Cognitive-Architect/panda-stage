@@ -33,11 +33,11 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   const [draft, setDraft] = useState<{ scope: string; frame: number; points: Points; move?: true }>();
   const [notice, setNotice] = useState('');
   const pickSerial = useRef(0);
-  const currentScope = () => {
+  const currentScope = (targetOccurrence = occurrence) => {
     const current = position(timelineUiStore.getSnapshot());
     const revision = editorProjectStore.getEditingSnapshot()?.revision;
     return JSON.stringify([editorProjectStore.getProjectInstanceId(), revision, shotStore.getCurrentShotId(),
-      shot.id, layerId, markerId, occurrence, current.frame, current.range.first, current.range.last]);
+      shot.id, layerId, markerId, targetOccurrence, current.frame, current.range.first, current.range.last]);
   };
   const scope = currentScope();
   useLayoutEffect(() => {
@@ -58,6 +58,13 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   const moveWithoutPoints = Boolean(currentDraft?.move && !points.heel && !points.forefoot && !points.clearPoints);
   const setPoints = (next: Points) => setDraft({ scope, frame, points: next, move: currentDraft?.move });
   const pinLabels = () => setDraft(previous => previous ?? { scope, frame, points });
+  const changeOccurrence = (next: number) => {
+    // A label-only draft can change occurrence without retargeting picked or explicitly cleared points.
+    if (!markerId && currentDraft && !points.heel && !points.forefoot && !points.clearPoints && currentScope() === scope) {
+      setDraft({ ...currentDraft, scope: currentScope(next) });
+    }
+    setOccurrence(next);
+  };
   const pick = (point: 'heel' | 'forefoot') => {
     if (moveNeeded) return;
     const armed = ++pickSerial.current;
@@ -102,7 +109,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
       <option value="left">左脚</option><option value="right">右脚</option>
     </select>
     <label>第 <input aria-label="动作次数" type="number" min={1} style={{ width: '4.5ch' }} value={occurrence} disabled={Boolean(markerId)}
-      onChange={e => setOccurrence(Number(e.target.value))} /> 次</label>
+      onChange={e => changeOccurrence(Number(e.target.value))} /> 次</label>
     <select aria-label="动作阶段" value={phase} disabled={moveNeeded} onChange={e => {
       pinLabels(); setPhase(FootContactPhaseSchema.parse(e.target.value));
     }}>
