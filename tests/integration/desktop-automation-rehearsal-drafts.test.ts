@@ -419,6 +419,13 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(storedChild.baselineShots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
     expect(storedChild.imageLayerSources).toEqual([{ shotId, layerId: backgroundId, assetId }]);
     expect(storedChild.changes).toHaveLength(2);
+    // Pre-fix full drafts persisted the live binding in the baseline but the
+    // historical one in the manifest. They must also reopen with archived bytes.
+    const legacyDraftId = randomUUID();
+    const legacyBaseline = storedChild.baselineShots;
+    legacyBaseline[0].layers[0].source = { kind: 'asset', assetId: liveReplacement.id };
+    await writeFile(path.join(draftsDirectory, draftScope!, legacyDraftId + '.json'),
+      JSON.stringify({ ...storedChild, id: legacyDraftId }));
     const freshSource = await submit({ kind: 'derive', setId: parentOfSmallChild.setId, candidateId: smallDerived.candidate.id,
       variant: { label: '明确换用现版素材', operations: [{ name: 'c02.batch', operation: {
         kind: 'replace-layer-source', targets: [{ shotId, layerId: backgroundId }],
@@ -433,7 +440,7 @@ it('explicitly keeps a native Project draft across a server restart without expo
     const liveBefore = editorProjectStore.getSnapshot();
     const diskBefore = await readFile(documentFile);
     const reopenedChildState = await readState();
-    for (const child of [largeChild, smallChild]) {
+    for (const child of [largeChild, smallChild, { draftId: legacyDraftId, fullScopedBaseline: true }]) {
       const reopenedChild = await submit({ kind: 'resume', draftId: child.draftId });
       expect(reopenedChild).toMatchObject({ status: 'resumed', fullScopedBaseline: child.fullScopedBaseline,
         candidate: { changed: 2 } });
