@@ -63,9 +63,9 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     await createProductionRecoveryStore(dir).write({
       version: 1, operationId, signature: 'test fixture', root: await productionRoot(ep1Cut.projectRoot),
       projectId: ep1Cut.projectId, baseRevision: 0, status: 'active', plan: { units: [
-        { id: 'missing-ack', script: { version: 1, shots: [{ name: '不可重发' }] } },
-        { id: 'waits', dependsOn: ['missing-ack'], script: { version: 1, shots: [{ name: '不可启动' }] } },
-        { id: 'independent', script: { version: 1, shots: [{ name: '尚未启动' }] } },
+        { id: 'missing-ack', script: '镜头：不可重发' },
+        { id: 'waits', dependsOn: ['missing-ack'], script: '镜头：不可启动' },
+        { id: 'independent', script: '镜头：尚未启动' },
       ] }, units: [{ id: 'missing-ack', state: 'in-flight' }, { id: 'waits', state: 'pending' }, { id: 'independent', state: 'pending' }],
     });
     const review = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId, operations: [

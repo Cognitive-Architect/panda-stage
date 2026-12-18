@@ -4,7 +4,7 @@ import { CharacterBoneService, CharacterEndEffectorLockService, evaluatedLayerWo
 import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { multiplyAffineMatrices } from '../../../src/shared/affine-matrix';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
-import { readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
+import { groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
 import { RehearsalAuditReportSchema } from '../../../src/shared/rehearsal-observation-audit';
 import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { buildProject, IDS } from './testProject';
@@ -92,4 +92,28 @@ it('does not report a genuinely planted adaptive foot as drifting when the actor
     return multiplyAffineMatrices(evaluatedLayerWorldMatrix(evaluated), pose.world);
   });
   expect(Math.hypot(rawPoints[0]!.tx - rawPoints[1]!.tx, rawPoints[0]!.ty - rawPoints[1]!.ty)).toBeGreaterThan(2);
+});
+
+it('groups actual support sources across captured candidates without turning unobserved tails into coverage', () => {
+  const boneId = randomUUID(), layerId = IDS.layerChar;
+  const variant = (id: string, label: string, firstDrift: number) => ({
+    id, label, audit: rehearsalAuditReport({
+      shotId: IDS.shot, requestedFrames: [5, 6, 7], finalShotFrame: 20,
+      samples: [5, 6].map(frame => ({ frameIndex: frame, shotTimeMs: frameTimeMs(frame), anomalies: [],
+        layerIds: [layerId], truncated: false, support: { x: frame === firstDrift ? 120 : 100, y: 100 } })),
+      rules: { fixedSupport: { layerId, boneId, startFrame: 5, endFrame: 7 },
+        notes: [{ candidateId: id, layerId, category: 'seam', frame: label === '校地面' ? 5 : 7, text: '相同图层不是同一个疑点' }] },
+      soundtrack: false,
+    }),
+  });
+  const first = variant(randomUUID(), '校地面', 6), second = variant(randomUUID(), '换支点', 6);
+  const groups = groupRehearsalAuditSources([first, second], { fixedSupport: { layerId, boneId, startFrame: 5, endFrame: 7 } });
+  expect(groups).toHaveLength(3);
+  expect(groups[0]).toMatchObject({ kind: 'support', boneId, entries: [
+    { label: '校地面', frame: 6, missingFrames: [{ startFrame: 7, endFrame: 7 }], outsideSelection: [{ startFrame: 0, endFrame: 4 }, { startFrame: 8, endFrame: 20 }] },
+    { label: '换支点', frame: 6 },
+  ] });
+  expect(groups.slice(1).every(group => group.entries.length === 1 && group.kind === 'note')).toBe(true);
+  expect(groups.slice(1).map(group => ({ frame: group.entries[0]!.frame, retained: group.entries[0]!.retained })))
+    .toEqual([{ frame: 5, retained: true }, { frame: 7, retained: false }]);
 });

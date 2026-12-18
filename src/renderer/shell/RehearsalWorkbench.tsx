@@ -1,6 +1,7 @@
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
 import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkControls';
+import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
@@ -76,6 +77,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [unreadable, setUnreadable] = useState(0);
   const [setId, setSetId] = useState<string>();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
+    attempts: number; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
+  const [repairReadOnly, setRepairReadOnly] = useState(false);
+  const [groundLocalYOffset, setGroundLocalYOffset] = useState(0);
   const { currentTimeMs } = useTimelineUi();
   const parts = shot.layers.flatMap(layer => {
     if (layer.locked || layer.source.kind !== 'character') return [];
@@ -274,6 +279,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     const data = await run({ kind: 'resume', draftId, expectedRevision: revision });
     if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
     showCandidates(String(data.setId), [data.candidate as Candidate]);
+    setRepairReadOnly(data.repairReadOnly === true);
     if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
     reportCoverage(data);
   });
@@ -305,9 +311,33 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
 
   function showCandidates(nextSetId: string, nextCandidates: SetStateAction<Candidate[]>) {
     clearComparison();
-    if (nextSetId !== setId) setPartialCandidateId(undefined);
+    if (nextSetId !== setId) {
+      setPartialCandidateId(undefined);
+      setRepair(undefined);
+      setRepairReadOnly(false);
+    }
     setSetId(nextSetId);
     setCandidates(nextCandidates);
+  }
+
+  function deriveRepairs(run: Run, reasons: RepairAttempt['cause'][]) {
+    return (async () => {
+      if (!repair || !setId) return;
+      const forCause = (cause: RepairAttempt['cause']): RepairAttempt => ({ ...repair.motion, cause,
+        ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) });
+      const data: Record<string, unknown>[] = reasons.length === 1
+        ? [await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) })]
+        : ((await run({ kind: 'repair-batch', expectedRevision: revision,
+          items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) })).items as {
+            result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string };
+          }[]).map(row => row.result.ok ? row.result.data : { message: row.result.message });
+      const additions = data.flatMap(row => row.status === 'repair-candidate' ? [row.candidate as Candidate] : []);
+      showCandidates(setId, previous => [...previous, ...additions]);
+      const status = data.at(-1);
+      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' });
+      if (status?.status === 'repair-stopped') setNotice('本处停止：' + String(status.reason) + '。已有候选与未查范围保留。');
+      else if (typeof status?.message === 'string') setNotice(status.message);
+    })();
   }
 
   function derive(run: Run, parent?: Candidate, sameBase = false) {
@@ -420,8 +450,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         value={text} onChange={e => setText(e.target.value)} /></label>
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
-      <Button disabled={!session || pending || !validInput} onClick={() => handle(run => derive(run))}>试演新版本</Button>
-      {setId && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32}
+      <Button disabled={!session || pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+      {setId && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
     <FootContactRehearsalControls shot={shot} characters={characters} disabled={!session || pending}
@@ -433,7 +463,26 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           ] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations)) setNotice(proposal.limitations.join(''));
+      })} startRepair={(scope, operation) => handle(async run => {
+        const opened = await run({ kind: 'repair-start', expectedRevision: revision, scope });
+        showCandidates(String(opened.setId), opened.candidates as Candidate[]);
+        setRepair({ scope, motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames }, attempts: 0 });
+        if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />
+    {repair && <section aria-label="单次脚部复查">
+      <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>
+      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修。未自动判断听感或观感，未查范围不计为通过。</p>
+      {!repair.stopped && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
+        <label>{repair.scope.ground ? '地面局部 Y 偏移' : '舞台 Y 偏移'} <input type="number" min={-32} max={32} value={groundLocalYOffset}
+          onChange={event => setGroundLocalYOffset(Number(event.target.value))} /></label>
+        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+          onClick={() => handle(run => deriveRepairs(run, ['ground']))}>试校地面</Button>
+        {repair.scope.alternate && <Button variant="secondary" disabled={pending}
+          onClick={() => handle(run => deriveRepairs(run, ['alternate-support']))}>试换支点</Button>}
+        {repair.scope.alternate && repair.scope.tier === 'continuous' && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+          onClick={() => handle(run => deriveRepairs(run, ['ground', 'alternate-support']))}>同时试修两种原因</Button>}
+      </div>}
+    </section>}
     <ReferencePhaseControls shot={shot} shots={shots} characters={characters} disabled={!session || pending || !visible}
       submit={picks => handle(async run => {
         const proposal = await run({ kind: 'combine-reference-phases', expectedRevision: revision, label: '多段参考 · 合版', picks });
@@ -449,20 +498,41 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           <div>联动：{candidate.followingEffects.map(impactLabel).join('；')}</div>
         </details>}
         <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
-          await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
+          const preview = await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
+          if (repair && preview.status === 'previewed' && preview.version === candidate.version && preview.revision === revision) {
+            setRepair({ ...repair, previewed: new Map(repair.previewed).set(candidate.id, { version: candidate.version, revision }) });
+          }
         })}>预览</Button>
-        <Button variant="secondary" disabled={pending || !validInput} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
+        <Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
         <Button variant="secondary" disabled={pending || !candidate.changed} onClick={() => handle(async run => {
           reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
           await refresh(run);
         })}>留存</Button>
         {candidate.sharedImpact && <span>角色动作库会变化，需确认 {candidate.sharedImpact.affectedShotIds.length} 个镜头的引用范围。</span>}
+        {repair && candidate.changed > 0 && !repair.stopped &&
+          <label>看片判断<select aria-label={'判断 ' + candidate.label}
+            value={repair.reviewed === candidate.id ? 'improved' : ''} disabled={pending} onChange={event => {
+              const verdict = event.target.value as 'improved' | 'no-gain' | 'worse' | 'uncertain';
+              if (!verdict) return;
+              handle(async run => {
+                const outcome = await run({ kind: 'repair-review', setId: setId!, candidateId: candidate.id, expectedRevision: revision, verdict });
+                setRepair({ ...repair, reviewed: outcome.status === 'repair-reviewed' ? candidate.id : repair.reviewed,
+                  stopped: outcome.status === 'repair-stopped' });
+                setNotice(outcome.status === 'repair-stopped' ? '本处停止，保留已试版本与未查范围。' : '已记导演判断；尚未改正式工程。');
+              });
+            }}><option value="">未判定</option><option value="improved" disabled={repair.previewed?.get(candidate.id)?.version !== candidate.version ||
+              repair.previewed?.get(candidate.id)?.revision !== revision}>有改善（须先预览）</option><option value="no-gain">无改善</option>
+              <option value="worse">变差</option><option value="uncertain">难分</option></select></label>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
-        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent} onClick={() => handle(async run => {
+        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly ||
+          (!!repair && (repair.stopped || repair.reviewed !== candidate.id || !['local', 'continuous'].includes(repair.scope.tier)))} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
+            ...(repair && { repairApproval: true as const }),
             ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
+          if (confirmed.status === 'repair-authorization-required') { setNotice(String(confirmed.message)); return; }
+          if (repair && confirmed.changed) setRepair({ ...repair, stopped: true });
           if (confirmed.status === 'retention-incomplete') {
             setPartialCandidateId(candidate.id);
             reportCoverage(confirmed);
@@ -474,7 +544,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           reportCoverage(confirmed);
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button>
       </div>)}
-      {candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
+      {!repair && !repairReadOnly && candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}
       {comparison && comparison.setId === setId && <section aria-label="合版选择">
         {comparison.revision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}

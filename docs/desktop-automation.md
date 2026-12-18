@@ -74,6 +74,17 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 ## 非破坏性排练
 
+### 限定范围的脚部复查与试修（M18）
+
+连续观察回执的 `reviewGroups` 把同一镜头、已识别的脚骨支撑、接触声音轨或对象疑点放在一起，保留每版的可回跳帧、缺帧和窗口外未查范围。人工记录不会因为对象或类别相同就推断同因，仍逐条保留。求值线索不是像素、听感或创作改善结论；从原速带声对照核查本镜、前镜收尾和后镜开头。
+
+排练里的「按限定范围复查或试修」或 `rehearsal.repair-start` 声明 `scope`：`shotId/layerId/markerId/sourceEventId/footBoneId`、含两端的零起帧 `range:{startFrame,endFrame}`、可选 `protectedRanges`、可选 `ground/alternate:{layerId,markId}`、`tier/maxAttempts/maxElapsedMs/maxCostMinor:0`。五档是 `observe/suggest/trial/local/continuous`；额外操作权限逐档增加。试修只可增加这一脚的独立原生动作，不改原动作、意外情况以外的保护段、标记、面部、镜头切点和其他效果。无对象授权、跨范围、碰保护区、尝试未经批准的支点均拒绝。
+
+`repair-derive` 传 `setId/expectedRevision/attempt`；`attempt` 选择 `cause:"ground"|"alternate-support"`，并传 `heelLiftDeg/delayFrames`，可在校地面时附 `groundLocalYOffset`。有支撑面时用其自身 Y 轴单位（随父级旋转、缩放或翻转），无支撑面时用舞台 Y 单位；不是屏幕或缩放后的像素。它只生成候选，不改共享地面标记；`repair-batch` 传 `items:[{setId,attempt}]`，只调度逐项已获连续权限的候选，某一项停止不阻塞其他项。先成功打开同一候选、同一版本及修订的正式原速预览，再用 `repair-review` 记导演判断 `improved/no-gain/worse/uncertain`。无改进、往返同样的曲线、超时、超过次数或难判都只停该项并保留原版和已出的候选；没有外部服务、自动购买或自动审美判断。
+
+采纳仍用正式 `rehearsal.confirm`，已审阅改善且档位至少是 `local` 才能传 `repairApproval:true`；需要共享影响授权时仍要明确 `authorizeSharedImpact:true`。正式留存、素材核对和选择撤回沿用原流程（工作台「采纳记录」或相应 `director.review` 回执）；较差版本可在保存重开后单独撤回，未采纳留存重开只供回看，不继承旧授权。
+
+
 `rehearsal` 要求当前工程 `session`，具体动作放在 `action`。用 `start` 声明目标、基准版本、明确的镜头列表和命名变体（复用 help 中列出的原生编辑）。用 `derive` 从现有候选继续编辑，用 `compare` 查看正式身份定位的实际差异。可以排练图层变换、转身、表情、分件、脸部与骨骼键、动作、对白、口型和相机等原生操作。画面用已有草稿预览入口：先选择目标镜头，关闭已有预览，再用 `preview`。确认时传当前版本，候选会在实时工程上重新核对；正式确认产生一笔正常历史，净零不写。用 `release` 主动释放。用 `extract-motion` 可从未采用候选的明确镜头/图层/时间段提取正式根动作预设与配方，只写资源，不把候选表演写上时间轴。候选默认是会话临时数据。用 `retain` 显式保留单个候选的变更；建议预先传一个调用方 UUID `draftId`，回执丢失时可凭它 `resume`，同 ID 同内容只保留一份、不同内容拒绝覆盖。在同一本机原生工程重开，用 `resume` 核对当前版本后恢复为新的临时候选，不直接写时间轴。有真实冲突时不会恢复到错误对象。用 `list-drafts` 查当前本机工程的候选和涉及镜头；`discard-draft` 只移除排练留存，不回滚正式镜头。确认前捕获列表中的 `source`，作为 `expectedSource` 提交可防止清理已变化的对象。确认时先在 Main 留存该次差异，再再次核对当前修订和授权后应用；返回 `retainedDraftId`。留存失败不会提交。重开后即使该差异已在正式镜头，也可找回为可继续派生的候选。工作台的「视图 → 排练」用了相同的派生、留存、找回和确认流程。
 
 候选留存检查所涉镜头的已保存位图和 SVG 来源。按内容摘要复用有界图片副本；同名贴图更新时，旧候选仍按旧摘要显示，不改正式工程当前素材。在有界范围内也保留镜头起点。后来编辑与采纳冲突时，仍可打开旧版继续派生；正式确认只允许没有冲突的变化。有大镜头只留差异时，回执标明无法完整恢复旧景。

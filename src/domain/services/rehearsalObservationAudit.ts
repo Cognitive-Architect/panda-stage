@@ -1,4 +1,4 @@
-import type { RehearsalAuditFinding, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import type { RehearsalAuditFinding, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
@@ -120,4 +120,45 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
       return { ...note, retainedFrame: !!sample, ...(sample ? { timeMs: sample.shotTimeMs } : {}) };
     }),
   };
+}
+
+/** Shared source identity, not coincident wording or a nearest-frame guess.
+ * Unbound human notes stay separate, as do unproved pairwise causes. */
+export function groupRehearsalAuditSources(
+  rows: readonly { id: string; label: string; audit?: RehearsalAuditReport }[],
+  rules: RehearsalObservationAudit,
+) {
+  const groups = new Map<string, RehearsalAuditGroup>();
+  for (const { id: candidateId, label, audit } of rows) {
+    if (!audit) continue;
+    const coverage = { outsideSelection: audit.outsideSelection, missingFrames: audit.missingFrames, supportUnchecked: audit.supportUnchecked };
+    const append = (key: string, metadata: Pick<RehearsalAuditGroup, 'kind' | 'boneId' | 'clipId'>,
+      entry: RehearsalAuditGroup['entries'][number]) => {
+      const id = audit.shotId + ':' + key;
+      const group: RehearsalAuditGroup = groups.get(id) ?? { id, shotId: audit.shotId, ...metadata, entries: [] };
+      group.entries.push(entry);
+      groups.set(id, group);
+    };
+    for (const finding of audit.findings) {
+      const { frame, timeMs, layerIds, clipId, message, code } = finding;
+      const fixed = code === 'support-drift' && layerIds[0] === rules.fixedSupport?.layerId ? rules.fixedSupport : undefined;
+      const sound = clipId && clipId === rules.contactSound?.clipId ? rules.contactSound : undefined;
+      const key = fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
+        : sound ? 'sound:' + sound.cueId + ':' + sound.clipId
+        : layerIds.length ? 'layer:' + code + ':' + [...layerIds].sort().join(':')
+        : 'unknown:' + candidateId + ':' + code + ':' + frame;
+      append(key, { kind: fixed ? 'support' : sound ? 'sound' : 'layer', boneId: fixed?.boneId, clipId: sound?.clipId },
+        { candidateId, label, frame, timeMs, layerIds, retained: audit.retainedFrames.some(range =>
+          frame >= range.startFrame && frame <= range.endFrame), ...coverage, message });
+    }
+    for (const [index, note] of audit.authoredNotes.entries()) {
+      const layerIds = note.layerId ? [note.layerId] : [];
+      // A category and object (even at the same beat) do not prove a shared cause.
+      append('note:' + candidateId + ':' + index,
+        { kind: 'note' }, { candidateId, label, timeMs: note.timeMs, frame: note.frame, layerIds,
+          retained: note.retainedFrame, ...coverage, message: note.text });
+    }
+  }
+  return [...groups.values()].sort((left, right) => right.entries.length - left.entries.length ||
+    Math.min(...left.entries.map(row => row.frame)) - Math.min(...right.entries.map(row => row.frame)));
 }

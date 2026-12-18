@@ -1,3 +1,5 @@
+import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
+import type { RepairScope } from '../../shared/rehearsal-repair-api';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
@@ -37,6 +39,10 @@ type Set = {
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
   originalAudioIds?: ReadonlySet<string>;
+  repairReadOnly?: true;
+  repair?: { scope: RepairScope; started: number; attempts: number; observedCurves: Map<string, true>;
+    stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
+    previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
 };
 type Editor = {
@@ -238,6 +244,29 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   try {
+    if (action.kind === 'repair-start') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新确认对象范围。' };
+      const context = repairSource(editor.current.project, action.scope);
+      const set: Set = { id: crypto.randomUUID(), goal: '只复查获准的单次脚部支撑', shotIds: [action.scope.shotId],
+        base: editor.current.project, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: true }, candidates: new Map(),
+        repair: { scope: action.scope, started: Date.now(), attempts: 0, observedCurves: new Map(), previewed: new Map() } };
+      const original = makeCandidate(set, '原版 · 不改动', set.base, []);
+      sets.set(set.id, set);
+      return result({ status: 'repair-ready', setId: set.id, revision: set.revision, source: { shotId: action.scope.shotId,
+        layerId: action.scope.layerId, markerId: context.mark.id, actionEventId: action.scope.sourceEventId,
+        frames: { startFrame: context.first, endFrame: context.last } }, tier: action.scope.tier, attempts: 0,
+        ...(repairPermits(action.scope.tier, 'suggest') && { hypotheses: ['校地面', ...(action.scope.alternate ? ['换支点'] : [])] }),
+        candidates: [summary(original, set.base)] });
+    }
+    if (action.kind === 'repair-batch') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请复核各项范围。' };
+      return result({ status: 'repair-batch', revision: editor.current.revision, items: action.items.map(({ setId, attempt }) => {
+        const tier = sets.get(setId)?.repair?.scope.tier;
+        return { setId, result: tier !== 'continuous'
+          ? { ok: false, code: 'INVALID_REQUEST', message: '连续批量试修需要该项的连续授权。' }
+          : executeDesktopRehearsal({ session, action: { kind: 'repair-derive', setId, expectedRevision: action.expectedRevision, attempt } }, editor) };
+      }) });
+    }
     if (action.kind === 'combine-reference-phases') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新选择阶段。' };
       const shotIds = [...new Set(action.picks.map(pick => pick.target.shotId))];
@@ -384,9 +413,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources), pathKeys(draft.followingPaths ?? []));
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
+      if (draft.repairReadOnly) set.repairReadOnly = true;
       sets.set(set.id, set);
       return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base),
-        ...retainedRehearsalCoverage(candidate.retained!), rebaseConflicts: rebased.conflicts });
+        ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
     const set = sets.get(action.setId);
@@ -402,6 +432,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return { ...candidate.project,
         assets: [...candidate.project.assets.filter(asset => !captured.has(asset.id)), ...captured.values()] };
     }
+    const repair = set.repair;
+    const allowsRepairAction = ['repair-derive', 'repair-review', 'compare', 'observe', 'preview', 'confirm', 'retain', 'release'];
+    if ((repair || set.repairReadOnly) && !allowsRepairAction.includes(action.kind)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: '有范围约束的试修不能改走普通派生、提取或合版。' };
+    }
+    if (set.repairReadOnly && ['repair-derive', 'repair-review', 'confirm'].includes(action.kind)) {
+      return { ok: false, code: 'INVALID_REQUEST', message: '重开的试修留存只可回看；不能恢复旧授权。' };
+    }
+    const repairReceipt = () => ({
+      attempts: repair!.attempts, maxAttempts: repair!.scope.maxAttempts,
+      elapsedMs: Math.max(0, Date.now() - repair!.started), spentMinor: 0,
+      bestCandidateId: repair!.reviewedId, acceptedCandidateId: repair!.accepted,
+    });
     const scopedShotIds = set.shotIds;
     const originalAudioIds = set.originalAudioIds;
     function changedMedia(candidate: Candidate): string[] {
@@ -472,9 +515,67 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(allImages.length > 128 ? { omittedImageCount: allImages.length - images.length } : {}),
         ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
+        ...(set.repair || set.repairReadOnly ? { repairReadOnly: true } : {}),
       });
     };
     switch (action.kind) {
+      case 'repair-derive': {
+        if (!repair || !repairPermits(repair.scope.tier, 'trial'))
+          return { ok: false, code: 'INVALID_REQUEST', message: '当前授权只允许观察或建议，不允许试修。' };
+        if (set.revision !== editor.current.revision || action.expectedRevision !== set.revision)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '试修范围绑定原修订，请重新选定范围。' };
+        if (repair.accepted) return result({ status: 'repair-stopped', reason: 'already-applied', ...repairReceipt() });
+        if (!repair.stopped && Date.now() - repair.started >= repair.scope.maxElapsedMs) repair.stopped = 'time-cap';
+        if (!repair.stopped && repair.attempts >= repair.scope.maxAttempts) repair.stopped = 'attempt-cap';
+        if (repair.stopped) return result({ status: 'repair-stopped', reason: repair.stopped, ...repairReceipt() });
+        const alternate = action.attempt.cause === 'alternate-support';
+        const support = alternate ? repair.scope.alternate : repair.scope.ground;
+        if (alternate && (!support || action.attempt.groundLocalYOffset !== undefined))
+          return { ok: false, code: 'INVALID_REQUEST', message: '没有授权该替代支点，或在同一候选混用了两种原因。' };
+        repair.attempts++;
+        let candidate: Candidate | undefined;
+        try {
+          candidate = build(set, { label: alternate ? '换支点' : '校地面', operations: [{
+            name: 'foot-contact.rehearse', shotId: repair.scope.shotId, markerId: repair.scope.markerId,
+            sourceEventId: repair.scope.sourceEventId, footBoneId: repair.scope.footBoneId,
+            delayFrames: action.attempt.delayFrames, heelLiftDeg: action.attempt.heelLiftDeg,
+            ...(support && { supportLayerId: support.layerId, supportMarkId: support.markId }),
+            ...(action.attempt.groundLocalYOffset !== undefined && { groundLocalYOffset: action.attempt.groundLocalYOffset }),
+          }] });
+          const native = repairNativeDelta(set.base, candidate.project, repair.scope);
+          const signature = JSON.stringify(native);
+          if (repair.observedCurves.has(signature) || Date.now() - repair.started >= repair.scope.maxElapsedMs) {
+            repair.stopped = repair.observedCurves.has(signature) ? 'oscillation' : 'time-cap';
+            set.candidates.delete(candidate.id);
+            return result({ status: 'repair-stopped', reason: repair.stopped, ...repairReceipt() });
+          }
+          repair.observedCurves.set(signature, true);
+          return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
+            verdict: 'needs-human-review', ...repairReceipt() });
+        } catch (cause) {
+          if (candidate) set.candidates.delete(candidate.id);
+          if (!(cause instanceof FootContactRehearsalLimit)) throw cause;
+          return result({ status: 'repair-no-candidate', message: cause.message, ...repairReceipt() });
+        }
+      }
+      case 'repair-review': {
+        if (!repair || !repairPermits(repair.scope.tier, 'trial'))
+          return { ok: false, code: 'INVALID_REQUEST', message: '此项没有可审阅的试修。' };
+        if (action.expectedRevision !== editor.current.revision || set.revision !== editor.current.revision)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程已变更，请复核。' };
+        if (repair.stopped || repair.accepted) return result({ status: 'repair-stopped', reason: repair.stopped ?? 'already-applied', ...repairReceipt() });
+        const candidate = find(action.candidateId);
+        if (!candidate.changes.length) throw new Error('原版不需要试修判定。');
+        if (action.verdict === 'improved') {
+          const preview = repair.previewed.get(candidate.id);
+          if (preview?.version !== candidate.version || preview.revision !== editor.current.revision) {
+            return { ok: false, code: 'INVALID_REQUEST', message: '先用正式预览打开同一候选和修订，再判断改善。' };
+          }
+          repair.reviewedId = candidate.id;
+        } else repair.stopped = action.verdict;
+        return result({ status: repair.stopped ? 'repair-stopped' : 'repair-reviewed',
+          reason: repair.stopped, role: 'director-judgment', ...repairReceipt() });
+      }
       case 'derive':
         return result({ setId: set.id, candidate: summary(build(set, action.variant, action.candidateId ? find(action.candidateId) : undefined), set.base) });
       case 'compare': {
@@ -871,7 +972,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
+        if (repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
+          repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
+        }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
+          revision: editor.current.revision,
           ...(retained ? retainedRehearsalCoverage(retained) : {}) });
       }
       case 'retain': {
@@ -905,11 +1010,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
         const current = editor.current.project;
+        if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
+            repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
+            repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||
+            set.revision !== editor.current.revision || Date.now() - repair.started >= repair.scope.maxElapsedMs)) {
+          return result({ status: 'repair-authorization-required', ...repairReceipt(),
+            message: '试修须仍在同一授权窗口，由导演审阅改善后明确采纳；没有绕过正式留存。' });
+        }
         const mediaChangedIds = changedMedia(candidate);
         if (mediaChangedIds.length) return result({ status: 'conflict', revision: editor.current.revision, mediaChangedIds,
           message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        if (repair) repairNativeDelta(current, rebased.project, repair.scope);
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
         if (dependencyConflicts.length) return result({
           status: 'conflict', conflicts: dependencyConflicts, revision: editor.current.revision,
@@ -941,7 +1054,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision,
             retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const title = action.directorNote ?? (candidate.combined ? candidate.label : undefined);
+        const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label : candidate.combined ? candidate.label : undefined);
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
@@ -950,6 +1063,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           throw new Error('Split the combined review into smaller selections before confirming.');
         }
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
+        if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
           ...(candidate.followingPaths.length ? candidateImpact(current, rebased.project,

@@ -3,13 +3,18 @@ import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import type { DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
+import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { REPAIR_TIERS, type RepairScope } from '../../shared/rehearsal-repair-api';
 import { Button } from '../ui';
 
 export type FootContactRehearsalOperation = Extract<z.infer<typeof DesktopRehearsalOperationSchema>, { name: 'foot-contact.rehearse' }>;
 
-export function FootContactRehearsalControls({ shot, characters, disabled, start }: {
+const LEVELS = { observe: '仅观察', suggest: '观察并建议', trial: '试修但不可采纳', local: '审阅后单项采纳', continuous: '连续试修 · 仍需逐项采纳' };
+
+export function FootContactRehearsalControls({ shot, characters, disabled, start, startRepair }: {
   shot: Shot; characters: Project['characters']; disabled: boolean;
   start: (operation: FootContactRehearsalOperation) => void;
+  startRepair: (scope: RepairScope, operation: FootContactRehearsalOperation) => void;
 }) {
   const [markerId, setMarkerId] = useState('');
   const [sourceEventId, setSourceEventId] = useState('');
@@ -17,6 +22,9 @@ export function FootContactRehearsalControls({ shot, characters, disabled, start
   const [supportChoice, setSupportChoice] = useState('');
   const [heelLiftDeg, setHeelLiftDeg] = useState(12);
   const [delayFrames, setDelayFrames] = useState(2);
+  const [repairTier, setRepairTier] = useState<RepairScope['tier']>('observe');
+  const [maxAttempts, setMaxAttempts] = useState(3);
+  const [alternateChoice, setAlternateChoice] = useState('');
   const marks = (shot.timelineMarkers ?? []).filter(mark => mark.footContact?.phase === 'heel-lift' &&
     mark.footContact.heel && mark.footContact.forefoot);
   const selected = marks.find(row => row.id === markerId);
@@ -39,6 +47,11 @@ export function FootContactRehearsalControls({ shot, characters, disabled, start
       ({ value: item.id + ':' + mark.id, layerId: item.id, markId: mark.id, label: item.name + ' / ' + mark.name })),
   ]);
   const support = supports.find(item => item.value === supportChoice);
+  const alternate = supports.find(item => item.value === alternateChoice && item.markId && item.value !== supportChoice);
+  const ready = Boolean(landing && selected && layer && !disabled && Number.isInteger(delayFrames) && delayFrames >= 0 && delayFrames <= 12 &&
+    leaves.some(bone => bone.id === footBoneId) && sourceEvents.some(event => event.id === sourceEventId) && heelLiftDeg > 0 && heelLiftDeg <= 45);
+  const operation: FootContactRehearsalOperation = { name: 'foot-contact.rehearse', shotId: shot.id, markerId, sourceEventId, footBoneId,
+    heelLiftDeg, delayFrames, ...(support ? { supportLayerId: support.layerId, supportMarkId: support.markId } : {}) };
   if (marks.length === 0) return null;
   return <details>
     <summary>试演单次抬跟</summary>
@@ -64,10 +77,29 @@ export function FootContactRehearsalControls({ shot, characters, disabled, start
           onChange={event => setHeelLiftDeg(Number(event.target.value))} /></label>
         <label>摆腿延迟（帧） <input type="number" min={0} max={12} value={delayFrames}
           onChange={event => setDelayFrames(Number(event.target.value))} /></label>
-        <Button disabled={disabled || !Number.isInteger(delayFrames) || delayFrames < 0 || delayFrames > 12 || !leaves.some(bone => bone.id === footBoneId) ||
-          !sourceEvents.some(event => event.id === sourceEventId) || heelLiftDeg <= 0 || heelLiftDeg > 45}
-          onClick={() => start({ name: 'foot-contact.rehearse', shotId: shot.id, markerId, sourceEventId, footBoneId,
-            heelLiftDeg, delayFrames, ...(support ? { supportLayerId: support.layerId, supportMarkId: support.markId } : {}) })}>{delayFrames > 0 ? '试演原速和延迟' : '试演抬跟'}</Button>
+        <Button disabled={!ready} onClick={() => start(operation)}>{delayFrames > 0 ? '试演原速和延迟' : '试演抬跟'}</Button>
+        <details><summary>按限定范围复查或试修</summary>
+          <label>授权<select value={repairTier} onChange={event => setRepairTier(event.target.value as RepairScope['tier'])}>
+            {REPAIR_TIERS.map(tier => <option key={tier} value={tier}>{LEVELS[tier]}</option>)}
+          </select></label>
+          <label>可试次数 <input type="number" min={1} max={8} value={maxAttempts}
+            onChange={event => setMaxAttempts(Number(event.target.value))} /></label>
+          <label>替代支点<select value={alternateChoice} onChange={event => setAlternateChoice(event.target.value)}>
+            <option value="">不授权替代支点</option>
+            {supports.filter(item => item.markId && item.value !== supportChoice).map(item =>
+              <option key={item.value} value={item.value}>{item.label}</option>)}
+          </select></label>
+          <p>限这一次、这一脚，15 分钟内，只做本地试修；脸、切点与其他动作不改。</p>
+          <Button disabled={!ready || !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 8} onClick={() => {
+            if (!ready || !layer || !selected || !landing) return;
+            startRepair({ shotId: shot.id, layerId: layer.id, markerId, sourceEventId, footBoneId, tier: repairTier,
+              maxAttempts, maxElapsedMs: 900_000, maxCostMinor: 0,
+              range: { startFrame: frameIndexForTimeMs(selected.timeMs), endFrame: frameIndexForTimeMs(landing.timeMs) },
+              ...(support?.markId && { ground: { layerId: support.layerId, markId: support.markId } }),
+              ...(alternate?.markId && { alternate: { layerId: alternate.layerId, markId: alternate.markId } }),
+            }, operation);
+          }}>开启这一次专项复查</Button>
+        </details>
       </>}
     </div>
   </details>;

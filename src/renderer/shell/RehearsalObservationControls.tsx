@@ -1,4 +1,4 @@
-import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, RehearsalAuditReportSchema, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
+import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -24,6 +24,7 @@ const ObservationReceipt = z.object({
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
   sheetError: z.string().optional(),
+  reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
     error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
@@ -255,6 +256,18 @@ export function RehearsalObservationControls({
           setChoice(next);
         }} />{candidate.label}</label>)}
     </div>
+    {receipt?.reviewGroups?.length ? <details><summary>同源疑点 · {receipt.reviewGroups.length} 组</summary>
+      {receipt.reviewGroups.map(group => <details key={group.id}>
+        <summary>{{ support: '同一脚部支撑', sound: '同一接触声', layer: '同一画面对象', note: '人工独立记录' }[group.kind]} · {group.entries.length} 条</summary>
+        {group.entries.map((entry, index) => <p key={entry.candidateId + ':' + entry.frame + ':' + index}>
+          {entry.label} · F{entry.frame} · {entry.message}
+          {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length > 0 && ' · 含未查范围（见留档）'}
+          {entry.retained && entry.timeMs !== undefined && entry.candidateId === setId && jumpToAudit &&
+            <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
+              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId }, receipt.revision)}>回跳</Button>}
+        </p>)}
+      </details>)}
+    </details> : null}
     {receipt && <ul aria-live="polite">
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
         {row.error ? ' · ' + row.error : ''}

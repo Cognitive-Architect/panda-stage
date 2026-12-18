@@ -1,4 +1,4 @@
-import { readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
+import { groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
@@ -469,7 +469,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const verify = verifiedFrameReader(job);
     return (job.frames ?? []).filter(frame => verify(frame.path)).map(frame => frame.frameIndex);
   })).size;
-  const describeBatch = (batch: Batch, gui = false) => ({
+  const describeBatch = (batch: Batch, gui = false) => {
+    const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
       ? continuousCount(batch.continuousRows.get(row.id)?.jobs ?? []) === batch.continuousFrames?.length
@@ -544,7 +545,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         ...(job.error && { error: job.error }), ...(job.issues && { issues: job.issues }), ...mediaWarnings(job),
       };
     }),
-  });
+    };
+    const reviewGroups = batch.audit && batch.status !== 'running'
+      ? groupRehearsalAuditSources(description.candidates.map(row => ({ id: row.id, label: row.label,
+        audit: 'audit' in row ? row.audit : undefined })), batch.audit.rules) : undefined;
+    return { ...description, ...(reviewGroups?.length && { reviewGroups }) };
+  };
+
   const retire = (job: Job) => {
     if (job.expiry) clearTimeout(job.expiry);
     jobs.delete(job.id);

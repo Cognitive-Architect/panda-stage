@@ -1,0 +1,25 @@
+import { z } from 'zod';
+
+const Frame = z.int().nonnegative().max(100_000);
+export const RepairFrameRangeSchema = z.strictObject({ startFrame: Frame, endFrame: Frame })
+  .refine(value => value.startFrame <= value.endFrame, 'Repair frame range must be ordered.');
+export const REPAIR_TIERS = ['observe', 'suggest', 'trial', 'local', 'continuous'] as const;
+const Support = z.strictObject({ layerId: z.uuid(), markId: z.uuid() });
+export const RepairScopeSchema = z.strictObject({
+  shotId: z.uuid(), layerId: z.uuid(), markerId: z.uuid(), sourceEventId: z.uuid(), footBoneId: z.uuid(),
+  range: RepairFrameRangeSchema,
+  protectedRanges: z.array(RepairFrameRangeSchema).max(24).optional(),
+  ground: Support.optional(), alternate: Support.optional(),
+  tier: z.enum(REPAIR_TIERS),
+  maxAttempts: z.int().min(1).max(8), maxElapsedMs: z.int().min(1).max(3_600_000),
+  // This capability cannot authorize any paid or remote call.
+  maxCostMinor: z.literal(0),
+});
+export type RepairScope = z.infer<typeof RepairScopeSchema>;
+export const RepairVerdictSchema = z.enum(['improved', 'no-gain', 'worse', 'uncertain']);
+export const RepairAttemptSchema = z.strictObject({
+  cause: z.enum(['ground', 'alternate-support']),
+  groundLocalYOffset: z.number().min(-32).max(32).optional(),
+  heelLiftDeg: z.number().gt(0).max(45), delayFrames: z.int().min(0).max(92),
+});
+export type RepairAttempt = z.infer<typeof RepairAttemptSchema>;

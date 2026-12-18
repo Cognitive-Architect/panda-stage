@@ -807,7 +807,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.seat-support'), shotId: z.uuid(), input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('foot-contact.rehearse'), shotId: z.uuid(), markerId: z.uuid(),
     sourceEventId: z.uuid(), footBoneId: z.uuid(), heelLiftDeg: z.number().finite().positive().max(45),
-    delayFrames: z.number().int().min(0).max(92), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
+    delayFrames: z.number().int().min(0).max(92), groundLocalYOffset: z.number().min(-32).max(32).optional(), supportLayerId: z.uuid().optional(), supportMarkId: z.uuid().optional() }),
   z.strictObject({ name: z.literal('subtitle.style.duplicate'), styleId: z.uuid(), title: NameSchema }),
   z.strictObject({ name: z.literal('subtitle.style.delete'), styleId: z.uuid(), confirm: z.literal(true) }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),

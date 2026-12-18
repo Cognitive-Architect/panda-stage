@@ -49,3 +49,14 @@ export const RehearsalAuditReportSchema = z.strictObject({
   authoredNotes: z.array(Note.extend({ retainedFrame: z.boolean(), timeMs: z.int().nonnegative().optional() })).max(16),
 });
 export type RehearsalAuditReport = z.infer<typeof RehearsalAuditReportSchema>;
+
+export const RehearsalAuditGroupSchema = z.strictObject({
+  id: z.string(), shotId: z.uuid(),
+  kind: z.enum(['support', 'sound', 'layer', 'note']),
+  boneId: z.uuid().optional(), clipId: z.uuid().optional(),
+  entries: z.array(z.strictObject({ candidateId: z.uuid(), label: z.string(), frame: Frame,
+    timeMs: z.int().nonnegative().optional(), layerIds: z.array(z.uuid()), message: z.string(),
+    retained: z.boolean(), outsideSelection: z.array(Range), missingFrames: z.array(Range), supportUnchecked: z.array(Range),
+  })),
+});
+export type RehearsalAuditGroup = z.infer<typeof RehearsalAuditGroupSchema>;

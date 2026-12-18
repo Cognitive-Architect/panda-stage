@@ -1,3 +1,4 @@
+import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { RehearsalObservationAuditSchema } from './rehearsal-observation-audit';
 import { ReferencePhasePickSchema } from '../domain/models/referencePhase';
 import { z } from 'zod';
@@ -40,6 +41,7 @@ export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
+  repairReadOnly: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
   shotIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
   allowSharedDefinitions: z.boolean().optional(),
@@ -198,6 +200,12 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('combine-reference-phases'), expectedRevision: TimeMsSchema, label: z.string().trim().min(1).max(120),
       picks: z.array(ReferencePhasePickSchema).min(1).max(6) }),
+    z.strictObject({ kind: z.literal('repair-start'), expectedRevision: TimeMsSchema, scope: RepairScopeSchema }),
+    z.strictObject({ kind: z.literal('repair-derive'), setId: z.uuid(), expectedRevision: TimeMsSchema, attempt: RepairAttemptSchema }),
+    z.strictObject({ kind: z.literal('repair-batch'), expectedRevision: TimeMsSchema,
+      items: z.array(z.strictObject({ setId: z.uuid(), attempt: RepairAttemptSchema })).min(1).max(8) }),
+    z.strictObject({ kind: z.literal('repair-review'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: TimeMsSchema,
+      verdict: RepairVerdictSchema }),
     z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid().optional(), variant }),
     z.strictObject({ kind: z.literal('compare'), setId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32), includeValues: z.boolean().optional() }),
     ObserveRehearsalActionSchema,
@@ -208,6 +216,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       resolutions: z.array(conflictResolution).max(256).optional() }),
     z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
+      repairApproval: z.literal(true).optional(),
       directorNote: z.string().trim().min(1).max(160).optional(),
       authorizeSharedImpact: z.boolean().optional(),
       acceptPartialMedia: z.boolean().optional(),
