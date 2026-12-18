@@ -151,7 +151,7 @@ export function registerAssetImportIpcHandlers(
         dependencies,
         AssetImportDroppedRequestSchema.parse({
           ...projectRequest,
-          candidates,
+          candidates: candidates.map(candidate => ({ ...candidate, referenceRange: projectRequest.referenceRange })),
         }),
       );
     },

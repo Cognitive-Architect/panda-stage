@@ -20,14 +20,25 @@ export function declaredMimeTypeForAssetPath(
   if (normalized.endsWith('.svg')) return 'image/svg+xml';
   if (normalized.endsWith('.mp3')) return 'audio/mpeg';
   if (normalized.endsWith('.wav')) return 'audio/wav';
+  if (normalized.endsWith('.mp4') || normalized.endsWith('.mov')) return 'video/mp4';
+  if (normalized.endsWith('.webm')) return 'video/webm';
+  if (normalized.endsWith('.gif')) return 'image/gif';
   return null;
 }
+
+export const ReferenceMediaRangeSchema = z.strictObject({
+  startMs: z.number().int().nonnegative().max(86_400_000),
+  endMs: z.number().int().positive().max(86_400_000),
+}).refine(({ startMs, endMs }) => endMs > startMs && endMs - startMs <= 60_000,
+'Reference interval must be positive and at most 60 seconds.');
+export type ReferenceMediaRange = z.infer<typeof ReferenceMediaRangeSchema>;
 
 export const AssetImportCandidateSchema = z
   .object({
     sourcePath: FileSystemPathSchema,
     declaredMimeType: z.string().trim().min(1).max(200),
     expectedSourceVersion: SelectedSourceVersionSchema.optional(),
+    referenceRange: ReferenceMediaRangeSchema.optional(),
   })
   .strict();
 
@@ -36,6 +47,7 @@ export const AssetImportProjectRequestSchema = z
     projectRoot: FileSystemPathSchema,
     project: ProjectSchema,
     baseRevision: RevisionSchema,
+    referenceRange: ReferenceMediaRangeSchema.optional(),
   })
   .strict();
 

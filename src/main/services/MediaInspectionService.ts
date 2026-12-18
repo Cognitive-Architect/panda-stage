@@ -10,11 +10,11 @@ import {
   sanitizeAndValidateSvg,
 } from './SafeImageConversionService';
 
-export type SupportedMediaKind = 'image' | 'audio';
+export type SupportedMediaKind = 'image' | 'audio' | 'video';
 
 export interface InspectedMedia {
-  extension: '.png' | '.jpg' | '.jpeg' | '.webp' | '.svg' | '.mp3' | '.wav';
-  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/svg+xml' | 'audio/mpeg' | 'audio/wav';
+  extension: '.png' | '.jpg' | '.jpeg' | '.webp' | '.svg' | '.mp3' | '.wav' | '.mp4' | '.mov' | '.webm' | '.gif';
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/svg+xml' | 'audio/mpeg' | 'audio/wav' | 'video/mp4' | 'video/webm' | 'image/gif';
   kind: SupportedMediaKind;
   width?: number;
   height?: number;
@@ -66,6 +66,10 @@ const DEFINITIONS: Readonly<Record<string, MediaDefinition>> = {
     acceptedDeclaredMimeTypes: ['audio/mpeg', 'audio/mp3'],
     kind: 'audio',
   },
+  '.mp4': { extension: '.mp4', mimeType: 'video/mp4', acceptedDeclaredMimeTypes: ['video/mp4'], kind: 'video' },
+  '.mov': { extension: '.mov', mimeType: 'video/mp4', acceptedDeclaredMimeTypes: ['video/mp4', 'video/quicktime'], kind: 'video' },
+  '.webm': { extension: '.webm', mimeType: 'video/webm', acceptedDeclaredMimeTypes: ['video/webm'], kind: 'video' },
+  '.gif': { extension: '.gif', mimeType: 'image/gif', acceptedDeclaredMimeTypes: ['image/gif'], kind: 'video' },
   '.wav': {
     extension: '.wav',
     mimeType: 'audio/wav',
@@ -140,6 +144,15 @@ export class MediaInspectionService {
     }
 
     try {
+      if (definition.kind === 'video') {
+        const header = await this.readRange(sourcePath, 0, Math.min(size, 16));
+        const valid = extension === '.gif' ? /^GIF8[79]a$/u.test(header.subarray(0, 6).toString('ascii'))
+          : extension === '.webm' ? header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))
+          : ['ftyp', 'moov', 'mdat', 'wide', 'free'].includes(header.subarray(4, 8).toString('ascii'));
+        if (!valid) throw new Error('The file is not a supported local reference.');
+        // Full probe takes place only after import has verified the owned copy.
+        return definition;
+      }
       if (extension === '.png') {
         return {
           ...definition,

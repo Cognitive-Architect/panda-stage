@@ -152,6 +152,33 @@ describe('#1642 Body Pose effective Part and Bone application', () => {
     expect(ProjectSchema.parse(JSON.parse(JSON.stringify(baked)))).toEqual(baked);
   });
 
+  it('retains compact capture evidence, pinned phase frames and the dense alternative', () => {
+    const f = fixture();
+    const address = { shotId: f.shotId, layerId: f.layerId, timeMs: 500 };
+    const keyed = motion.apply(f.project, { ...address, autoKey: true, partId: f.partId }, { [P.x]: 30 });
+    const range = { kind: 'bake' as const, startMs: 0, endMs: 500, partIds: [f.partId], boneIds: [] };
+    const reference = { id: randomUUID(), name: 'Approved reference', kind: 'video' as const,
+      relativePath: 'assets/reference.gif', mimeType: 'image/gif', width: 16, height: 16, sha256: 'a'.repeat(64),
+      videoTiming: { codec: 'gif' as const, timeBase: { numerator: 1, denominator: 1000 }, startTick: 10,
+        endTick: 1020, presentationTicks: [10, 120, 250, 450, 600], hasAudio: false } };
+    const withReference = ProjectSchema.parse({ ...keyed, assets: [...keyed.assets, reference] });
+    const compact = saveCharacterBodyPoseAsAction(withReference, address, {
+      ...range, compact: true, retainedSourceTimesMs: [250],
+      reference: { kind: 'video', assetId: reference.id, startMs: 100 },
+    }, 'Compact');
+    const dense = saveCharacterBodyPoseAsAction(compact, address, range, 'Dense');
+    expect(dense.shots).toEqual(keyed.shots);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(dense)));
+    const [first, second] = adaptiveCharacterOf(reopened, f.characterId).actions!;
+    if (!first || !second || !('kind' in first) || !('kind' in second)) throw new Error('Missing actions');
+    expect(first.captureSource).toEqual({ mode: 'bake', projectId: f.project.id,
+      shotId: f.shotId, layerId: f.layerId, startFrame: 0, endFrame: 12,
+      media: { selection: { kind: 'video', assetId: reference.id, startMs: 100 }, sourceHashes: [reference.sha256], firstFrame: 0, lastFrame: 4 } });
+    expect(first.tracks.find(track => track.property === P.x)?.keys.filter(key => [0, 250, 500].includes(key.timeMs))
+      .map(({ timeMs }) => timeMs)).toEqual([0, 250, 500]);
+    expect(second.tracks.find(track => track.property === P.x)?.keys).toHaveLength(13);
+  });
+
   it('captures the displayed Part pose and does not double it or write on a same-frame reapply', () => {
     const f = fixture();
     const address = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };

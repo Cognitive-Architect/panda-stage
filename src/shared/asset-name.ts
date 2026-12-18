@@ -14,7 +14,8 @@ export type AssetFileExtension =
   | '.wav'
   | '.mp4'
   | '.mov'
-  | '.webm';
+  | '.webm'
+  | '.gif';
 
 export interface AssetNameAnalysis {
   sourceName: string;

@@ -1,3 +1,4 @@
+import type { ActionReferenceSelection } from '../../../domain/models/actionReference';
 import { useSyncExternalStore } from 'react';
 import {
   isValidFrameTime,
@@ -159,6 +160,8 @@ export interface TimelineUiState {
   playbackLoopRange: TimelinePlaybackLoopRange | null;
   /** Explicitly focused layer track for prev/next key navigation without switching selection. */
   focusedTrackLayerId: string | null;
+  actionReferenceDraft: { readonly projectInstanceId: number; readonly selection: ActionReferenceSelection;
+    readonly hashes: readonly string[] } | null;
 }
 
 const INITIAL_STATE: TimelineUiState = {
@@ -180,6 +183,7 @@ const INITIAL_STATE: TimelineUiState = {
   expandedTracksByScope: {},
   playbackLoopRange: null,
   focusedTrackLayerId: null,
+  actionReferenceDraft: null,
 };
 
 /**
@@ -598,6 +602,10 @@ export class TimelineUiStore {
       { ...current, enabled: !current.enabled },
       durationMs,
     );
+  }
+
+  setActionReferenceDraft(actionReferenceDraft: TimelineUiState['actionReferenceDraft']): void {
+    this.patch({ actionReferenceDraft });
   }
 
   clearPlaybackLoopRange(): void {

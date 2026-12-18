@@ -43,7 +43,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
 function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
-  const { currentTimeMs, characterMotionAutoKey } = useTimelineUi();
+  const { currentTimeMs, characterMotionAutoKey, actionReferenceDraft } = useTimelineUi();
   const currentLayerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const selectedInstance = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const selectedItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
@@ -65,12 +65,19 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const [axes, setAxes] = useState<PoseAxis[]>(() => POSE_AXES.map(([id]) => id));
   const [onlySelection, setOnlySelection] = useState(false);
   const [destination, setDestination] = useState<'current' | 'base' | 'key' | 'private'>('current');
+  const [keepDenseCapture, setKeepDenseCapture] = useState(false);
   const [actionMode, setActionMode] = useState<'pose' | 'range' | 'bake'>('pose');
   const [actionName, setActionName] = useState('');
   const [actionEndDraft, setActionEndDraft] = useState<number>();
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
     plan: ReturnType<typeof planCharacterBodyPose> }>();
   const instance = editorProjectStore.getProjectInstanceId();
+  const mediaDraft = actionReferenceDraft?.projectInstanceId === instance ? actionReferenceDraft : null;
+  const mediaIds = mediaDraft?.selection.kind === 'video' ? [mediaDraft.selection.assetId] :
+    mediaDraft?.selection.assetIds ?? [];
+  const mediaAssets = mediaIds.map(id => snapshot.project.assets.find(asset => asset.id === id));
+  const mediaAvailable = mediaDraft && mediaAssets.every((asset, i) => asset?.sha256 === mediaDraft.hashes[i]);
+
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const scope = selectedInstance?.layerId === layer.id && selectedInstance.shotId === shot.id &&
     selectedInstance.projectInstanceId === instance ? selectedInstance : null;
@@ -224,7 +231,10 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
       if (actionMode === 'pose' && !pose) throw new Error('请先选一个已保存的姿势。');
       const next = saveCharacterBodyPoseAsAction(snapshot.project, address, actionMode === 'pose'
         ? { kind: 'pose', poseId: pose!.id, durationMs: endTime, placement }
-        : { kind: actionMode, startMs: timeMs, endMs: endTime, partIds: captureParts, boneIds: captureBones },
+        : { kind: actionMode, startMs: timeMs, endMs: endTime, partIds: captureParts, boneIds: captureBones,
+          ...(actionMode === 'bake' ? { compact: !keepDenseCapture } : {}),
+          ...(mediaAvailable && timelineUiStore.getSnapshot().actionReferenceDraft === mediaDraft
+            ? { reference: mediaDraft.selection } : {}) },
       actionName);
       editorProjectStore.updateProject(next, '另存姿势动作');
       setActionName('');
@@ -351,6 +361,12 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
         <label>{actionMode === 'pose' ? '时长（毫秒）' : '结束（毫秒）'}
           <input type="number" min={0} max={shot.durationMs} value={actionEndDraft ?? endTime}
             onChange={event => setActionEndDraft(event.currentTarget.valueAsNumber || 0)} /></label>
+        {actionMode !== 'pose' && mediaDraft && <div>
+          <span>{mediaAvailable ? `${mediaAssets[0]?.name} · ${(mediaDraft.selection.startMs / 1000).toFixed(3)} 秒` : '参考已变更，请重新选择。'}</span>
+          <Button variant="secondary" onClick={() => timelineUiStore.setActionReferenceDraft(null)}>取消关联</Button>
+        </div>}
+        {actionMode === 'bake' && <label><input type="checkbox" checked={keepDenseCapture}
+          onChange={event => setKeepDenseCapture(event.currentTarget.checked)} />保留每帧关键帧</label>}
         <label>动作名称 <input value={actionName} maxLength={64} onChange={event => setActionName(event.currentTarget.value)} /></label>
         <Button disabled={layer.locked || !taskActive || !actionName.trim() ||
           (actionMode === 'pose' ? !pose || endTime === 0 || !axes.length : endTime <= timeMs || captureParts.length + captureBones.length === 0)}

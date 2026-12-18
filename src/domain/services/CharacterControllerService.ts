@@ -461,7 +461,7 @@ export function setParameterizedActionInstanceParams(
   });
 }
 
-function simplifyLinearKeys(keys: readonly AnimationKey[]): AnimationKey[] {
+export function simplifyLinearKeys(keys: readonly AnimationKey[], retainedTimes?: ReadonlySet<number>): AnimationKey[] {
   if (keys.length <= 2) return [...keys];
   const result: AnimationKey[] = [keys[0]!];
   for (let i = 1; i < keys.length - 1; i += 1) {
@@ -469,6 +469,7 @@ function simplifyLinearKeys(keys: readonly AnimationKey[]): AnimationKey[] {
     const curr = keys[i]!;
     const next = keys[i + 1]!;
     if (
+      !retainedTimes?.has(curr.timeMs) &&
       prev.interpolationToNext === 'linear' &&
       curr.interpolationToNext === 'linear' &&
       !prev.curveToNext &&

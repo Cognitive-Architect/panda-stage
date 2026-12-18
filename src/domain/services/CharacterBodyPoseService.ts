@@ -1,3 +1,6 @@
+import { resolveCharacterActionSourceSample } from '../character-action-source-time';
+import { resolveImageSequenceReferenceFrame, resolveVideoReferenceFrame } from '../../shared/fla-video-clock';
+import type { ActionReferenceSelection } from '../models/actionReference';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import {
@@ -13,6 +16,7 @@ import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } fro
 import { ProjectSchema, type Project } from '../models/project';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 import { CharacterMotionService, characterMotionValues } from './CharacterMotionService';
+import { simplifyLinearKeys } from './CharacterControllerService';
 import { CharacterBoneService, characterBonePoseValues } from './CharacterBoneService';
 import { characterBoneMirroredParentSpaceOffset, characterBoneParentRestFrame, characterBonePoseTrackValues, characterBoneProtectedPartIds, characterBoneWorldRestTransforms, NEUTRAL_CHARACTER_BONE_POSE } from '../character-bone-pose';
 import { characterPartSourcePoint, withCharacterPartInstanceBasisAdjustments } from '../character-part-instance';
@@ -378,7 +382,31 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
 
 export type CharacterBodyPoseActionInput =
   | { readonly kind: 'pose'; readonly poseId: string; readonly durationMs: number; readonly placement?: CharacterBodyPosePlacement }
-  | { readonly kind: 'range' | 'bake'; readonly startMs: number; readonly endMs: number; readonly partIds: readonly string[]; readonly boneIds: readonly string[] };
+  | { readonly kind: 'range' | 'bake'; readonly startMs: number; readonly endMs: number; readonly partIds: readonly string[]; readonly boneIds: readonly string[]; readonly compact?: boolean; readonly retainedSourceTimesMs?: readonly number[]; readonly reference?: ActionReferenceSelection };
+
+function captureMediaSource(project: Project, selection: ActionReferenceSelection, durationMs: number) {
+  const pick = (position: { sourceTimeMs?: number; sampleIndex?: number }) => {
+    if (selection.kind === 'stills') {
+      return resolveImageSequenceReferenceFrame(selection.assetIds.length, selection.fps, position);
+    }
+    const asset = project.assets.find(item => item.id === selection.assetId);
+    return asset?.kind === 'video' ? resolveVideoReferenceFrame(asset.videoTiming, position) : null;
+  };
+  const sourceHashes = (selection.kind === 'video' ? [selection.assetId] : selection.assetIds).map(id => {
+    const asset = project.assets.find(item => item.id === id);
+    if (!asset?.sha256 || asset.kind !== (selection.kind === 'video' ? 'video' : 'image')) {
+      throw new Error('所用参考必须是当前工程中已核验的对应素材。');
+    }
+    return asset.sha256;
+  });
+  const first = pick(selection.sampleIndex === undefined ? { sourceTimeMs: selection.startMs } : { sampleIndex: selection.sampleIndex });
+  const last = pick({ sourceTimeMs: selection.startMs + durationMs });
+  if (selection.sampleIndex !== undefined && first?.sourceTimeMs !== selection.startMs) {
+    throw new Error('参考原帧和时刻已不一致，请重新选择。');
+  }
+  if (!first || !last) throw new Error('动作区间超出参考末帧，请调整参考起点或选段。');
+  return { selection, sourceHashes, firstFrame: first.sampleIndex, lastFrame: last.sampleIndex };
+}
 
 export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPoseAddress, input: CharacterBodyPoseActionInput,
   title: string, createId: () => string = () => crypto.randomUUID()): Project {
@@ -437,8 +465,69 @@ export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPos
       const complete = (track: { keys: readonly { timeMs: number }[] }) => track.keys.length === endFrame - startFrame + 1;
       if ([...partTracks.values(), ...bonesByChannel.values()].some(track => !complete(track)))
         throw new Error('所选范围存在无法稳定采样的部件。请缩小范围或改用原生轨道。');
-      tracks.push(...partTracks.values());
-      boneTracks.push(...bonesByChannel.values());
+      const retained = new Set((input.retainedSourceTimesMs ?? []).map(timeMs => {
+        if (!isValidFrameTime(timeMs) || timeMs < startMs || timeMs > endMs) {
+          throw new Error('保留帧须在捕获区间内。');
+        }
+        return frameTimeMs(frameIndexForTimeMs(timeMs) - startFrame);
+      }));
+      if (input.compact) {
+        const keepShotFrame = (timeMs: number) => {
+          const frame = frameIndexForTimeMs(timeMs);
+          if (frame >= startFrame && frame <= endFrame) retained.add(frameTimeMs(frame - startFrame));
+        };
+        for (const marker of shot.timelineMarkers ?? []) keepShotFrame(marker.timeMs);
+        for (const event of shot.timelineEvents) {
+          if (event.type !== 'character-action' || event.layerId !== layer.id ||
+            event.endMs <= startMs || event.startMs > endMs) continue;
+          const action = character.actions?.find(candidate => candidate.id === event.actionId);
+          if (!action || !('kind' in action)) continue;
+          const times = new Set([
+            ...action.tracks.filter(track => input.partIds.includes(track.partId)),
+            ...(action.boneTracks ?? []).filter(track => input.boneIds.includes(track.boneId)),
+          ].flatMap(track => track.keys.map(key => key.timeMs)));
+          if (!times.size) continue;
+          keepShotFrame(event.startMs);
+          keepShotFrame(event.endMs);
+          const seen = new Set<string>();
+          for (let frame = Math.max(startFrame, frameIndexForTimeMs(event.startMs)); frame <= endFrame; frame += 1) {
+            const time = frameTimeMs(frame);
+            if (time >= event.endMs) break;
+            const sample = resolveCharacterActionSourceSample(event, action, time);
+            if (!sample || sample.released || !times.has(sample.sourceFrameTimeMs)) continue;
+            const identity = `${sample.loopIndex}:${sample.sourceFrameTimeMs}`;
+            if (seen.has(identity)) continue;
+            seen.add(identity);
+            keepShotFrame(time);
+          }
+        }
+      }
+      // Preserve authored keys (including manual corrections) on selected tracks.
+      for (const track of layer.shotMotion?.tracks ?? []) {
+        const selected = track.target.kind === 'character-part' ? input.partIds.includes(track.target.partId)
+          : track.target.kind === 'character-bone' && input.boneIds.includes(track.target.boneId);
+        if (selected) for (const key of track.keys) if (key.timeMs >= startMs && key.timeMs <= endMs) {
+          retained.add(frameTimeMs(frameIndexForTimeMs(key.timeMs) - startFrame));
+        }
+      }
+      const compact = <T extends { keys: LayeredCharacterAction['tracks'][number]['keys'] }>(track: T): T => {
+        if (!input.compact) return track;
+        const keep = new Set(retained);
+        for (let i = 1; i + 1 < track.keys.length; i += 1) {
+          const previous = track.keys[i - 1]!, current = track.keys[i]!, next = track.keys[i + 1]!;
+          const rise = current.value - previous.value, run = next.value - current.value;
+          // Retain extrema and the edges of plateaus.
+          if (Math.sign(rise) !== Math.sign(run)) keep.add(current.timeMs);
+        }
+        const keys = simplifyLinearKeys(track.keys, keep);
+        // Existing reduction uses local collinearity; verify against every original sample
+        // so small errors cannot accumulate across a long segment.
+        const finalTrack = { ...track, keys };
+        return track.keys.every(key => Math.abs(evaluateAnimationTrackAtTime(finalTrack, key.timeMs) - key.value) <= 1e-4)
+          ? finalTrack : track;
+      };
+      tracks.push(...[...partTracks.values()].map(compact));
+      boneTracks.push(...[...bonesByChannel.values()].map(compact));
     } else {
       for (const track of layer.shotMotion?.tracks ?? []) {
         const target = track.target;
@@ -455,7 +544,11 @@ export function saveCharacterBodyPoseAsAction(project: Project, address: BodyPos
   }
   if (!tracks.length && !boneTracks.length) throw new Error('选区中没有可另存的骨骼或部件动作。');
   const action = LayeredCharacterActionSchema.parse({ id: createId(), name, kind: 'layered', tracks,
-    ...(boneTracks.length ? { boneTracks } : {}) });
+    ...(boneTracks.length ? { boneTracks } : {}),
+    ...(input.kind === 'pose' ? {} : { captureSource: { projectId: project.id, shotId: address.shotId,
+      layerId: address.layerId, mode: input.kind, startFrame: frameIndexForTimeMs(input.startMs),
+      endFrame: frameIndexForTimeMs(input.endMs),
+      ...(input.reference ? { media: captureMediaSource(project, input.reference, input.endMs - input.startMs) } : {}) } }) });
   return ProjectSchema.parse({ ...project, characters: project.characters.map(row => row.id === character.id
     ? { ...row, actions: [...actions, action] } : row) });
 }

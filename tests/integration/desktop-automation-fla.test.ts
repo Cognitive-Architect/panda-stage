@@ -24,6 +24,7 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaAssetCommitService } from '../../src/main/services/FlaAssetCommitService';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopAssetImage } from '../../src/renderer/shell/desktopAutomationAssetImage';
 import { executeDesktopFlaRaster, executeDesktopFlaSnapshot, executeDesktopFlaSequence } from '../../src/renderer/shell/desktopAutomationFlaRaster';
@@ -511,8 +512,15 @@ it('previews a real embedded MP4 and finishes a pollable video import once, pres
   const fla = new FlaImportService(manager);
   const projects = new ProjectService();
   const target = await projects.createAt(dir, '视频目标', { name: '视频目标' });
-  const project = new ShotService().create(target.project, { name: '目标镜头', durationMs: 1500 });
-  await projects.save(target.projectRoot, project);
+  const emptyProject = new ShotService().create(target.project, { name: '目标镜头', durationMs: 1500 });
+  await projects.save(target.projectRoot, emptyProject);
+  const importer = new AssetImportService({ projectService: projects, videoProbe: ffmpeg,
+    getCurrentProjectSnapshot: () => ({ project: emptyProject, revision: 0 }) });
+  const reference = await importer.importCandidates({ projectRoot: target.projectRoot, project: emptyProject, baseRevision: 0,
+    candidates: [{ sourcePath: mp4Path, declaredMimeType: 'video/mp4', referenceRange: { startMs: 150, endMs: 300 } }] });
+  const referenceAsset = reference.results[0]?.asset;
+  expect(referenceAsset).toMatchObject({ kind: 'video', videoTiming: { referenceRange: { startMs: 150, endMs: 300 } } });
+  const project = reference.project;
   const shotId = project.shots.at(-1)!.id;
   store.open(target.projectRoot, project);
   const before = store.getSnapshot();
@@ -574,6 +582,12 @@ it('previews a real embedded MP4 and finishes a pollable video import once, pres
     const reopened = await projects.open(target.projectRoot);
     const asset = reopened.project.assets.find(item => item.id === result.videoAssetId);
     expect(asset).toMatchObject({ kind: 'video', width: 32, height: 32 });
+    expect(asset?.id).not.toBe(referenceAsset?.id);
+    expect(asset?.sha256).toBe(referenceAsset?.sha256);
+    if (asset?.kind !== 'video') throw new Error('Missing embedded video');
+    expect(asset.videoTiming.referenceRange).toBeUndefined();
+    expect(asset.videoTiming.presentationTicks).toHaveLength(6);
+
     expect(reopened.project.shots.find(shot => shot.id === shotId)?.layers).toContainEqual(
       expect.objectContaining({ id: result.layerId, startTimeMs: 200, source: { kind: 'video', assetId: result.videoAssetId } }),
     );

@@ -743,6 +743,7 @@ async function initialize(): Promise<void> {
   const assetImportService = new AssetImportService({
     projectService,
     audioProbe: ffmpegAdapter,
+    videoProbe: ffmpegAdapter,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
   });
@@ -809,7 +810,7 @@ async function initialize(): Promise<void> {
         filters: [
           {
             name: 'PNG / JPG / WebP / SVG / MP3 / WAV',
-            extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'mp3', 'wav'],
+            extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'mp3', 'wav', 'mp4', 'mov', 'webm', 'gif'],
           },
         ],
       });

@@ -34,6 +34,8 @@ import {
   type InspectedMedia,
 } from './MediaInspectionService';
 import { ProjectService } from './ProjectService';
+import type { FFmpegAdapter } from './FFmpegAdapter';
+import type { FlaNativeVideoProbe } from './fla-native-video-probe';
 import type { AudioMetadataProbe } from './AssetMetadataService';
 
 const IMPORT_AUDIO_PROBE_BUDGET_MS = 5_000;
@@ -68,6 +70,7 @@ export interface AssetImportServiceOptions {
   hashService?: HashService;
   inspectionService?: MediaInspectionService;
   audioProbe?: AudioMetadataProbe;
+  videoProbe?: Pick<FFmpegAdapter, 'probeReferenceVideo'>;
   faults?: AssetImportFaultInjector;
   createId?: () => string;
   now?: () => Date;
@@ -147,6 +150,7 @@ export class AssetImportService {
   private readonly hashService: HashService;
   private readonly inspectionService: MediaInspectionService;
   private readonly audioProbe: AudioMetadataProbe | undefined;
+  private readonly videoProbe: AssetImportServiceOptions['videoProbe'];
   private readonly faults: AssetImportFaultInjector;
   private readonly createId: () => string;
   private readonly now: () => Date;
@@ -161,6 +165,7 @@ export class AssetImportService {
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.audioProbe = options.audioProbe;
+    this.videoProbe = options.videoProbe;
     this.faults = options.faults ?? {};
     this.createId = options.createId ?? randomUUID;
     this.now = options.now ?? (() => new Date());
@@ -294,6 +299,7 @@ export class AssetImportService {
             for (const candidate of request.candidates) {
               const sourceName = this.sourceName(candidate.sourcePath);
               const version = candidate.expectedSourceVersion;
+              const referenceRange = candidate.referenceRange ?? request.referenceRange;
               const matchesSelection = () => !version || matchesSelectedSource(candidate.sourcePath, version);
               const sourceChanged = (): AssetImportResult => ({
                 sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
@@ -311,6 +317,12 @@ export class AssetImportService {
                 );
               } catch (error) {
                 results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
+                continue;
+              }
+
+              if (referenceRange && inspected.kind !== 'video') {
+                results.push(this.inspectionFailure(sourceName, new MediaInspectionError(
+                  'ASSET_IMPORT_UNSUPPORTED_TYPE', '仅视频与 GIF 支持参考选段。')));
                 continue;
               }
 
@@ -382,7 +394,13 @@ export class AssetImportService {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
               }
-              const duplicate = hashToAsset.get(sha256);
+              const duplicate = referenceRange || inspected.kind === 'video'
+                ? [...baseProject.assets, ...pendingFiles.flatMap(file => file.asset ? [file.asset] : [])].find(asset => {
+                    if (asset.kind !== 'video' || asset.sha256 !== sha256) return false;
+                    const existing = asset.videoTiming.referenceRange;
+                    return referenceRange ? existing?.startMs === referenceRange.startMs && existing.endMs === referenceRange.endMs : !existing;
+                  })
+                : hashToAsset.get(sha256);
               if (duplicate && !restoreTarget) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push({
@@ -453,6 +471,7 @@ export class AssetImportService {
               pendingFiles.push(pending);
 
               let copiedMedia: InspectedMedia;
+              let video: FlaNativeVideoProbe | undefined;
               try {
                 await this.faults.afterFileRegistered?.(pending);
                 copiedMedia = await this.inspectionService.inspect(
@@ -466,6 +485,14 @@ export class AssetImportService {
                     ? new SelectedSourceChangedError()
                     : new Error('Source content changed while the import copy was in progress.');
                 }
+                if (copiedMedia.kind === 'video') {
+                  if (!this.videoProbe || completion) throw new Error('Reference video import is unavailable in this operation.');
+                  video = await this.videoProbe.probeReferenceVideo(targetPath, referenceRange);
+                  if ((await this.hashService.hashFile(targetPath)).hex !== sha256) {
+                    throw new Error('Reference media changed during frame inspection.');
+                  }
+                }
+
               } catch (error) {
                 // The atomic Genesis operation must verify ownership and clear
                 // all its files together, including a failed post-copy check.
@@ -512,6 +539,7 @@ export class AssetImportService {
                 sha256,
                 durationMs,
                 derivedOriginFormat,
+                video,
               );
               const resultIndex = results.length;
               results.push({
@@ -745,6 +773,7 @@ export class AssetImportService {
     sha256: string,
     durationMs?: number,
     derivedOriginFormat?: 'webp' | 'svg',
+    video?: FlaNativeVideoProbe,
   ): Asset {
     const base = {
       id: this.createId(),
@@ -753,6 +782,17 @@ export class AssetImportService {
       mimeType: inspected.mimeType,
       sha256,
     };
+    if (inspected.kind === 'video' && video) {
+      const durationMs = Math.ceil(video.durationSeconds * 1000 - 1e-8);
+      return AssetSchema.parse({ ...base, kind: 'video', width: video.width, height: video.height, durationMs,
+        videoTiming: {
+          codec: video.codec, streamIndex: video.streamIndex, audioStreamIndex: video.audioStreamIndex,
+          audioStartOffsetMs: video.audioStartOffsetMs, timeBase: video.timeBase, startTick: video.startTick,
+          endTick: video.endTick, presentationTicks: video.presentationTicks, hasAudio: video.hasAudio,
+          rotation: video.rotation, streamStartTick: video.streamStartTick, endTimingSource: video.endTimingSource,
+          referenceRange: video.referenceRange,
+        } });
+    }
     return AssetSchema.parse(
       inspected.kind === 'image'
         ? {

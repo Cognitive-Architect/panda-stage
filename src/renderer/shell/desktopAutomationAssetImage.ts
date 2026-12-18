@@ -2,7 +2,7 @@ import { isFlaGraphicDefinition } from '../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../domain/selectors/animationSourceTimeline';
 import { readFlaGraphicFramePreview } from '../features/assets/flaGraphicFramePreview';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { flaVideoFrameAssetKey } from '../../shared/fla-video-clock';
+import { flaVideoFrameAssetKey, resolveImageSequenceReferenceFrame, resolveVideoReferenceFrame } from '../../shared/fla-video-clock';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 
@@ -14,28 +14,39 @@ export async function readDesktopAssetImage(
   api: Pick<PandaStageBridge['assets'], 'readCanvasImage'>,
 ): Promise<DesktopAutomationResult> {
   const before = editorProjectStore.getSnapshot();
-  const { session, assetId, sampleIndex } = command;
+  const { session, assetId, sampleIndex, sourceTimeMs, imageSequence } = command;
   const stale = { ok: false, code: 'STALE_SESSION', message: 'Read assets in the active Project session again.' } as const;
   if (!before || request.sessionId !== session.sessionId || before.project.id !== session.projectId ||
       editorProjectStore.getProjectInstanceId() !== session.instanceId) return stale;
   if (Date.now() >= request.deadlineMs) return { ok: false, code: 'TIMEOUT', message: 'Image observation expired.' };
-  const asset = before.project.assets.find(value => value.id === assetId);
+  const invalidFrame = { ok: false, code: 'INVALID_REQUEST', message: 'This frame is outside the source display interval.' } as const;
+  if (imageSequence && (imageSequence.assetIds[0] !== assetId || imageSequence.assetIds.some(id =>
+    !before.project.assets.some(value => value.id === id && value.kind === 'image' && value.sha256)))) return invalidFrame;
+  const sequenceFrame = imageSequence
+    ? resolveImageSequenceReferenceFrame(imageSequence.assetIds.length, imageSequence.fps, { sampleIndex, sourceTimeMs }) : null;
+  if (imageSequence && !sequenceFrame) return invalidFrame;
+  const imageId = imageSequence && sequenceFrame ? imageSequence.assetIds[sequenceFrame.sampleIndex] : assetId;
+  const asset = before.project.assets.find(value => value.id === imageId);
   if (!asset) return { ok: false, code: 'NOT_FOUND', message: 'This asset is not present in the active Project.' };
-  if (asset.kind !== 'image' && asset.kind !== 'video' || asset.kind === 'image' && sampleIndex !== undefined) {
+  if (asset.kind !== 'image' && asset.kind !== 'video' || asset.kind === 'image' && !sequenceFrame && (sampleIndex !== undefined || sourceTimeMs !== undefined)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Choose an image, or a video with a formal frame sample index.' };
   }
   if (!asset.sha256) return { ok: false, code: 'UNAVAILABLE', message: 'This asset has no verified image source.' };
-  const sourceId = asset.kind === 'video' ? flaVideoFrameAssetKey(assetId, sampleIndex ?? 0) : asset.id;
+  const referenceFrame = asset.kind === 'video' ? resolveVideoReferenceFrame(asset.videoTiming, { sampleIndex, sourceTimeMs }) : sequenceFrame;
+  if (asset.kind === 'video' && !referenceFrame) {
+    return invalidFrame;
+  }
+  const sourceId = asset.kind === 'video' && referenceFrame ? flaVideoFrameAssetKey(assetId, referenceFrame.sampleIndex) : asset.id;
   const response = await api.readCanvasImage({ projectRoot: before.projectRoot, assetId: sourceId, sha256: asset.sha256 });
   const after = editorProjectStore.getSnapshot();
   if (editorProjectStore.getProjectInstanceId() !== session.instanceId || after?.project.id !== session.projectId) return stale;
-  if (after.project.assets.find(value => value.id === assetId)?.sha256 !== asset.sha256) {
+  if (after.project.assets.find(value => value.id === imageId)?.sha256 !== asset.sha256) {
     return { ok: false, code: 'REVISION_CONFLICT', message: 'The asset changed during image observation.' };
   }
   if (Date.now() >= request.deadlineMs) return { ok: false, code: 'TIMEOUT', message: 'Image observation expired.' };
   if (!response.ok) return { ok: false, code: 'COMMAND_FAILED', message: response.error.message };
-  return { ok: true, data: { assetId, mimeType: response.mimeType, width: response.width, height: response.height,
-    byteLength: response.byteLength, bytesBase64: encodeImage(response.bytes), ...(asset.kind === 'video' ? { sampleIndex: sampleIndex ?? 0 } : {}) } };
+  return { ok: true, data: { assetId: asset.id, mimeType: response.mimeType, width: response.width, height: response.height,
+    byteLength: response.byteLength, bytesBase64: encodeImage(response.bytes), ...(referenceFrame ? { ...referenceFrame, sourceSha256: asset.sha256, ...(sequenceFrame ? { sequenceAssetId: assetId } : {}) } : {}) } };
 }
 
 function encodeImage(bytes: Uint8Array): string {

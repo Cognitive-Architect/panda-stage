@@ -1,3 +1,4 @@
+import { ActionReferenceSourceSchema } from './actionReference';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import {
   CharacterBitmapSkinsSchema,
@@ -768,6 +769,14 @@ export const CharacterActionInstanceScopeSchema = z
 
 export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safeExtend({
   borrowedAction: BorrowedCharacterActionSchema.optional(),
+  /** Historical origin of a captured action; the source shot may not be in this Project. */
+  captureSource: z.strictObject({
+    projectId: IdSchema, shotId: IdSchema, layerId: IdSchema,
+    mode: z.enum(['range', 'bake']),
+    startFrame: z.number().int().nonnegative(),
+    endFrame: z.number().int().positive(),
+    media: ActionReferenceSourceSchema.optional(),
+  }).refine(source => source.endFrame > source.startFrame, 'Capture must span distinct source frames.').optional(),
   partPivotOffsets: z.array(z.object({ partId: IdSchema, offset: ArmPointSchema }).strict()).optional(),
   /** Source shared action this instance copy was cloned from. */
   originActionId: IdSchema.optional(),

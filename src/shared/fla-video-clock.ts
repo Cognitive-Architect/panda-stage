@@ -50,6 +50,63 @@ export interface FlaVideoTimingMetadata {
   readonly startTick: number;
   readonly endTick: number;
   readonly presentationTicks: readonly number[];
+  readonly rotation?: number;
+  readonly streamStartTick?: number;
+  readonly endTimingSource?: string;
+  readonly referenceRange?: { readonly startMs: number; readonly endMs: number };
+}
+
+/** Identify the presented frame or inspect a specific decoded ordinal, including equal timestamps. */
+export function resolveVideoReferenceFrame(timing: FlaVideoTimingMetadata,
+  selection: { readonly sampleIndex?: number; readonly sourceTimeMs?: number }) {
+  const first = timing.presentationTicks[0];
+  const { numerator, denominator } = timing.timeBase;
+  const lookup = createFlaVideoPresentationIndex(timing.presentationTicks, timing.endTick);
+  if (first === undefined || !lookup || numerator <= 0 || denominator <= 0) return null;
+  const elapsedMs = selection.sourceTimeMs;
+  const toMilliseconds = (ticks: number) => ticks * numerator * 1000 / denominator;
+  const streamStartTick = timing.streamStartTick ?? timing.startTick;
+  const sourceElapsed = (tick: number) => toMilliseconds(tick - streamStartTick);
+  const window = timing.referenceRange;
+  const fromMs = window ? Math.max(window.startMs, sourceElapsed(first)) : sourceElapsed(first);
+  const relative = (tick: number) => window ? Math.max(0, sourceElapsed(tick) - fromMs) : toMilliseconds(tick - first);
+  const totalMs = window ? Math.min(window.endMs, sourceElapsed(timing.endTick)) - fromMs : relative(timing.endTick);
+  if (totalMs <= 0) return null;
+  if (elapsedMs !== undefined && (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= totalMs)) return null;
+  // Compare on the same millisecond quotient returned to callers; converting it
+  // back to ticks can land a few ULPs before the exact frame edge (e.g. 1/90000).
+  let sampleIndex = selection.sampleIndex ?? 0;
+  if (elapsedMs !== undefined) {
+    let low = 0, high = timing.presentationTicks.length;
+    while (low + 1 < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (relative(timing.presentationTicks[middle]!) <= elapsedMs) low = middle;
+      else high = middle;
+    }
+    sampleIndex = low;
+  }
+  if (!Number.isSafeInteger(sampleIndex) || sampleIndex < 0 ||
+    sampleIndex >= timing.presentationTicks.length) return null;
+  const presentationTick = timing.presentationTicks[sampleIndex]!;
+  const nextTick = timing.presentationTicks[sampleIndex + 1] ?? timing.endTick;
+  return {
+    sampleIndex, presentationTick, sourceTimeMs: relative(presentationTick),
+    originTick: window ? timing.startTick : first, streamStartTick,
+    sourceElapsedMs: sourceElapsed(presentationTick),
+    rotation: timing.rotation, endTimingSource: timing.endTimingSource,
+    durationMs: window ? Math.min(totalMs, relative(nextTick)) - relative(presentationTick)
+      : toMilliseconds(nextTick - presentationTick),
+    totalMs, frameCount: timing.presentationTicks.length, timeBase: timing.timeBase,
+  };
+}
+
+/** Ordered stills have no media clock: use the frame rate explicitly supplied by the creator. */
+export function resolveImageSequenceReferenceFrame(frameCount: number, framesPerSecond: number,
+  selection: { readonly sampleIndex?: number; readonly sourceTimeMs?: number }) {
+  if (!Number.isSafeInteger(frameCount) || frameCount < 1 || frameCount > 1200 ||
+    !Number.isSafeInteger(framesPerSecond) || framesPerSecond < 1 || framesPerSecond > 120) return null;
+  return resolveVideoReferenceFrame({ timeBase: { numerator: 1, denominator: framesPerSecond },
+    startTick: 0, endTick: frameCount, presentationTicks: Array.from({ length: frameCount }, (_, i) => i) }, selection);
 }
 
 export interface FlaVideoNestedHostClock {

@@ -1,3 +1,4 @@
+import { ActionReferenceSelectionSchema } from '../domain/models/actionReference';
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
@@ -58,7 +59,7 @@ import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
-import { AssetImportErrorSchema, SelectedSourceVersionSchema } from './asset-import-api';
+import { AssetImportErrorSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, SHOT_MIN_DURATION_MS } from '../domain/constants';
 import { BodyPlacementSchema, CharacterArmChainKindSchema, CharacterArmChainSchema, FacePlacementSchema, CharacterBoneSchema, CharacterFaceGraphicSourceSchema, CharacterPartSchema, CharacterPartTransformSchema, CharacterPartVisualSourceSchema, MouthPoseSetSchema } from '../domain/models/character';
@@ -799,9 +800,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('animation.frame.read'), ...Scene, animationId: z.uuid(),
     frameIndex: TimeMsSchema.max(1_000_000).optional() }),
   z.strictObject({ name: z.literal('asset.image.read'), ...Scene, assetId: z.uuid(),
-    sampleIndex: TimeMsSchema.max(1_000_000).optional() }),
+    sampleIndex: TimeMsSchema.max(1_000_000).optional(), sourceTimeMs: z.number().finite().nonnegative().optional(),
+    imageSequence: z.strictObject({ assetIds: z.array(z.uuid()).min(2).max(1200), fps: z.number().int().min(1).max(120) }).optional() })
+    .refine(command => command.sampleIndex === undefined || command.sourceTimeMs === undefined, 'Choose frame index or elapsed source time.'),
   z.strictObject({ name: z.literal('asset.import'), ...Scene, expectedRevision: TimeMsSchema,
-    paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional() }),
+    paths: z.array(ProjectPathSchema).min(1).max(100), expectedSourceVersion: SelectedSourceVersionSchema.optional(), referenceRange: ReferenceMediaRangeSchema.optional() }),
   z.strictObject({ name: z.literal('asset.replacement.plan'), ...AssetReplacementShape }),
   z.strictObject({ name: z.literal('asset.replacement.apply'), ...AssetReplacementShape }),
   assetEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
@@ -1137,9 +1140,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     source: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('pose'), poseId: z.uuid(), durationMs: TimeMsSchema, ...BodyPosePlacementFields }),
       z.strictObject({ kind: z.literal('range'), startMs: TimeMsSchema, endMs: TimeMsSchema,
-        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100), reference: ActionReferenceSelectionSchema.optional() }),
       z.strictObject({ kind: z.literal('bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
-        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100) }),
+        partIds: z.array(z.uuid()).max(100), boneIds: z.array(z.uuid()).max(100),
+        reference: ActionReferenceSelectionSchema.optional(),
+        compact: z.boolean().optional(), retainedSourceTimesMs: z.array(TimeMsSchema).max(1200).optional() }),
     ]),
   }),
   z.strictObject({ name: z.literal('character.body-pose.delete'), ...BodyPoseShape, poseId: z.uuid() }),

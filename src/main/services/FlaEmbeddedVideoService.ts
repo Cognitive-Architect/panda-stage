@@ -501,7 +501,7 @@ export class FlaEmbeddedVideoService {
         let projectSaved = false;
         try {
           const existingVideo = authoritativeBase.assets.find(
-            (asset): asset is VideoAsset => asset.kind === 'video' && asset.sha256 === mediaSha256,
+            (asset): asset is VideoAsset => asset.kind === 'video' && asset.sha256 === mediaSha256 && !asset.videoTiming.referenceRange,
           );
           let videoAsset: VideoAsset;
           let reusedVideoAsset = false;
@@ -951,6 +951,10 @@ export class FlaEmbeddedVideoService {
             maxFrames: asset.videoTiming.presentationTicks.length,
             streamIndex: asset.videoTiming.streamIndex,
             expectedFrameCount: asset.videoTiming.presentationTicks.length,
+            ...(asset.videoTiming.referenceRange ? { referenceWindow: {
+              seekSeconds: asset.videoTiming.referenceRange.seekSeconds,
+              firstTick: asset.videoTiming.presentationTicks[0]!, endTick: asset.videoTiming.endTick,
+            } } : {}),
           },
           signal,
         );
@@ -1315,7 +1319,7 @@ export async function prepareExportVideoFrameSupply(input: {
     );
     if (!asset) continue;
     const decodeDir = path.join(input.jobDirectory, `video-${entry.assetId}`);
-    const stagedVideoPath = path.join(decodeDir, `source${extensionForVideoMime(entry.mimeType)}`);
+    const stagedVideoPath = path.join(decodeDir, `source${entry.mimeType === 'image/gif' ? '.gif' : extensionForVideoMime(entry.mimeType)}`);
     try {
       await mkdir(decodeDir, { recursive: true });
       const bytes = await readFrozenMediaBytes(entry);
@@ -1328,6 +1332,10 @@ export async function prepareExportVideoFrameSupply(input: {
           maxFrames: asset.videoTiming.presentationTicks.length,
           streamIndex: asset.videoTiming.streamIndex,
           expectedFrameCount: asset.videoTiming.presentationTicks.length,
+          ...(asset.videoTiming.referenceRange ? { referenceWindow: {
+            seekSeconds: asset.videoTiming.referenceRange.seekSeconds,
+            firstTick: asset.videoTiming.presentationTicks[0]!, endTick: asset.videoTiming.endTick,
+          } } : {}),
         },
         input.signal,
       );
