@@ -39,7 +39,7 @@ export function ImageTransformKeyControl({
   const atKey = times.includes(timeMs);
   const previous = times.filter(time => time < timeMs).at(-1);
   const next = times.find(time => time > timeMs);
-  const canAddRootKey = !suspended && !atKey && !positionDraft && (rootMotion || timeMs > 0) &&
+  const canAddRootKey = !suspended && !atKey && !positionDraft &&
     canInsertLayerMotionKeyAtTime(snapshot.project, shot.id, layer.id, timeMs);
   const canAddPositionKey = !rootMotion && !suspended && !layer.locked && !readOnly && !hasDraft &&
     !atKey && Boolean(positionEntry?.canHold);
@@ -53,7 +53,7 @@ export function ImageTransformKeyControl({
     : hasDraft ? '位置草稿'
     : atKey ? '当前有键'
     : !rootMotion && timeMs === 0
-      ? (times.length > 0 ? '0:00 基础姿态' : '0:00 基础姿态 · 非零帧可加键')
+      ? (canAddRootKey || times.length > 0 ? '0:00 基础姿态' : '0:00 基础姿态 · 非零帧可加键')
     : times.length > 0 ? '当前无键'
     : '未设关键帧';
   const keyState = hasDraft ? 'draft' : atKey ? 'key' : times.length > 0 ? 'evaluated' : 'static';

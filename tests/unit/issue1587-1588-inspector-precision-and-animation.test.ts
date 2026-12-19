@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LayerService, ProjectSchema, recognizePositionChain } from '../../src/domain';
+import { frameTimeMs, LayerService, layerCompositeKeyTimes, ProjectSchema, recognizePositionChain } from '../../src/domain';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -212,13 +212,15 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
     }
   });
 
-  it('F021 + F020: fresh no-depth ordinary image stays honest Base at 0:00 and creates/navigates/deletes real Position Chain keys via Inspector keyframe menu at non-zero frames', async () => {
+  it('S5 / F021 + F020: a fresh ordinary image keeps its base pose, explicitly adds F0/F118 transform keys, and retains non-zero Position tools', async () => {
     vi.stubGlobal('pandaStage', {
       assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
     });
     const base = buildProject();
+    const durationMs = 5000;
+    const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs })) });
     const layerService = new LayerService();
-    const created = layerService.createFromAsset(base, IDS.shot, {
+    const created = layerService.createFromAsset(project, IDS.shot, {
       version: 2,
       type: 'asset-image',
       assetId: IDS.assetBg,
@@ -231,7 +233,7 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
     editorProjectStore.open('D:/issue1588-f021-fresh', created.project);
     shotStore.select(IDS.shot);
     selectionStore.select(freshLayerId);
-    timelineUiStore.seek(0, 3000);
+    timelineUiStore.seek(0, durationMs);
 
     const host = document.createElement('div');
     document.body.append(host);
@@ -256,14 +258,36 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       expect(positionRow.querySelector('.ui-numeric-field')?.firstElementChild?.tagName).toBe('INPUT');
       expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(1);
 
-      // F021: At 0:00 with no keys, stays honest Base (no fake 0s key, no fake depth)
-      expect(keySection().textContent).toContain('0:00 基础姿态 · 非零帧可加键');
-      expect(host.querySelector('[data-testid="inspector-image-keyframe-menu-trigger"]')).toBeNull();
-      expect(getFreshLayer().depth).toBeUndefined();
-
-      // Seek to legal non-zero frame 500ms -> real clickable 关键帧 trigger appears -> add Position key!
-      await act(async () => timelineUiStore.seek(500, 3000));
       const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
+      const baseLayer = getFreshLayer();
+      const baseEvents = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
+      const basePose = { x: baseLayer.x, y: baseLayer.y, scaleX: baseLayer.scaleX,
+        scaleY: baseLayer.scaleY, rotationDeg: baseLayer.rotationDeg };
+      expect(keySection().textContent).toContain('0:00 基础姿态');
+      expect(keySection().textContent).not.toContain('非零帧可加键');
+      expect(keySection().dataset.keyState).toBe('static');
+      expect(layerCompositeKeyTimes(baseLayer)).toEqual([]);
+
+      // The explicit operation, not simply arriving at F0, creates the native layer key.
+      for (const frame of [0, 118]) {
+        const timeMs = frameTimeMs(frame);
+        await act(async () => timelineUiStore.seek(timeMs, durationMs));
+        await openDropdown(trigger());
+        await clickMenuItem('添加变换关键帧');
+        // The native service seeds the hold at F0 when its first authored key is later.
+        expect(layerCompositeKeyTimes(getFreshLayer())).toEqual(frame === 0 ? [0] : [0, timeMs]);
+        expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(baseEvents);
+        expect(getFreshLayer()).toMatchObject(basePose);
+        expect(getFreshLayer().depth).toBeUndefined();
+        expect(keySection().dataset.keyState).toBe('key');
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+        await act(async () => editorProjectStore.undo());
+        expect(layerCompositeKeyTimes(getFreshLayer())).toEqual([]);
+        expect(keySection().dataset.keyState).toBe('static');
+      }
+
+      // The existing explicit Position authoring path is still available at non-zero time.
+      await act(async () => timelineUiStore.seek(500, durationMs));
       expect(trigger()).not.toBeNull();
       expect(trigger().textContent).toContain('关键帧');
       await openDropdown(trigger());
@@ -284,12 +308,12 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
 
       // Seek to 1000ms -> add second key via UI menu
-      await act(async () => timelineUiStore.seek(1000, 3000));
+      await act(async () => timelineUiStore.seek(1000, durationMs));
       await openDropdown(trigger());
       await clickMenuItem('添加位置关键帧');
 
       // Seek to 750ms -> evaluated state (distinct from static and key!)
-      await act(async () => timelineUiStore.seek(750, 3000));
+      await act(async () => timelineUiStore.seek(750, durationMs));
       expect(keySection().textContent).not.toContain('当前无键');
       expect(trigger().title).toBe('当前无键');
       expect(keySection().dataset.keyState).toBe('evaluated');
