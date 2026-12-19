@@ -21,7 +21,10 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
 }) {
   const [selectedEvent, setEvent] = useState('');
   const [dialogue, setDialogue] = useState('');
-  const [mode, setMode] = useState<'intent' | 'wait'>('intent');
+  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera'>('intent');
+  const [cameraTime, setCameraTime] = useState('');
+  const [inheritedZoom, setInheritedZoom] = useState('');
+  const [exceptionZoom, setExceptionZoom] = useState('');
   const [rows, setRows] = useState<Partial<Record<Reading, InputRow>>>({});
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
@@ -51,10 +54,33 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
   }
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
-  return <details><summary>导演意图试演与无声盲看</summary>
+  const styleCamera = mode === 'style-camera';
+  const manualKeys = shot.camera?.mode === 'manual' && !shot.camera.overrides?.length && !shot.sharedSceneLink
+    ? shot.camera.keys.filter(row => !row.dialogueAnchorId) : [];
+  const pickedKey = manualKeys.find(row => String(row.timeMs) === cameraTime);
+  const zooms = [Number(inheritedZoom), Number(exceptionZoom)];
+  const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && zoom !== pickedKey.zoom)
+    && zooms[0] !== zooms[1];
+  return <details><summary>导演意图试演与盲看</summary>
     {!choices ? <>
-      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : 'intent')}>
-        <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option></select></label>
+      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : 'intent')}>
+        <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
+        <option value="style-camera">同一镜头：自由、继承、破例</option></select></label>
+      {styleCamera ? <>
+        <label>手动机位关键帧<select value={cameraTime} onChange={e => setCameraTime(e.target.value)}>
+          <option value="">选择不带对白锚点的关键帧</option>
+          {manualKeys.map(key => <option key={key.timeMs} value={String(key.timeMs)}>{key.timeMs} ms · 原倍率 {key.zoom}</option>)}
+        </select></label>
+        <label>继承倍率<input type="number" min="0.01" step="0.05" max="20" value={inheritedZoom} onChange={e => setInheritedZoom(e.target.value)} /></label>
+        <label>破例倍率<input type="number" min="0.01" step="0.05" max="20" value={exceptionZoom} onChange={e => setExceptionZoom(e.target.value)} /></label>
+        <p>只试这一关键帧的倍率及其相邻插值。台词、声音和表演保持原样。</p>
+        <Button disabled={blocked || !cameraReady} onClick={() => dispatch(async run => {
+          const data = await run({ kind: 'style-camera-start', expectedRevision: revision, shotId: shot.id,
+            timeMs: Number(cameraTime), inheritedZoom: Number(inheritedZoom), exceptionZoom: Number(exceptionZoom) });
+          setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
+          setOpened(''); setRest();
+        })}>生成机位盲比</Button>
+      </> : <>
       <label>固定录音<select value={dialogue} onChange={e => setDialogue(e.target.value)}>
         <option value="">选择已录制对白</option>{shot.dialogues.filter(row => row.audioClipId).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
       </select></label>
@@ -111,8 +137,10 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
         setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(Number(data.countUnavailable));
         setOpened(''); setRest();
       })}>生成匿名候选</Button>
+      </>}
     </> : <>
-      <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
+      <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleCamera ?
+        '只隐藏版本名，保留原声和字幕。看完再写观察。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
       {choices.map(row => {
@@ -120,9 +148,9 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
         return <fieldset key={row.id}><legend>{revealed && row.blindLabel ? row.blindLabel + ' · ' + row.label : row.label}</legend>
           <Button disabled={blocked} onClick={() => dispatch(async run => {
             await run({ kind: 'preview', setId, candidateId: row.id, shotId: shot.id }); setOpened(row.id);
-          })}>{revealed ? '原速试听并复看' : '原速静音盲看'}</Button>
+          })}>{revealed ? '原速试听并复看' : styleCamera ? '原速盲看' : '原速静音盲看'}</Button>
           {!revealed && opened === row.id && <>
-            <label>看出谁在装、何时露馅？<input maxLength={240} value={answer.saw}
+            <label>{styleCamera ? '观众先注意到了什么？' : '看出谁在装、何时露馅？'}<input maxLength={240} value={answer.saw}
               onChange={e => setNotes(old => ({ ...old, [row.id]: { ...answer, saw: e.target.value } }))} /></label>
             <label>哪里不清楚？<input maxLength={240} value={answer.unclear}
               onChange={e => setNotes(old => ({ ...old, [row.id]: { ...answer, unclear: e.target.value } }))} /></label>
@@ -145,7 +173,7 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
       {!revealed && <Button disabled={blocked || saved.length !== choices.length} onClick={() => dispatch(async run => {
         const data = await run({ kind: 'intent-reveal', setId, expectedRevision: revision });
         setChoices(data.candidates as Candidate[]); setUnavailable(data.unavailableWaitsMs as number[]); setRevealed(true);
-      })}>揭示导演意图</Button>}
+      })}>{styleCamera ? '揭示机位方案' : '揭示导演意图'}</Button>}
       {receipt && <p role="status">{receipt}</p>}
       <Button disabled={blocked} onClick={() => dispatch(async run => {
         await run({ kind: 'release', setId }); setChoices(undefined); setRest();

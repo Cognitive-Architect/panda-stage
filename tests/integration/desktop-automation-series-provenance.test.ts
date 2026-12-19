@@ -6,7 +6,7 @@ import { expect, it } from 'vitest';
 import { applyActionRecipe, ProjectSchema, saveActionRecipe } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import type { DesktopSeriesCommand } from '../../src/shared/desktop-automation-series-api';
+import { SeriesPerformanceHandoffPacketSchema, type DesktopSeriesCommand } from '../../src/shared/desktop-automation-series-api';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from '../unit/domain/testProject';
 
@@ -213,6 +213,87 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     });
     const afterClear = (await data({ action: 'query', resourceRecordId: resource.id })).resources as object[];
     expect(afterClear[0]).not.toHaveProperty('approvalHistory');
+    // The exact-workbench and Agent query agree, without installing a style.
+    const occasions = [500, 1000, 1500, 2000, 2500].map(startMs => ({ ...event, id: randomUUID(), startMs, endMs: startMs + 500 }));
+    const rehearsal = ProjectSchema.parse({ ...staged, shots: staged.shots.map(shot => shot.id === IDS.shot ?
+      { ...shot, timelineEvents: [...shot.timelineEvents, ...occasions] } : shot) });
+    await projects.save(moved, rehearsal);
+    openEditor = { ...openEditor, project: rehearsal };
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor });
+    const shotSelection = (index: number) => ({ ...selection, eventId: occasions[index]!.id,
+      startMs: occasions[index]!.startMs + 100, endMs: occasions[index]!.startMs + 300 });
+    const recordStyle = async (id: string, index: number, motive: 'intentional' | 'constraint',
+      usage: 'example' | 'counterexample' = 'example') => {
+      const selected = shotSelection(index);
+      await data({ action: 'save-resource', resource: { ...resource, id, selection: selected } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: id });
+      await data({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: proof.definitionHash as string,
+        expectedPerformanceHash: proof.performanceHash as string,
+        approval: { ...styledApproval, note: '理由 ' + id, performance: {
+          ...selected, conditions: '避免突然特写', reasonAuthor: motive === 'intentional' ? 'Director' : 'Assistant',
+          usage, styleChoice: { purpose: '慢慢揭晓', motive, ...(usage === 'counterexample' ? { exception: '对方已正面发现' } : {}) },
+        } } });
+    };
+    const wish = () => data({ action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle: '机器人戏' });
+    await recordStyle('style-1', 0, 'intentional');
+    await recordStyle('style-alias', 0, 'intentional');
+    await recordStyle('style-forced', 2, 'constraint');
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
+    await recordStyle('style-2', 1, 'intentional');
+    await recordStyle('style-counter', 3, 'intentional', 'counterexample');
+    await recordStyle('style-disputed-positive', 4, 'intentional');
+    await recordStyle('style-disputed-constraint', 4, 'constraint');
+    const grouped = await wish();
+    expect(grouped).toMatchObject({ styleSuggestions: [{
+      status: 'pending-review', style: '机器人戏', purpose: '慢慢揭晓', conditions: '避免突然特写',
+      examples: [{ resourceRecordId: 'style-1', reasonAuthor: 'Director' }, { resourceRecordId: 'style-2' }],
+      counterexamples: [{ resourceRecordId: 'style-counter', exception: '对方已正面发现' }],
+      constraints: [{ resourceRecordId: 'style-forced', reasonAuthor: 'Assistant' },
+        { resourceRecordId: 'style-disputed-constraint' }],
+    }] });
+    expect(grouped.recommendations).not.toContainEqual(expect.objectContaining({ resourceRecordId: 'style-forced' }));
+    const fromEditor = await series({ name: 'series.continuity', seriesId: 'series', action: 'query',
+      episodeId: 'e1', recommendResources: true, recommendationStyle: '机器人戏' }, { ...uiScope, projectRoot: moved });
+    expect(fromEditor).toMatchObject({ ok: true, data: { styleSuggestions: grouped.styleSuggestions } });
+    expect(await data({ action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle: '别的风格' }))
+      .toMatchObject({ styleSuggestions: [] });
+    expect(await projects.openReadOnly(moved)).toMatchObject({ project: { shots: rehearsal.shots } });
+    await projects.save(moved, { ...rehearsal, shots: rehearsal.shots.map(shot => shot.id === IDS.shot ? { ...shot,
+      timelineEvents: shot.timelineEvents.filter(item => item.id !== occasions[1]!.id) } : shot) });
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
+
+    const current = (await projects.openReadOnly(moved)).project;
+    const receiver = ProjectSchema.parse({ ...current, id: otherProject.id });
+    await projects.save(otherRoot, receiver);
+    await data({ action: 'bind', binding: { episodeId: 'e1', identityId: 'shared-actor', objectId: actor.id, label: '原演员', kind: 'character' } });
+    const chosen = shotSelection(0);
+    await data({ action: 'save-resource', resource: { ...resource, id: 'handoff-picked', selection: chosen } });
+    const proof = await data({ action: 'review-performance', resourceRecordId: 'handoff-picked' });
+    await data({ action: 'approve-resource', resourceRecordId: 'handoff-picked',
+      expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
+      approval: { scope: { kind: 'series' }, director: 'Director', note: '私有理由，不应打包', performance: { ...performance, ...chosen } },
+    });
+    const manifest = await data({ action: 'prepare-performance-handoff', episodeId: 'e1',
+      resourceRecordIds: ['handoff-picked', 'style-1'], shareMetadata: true });
+    expect(manifest).toMatchObject({ blocked: ['style-1'], includesMedia: false, wroteProject: false });
+    const packet = SeriesPerformanceHandoffPacketSchema.parse(manifest.packet);
+    expect(packet.performances).toHaveLength(1);
+    expect(JSON.stringify(packet)).not.toContain(moved);
+    expect(JSON.stringify(packet)).not.toContain('私有理由');
+    expect(await data({ action: 'preview-performance-handoff', episodeId: 'e2', packet }))
+      .toMatchObject({ rows: [{ status: 'missing-target' }] });
+    await data({ action: 'bind', binding: { episodeId: 'e2', identityId: 'shared-actor', objectId: actor.id, label: '接收演员', kind: 'character' } });
+    const receiverBefore = await readFile(path.join(otherRoot, 'project.json'), 'utf8');
+    openEditor = { ...openEditor, project: receiver };
+    const check = { name: 'series.continuity' as const, seriesId: 'series', action: 'preview-performance-handoff' as const, episodeId: 'e2', packet };
+    expect(await series(check, receivingScope)).toMatchObject({ ok: true, data: {
+      rows: [{ status: 'mapping-ready', resourceRecordId: 'handoff-picked', characterId: actor.id }], wroteProject: false,
+    } });
+    const otherVersion = { ...packet, performances: packet.performances.map(row => ({ ...row, performanceHash: 'f'.repeat(64) })) };
+    expect(await series({ ...check, packet: otherVersion }, receivingScope)).toMatchObject({ ok: true, data: {
+      rows: [{ status: 'stale-or-not-approved' }],
+    } });
+    expect(await readFile(path.join(otherRoot, 'project.json'), 'utf8')).toBe(receiverBefore);
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

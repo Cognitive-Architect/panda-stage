@@ -109,6 +109,9 @@ const performanceSelection = z.strictObject({
 const performanceRange = performanceSelection.refine(item => item.startMs < item.endMs, 'Expected a nonempty selected range.');
 const performanceContext = performanceSelection.extend({
   reasonAuthor: label, conditions: label, usage: z.enum(['example', 'counterexample']),
+  styleChoice: z.strictObject({
+    purpose: label, motive: z.enum(['intentional', 'constraint']), exception: label.optional(),
+  }).optional(),
 }).refine(item => item.startMs < item.endMs, 'Expected a nonempty selected range.');
 const recommendationScope = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('series') }), z.strictObject({ kind: z.literal('work'), episodeId: id }),
@@ -118,6 +121,35 @@ const reviewHash = z.string().regex(/^[0-9a-f]{64}$/u);
 const usage = z.enum(['example', 'counterexample']);
 const approval = z.strictObject({ director: label, scope: recommendationScope, note: z.string().trim().max(512).optional(), performance: performanceContext.optional(),
   performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional() });
+export interface SeriesStyleSuggestionEvidence {
+  resourceRecordId: string;
+  episodeId: string;
+  shotId: string;
+  reason: string;
+  reasonAuthor: string;
+  exception?: string;
+}
+export interface SeriesStyleSuggestion {
+  status: 'pending-review';
+  style: string;
+  purpose: string;
+  conditions: string;
+  examples: SeriesStyleSuggestionEvidence[];
+  counterexamples: SeriesStyleSuggestionEvidence[];
+  constraints: SeriesStyleSuggestionEvidence[];
+}
+const handoffRef = z.strictObject({
+  projectId: z.uuid(), actionId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid(),
+  startMs: clock, endMs: clock, definitionHash, performanceHash: reviewHash, identityRef: reviewHash,
+}).refine(({ startMs, endMs }) => startMs < endMs);
+export const SeriesPerformanceHandoffPacketSchema = z.strictObject({
+  version: z.literal(1), seriesRef: reviewHash, performances: z.array(handoffRef).min(1).max(8),
+}).refine(({ performances }) => new Set(performances.map(item => JSON.stringify(item))).size === performances.length);
+export type SeriesPerformanceHandoffRef = z.infer<typeof handoffRef>;
+const prepareHandoff = z.strictObject({ ...base, action: z.literal('prepare-performance-handoff'), episodeId: id,
+  resourceRecordIds: z.array(id).min(1).max(8).refine(ids => new Set(ids).size === ids.length), shareMetadata: z.literal(true),
+});
+const previewHandoff = z.strictObject({ ...base, action: z.literal('preview-performance-handoff'), episodeId: id, packet: SeriesPerformanceHandoffPacketSchema });
 const approvalHistory = approval.extend({
   sourcePin,
   outcome: z.enum(['source-replaced', 'withdrawn', 'superseded']),
@@ -134,7 +166,9 @@ const reviewPerformance = z.strictObject({ ...base, action: z.literal('review-pe
 const recordUse = z.strictObject({ ...base, action: z.literal('record-resource-use'), resourceRecordId: id, use: useTarget });
 const approve = z.strictObject({ ...base, action: z.literal('approve-resource'), resourceRecordId: id, approval,
   expectedDefinitionHash: reviewHash.optional(), expectedPerformanceHash: reviewHash.optional(),
-}).refine(item => !item.approval.performance || Boolean(item.expectedDefinitionHash && item.expectedPerformanceHash && item.approval.note),
+}).refine(item => !item.approval.performance?.styleChoice || item.approval.scope.kind === 'style',
+  'Style-choice evidence requires an explicit style scope.')
+  .refine(item => !item.approval.performance || Boolean(item.expectedDefinitionHash && item.expectedPerformanceHash && item.approval.note),
   'A selected performance requires a reviewed version and a reason.');
 const withdrawApproval = z.strictObject({ ...base, action: z.literal('withdraw-approval'), resourceRecordId: id,
   approvalScope: recommendationScope.optional(), performanceUsage: usage.optional(),
@@ -169,7 +203,7 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query, ...voiceActions]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, locateResource, assetReferences, query, prepareHandoff, previewHandoff, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -187,7 +221,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 export const WorkbenchPerformanceCommandSchema = z.union([
   SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve,
   projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
-  previewRemoval, clearPerformance, workbenchQuery, ...voiceActions, WorkbenchVoiceAuditionSchema,
+  previewRemoval, clearPerformance, workbenchQuery, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({
   projectRoot: z.string().min(1).max(4096), projectId: z.uuid(), openInstanceId: clock, revision: clock, episodeId: id.optional(),

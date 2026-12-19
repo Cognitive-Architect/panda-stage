@@ -13,7 +13,7 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -447,7 +447,8 @@ export function createDesktopAutomationSeries(options: {
     const parsed = workbench && raw.action === 'voice-audition' ? WorkbenchVoiceAuditionSchema.safeParse(raw) : DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
-    if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
+    if (command.action === 'query' || command.action === 'prepare-performance-handoff' ||
+      command.action === 'preview-performance-handoff' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
       command.action === 'identity-list' || command.action === 'preview-identity-split' ||
@@ -557,6 +558,8 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
           (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
           return reject('请在当前已保存的分集中核对组合。');
+      } else if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff') {
+        if (command.episodeId !== activeEpisode.episodeId || editor?.dirty) return reject('请在当前已保存的分集中准备或预览交接。');
       } else if (!forTarget) {
         const recordId = 'resourceRecordId' in command ? command.resourceRecordId : null;
         const resourceEpisode = command.action === 'save-resource' ? command.resource.episodeId :
@@ -766,6 +769,8 @@ export function createDesktopAutomationSeries(options: {
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
     if (command.action === 'query') return query(series, command);
+    if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff')
+      return performanceHandoff(series, command);
     if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
       const fact = series.facts.find(item => item.id === command.factId);
       if (!fact || fact.identityReview || !isEngineering(fact)) return reject('No resolved formal saved observation belongs to this fact.');
@@ -1039,6 +1044,69 @@ export function createDesktopAutomationSeries(options: {
       jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs });
   }
 
+  async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,
+    { action: 'prepare-performance-handoff' | 'preview-performance-handoff' }>) {
+    const episode = series.episodes.find(row => row.episodeId === command.episodeId);
+    if (!episode) return reject('请选择已关联分集。');
+    const active = await verify(episode);
+    if (active.status !== 'verified') return reject('无法核对当前分集的已保存版本。');
+    const seriesRef = fingerprint(series.id);
+    const refFor = (source: Project, owner: Episode, row: Resource, targetEpisodeId?: string): SeriesPerformanceHandoffRef | undefined => {
+      if (row.kind !== 'character-action' || !row.sourcePin || resourceEvidence(source, row).status !== 'verified' ||
+          row.recommendationExclusions?.some(scope => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetEpisodeId)) return;
+      const permission = approvalsOf(row).find(approval => approval.scope.kind === 'series' && approval.performance?.usage === 'example' &&
+        approval.performance.styleChoice?.motive !== 'constraint' && approval.performanceHash &&
+        performanceEvidence(source, row, approval.performance) === approval.performanceHash);
+      if (!permission?.performance || !permission.performanceHash) return;
+      const { shotId, layerId, eventId, startMs, endMs } = permission.performance;
+      const layer = source.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
+      if (layer?.source.kind !== 'character') return;
+      const bindings = matchingCharacterBindings(series.bindings, owner.episodeId, layer.source.characterId, layer.id);
+      if (bindings.length !== 1 || !z.uuid().safeParse(row.resourceId).success) return;
+      // Deliberately rebuild the packet; paths, free-text notes and asset bytes never enter it.
+      return { projectId: source.id, actionId: row.resourceId, shotId, layerId, eventId, startMs, endMs,
+        definitionHash: row.sourcePin.definitionHash, performanceHash: permission.performanceHash,
+        identityRef: fingerprint(bindings[0]!.identityId) };
+    };
+    if (command.action === 'prepare-performance-handoff') {
+      const rows = command.resourceRecordIds.map(id => {
+        const row = series.resources.find(resource => resource.id === id && resource.episodeId === episode.episodeId);
+        const prepared = row && refFor(active.project, episode, row);
+        return { resourceRecordId: id, reference: prepared };
+      });
+      const references = new Map(rows.flatMap(({ reference }) => reference ? [[JSON.stringify(reference), reference] as const] : []));
+      return ok({ packet: references.size ? { version: 1, seriesRef, performances: [...references.values()] } : null,
+        blocked: rows.filter(row => !row.reference).map(row => row.resourceRecordId), includesMedia: false, wroteProject: false });
+    }
+    if (seriesRef !== command.packet.seriesRef) return reject('交接清单不是本系列。');
+    const verified = new Map<string, ReturnType<typeof verify>>([[episode.episodeId, Promise.resolve(active)]]);
+    const rows = [];
+    for (const ref of command.packet.performances) {
+      const owners = series.episodes.filter(row => row.projectId === ref.projectId);
+      const source = owners[0];
+      if (!source || owners.length !== 1) { rows.push({ reference: ref, status: source ? 'ambiguous-source' : 'missing-source' }); continue; }
+      let check = verified.get(source.episodeId);
+      if (!check) verified.set(source.episodeId, check = verify(source));
+      const sourceProject = await check;
+      if (sourceProject.status !== 'verified') { rows.push({ reference: ref, status: 'missing-source' }); continue; }
+      const records = series.resources.filter(row => row.episodeId === source.episodeId && row.resourceId === ref.actionId &&
+        JSON.stringify(refFor(sourceProject.project, source, row, episode.episodeId)) === JSON.stringify(ref));
+      if (records.length !== 1) { rows.push({ reference: ref, status: records.length ? 'ambiguous-source' : 'stale-or-not-approved' }); continue; }
+      const targetCharacters = new Set(series.bindings.filter(row => row.episodeId === episode.episodeId &&
+        row.kind === 'character' && fingerprint(row.identityId) === ref.identityRef).flatMap(binding => [
+        ...active.project.characters.filter(row => row.id === binding.objectId).map(row => row.id),
+        ...active.project.shots.flatMap(shot => shot.layers.flatMap(layer =>
+          layer.id === binding.objectId && layer.source.kind === 'character' ? [layer.source.characterId] : [])),
+      ]));
+      if (targetCharacters.size !== 1) {
+        rows.push({ reference: ref, status: targetCharacters.size ? 'ambiguous-target' : 'missing-target' });
+        continue;
+      }
+      rows.push({ reference: ref, status: 'mapping-ready', resourceRecordId: records[0]!.id, characterId: [...targetCharacters][0] });
+    }
+    return ok({ rows, includesMedia: false, wroteProject: false });
+  }
+
   async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>) {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
@@ -1163,10 +1231,38 @@ export function createDesktopAutomationSeries(options: {
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
     const excludedRecommendations: Recommendation[] = [];
+    // Collect only exact, presently verified style-scoped source evidence.
+    // Different resource labels can refer to the same saved occurrence.
+    const style = command.recommendResources && current ? command.recommendationStyle : undefined;
+    type StyleEvidence = SeriesStyleSuggestion['examples'][number];
+    type StyleEvidenceGroup = Map<string, StyleEvidence>;
+    const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints'>;
+      examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup }>();
+    const collectStyle = (resource: Resource, approval: Approval) => {
+      const performance = approval.performance;
+      const choice = performance?.styleChoice;
+      if (!style || approval.scope.kind !== 'style' || approval.scope.label !== style || !performance || !choice || !approval.note) return;
+      const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
+      const key = JSON.stringify([comparable(choice.purpose), comparable(performance.conditions)]);
+      let group = styleGroups.get(key);
+      if (!group) {
+        if (styleGroups.size >= 24) return;
+        group = { head: { status: 'pending-review', style, purpose: choice.purpose, conditions: performance.conditions },
+          examples: new Map(), counterexamples: new Map(), constraints: new Map() };
+        styleGroups.set(key, group);
+      }
+      const occurrence = JSON.stringify([resource.episodeId, performance.shotId, performance.layerId, performance.eventId]);
+      const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
+      if (group[bucket].has(occurrence)) return;
+      group[bucket].set(occurrence, { resourceRecordId: resource.id, episodeId: resource.episodeId,
+        shotId: performance.shotId, reason: approval.note, reasonAuthor: performance.reasonAuthor,
+        ...(choice.exception ? { exception: choice.exception } : {}) });
+    };
     if (command.recommendResources && current) {
       const limit = command.limit ?? 12;
+      // Explicit style queries scan the same verified set, with bounded result groups.
       for (const resource of series.resources) {
-        if (recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
+        if (!style && recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
         const approvals = approvalsOf(resource).filter(approval => matchesRecommendationScope(approval.scope, command));
         if (!approvals.length || !resource.sourcePin) continue;
         const episode = byEpisode.get(resource.episodeId);
@@ -1189,6 +1285,9 @@ export function createDesktopAutomationSeries(options: {
               performanceEvidence(verified.project, resource, approval.performance));
             if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) continue;
           }
+          if (!excluded) collectStyle(resource, approval);
+          // A constrained choice is evidence of context, not a reusable style default.
+          if (!excluded && approval.performance?.styleChoice?.motive === 'constraint') continue;
           const list = excluded ? excludedRecommendations :
             approval.performance?.usage === 'counterexample' ? counterexamples : recommendations;
           if (list.length < limit) list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
@@ -1196,6 +1295,13 @@ export function createDesktopAutomationSeries(options: {
         }
       }
     }
+    const styleSuggestions = [...styleGroups.values()].flatMap(({ head, examples, counterexamples, constraints }) => {
+      const independent = [...examples].flatMap(([occurrence, evidence]) =>
+        counterexamples.has(occurrence) || constraints.has(occurrence) ? [] : [evidence]);
+      // Cap the display, never the evidence needed to disqualify an occurrence.
+      return independent.length < 2 ? [] : [{ ...head, examples: independent.slice(0, 12),
+        counterexamples: [...counterexamples.values()].slice(0, 12), constraints: [...constraints.values()].slice(0, 12) }];
+    }).slice(0, command.limit ?? 12);
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
@@ -1204,7 +1310,8 @@ export function createDesktopAutomationSeries(options: {
     return ok({
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
-      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations } : {}),
+      ...(style ? { styleSuggestions } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 
