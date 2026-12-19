@@ -5,7 +5,7 @@ const count = z.number().int().min(0).max(10_000_000);
 const interval = z.strictObject({ startMs: elapsedMs, endMs: elapsedMs }).refine(row => row.startMs < row.endMs);
 
 /** Optional human notes are never promoted to native completion or measured cost. */
-const report = z.strictObject({
+export const ProductionFeedbackNotesSchema = z.strictObject({
   firstContinuousLookMs: elapsedMs.optional(),
   manualMs: elapsedMs.optional(),
   waiting: z.array(interval).max(100).optional(),
@@ -17,11 +17,11 @@ const report = z.strictObject({
 });
 export const ProductionFeedbackComparisonSchema = z.strictObject({
   operationId: z.uuid(),
-  earlierNotes: report.optional(),
-  currentNotes: report.optional(),
+  earlierNotes: ProductionFeedbackNotesSchema.optional(),
+  currentNotes: ProductionFeedbackNotesSchema.optional(),
 });
 
-type Report = z.infer<typeof report>;
+type Report = z.infer<typeof ProductionFeedbackNotesSchema>;
 type Status = 'succeeded' | 'partial' | 'failed' | 'blocked' | 'unknown' | 'cancelled' | 'running';
 type Facts = {
   status: unknown;

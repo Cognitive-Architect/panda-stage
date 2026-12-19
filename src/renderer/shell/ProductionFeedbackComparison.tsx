@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { DesktopProductionComparisonWorkbenchSchema } from '../../shared/desktop-automation-api';
+import { ProductionFeedbackNotesSchema } from '../../shared/production-feedback-comparison';
 import { Button } from '../ui';
 
 const timing = z.number().nullable();
@@ -51,30 +52,39 @@ const noteFields = [
 type Field = (typeof noteFields)[number][0] | 'basis';
 type NotesDraft = Partial<Record<Field, string>>;
 
-function readNotes(draft: NotesDraft) {
+function readNotes(draft: NotesDraft, title: string) {
+  function invalid(message: string): never { throw new Error(title + '：' + message); }
   const number = (field: Field, seconds = false) => {
     const raw = draft[field]?.trim();
     if (!raw) return undefined;
     const decimal = seconds || field === 'amount';
-    if (!(decimal ? /^\d+(?:\.\d+)?$/u : /^\d+$/u).test(raw)) throw new Error('补记时间、次数与金额必须是非负数字。');
+    if (!(decimal ? /^\d+(?:\.\d+)?$/u : /^\d+$/u).test(raw)) invalid('时间、次数与金额必须是非负数字。');
     return seconds ? Math.round(Number(raw) * 1000) : Number(raw);
   };
-  const waiting = draft.waiting?.trim();
+  const waiting = draft.waiting?.split(/[;；\n]/u).filter(row => row.trim()).map(row => {
+    const match = /^\s*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*$/u.exec(row);
+    if (!match) return invalid('等待按接到请求起的秒数填写，例如 2–6；10–12。');
+    return { startMs: Math.round(Number(match[1]) * 1000), endMs: Math.round(Number(match[2]) * 1000) };
+  });
   const amount = number('amount'), currency = draft.currency?.trim().toUpperCase();
-  if ((amount === undefined) !== !currency) throw new Error('补记费用须同时填写金额和币种。');
+  if ((amount === undefined) !== !currency) invalid('费用须同时填写金额和币种。');
   const notes = {
     firstContinuousLookMs: number('firstLook', true), manualMs: number('manual', true),
-    ...(waiting ? { waiting: waiting.split(/[;；\n]/u).filter(row => row.trim()).map(row => {
-      const match = /^\s*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*$/u.exec(row);
-      if (!match) throw new Error('等待按接到请求起的秒数填写，例如 2–6；10–12。');
-      return { startMs: Math.round(Number(match[1]) * 1000), endMs: Math.round(Number(match[2]) * 1000) };
-    }) } : {}),
+    waiting: waiting?.length ? waiting : undefined,
     externalRoundTrips: number('trips'), visibleTokens: number('tokens'),
     ...(amount !== undefined ? { cost: { amount, currency, basis: draft.basis || 'estimate' } } : {}),
     directorNotes: draft.director?.trim() || undefined,
   };
   const present = Object.fromEntries(Object.entries(notes).filter(([, value]) => value !== undefined));
-  return Object.keys(present).length ? present : undefined;
+  if (!Object.keys(present).length) return undefined;
+  const parsed = ProductionFeedbackNotesSchema.safeParse(present);
+  if (parsed.success) return parsed.data;
+  const { path, code } = parsed.error.issues[0]!;
+  if (path[0] === 'waiting')
+    return invalid(code === 'custom' ? '等待结束时间须晚于起点。' : '请缩短超出范围的等待时间或减少区间。');
+  if (path[0] === 'cost')
+    return invalid(path[1] === 'currency' ? '费用币种须为三个字母，例如 CNY。' : '请检查费用金额是否超出范围。');
+  return invalid('请检查补记时间、次数或意见长度是否超出范围。');
 }
 
 function NoteInputs({ title, notes, disabled, change }: {
@@ -115,10 +125,10 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
     setBusy(true);
     reset();
     try {
+      const left = readNotes(earlierNotes, '上次补记'), right = readNotes(currentNotes, '这次补记');
       const bridge = window.pandaStage.desktopAutomation;
       const scope = await bridge.rehearsal({ name: 'query', target: { kind: 'project' } });
       if (!scope.ok) throw new Error(scope.message);
-      const left = readNotes(earlierNotes), right = readNotes(currentNotes);
       const command = DesktopProductionComparisonWorkbenchSchema.parse({
         name: 'production.status', view: 'feedback', operationId: current.trim(), session: scope.data.session,
         ...(generation.trim() && { generation: generation.trim() }),
@@ -131,7 +141,8 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
       const parsed = comparison.parse(response.data.comparison);
       if (request === epoch.current) setResult(parsed);
     } catch (issue) {
-      if (request === epoch.current) setError(issue instanceof Error ? issue.message : '无法读取本次对照。');
+      if (request === epoch.current) setError(issue instanceof Error && !(issue instanceof z.ZodError)
+        ? issue.message : '无法读取本次对照，请检查操作和批次后重试。');
     } finally {
       if (request === epoch.current) setBusy(false);
     }
