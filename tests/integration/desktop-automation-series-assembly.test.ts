@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
-import { inspectSavedAssembly } from '../../src/main/ipc/desktop-automation-series-assembly';
+import { compareAssembly, inspectSavedAssembly } from '../../src/main/ipc/desktop-automation-series-assembly';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -70,6 +70,32 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
     }
     const source = await setup(officeRoot, office.project.id, false);
     const target = await setup(restaurantRoot, restaurant.project.id, true);
+    const [markA, markB] = [randomUUID(), randomUUID()];
+    const marked = ProjectSchema.parse({ ...source, shots: source.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id !== prop.id ? layer : { ...layer, contactMarks: [
+        { id: markA, name: '桌面 A', kind: 'ground', start: { x: 0, y: 0 }, end: { x: 10, y: 0 } },
+        { id: markB, name: '桌面 B', kind: 'ground', start: { x: 10, y: 0 }, end: { x: 20, y: 0 } },
+      ] }),
+    })) });
+    await service.save(officeRoot, marked);
+    const reopenedMarked = (await service.openReadOnly(officeRoot)).project;
+    const left = fixture.partIds[0]!, right = fixture.partIds[1]!;
+    const contact = (markId: string, partId: string) => inspectSavedAssembly(reopenedMarked, officeRoot,
+      { ...selection, calibration: { kind: 'table-slam', markId, partId, humanConfirmed: true } }, () => 'available');
+    const firstContact = await contact(markA!, left);
+    if (!firstContact) throw Error('Expected assembly with two real marks');
+    expect(compareAssembly(firstContact, firstContact, true)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'action', status: 'retain' }),
+    ]));
+    for (const changed of [await contact(markB!, left), await contact(markA!, right)]) {
+      if (!changed) throw Error('Expected the same assembly with a new selected calibration');
+      expect(compareAssembly(firstContact, changed, true)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'action', status: 'retest' }),
+        expect.objectContaining({ kind: 'actor', status: 'retain' }),
+        expect.objectContaining({ kind: 'voice', status: 'retain' }),
+      ]));
+    }
+    await service.save(officeRoot, source);
     const badVoice = { ...source, shots: source.shots.map(shot => ({ ...shot,
       dialogues: shot.dialogues.map(row => ({ ...row, characterId: source.characters.find(item => item.id !== actor.id)!.id,
         voiceProfileId: source.voiceProfiles.find(item => item.characterId !== actor.id)!.id })),
