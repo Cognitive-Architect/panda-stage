@@ -1,4 +1,4 @@
-import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline,
+import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -1569,7 +1569,9 @@ export async function startDesktopAutomation(options: {
                     baseRevision: command.expectedRevision, plan: { units }, status: 'active',
                     units: units.map(unit => {
                       const baselineDigest = baseline && 'revise' in unit ? productionRevisionBaseline(baseline, unit.revise) : undefined;
-                      return { id: unit.id, state: 'pending', ...(baselineDigest ? { baselineDigest } : {}) };
+                      const takeOwner = baseline && 'revise' in unit ? productionRevisionTakeOwner(baseline, unit.revise) : undefined;
+                      return { id: unit.id, state: 'pending', ...(baselineDigest ? { baselineDigest } : {}),
+                        ...(takeOwner !== undefined ? { takeOwner } : {}) };
                     }) };
                 }
                 if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');

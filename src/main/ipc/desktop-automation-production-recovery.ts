@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/structured-script-input';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
-import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
@@ -42,7 +42,7 @@ const journalSchema = z.strictObject({
   plan: ProductionScriptSchema.refine(plan => typeof plan !== 'string'),
   status: z.enum(['active', 'stopped', 'cancelled']),
   units: z.array(z.strictObject({ id: UnitId, state: UnitState,
-    step: Step.optional(), proof: Proof.optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+    step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
     original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
 }).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
   new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
@@ -110,6 +110,13 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
 
+// Titles are shared across alternate takes. Dialogue and keys belong to
+// the selected take; null is the explicit identity of a Shot without takes.
+export function productionRevisionTakeOwner(project: Project, revision: DirectorUnitRevision) {
+  if (revision.target.kind === 'shot-title') return undefined;
+  return project.shotTakes?.find(set => set.shotId === revision.shotId)?.activeId ?? null;
+}
+
 // Hash the declared native write target, not the Project/revision. Other
 // dialogues and metadata may legitimately change while the editor is offline.
 export function productionRevisionBaseline(project: Project, revision: DirectorUnitRevision): string | undefined {
@@ -117,9 +124,10 @@ export function productionRevisionBaseline(project: Project, revision: DirectorU
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) return undefined;
   if (target.kind === 'shot-title') return digest(shot.name);
+  const takeOwner = productionRevisionTakeOwner(project, revision);
   if (target.kind === 'dialogue-text') {
     const line = shot.dialogues.find(row => row.id === target.dialogueId);
-    return line && digest([line.text, line.audioClipId, line.preparedAudio,
+    return line && digest([takeOwner, line.text, line.audioClipId, line.preparedAudio,
       shot.dialogueAnchors?.filter(row => row.dialogueId === line.id) ?? []]);
   }
   const layer = shot.layers.find(row => row.id === target.layerId);
@@ -128,7 +136,7 @@ export function productionRevisionBaseline(project: Project, revision: DirectorU
     'transform.offsetX': layer.x, 'transform.offsetY': layer.y, 'transform.rotationDeg': layer.rotationDeg,
     'transform.scaleX': layer.scaleX, 'transform.scaleY': layer.scaleY,
   }[target.property];
-  return digest([layer.source, base, layer.shotMotion?.tracks.filter(track =>
+  return digest([takeOwner, layer.source, base, layer.shotMotion?.tracks.filter(track =>
     track.target.kind === 'layer' && track.property === target.property) ?? []]);
 }
 
@@ -183,18 +191,67 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
   readDirector: (reviewId: string) => Promise<DirectorReceipt>) {
     const steps = new Map<string, ProductionRecoveryStep>();
     const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
-    const units = await Promise.all(journal.units.map(async (row, index) => {
-      const unit = plan[index];
-      const conflict = row.state === 'pending' && unit && 'revise' in unit &&
-        (!row.baselineDigest || row.baselineDigest !== productionRevisionBaseline(project, unit.revise));
-      if (conflict) {
-        steps.set(row.id, { id: row.id, status: 'blocked' });
-        return { id: row.id, state: 'unknown' as const,
-          conflict: row.baselineDigest ? 'target-changed' as const : 'baseline-unavailable' as const };
+    const revisions = new Map(plan.flatMap(unit => 'revise' in unit ? [[unit.id, unit.revise] as const] : []));
+    const receipts = new Map<string, Promise<DirectorReceipt>>();
+    const receipt = (id: string) => {
+      const existing = receipts.get(id);
+      if (existing) return existing;
+      const pending = Promise.resolve().then(() => readDirector(id));
+      receipts.set(id, pending);
+      return pending;
+    };
+    // The original plan is topological. Only explicitly declared ancestors
+    // can supply a successor's expected write (never an unrelated sibling).
+    const dependencies = new Map<string, ReadonlySet<string>>();
+    for (const unit of plan) {
+      const ancestors = new Set(unit.dependsOn);
+      for (const id of unit.dependsOn ?? []) {
+        for (const ancestor of dependencies.get(id) ?? []) ancestors.add(ancestor);
       }
-      const verified = row.state === 'settled' && row.step && row.proof && recoveryAliasesExist(row.step, project) &&
-        await verifyProductionRecoveryProof(row.proof, project,
-        readDirector);
+      dependencies.set(unit.id, ancestors);
+    }
+    const targetId = (write: DirectorUnitRevision) => {
+      const { shotId, target } = write;
+      if (target.kind === 'shot-title') return digest([shotId, target.kind]);
+      if (target.kind === 'dialogue-text') return digest([shotId, target.kind, target.dialogueId]);
+      return digest([shotId, target.kind, target.layerId, target.property, target.timeMs]);
+    };
+    async function withoutVerifiedWrites(revision: DirectorUnitRevision, include: (id: string) => boolean) {
+      const wanted = targetId(revision);
+      let baseline = project;
+      // Reverse authenticated exact-target writes on an in-memory projection
+      // only. The real current Project is never altered by restart inspection.
+      for (const row of [...journal.units].reverse()) {
+        if (!include(row.id)) continue;
+        const write = revisions.get(row.id);
+        if (!write || targetId(write) !== wanted || row.state !== 'settled' ||
+            row.step?.status !== 'succeeded' || row.proof?.kind !== 'director' ||
+            row.takeOwner !== productionRevisionTakeOwner(project, write) ||
+            !await verifyProductionRecoveryProof(row.proof, baseline, receipt)) continue;
+        const proof = await receipt(row.proof.reviewId);
+        const reversed = applyRehearsalChanges(baseline, invertRehearsalChanges(proof.changes));
+        if (reversed.conflicts.length) return undefined;
+        baseline = reversed.project;
+      }
+      return baseline;
+    }
+    const units = await Promise.all(journal.units.map(async row => {
+      const revision = revisions.get(row.id);
+      if (row.state === 'pending' && revision) {
+        const original = row.baselineDigest
+          ? await withoutVerifiedWrites(revision, id => dependencies.get(row.id)?.has(id) === true) : undefined;
+        const conflict = !original || row.baselineDigest !== productionRevisionBaseline(original, revision);
+        if (conflict) {
+          steps.set(row.id, { id: row.id, status: 'blocked' });
+          return { id: row.id, state: 'unknown' as const,
+            conflict: row.baselineDigest ? 'target-changed' as const : 'baseline-unavailable' as const };
+        }
+      }
+      const ownerMatches = !revision || row.takeOwner === productionRevisionTakeOwner(project, revision);
+      const proofProject = revision && row.state === 'settled' && row.proof?.kind === 'director' && ownerMatches
+        ? await withoutVerifiedWrites(revision, id => dependencies.get(id)?.has(row.id) === true) : project;
+      const verified = row.state === 'settled' && row.step && row.proof && ownerMatches && proofProject &&
+        recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt);
       // Only records validated by the original native writer are ever seeded.
       const prior = row.step;
       const state = verified ? 'verified' as const : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' as const : row.state;
