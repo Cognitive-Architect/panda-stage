@@ -90,9 +90,11 @@ it.each([1, 4])('shows the intended picture before or after the sound on the nat
     const view = editorialView(planned.project, id);
     const position = mapProjectTime(view, atMs);
     const shot = position.shot!;
-    return prepareShotCamera(view, shot, 'static')(
+    const camera = prepareShotCamera(view, shot, 'static')(
       resolveExportFrameAuthoringTime(position.shotLocalTimeMs, shot.durationMs)
-    ).centerX;
+    );
+    if (!camera) throw new Error('Expected a rendered camera for the output frame.');
+    return camera.centerX;
   };
   expect(centerX(planned.sequenceIds[0], 0)).toBe(960);
   expect(centerX(planned.sequenceIds[0], 41)).toBe(940);
