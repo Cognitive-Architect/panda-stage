@@ -414,11 +414,15 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
       continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27], previewInitialPlayback: true } };
     let firstRound: ReturnType<typeof observation.inspect> | undefined;
+    let firstDigest: ReturnType<typeof observation.summarizeRehearsalFrames> | undefined;
     let prefix: ReturnType<typeof observation.inspect> | undefined;
     let openedPrefix: ReturnType<typeof observation.controls> | undefined;
     onRenderedTime = () => {
       if (renderedTimes.length === workBeforePriority + 5) {
         firstRound = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+        firstDigest = observation.summarizeRehearsalFrames({
+          name: 'rehearsal.frame.summary', session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
+        }, root);
       }
       if (renderedTimes.length === workBeforePriority + 49) {
         prefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
@@ -431,6 +435,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
         frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
+    expect(firstDigest).toMatchObject({ ok: true, data: { status: 'running', imageReferences: 4,
+      imageBytesReturned: 0, groups: [{ frameIndex: 27, reason: 'priority', completeGroup: true }],
+      candidates: Array.from({ length: 4 }, () => expect.objectContaining({ available: [{ startFrame: 27, endFrame: 27 }],
+        missing: [{ startFrame: 20, endFrame: 26 }, { startFrame: 28, endFrame: 34 }] })) } });
     expect(prefix).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false,
       prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i), prefixPlaybackPath: expect.any(String) } });
     expect(openedPrefix).toMatchObject({ ok: true, data: { playbackPath: expect.any(String) } });
@@ -457,6 +465,26 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     for (const row of pngs) expect(decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')))
       .toMatchObject({ width: 2, height: 2 });
     expect(stills.data).not.toHaveProperty('playbackPath');
+    const summaryRequest = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId };
+    const beforeDigest = renderedTimes.length;
+    const digest = (await run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [33] })).data;
+    expect(digest).toMatchObject({ level: 'balanced', imageBudget: 8, imageReferences: 8, imageBytesReturned: 0,
+      renderedFrames: 0, scope: 'representative-references-not-full-review', requestedFrameCount: 15, focusIncomplete: [],
+      groups: [{ frameIndex: 33, reason: 'focus', completeGroup: true }, { frameIndex: 27, reason: 'priority', completeGroup: true }],
+    });
+    expect(digest.groups[0].references.map((row: { candidateId: string }) => row.candidateId)).toEqual(prioritized.candidateIds);
+    expect(digest.groups[0].references[0].read).toEqual({ name: 'rehearsal.frame.read', jobId: prioritized.jobId,
+      shotId: IDS.shot, candidateId: prioritized.candidateIds[0], frameIndex: 33 });
+    expect(digest.candidates[0]).toMatchObject({ missing: [], available: [{ startFrame: 20, endFrame: 34 }],
+      availableNotSelected: [{ startFrame: 20, endFrame: 26 }, { startFrame: 28, endFrame: 32 }, { startFrame: 34, endFrame: 34 }],
+    });
+    const one = (await run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [33],
+      budget: { level: 'custom', maxImages: 1 } })).data;
+    expect(one).toMatchObject({ imageReferences: 1, focusIncomplete: [33], groups: [{ frameIndex: 33, completeGroup: false }] });
+    await expect(run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [40] })).rejects.toThrow(/连续观察范围/);
+    expect(JSON.stringify(digest)).not.toContain('.png');
+    expect(renderedTimes).toHaveLength(beforeDigest);
+
     const frameRead = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
       candidateId: prioritized.candidateIds[0], frameIndex: 27, byteLimit: 17 };
     const chunks: Buffer[] = [];
@@ -533,6 +561,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
     expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
     expect(damagedResult.candidates[0].missing).toEqual([{ startFrame: 27, endFrame: 27 }]);
+    const damagedDigest = (await run('rehearsal.frame.summary', { ...summaryRequest, jobId: damaged.jobId, focusFrames: [27] })).data;
+    expect(damagedDigest).toMatchObject({ status: 'partial', focusIncomplete: [27],
+      candidates: [expect.objectContaining({ missing: [{ startFrame: 27, endFrame: 27 }] }), ...Array(3).fill(expect.any(Object))] });
     await expect(run('rehearsal.frame.read', { ...frameRead, jobId: damaged.jobId })).rejects.toThrow(/尚未留档/);
     expect(renderedTimes.slice(beforeDamaged)).toHaveLength(60);
     const repairedPriority = { ...damaged, jobId: randomUUID(), continuous: { ...damaged.continuous, retryOf: damaged.jobId } };

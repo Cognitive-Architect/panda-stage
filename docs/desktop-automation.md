@@ -56,6 +56,8 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
 
+若只想快速比较代表帧，`rehearsal.frame.summary` 使用同一个任务及 `session,expectedRevision,shotId,jobId`。先考虑明确的 `focusFrames`、请求优先帧和已有的像素变化、求值疑点；以同一帧横看各版，不为了摘要再渲染。 `budget:{level}` 有 `minimal`（4 张）、`economy`（6 张）、`balanced`（默认 8 张）、`detailed`（24 张）和 `custom`（传 `maxImages`，1–48 张）。结果只返回读取引用、各版缺失和未入选范围；预算不足或某版缺失的关注帧列在 `focusIncomplete`。需看片时逐个用返回的 `rehearsal.frame.read` 引用加当前会话与修订；摘要本身不传 PNG，不能代替全段看片或证明无穿帮。
+
 读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
 
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。

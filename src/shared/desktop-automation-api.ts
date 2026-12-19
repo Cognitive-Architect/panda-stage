@@ -413,6 +413,16 @@ export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.l
   candidateId: z.uuid(), frameIndex: TimeMsSchema, byteOffset: TimeMsSchema.optional(),
   byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
 export type DesktopRehearsalFrameReadCommand = z.infer<typeof DesktopRehearsalFrameReadCommandSchema>;
+export const DesktopRehearsalFrameSummaryCommandSchema = z.strictObject({
+  name: z.literal('rehearsal.frame.summary'), ...GuardedScene, jobId: z.uuid(),
+  budget: z.discriminatedUnion('level', [
+    z.strictObject({ level: z.enum(['minimal', 'economy', 'balanced', 'detailed']) }),
+    z.strictObject({ level: z.literal('custom'), maxImages: z.int().min(1).max(48) }),
+  ]).optional(),
+  focusFrames: z.array(TimeMsSchema).min(1).max(8).refine(frames => new Set(frames).size === frames.length).optional(),
+});
+export type DesktopRehearsalFrameSummaryCommand = z.infer<typeof DesktopRehearsalFrameSummaryCommandSchema>;
+
 
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
 const SkinReplacementTargetIdentity = { characterId: z.uuid(), skinId: z.uuid() };
@@ -1532,6 +1542,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,
   DesktopRehearsalFrameReadCommandSchema,
+  DesktopRehearsalFrameSummaryCommandSchema,
   DesktopReferenceFootContactSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,

@@ -1,5 +1,5 @@
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
-import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
+import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
@@ -21,7 +21,7 @@ import {
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import type { ObserveRehearsalAction, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
-import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand } from '../../shared/desktop-automation-api';
+import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
@@ -1544,6 +1544,85 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   return {
+    summarizeRehearsalFrames(command: DesktopRehearsalFrameSummaryCommand, root: string): DesktopAutomationResult {
+      const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
+      const budget = command.budget ?? { level: 'balanced' as const };
+      const batch = batches.get(jobId);
+      if (!batch?.continuousFrames?.length || !matchesObservationScope(batch, root, session, expectedRevision) ||
+          batch.scope.shotId !== shotId) {
+        return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
+      }
+      const snapshot = getSnapshot(root);
+      if (!snapshot || snapshot.revision !== expectedRevision || snapshot.openInstanceId !== session.instanceId ||
+          snapshot.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const frames = batch.continuousFrames;
+      if (focusFrames.some(frame => !frames.includes(frame))) return fail('INVALID_REQUEST', '关注帧必须在本次连续观察范围内。');
+      const limit = budget.level === 'custom' ? budget.maxImages :
+        { minimal: 4, economy: 6, balanced: 8, detailed: 24 }[budget.level];
+      const lanes = batch.assessment.map(row => ({ id: row.id, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
+      type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'evaluation-signal' | 'boundary' | 'sample';
+      const order = new Map<number, Reason>();
+      const nominate = (frame: number, reason: Reason) => { if (!order.has(frame)) order.set(frame, reason); };
+      focusFrames.forEach(frame => nominate(frame, 'focus'));
+      batch.priorityFrames?.forEach(frame => nominate(frame, 'priority'));
+      const pair = batch.audit?.rules.pictureComparison;
+      if (pair && batch.picturePairs) {
+        const left = lanes.find(lane => lane.id === pair.referenceId);
+        const right = lanes.find(lane => lane.id === pair.candidateId);
+        for (const frame of frames) {
+          if (left?.frames.has(frame) && right?.frames.has(frame) && batch.picturePairs.rows.get(frame)) {
+            nominate(frame, 'recorded-pixel-change');
+          }
+        }
+      }
+      for (const frame of frames) {
+        if (lanes.some(lane => lane.frames.get(frame)?.frame.anomalies.length)) nominate(frame, 'evaluation-signal');
+      }
+      nominate(frames[0]!, 'boundary');
+      nominate(frames.at(-1)!, 'boundary');
+      // Spread ordinary fill-ins across gaps rather than clustering the
+      // remainder at the beginning. Skip unavailable samples as anchors.
+      const usable = frames.filter(frame => lanes.some(lane => lane.frames.has(frame)));
+      const seeded = usable.filter(frame => order.has(frame));
+      const open = usable.filter(frame => !order.has(frame));
+      while (open.length) {
+        const distance = (frame: number) => Math.min(...seeded.map(base => Math.abs(base - frame)));
+        let best = 0;
+        for (let i = 1; i < open.length; i++) if (distance(open[i]!) > distance(open[best]!)) best = i;
+        const [frame] = open.splice(best, 1);
+        nominate(frame!, 'sample');
+        seeded.push(frame!);
+      }
+      let remaining = limit;
+      const picked = new Map<string, Set<number>>();
+      const groups = [];
+      for (const [frameIndex, reason] of order) {
+        const available = lanes.filter(lane => lane.frames.has(frameIndex));
+        const references = available.slice(0, remaining).map(lane => {
+          const captured = lane.frames.get(frameIndex)!;
+          const selected = picked.get(lane.id) ?? new Set<number>();
+          selected.add(frameIndex);
+          picked.set(lane.id, selected);
+          return { candidateId: lane.id, label: lane.label, width: captured.frame.width, height: captured.frame.height,
+            read: { name: 'rehearsal.frame.read', jobId, shotId, candidateId: lane.id, frameIndex } };
+        });
+        if (!references.length) continue;
+        groups.push({ frameIndex, reason, completeGroup: references.length === lanes.length, references });
+        remaining -= references.length;
+        if (!remaining) break;
+      }
+      const focusIncomplete = focusFrames.filter(frame => !groups.some(row => row.frameIndex === frame && row.completeGroup));
+      return ok({ jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
+        imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
+        scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
+        candidates: lanes.map(lane => ({
+          id: lane.id, label: lane.label,
+          available: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame))),
+          missing: rehearsalAuditRanges(frames.filter(frame => !lane.frames.has(frame))),
+          availableNotSelected: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame) && !picked.get(lane.id)?.has(frame))),
+        })),
+      });
+    },
     async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
       root: string): Promise<DesktopAutomationResult> {
       const { jobId, session, expectedRevision, candidateId, frameIndex, shotId, byteOffset = 0,
