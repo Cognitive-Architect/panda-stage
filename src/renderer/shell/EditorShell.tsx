@@ -3964,6 +3964,11 @@ export function EditorShell(): React.JSX.Element {
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
+      if (range === 'shot') {
+        if (productPreviewOpenRef.current || !openGenesisPreview.current(project, shotId, 'shot', geometry)) return false;
+        setRetainedRehearsalPreview(retained);
+        return true;
+      }
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       setRetainedRehearsalPreview(retained);
       openDraftPreview(project);
@@ -4295,7 +4300,7 @@ export function EditorShell(): React.JSX.Element {
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
-              onSceneCut={productPreviewDraft && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
+              onSceneCut={productPreviewDraft && draftPreviewRange.current === 'project' && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
                 productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? draftSceneCutEditor.current : undefined}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}

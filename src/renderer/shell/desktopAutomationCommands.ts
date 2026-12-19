@@ -609,7 +609,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained) => previewDraft(project, shotId, undefined, undefined, retained),
+      preview: (project, shotId, retained, range) => previewDraft(project, shotId, range, undefined, retained),
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;

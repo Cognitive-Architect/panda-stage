@@ -25,10 +25,14 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 2 };
   let preview: Project | undefined;
+  const previewedShots: string[] = [];
   const sender = { id: 23, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (_channel: string, raw: unknown) => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
-      const result = executeDesktopAutomation(request, next => { preview = next; return true; });
+      const result = executeDesktopAutomation(request, (next, shotId, range) => {
+        if (range !== 'shot') return false;
+        preview = next; previewedShots.push(shotId); return true;
+      });
       if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
         hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
         lifecycleAvailable: true, visualAvailable: true,
@@ -111,6 +115,10 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
       posedBefore.layers.find(layer => layer.id === lead.id)?.characterBonePose);
     expect(posedAfter.layers.find(layer => layer.id === fixture.input.grip.propLayerId)).toEqual(
       posedBefore.layers.find(layer => layer.id === fixture.input.grip.propLayerId));
+    expect(await wire({ kind: 'preview', setId, candidateId: candidates[1].id, shotId: ids[0] }, true))
+      .toMatchObject({ ok: true, data: { status: 'previewed', shotId: ids[0] } });
+    expect(previewedShots).toEqual([first.id, ids[0]]);
+    expect(editor.getSnapshot()!.project).toBe(before);
     const newFile = path.join(root, before.assets.find(asset => asset.id === replacement)!.relativePath);
     const actual = await readFile(newFile);
     await writeFile(newFile, 'not the accepted pixels');

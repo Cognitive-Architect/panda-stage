@@ -59,7 +59,7 @@ type Editor = {
   prepareConfirmation?: true;
   voiceLevelVerified?: true;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview) => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot') => boolean;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -1159,11 +1159,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const preview = historicalVideoUnavailable ? { ...view,
           assets: view.assets.filter(asset => asset.kind !== 'video' || (!mediaListIncomplete && !unavailable.has(asset.id))),
         } : view;
+        const artworkReview = [...set.candidates.values()].some(row => row.artworkVersions.length > 0);
         if (!set.shotIds.includes(action.shotId) || !editor.preview(preview, action.shotId, retained ? {
           draftId: retained.id, revision: editor.current.revision, session, imageIds,
           ...scopedPreviewAudio(candidate, mediaListIncomplete),
           unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable,
-        } : undefined)) {
+        } : undefined, artworkReview ? 'shot' : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
         set.voiceAudition?.previewed.add(candidate.id);
