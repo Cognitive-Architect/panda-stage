@@ -57,7 +57,8 @@ jobs:
         run: pnpm lint
       - name: Unit tests
         if: steps.scope.outputs.docs_only != 'true'
-        run: pnpm test:unit
+        # Bound hosted Windows contention between renderer and media fixtures.
+        run: pnpm test:unit --maxWorkers=2
       - name: Integration tests
         if: steps.scope.outputs.docs_only != 'true'
         # Real file writes and render fixtures compete for the hosted Windows runner.
