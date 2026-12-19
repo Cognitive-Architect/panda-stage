@@ -225,12 +225,17 @@ export function RehearsalObservationControls({
   } : undefined;
   const alignFootContactLayerId = contactLayers?.some(layer => layer.id === contactLayerId) ? contactLayerId : undefined;
   const priorRange = acceptedAction?.continuous;
+  const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
+  const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
   const canReuseGroup = Boolean(receipt && !running && !invalid && chosen.length && acceptedAction?.shotId === shotId &&
-    priorRange && !priorRange.audit && priorRange.startFrame === first && priorRange.endFrame === last &&
+    priorRange && !priorRange.audit && overlapStart <= overlapEnd &&
     acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
     priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
-    receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id)) &&
-    (acceptedAction.candidateIds.length !== selectedCandidates.length ||
+    receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id) &&
+      Array.from({ length: overlapEnd - overlapStart + 1 }, (_, i) => overlapStart + i).some(frame =>
+        !row.missing.some(range => frame >= range.startFrame && frame <= range.endFrame))) &&
+    (priorRange.startFrame !== first || priorRange.endFrame !== last ||
+      acceptedAction.candidateIds.length !== selectedCandidates.length ||
       selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
 
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {

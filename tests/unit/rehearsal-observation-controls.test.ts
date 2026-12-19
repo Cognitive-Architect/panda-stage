@@ -222,7 +222,7 @@ it('opens scoped priority stills before playback is available', async () => {
 });
 
 
-it('offers explicit reuse when one candidate is swapped in the same observation range', async () => {
+it('offers explicit reuse when candidates change or the ranges overlap', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');
   document.body.append(host);
@@ -250,6 +250,24 @@ it('offers explicit reuse when one candidate is swapped in the same observation 
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
       candidateIds: [setId, a!.id, c!.id],
       continuous: expect.objectContaining({ reuseOf: previous.jobId, startFrame: 20, endFrame: 38 }),
+    }));
+    const second = submit.mock.calls[1]![0];
+    async function setFrame(input: HTMLInputElement, value: number) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, String(value));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
+    await setFrame(end!, 48);
+    await setFrame(start!, 45);
+    expect(button('复用原组画格')).toBeUndefined();
+    await setFrame(start!, 34);
+    await setFrame(end!, 42);
+    await act(async () => button('复用原组画格').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidateIds: [setId, a!.id, c!.id],
+      continuous: expect.objectContaining({ reuseOf: second.jobId, startFrame: 34, endFrame: 42 }),
     }));
   } finally {
     await act(async () => root.unmount());

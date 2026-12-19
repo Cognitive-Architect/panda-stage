@@ -37,6 +37,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
   for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
   const audioId = randomUUID(), cueId = randomUUID(), audioClipId = randomUUID();
+  const lateAudioId = randomUUID();
   const seamMarkerId = randomUUID(), landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
   const timelineMarkers = [{ id: landingId, name: '左脚 1', timeMs: frameTimeMs(20), footContact: {
     layerId: IDS.layerChar, side: 'left', occurrence: 1, phase: 'landing', origin: 'observed',
@@ -53,9 +54,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 30 }, startTick: 0, endTick: 90,
           presentationTicks: Array.from({ length: 90 }, (_, i) => i), hasAudio: false } },
       ...(testAudio ? [{ id: audioId, kind: 'audio', name: 'SFX', relativePath: 'assets/sfx.wav',
+        mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') },
+      { id: lateAudioId, kind: 'audio', name: 'Later SFX', relativePath: 'assets/late.wav',
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') }] : [])],
     shots: [{ ...source.shots[0], backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
       { id: audioClipId, name: 'SFX', assetId: audioId, role: 'sfx', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1 },
+      { id: randomUUID(), name: 'Later SFX', assetId: lateAudioId, role: 'sfx',
+        startMs: frameTimeMs(35, source.fps), endMs: 3000, offsetMs: 0, volume: 0.5 },
     ], effectCues: [{ id: cueId, name: '落脚声', driver: { kind: 'marker', id: landingId },
       lastDriverMs: frameTimeMs(20), layerIds: [], eventIds: [], audioClipIds: [audioClipId] }] }),
     layers: [{ ...source.shots[0]!.layers[2], depth: 0,
@@ -66,7 +71,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   });
   await mkdir(path.dirname(assetFile), { recursive: true });
   await writeFile(assetFile, png);
-  if (testAudio) await writeFile(path.join(root, 'assets/sfx.wav'), sample);
+  if (testAudio) {
+    await writeFile(path.join(root, 'assets/sfx.wav'), sample);
+    await writeFile(path.join(root, 'assets/late.wav'), sample);
+  }
   editorProjectStore.open(root, project);
   const before = editorProjectStore.getSnapshot()!;
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -408,6 +416,30 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     for (let i = 0; i < 3; i++) expect(reusedResult.candidates[i].frames.map((f: { path: string }) => f.path))
       .toEqual(priorityResult.candidates[i].frames.map((f: { path: string }) => f.path));
     expect(reusedResult.candidates[3].id).toBe(continuousCandidates[4]);
+
+    const shifted = { ...prioritized, jobId: randomUUID(),
+      continuous: { startFrame: 31, endFrame: 38, priorityFrames: [32], reuseOf: prioritized.jobId } };
+    await expect(run('rehearsal', { session, action: { ...shifted, jobId: randomUUID(),
+      continuous: { startFrame: 35, endFrame: 38, reuseOf: prioritized.jobId } } })).rejects.toThrow(/不匹配/);
+    const startShift = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: shifted })).ok).toBe(true);
+    await observation.whenSettled(shifted.jobId);
+    const shiftedResult = (await run('job.status', { jobId: shifted.jobId })).data;
+    expect(shiftedResult).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true,
+      frameIndexes: [31, 32, 33, 34, 35, 36, 37, 38] });
+    expect(renderedTimes.slice(startShift)).toEqual(Array.from({ length: 4 }, () =>
+      [35, 36, 37, 38].map(frame => frameTimeMs(frame, project.fps))).flat());
+    for (const [i, previous] of priorityResult.candidates.entries()) {
+      const next = shiftedResult.candidates[i];
+      expect(next).toMatchObject({ completedFrames: 8, totalFrames: 8, reusedFrames: 4, missing: [] });
+      expect(next.frames.slice(0, 4).map((frame: { path: string }) => frame.path))
+        .toEqual(previous.frames.slice(-4).map((frame: { path: string }) => frame.path));
+      if (testAudio) {
+        expect(next.audioPath).not.toBe(previous.audioPath);
+        expect(next.audioPath).toEqual(expect.any(String));
+        expect((await sound.probeAudioFile(next.audioPath)).durationSeconds).toBeCloseTo(8 / project.fps, 2);
+      }
+    }
 
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;

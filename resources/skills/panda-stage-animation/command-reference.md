@@ -37,7 +37,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 复制私有动作的分件姿态用 `action.source.edit` 的 key.copy。fromSourceTimeMs 和目标 sourceTimeMs 均按动作源时间填写，已有键默认保留。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 普通前景图片通过 `layer.place` 放上舞台后，可直接用 `layer.keyframe` 写首个原生根键，无需建角色或骨骼。使用镜头的正式帧格和相对变换值；旧式位置移动链沿用原编辑入口。
-连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程与成像范围替换候选时，可传 `continuous.reuseOf` 指向原观察任务；身份和内容均未变的候选沿用核验画格，不受兼容范围的结果不能复用。此参数与 `retryOf` 不同时使用。 导演面板在范围不变、只换部分候选且原组有可用画格时提供「复用原组画格」。
+连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程和成像条件下，替换候选或移动普通跟拍选段时，可传 `continuous.reuseOf` 指向原观察任务。只用身份和内容均未变的候选在重叠范围已核验的原景画格，`reusedFrames` 记录实际保留数；范围改变时按新窗口重新准备同期声与跟拍框。带审片规则的请求仅在选段不变时允许复用；无可用重叠画格时拒绝，不会静默改为重画。此参数与 `retryOf` 不同时使用。导演面板在改版或改选段、有可用重叠画格时提供「复用原组画格」。
 
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
 
