@@ -21,7 +21,7 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 ## 连续交互：常驻 CLI
 
-把同一个安装版启动器作为子进程启动：`panda-live.cmd --session-file <当前会话文件> stream`。一次性调用保持原样。向 stdin 逐行写 UTF-8 JSON，从 stdout 逐行读取 `{id,result,timing?}`；等返回同一 id 后再推进依赖操作。输入 EOF 正常退出。每行一个正式命令，不向 stdin 写凭据。
+把同一个安装版启动器作为子进程启动：`panda-live.cmd --session-file <当前会话文件> stream`。一次性调用保持原样。向 stdin 逐行写 UTF-8 JSON，从 stdout 逐行读取 `{id,result,timing?}`；等返回同一 id 后再推进依赖操作。输入 EOF 正常退出。每行一个正式命令，不向 stdin 写凭据。 可先运行 `panda-live.cmd help stream` 查看本地会话、绑定和订阅命令，无需先打开编辑器。已进入 stream 时，可发 `{"id":"help","command":{"name":"help","command":"stream"}}` 查看同一说明；其他 `help` 仍查编辑器正式命令。
 
 1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
 2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。

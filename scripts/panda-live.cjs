@@ -283,6 +283,19 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   };
 }
 
+const streamHelp = {
+  name: 'stream',
+  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?}. Read replies by id; EOF closes the client.',
+  commands: {
+    sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
+    'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
+    bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
+    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context query); optional delivery:"delta" for projections, intervalMs, timeoutMs.' },
+    unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
+  },
+};
+const streamHelpResult = () => ({ ok: true, data: streamHelp });
+
 async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
   const watches = new Map();
@@ -340,7 +353,10 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         const isBind = request.name === 'bind';
         let answer;
         if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
-        if (request.name === 'watch') {
+        if (request.name === 'help' && request.command === 'stream') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2) throw new Error('Use help stream without a Project binding or additional parameters.');
+          answer = { result: streamHelpResult() };
+        } else if (request.name === 'watch') {
           const { status, projection, delivery, intervalMs = 500, timeoutMs = 300_000 } = request;
           if (Object.keys(request).some(key => !['name', 'status', 'projection', 'delivery', 'intervalMs', 'timeoutMs'].includes(key)) ||
               Boolean(status) === Boolean(projection) || (delivery !== undefined && (!projection || delivery !== 'delta')) ||
@@ -784,6 +800,7 @@ async function main(args, output, input) {
       (options['--session-file'] && (options['--session-dir'] || options['--session']))) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
+  if (name === 'help' && rawParams === 'stream' && !options['--image-dir']) return streamHelpResult();
   const discoveryStarted = performance.now();
   let descriptor;
   if (options['--session-file'] && name !== 'sessions') {

@@ -217,6 +217,33 @@ function startClient(file: string) {
   };
 }
 
+it('discovers stream controls before opening a desktop and from the same live stream', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-help-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const wire = await openWire(dir, () => {
+    throw new Error('Local stream discovery must not dispatch to the editor');
+  });
+  const client = startClient(wire.file);
+  try {
+    const help = await new Promise<string>((resolve, reject) => {
+      execFile(process.execPath, [cli, '--session-dir', path.join(dir, 'not-open'), 'help', 'stream'],
+        (error, stdout) => error ? reject(error) : resolve(stdout));
+    });
+    const offline = JSON.parse(help);
+    expect(offline).toMatchObject({ ok: true, data: { name: 'stream', commands: {
+      sessions: { name: 'sessions' }, 'inspect-session': { name: 'inspect-session' }, bind: { name: 'bind' },
+      watch: { name: 'watch' }, unwatch: { name: 'unwatch' },
+    } } });
+    expect((await client.send({ name: 'help', command: 'stream' })).result).toEqual(offline);
+    expect((await client.send({ name: 'help', command: 'stream', unexpected: true })).result.ok).toBe(false);
+    expect((await client.send({ name: 'session.info' })).result).toMatchObject({ ok: true, data: { sessionId: wire.sessionId } });
+  } finally {
+    client.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('binds native rehearsal start, derive, compare, confirm, and extract over the real dispatch contract', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-rehearsal-'));
   const root = path.join(dir, 'stream-rehearsal.pandastage');
