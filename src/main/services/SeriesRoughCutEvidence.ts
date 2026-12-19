@@ -53,9 +53,21 @@ export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
   return { gaps: result, omitted };
 }
 
-export function roughCutPropBinding(gap: SeriesCutGap, fills: readonly RoughCutPropFill[]) {
-  return gap.kind === 'prop' ? fills.find(fill =>
-    fill.shotId === gap.shotId && fill.block === gap.block && fill.item === gap.item && (!gap.layerId || gap.layerId === fill.layerId)) : undefined;
+export function roughCutPropBinding(project: Project, gap: SeriesCutGap, fills: readonly RoughCutPropFill[]) {
+  if (gap.kind !== 'prop') return undefined;
+  const takeId = project.shotTakes?.find(set => set.shotId === gap.shotId)?.activeId;
+  const matches = fills.filter(fill =>
+    fill.shotId === gap.shotId && fill.block === gap.block && fill.item === gap.item && (!gap.layerId || gap.layerId === fill.layerId));
+  const specific = matches.find(fill => fill.takeId === takeId);
+  if (specific) return specific;
+  // A fork can already contain a previously filled layer. Only carry such an
+  // association over when the exact layer and source also exist in this take.
+  const shot = project.shots.find(shot => shot.id === gap.shotId);
+  const inherited = matches.filter(fill => shot?.layers.some(layer => layer.id === fill.layerId));
+  // A known physical layer with a changed source still owns the slot. It is
+  // a conflict, not authorization to overwrite it or to create a second prop.
+  return inherited.find(fill => shot?.layers.some(layer => layer.id === fill.layerId &&
+    layer.source.kind === 'asset' && layer.source.assetId === fill.assetId)) ?? inherited[0];
 }
 
 export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: (id: string) => boolean = () => true,
@@ -80,7 +92,7 @@ export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCu
     }
     if (gap.kind === 'prop' || gap.kind === 'background' || gap.kind === 'cast') {
       const target = normalizeSceneResourceName(gap.label);
-      const binding = roughCutPropBinding(gap, fills);
+      const binding = roughCutPropBinding(project, gap, fills);
       const layerId = gap.layerId ?? binding?.layerId;
       // A nameless missing prop slot needs its own saved association. A
       // manually placed same-name prop may belong to another slot in this shot.

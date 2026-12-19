@@ -52,7 +52,7 @@ const ScriptShotBaselineSchema = z.object({
 
 const RoughCutPropFillSchema = z.strictObject({
   episodeId: IdSchema, shotId: IdSchema, block: z.number().int().positive(), item: z.number().int().nonnegative(),
-  layerId: IdSchema, assetId: IdSchema,
+  layerId: IdSchema, assetId: IdSchema, takeId: IdSchema.optional(),
 });
 export type RoughCutPropFill = z.infer<typeof RoughCutPropFillSchema>;
 

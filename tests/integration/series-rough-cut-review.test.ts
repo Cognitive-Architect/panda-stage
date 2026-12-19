@@ -5,6 +5,7 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createProductionRecoveryStore, productionRoot } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
@@ -127,6 +128,25 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(filledProp).toMatchObject({ x: 336, y: 145, source: { kind: 'asset', assetId: prop.id } });
     const missing = ep2!.gaps.filter(item => item.kind === 'prop' && !item.layerId);
     expect(missing).toHaveLength(2);
+    const untouched = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    const activeCandidate = editShotTake(untouched, propGap.shotId!, { kind: 'fork', name: '候选补件' });
+    const candidateVersion = activeCandidate.shotTakes!.find(set => set.shotId === propGap.shotId)!;
+    const originalVersion = candidateVersion.takes.find(take => take.id !== candidateVersion.activeId)!;
+    const savedCandidate = (await projects.save(ep2Cut.projectRoot, activeCandidate)).project;
+    const newPropValue = { ...latest, item: missing[0]!.item!, expectedProjectUpdatedAt: savedCandidate.updatedAt };
+    const newPropPreview = await work.command({ kind: 'preview-prop', value: newPropValue });
+    expect(newPropPreview.propFill?.placement).toBe('add-missing');
+    const candidateFill = (await work.command({ kind: 'fill-prop', value: { ...newPropValue, preview: newPropPreview.propFill!.preview } })).propFill!;
+    const reopenedCandidate = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    expect(reopenedCandidate.shots[1]!.layers.some(layer => layer.id === candidateFill.layerId)).toBe(true);
+    const switchedToOriginal = editShotTake(reopenedCandidate, propGap.shotId!, { kind: 'switch', takeId: originalVersion.id });
+    await projects.save(ep2Cut.projectRoot, switchedToOriginal);
+    const reopenedOriginal = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    expect(reopenedOriginal.shots[1]!.layers).toEqual(untouched.shots[1]!.layers);
+    expect((await work.command({ kind: 'review-cuts', batchId: batch.batchId })).review!.episodes[1]!.gaps)
+      .toContainEqual(expect.objectContaining({ kind: 'prop', item: missing[0]!.item!, status: 'missing' }));
+    expect(editShotTake(reopenedOriginal, propGap.shotId!, { kind: 'switch', takeId: candidateVersion.activeId })
+      .shots[1]!.layers.some(layer => layer.id === candidateFill.layerId)).toBe(true);
     for (const [index, missingSlot] of missing.entries()) {
       const fromDisk = new SeriesProductionService(journal, projects);
       const beforeFill = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
@@ -162,6 +182,48 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const repairedReview = await work.command({ kind: 'review-cuts', batchId: batch.batchId });
     expect(repairedReview.review!.episodes[1]!.gaps.filter(item => item.kind === 'prop').map(item => item.item))
       .toEqual(missing.map(item => item.item));
+    const forked = editShotTake(repaired, propGap.shotId!, { kind: 'fork', name: 'B' });
+    const takeSet = forked.shotTakes!.find(set => set.shotId === propGap.shotId)!;
+    const takeB = takeSet.activeId;
+    const takeA = takeSet.takes.find(take => take.id !== takeB)!.id;
+    const save = async (project: typeof forked) => (await projects.save(ep2Cut.projectRoot, project)).project;
+    const load = async () => (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    const beforeB = await save(forked);
+    const otherItem = missing[0]!.item!;
+    const nextProp = { ...prop, id: randomUUID(), relativePath: 'assets/take-b.png' };
+    await writeFile(path.join(ep2Cut.projectRoot, nextProp.relativePath), png);
+    const withAsset = await save({ ...beforeB, assets: [...beforeB.assets, nextProp] });
+    const fillB = async (item: number, expectedProjectUpdatedAt: string) => {
+      const value = { ...latest, item, assetId: nextProp.id, expectedProjectUpdatedAt };
+      const planned = await work.command({ kind: 'preview-prop', value });
+      return (await work.command({ kind: 'fill-prop', value: { ...value, preview: planned.propFill!.preview } })).propFill!;
+    };
+    // Restore the inherited missing file into B only, then switch takes after native reopen.
+    const inherited = withAsset.genesisScriptSources!.flatMap(source => source.roughCutPropFills ?? [])
+      .find(fill => fill.shotId === propGap.shotId && fill.item === otherItem && fill.takeId === takeA)!;
+    const manuallyReplaced = await save({
+      ...withAsset, updatedAt: new Date().toISOString(),
+      shots: withAsset.shots.map(shot => shot.id !== propGap.shotId ? shot : { ...shot, layers: shot.layers.map(layer =>
+        layer.id !== inherited.layerId ? layer : { ...layer, source: { kind: 'asset', assetId: white.id } }) }),
+    });
+    const conflictBytes = await readFile(path.join(ep2Cut.projectRoot, 'project.json'));
+    await expect(fillB(otherItem, manuallyReplaced.updatedAt)).rejects.toThrow('手动修改');
+    expect(await readFile(path.join(ep2Cut.projectRoot, 'project.json'))).toEqual(conflictBytes);
+    const backToInherited = await save({ ...withAsset, updatedAt: new Date().toISOString() });
+    const restoredB = await fillB(otherItem, backToInherited.updatedAt);
+    expect(restoredB.placement).toBe('retain-transform');
+    const forkB = await load();
+    const restoredLayer = forkB.shots[1]!.layers.find(layer => layer.id === restoredB.layerId)!;
+    expect(restoredLayer.source).toEqual({ kind: 'asset', assetId: nextProp.id });
+    await save(editShotTake(forkB, propGap.shotId!, { kind: 'switch', takeId: takeA }));
+    expect((await load()).shots[1]!.layers.find(layer => layer.id === restoredB.layerId)?.source)
+      .toEqual({ kind: 'asset', assetId: prop.id });
+    const againA = await work.command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(againA.review!.episodes[1]!.gaps.some(item => item.item === otherItem)).toBe(true);
+    const storedB = editShotTake(await load(), propGap.shotId!, { kind: 'switch', takeId: takeB });
+    expect(storedB.shots[1]!.layers.find(layer => layer.id === restoredB.layerId)?.source)
+      .toEqual({ kind: 'asset', assetId: nextProp.id });
+
     const muted = await projects.save(ep1Cut.projectRoot, { ...revised, shots: revised.shots.map((shot, index) => index
       ? shot : { ...shot, audioClips: shot.audioClips.map(clip => ({ ...clip, muted: true as const })) }) });
     const again = await new SeriesProductionService(journal, projects).command({ kind: 'review-cuts', batchId: batch.batchId });

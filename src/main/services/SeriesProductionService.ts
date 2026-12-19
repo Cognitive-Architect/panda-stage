@@ -1,3 +1,4 @@
+import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
@@ -187,7 +188,7 @@ export class SeriesProductionService {
             shot.sharedSceneLink || project.shotSplitReceipts?.some(record => record.leftId === shot.id || record.rightId === shot.id))
             throw new Error('已保存工程或镜头已变化，或关联定稿／共享布景，请重新检查原镜头。');
           const fills = source.roughCutPropFills?.filter(fill => fill.episodeId === value.episodeId) ?? [];
-          const binding = roughCutPropBinding(original, fills);
+          const binding = roughCutPropBinding(project, original, fills);
           const hasMedia = await roughCutMedia(root, project, new Set([shot.id]));
           const gap = checkSavedRoughCutGaps(project, [original], hasMedia, fills)[0];
           const asset = project.assets.find(item => item.id === value.assetId);
@@ -203,7 +204,8 @@ export class SeriesProductionService {
           if (linkedLayer && (!layer || layer.source.kind !== 'asset' || layer.source.assetId !== ownedAssetId))
             throw new Error('道具图层或来源已手动修改，不覆盖。');
           const preview = digest([project, value.batchId, value.episodeId, value.shotId, value.block, value.item, value.assetId, assetFile.size, assetFile.mtimeMs, assetFile.ctimeMs]);
-          return { shot, source, layer, preview, label: gap.label };
+          const takeId = project.shotTakes?.find(set => set.shotId === shot.id)?.activeId;
+          return { source, layer, preview, takeId, label: gap.label };
         };
         const project = (await this.projects.openReadOnly(root)).project;
         const planned = await inspect(project);
@@ -233,13 +235,14 @@ export class SeriesProductionService {
             next = created.project;
           }
           const link = { episodeId: value.episodeId, shotId: value.shotId, block: value.block, item: value.item,
-            layerId, assetId: value.assetId };
+            layerId, assetId: value.assetId, takeId: currentPlan.takeId };
           // Persist the slot and physical layer in the same native save, including in-place replacements.
           next = { ...next, genesisScriptSources: next.genesisScriptSources?.map(source =>
             source.id !== currentPlan.source.id ? source : { ...source,
               roughCutPropFills: [...(source.roughCutPropFills ?? []).filter(fill => !(fill.episodeId === link.episodeId &&
-                fill.shotId === link.shotId && fill.block === link.block && fill.item === link.item)), link] }) };
-          const document = await transaction.save(next, undefined, () => { if (this.editorOwns(root)) throw new Error('分集已在编辑器打开。'); });
+                fill.shotId === link.shotId && fill.block === link.block && fill.item === link.item &&
+                fill.takeId === link.takeId)), link] }) };
+          const document = await transaction.save(preserveShotTakes(current, next), undefined, () => { if (this.editorOwns(root)) throw new Error('分集已在编辑器打开。'); });
           return { document, layerId };
         });
         return { ...publicReceipt(journal), propFill: { ...receipt, layerId: saved.layerId, savedAt: saved.document.project.updatedAt } };
