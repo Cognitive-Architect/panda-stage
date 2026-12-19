@@ -172,6 +172,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 排练的「采纳历史」与桌面命令共用已保存的回执。合版可预览一次选择：把 `reverse` 的 `preview:true` 回执里 `selections` 中 `candidateId`、`candidateVersion` 和存在时的 `selectionId` 原样传到 `reverse.selection`。默认遇冲突不动工程；显式 `preserveConflicts:true` 只反转其余安全部分，保留后来手修和耦合编辑。正式选择撤回和 `restore` 均需新 `operationId`；结果不明时带原操作、原 `operationId` 和原 `expectedRevision`，明确加 `receiptOnly:true` 补查，收到无记录时先重新预览，不重发写命令。恢复使用撤回返回的 `directorReviewId`，只逆转上次实际撤掉的差异，不重放整份原选择。无细分来源的旧记录仍以既有镜头分组为准。
 
+撤回确实持久记录时，`director.review` 回执的 `restoreAction` 给出本次撤回的正确恢复入口；执行前仍须提供当前版本和新的写入 `operationId`。若返回 `checkReceiptAction`，它只是按原操作身份补查，不会重放写入。
+
 同一回执内若有内容冲突，用 `action: {kind:"reverse", reviewId, preview:true}` 只读核对各组。返回的 `groups` 按真实镜头分组：`title` 是独立标题，`content` 保留该镜头其余编辑的依赖范围，不允许任意选字段拆开锚点、变换或配音。只撤回其中几组时，在当前 `expectedRevision` 下传 `groups: [{shotId, kind}]`，省略 `preview`。选中的组一起重新校验；有冲突就全部不写，成功只记一次撤销。省略 `groups` 保持原来的整条回执撤回。
 
 ## 导入本地文件和查询细节

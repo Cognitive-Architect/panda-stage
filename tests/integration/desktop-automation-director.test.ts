@@ -237,7 +237,9 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     droppedClient = undefined;
     expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const arrivedAgain = (await run('director.review', lookup)).data;
-    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded' });
+    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded',
+      restoreAction: { kind: 'restore', reviewId: operationId } });
+    expect(arrivedAgain.restoreAction).not.toHaveProperty('operationId');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
@@ -256,15 +258,19 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     blockRestoreSave = { operationId: restoreId, file: blockedFile };
     const restore = { session: reopened.session, expectedRevision: reopened.revision,
       action: { kind: 'restore', reviewId: operationId, operationId: restoreId } };
-    expect((await run('director.review', restore)).data)
-      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId });
+    const pendingRestore = (await run('director.review', restore)).data;
+    expect(pendingRestore).toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId,
+      checkReceiptAction: { ...restore.action, receiptOnly: true } });
+    expect(pendingRestore).not.toHaveProperty('restoreAction');
     const restoredRevision = editorProjectStore.getSnapshot()!.revision;
     expect(restoredRevision).toBe(reopened.revision + 1);
     expect(trackValue()).toBe(400);
     await rm(blockedFile, { recursive: true });
     blockRestoreSave = undefined;
-    expect((await run('director.review', { ...restore, action: { ...restore.action, receiptOnly: true } })).data)
+    const recoveredRestore = (await run('director.review', { ...restore, action: pendingRestore.checkReceiptAction })).data;
+    expect(recoveredRestore)
       .toMatchObject({ status: 'restored', changed: false, recovered: true, directorReviewStatus: 'recorded', directorReviewId: restoreId });
+    expect(recoveredRestore).not.toHaveProperty('restoreAction');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(restoredRevision);
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.getSnapshot()!.project.name).toBe('回执补查前的独立手修');

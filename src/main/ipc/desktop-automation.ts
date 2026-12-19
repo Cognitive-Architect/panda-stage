@@ -2207,6 +2207,7 @@ export async function startDesktopAutomation(options: {
           };
           if (edit?.operationId) {
             const operationId = edit.operationId;
+            const checkReceiptAction = { ...edit, receiptOnly: true };
             const root = scope.root;
             const projectId = command.session.projectId;
             const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts, groups: edit.groups } : {};
@@ -2225,6 +2226,11 @@ export async function startDesktopAutomation(options: {
               reply(failure('UNAVAILABLE', 'The current desktop session has too many pending review operations.'));
               return;
             }
+            function recordedResult(data: Record<string, unknown>): DesktopAutomationResult {
+              return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded',
+                ...(revisionOf.kind === 'reverse' && { restoreAction: { kind: 'restore', reviewId: operationId } }),
+              } };
+            }
             function settle(result: DesktopAutomationResult): Promise<DesktopAutomationResult> | DesktopAutomationResult {
               if (!result.ok || !result.data.changed) return result;
               const { directorRevisionReceipt, ...data } = result.data;
@@ -2235,14 +2241,15 @@ export async function startDesktopAutomation(options: {
               return directorReviews.save(projectId, root, verified.data)
                 .then((): DesktopAutomationResult => {
                   directorRevisions.delete(key);
-                  return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                  return recordedResult(data);
                 }, async (): Promise<DesktopAutomationResult> => {
                   const recorded = await directorReviews.get(projectId, root, operationId).catch(() => undefined);
                   if (recorded && JSON.stringify(recorded) === JSON.stringify(verified.data)) {
                     directorRevisions.delete(key);
-                    return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                    return recordedResult(data);
                   }
                   return { ok: true, data: { ...data, directorReviewStatus: 'pending', operationId,
+                    checkReceiptAction,
                     warning: 'The edit was applied. Recheck this operation ID to save its receipt without repeating the edit.' } };
                 });
             }
@@ -2260,8 +2267,8 @@ export async function startDesktopAutomation(options: {
               }
               if (recorded) {
                 if (JSON.stringify(recorded.revisionOf) !== signature) return failure('INVALID_REQUEST', 'This operation ID belongs to another selection.');
-                return { ok: true, data: { status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
-                  directorReviewId: operationId, directorReviewStatus: 'recorded', recovered: true, changed: false } };
+                return recordedResult({ status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
+                  recovered: true, changed: false });
               }
               if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);

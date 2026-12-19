@@ -81,6 +81,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 符合既有增量条件的有声 MP4 会在封装前暂存验证通过的独立音轨；封装中断后，同一有效画轨和音轨可直接重新封装。缓存不可用或音画校验不符时保留原兼容链路，不改写已有成片。
 - **通用动作与跨角色重定向（V5）**：用 `motion.universal.list` 或 `query` 的 `universal-motions` 查看内置 10 类基础动作与工程内独立动作；用 `motion.universal.capture` 从已有角色动作或镜头骨骼关键帧保存独立通用动作（源角色删除后仍可用）。应用前先用 `motion.universal.retarget.plan` 检查匹配部位、跳过部位与比例警告，再用 `motion.universal.retarget.apply` 应用到目标图层：支持 `bodyMask`（如 `upperBody` 挥手叠加 `lowerBody` 走路）、`rootMotionMode`（`preserve`/`in-place`）、`blendMode`（`override`/`additive`）、`priority`/`weight`/`fadeInMs`/`fadeOutMs`、`mirror`、`stabilizeFeet` 及 `bakeToKeyframes: true` 展开为原生骨骼关键帧。多角色复用用 `motion.universal.batch`（按角色独立提交、保留部分成功）。完成后沿 `observe.frames` 观察真实画面并定点修正，再执行 `project.save` 和五格式 `export.prepare`/`export.start`。
 
+- 撤回确实持久记录时，`director.review` 回执的 `restoreAction` 给出本次撤回的正确恢复入口；执行前仍须提供当前版本和新的写入 `operationId`。若返回 `checkReceiptAction`，它只是按原操作身份补查，不会重放写入。
+
 ### Creative Studio
 
 - For exact local before/after evidence, use `observe.frames` for up to 12 samples. `region` is in output pixels of the fully composed shot. `compareToJobId` pairs identical sample/scope/camera/output requests in the same Project instance. Do not infer pixels when an old artifact has expired.
