@@ -407,3 +407,54 @@ it('does not seed a changed delivery copy or changed native alias, and keeps par
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it.each([false, true])('rechecks an acknowledged no-change prerequisite against the reopened title (saved=%s)', async (saveTitle) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-no-change-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const root = (await projects.create(path.join(dir, 'original.pandastage'), { name: '原件' })).projectRoot;
+    const original = (await projects.openReadOnly(root)).project;
+    const project = new DialogueService().create({ ...buildProject(), id: original.id }, {
+      shotId: IDS.shot, speakerType: 'narrator', text: '原对白', pointTimeMs: 250,
+    });
+    const dialogueId = project.shots[0]!.dialogues[0]!.id;
+    await projects.save(root, project);
+    editorProjectStore.open(root, project);
+    const desired = '已在编辑器改名';
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => ({ ...shot, name: desired })) }));
+    let interrupted!: () => void;
+    const paused = new Promise<void>(resolve => { interrupted = resolve; });
+    wire = await openRecoveryWire(dir, project.id, {
+      beforeApply: goal => { if (goal === 'interruption') { interrupted(); return false; } return true; },
+    });
+    const operationId = randomUUID();
+    const script = { units: [
+      revisionUnit('nochange', { kind: 'shot-title' }, desired),
+      revisionUnit('interruption', { kind: 'shot-title' }, '不可重发'),
+      revisionUnit('dialogue', { kind: 'dialogue-text', dialogueId }, '只有前置已存才修改', ['nochange']),
+      revisionUnit('independent', rootXAt(500), 70),
+    ] };
+    await wire.run('production.submit', { operationId, session: wire.session(), durable: true,
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, script });
+    await paused;
+    if (saveTitle) await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const dispatched: string[] = [];
+    wire = await openRecoveryWire(dir, project.id, { beforeApply: goal => { dispatched.push(goal); return true; } });
+    const parameters = { operationId, session: wire.session() };
+    const reconciled = await wire.run('production.reconcile', parameters);
+    expect(reconciled.data).toMatchObject({ eligible: saveTitle ? ['dialogue', 'independent'] : ['independent'],
+      units: expect.arrayContaining([expect.objectContaining({ id: 'nochange', state: saveTitle ? 'verified' : 'unknown' })]) });
+    await wire.run('production.resume', { ...parameters, expectedRevision: 0 });
+    await expect.poll(() => dispatched).toEqual(saveTitle ? ['dialogue', 'independent'] : ['independent']);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text)
+      .toBe(saveTitle ? '只有前置已存才修改' : '原对白');
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

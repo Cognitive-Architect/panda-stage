@@ -1,4 +1,4 @@
-import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
+import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -820,7 +820,8 @@ export async function startDesktopAutomation(options: {
         try { proof = { kind: 'export', file: output.data.outputPath, identity: await productionOutputIdentity(output.data.outputPath), jobId: step.exportJobId }; }
         catch { /* No exact output evidence. Never replay the unit. */ }
       } else if ('revise' in unit || 'script' in unit) {
-        if (result.data.changed === false) proof = { kind: 'no-change' };
+        if (result.data.changed === false) proof = 'revise' in unit
+          ? productionDirectorNoChangeProof(result.data.revisionEvidence) : { kind: 'no-change' };
         else if ('revise' in unit && step.directorReviewId && step.revision !== undefined) proof = {
           kind: 'director', reviewId: step.directorReviewId, sessionId: job.session.sessionId, instanceId: job.session.instanceId,
           beforeRevision, afterRevision: step.revision,

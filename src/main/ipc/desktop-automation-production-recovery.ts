@@ -6,6 +6,7 @@ import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
@@ -16,6 +17,7 @@ const UnitState = z.enum(['pending', 'in-flight', 'unknown', 'failed', 'cancelle
 const FileIdentity = z.strictObject({ size: z.string(), mtime: z.string(), ctime: z.string(), inode: z.string(), device: z.string() });
 const Proof = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('no-change') }),
+  z.strictObject({ kind: z.literal('director-no-change'), targetEvidence: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ kind: z.literal('director'), reviewId: z.uuid(), sessionId: z.uuid(), instanceId: z.number(),
     beforeRevision: z.number(), afterRevision: z.number() }),
   z.strictObject({ kind: z.literal('shots'), ids: z.array(z.uuid()).min(1).max(64) }),
@@ -110,6 +112,13 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
 
+/** A proved no-op still depends on the selected result being durable. */
+export function productionDirectorNoChangeProof(evidence: unknown): ProductionRecoveryProof | undefined {
+  const observed = z.object({ before: z.string(), after: z.string() }).safeParse(evidence);
+  if (!observed.success || observed.data.before !== observed.data.after) return undefined;
+  return { kind: 'director-no-change', targetEvidence: digest(observed.data.after) };
+}
+
 // Titles are shared across alternate takes. Dialogue and keys belong to
 // the selected take; null is the explicit identity of a Shot without takes.
 export function productionRevisionTakeOwner(project: Project, revision: DirectorUnitRevision) {
@@ -158,10 +167,11 @@ export function productionRestartState(status: ProductionRecoveryJournal['status
 }
 
 export async function verifyProductionRecoveryProof(proof: ProductionRecoveryProof, project: Project,
-  readDirector: (reviewId: string) => Promise<DirectorReceipt>): Promise<boolean> {
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>, revision?: DirectorUnitRevision): Promise<boolean> {
   try {
     switch (proof.kind) {
-      case 'no-change': return true; // Recorded, authenticated no-op; not an inferred equal value.
+      case 'no-change': return !revision; // Legacy revision no-ops lack durable target evidence.
+      case 'director-no-change': return !!revision && proof.targetEvidence === digest(observeDirectorUnitTarget(project, revision));
       case 'director': {
         const receipt = await readDirector(proof.reviewId);
         const capture = receipt.capture;
@@ -250,10 +260,10 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         }
       }
       const ownerMatches = !revision || row.takeOwner === productionRevisionTakeOwner(project, revision);
-      const proofProject = revision && row.state === 'settled' && row.proof?.kind === 'director' && ownerMatches
+      const proofProject = revision && row.state === 'settled' && (row.proof?.kind === 'director' || row.proof?.kind === 'director-no-change') && ownerMatches
         ? await withoutVerifiedWrites(revision, id => dependencies.get(id)?.has(row.id) === true) : project;
       const verified = row.state === 'settled' && row.step && row.proof && ownerMatches && proofProject &&
-        recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt);
+        recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt, revision);
       // Only records validated by the original native writer are ever seeded.
       const prior = row.step;
       const state = verified ? 'verified' as const : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' as const : row.state;
