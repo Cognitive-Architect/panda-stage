@@ -43,7 +43,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 普通前景图片可用 `layer.keyframe` 的 `upsert-many` 一次写入多段原生表演。局部返工用 `edit:{kind:"replace-authored",keys:[{timeMs,expectedValues,values}]}`：只替换列出的既有图层根键数值；新旧必须列出相同属性，任一所列原生数值与预期不符（包括键不存在）就拒绝整次写入。其他键和曲线参数保留，相邻区间的插值结果仍可能随数值改变。可在正式版本读取或核对后重新挑选要修改的键，不要改用普通 upsert 强行覆盖。一次修改对应一次 Undo。
 
-百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。工程修订变化后不会在另一版上继续生成；这是会话内的显式分批入口，不会自主后台续作。
+百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。默认是会话内的显式分批。登记时也可指定 `autoAdvance:true`，编辑器按小批轮流推进已登记候选；本次命令返回或请求方断开后，仍在线的同一编辑器会话可以完成余下各批。用 `batch-status` 查看 `autoStatus`：`completed` 指无待处理项（失败数另列），修订变化时停止在 `stopped-revision`，不拿新版本替代旧基线。释放排练组可停止后续推进。不会自动采纳，也不会在编辑器重启后自动重放。
 
 连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
 

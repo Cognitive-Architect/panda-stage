@@ -12,6 +12,7 @@ import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSplice
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -45,6 +46,9 @@ type Candidate = { id: string; label: string; version: number; parentIds: string
 type BatchRow = { id: string; label: string; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
+type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
+type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']> };
+
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -57,11 +61,12 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
-  batch?: { rows: BatchRow[]; signature: string };
+  batch?: { rows: BatchRow[]; signature: string; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
+  readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   prepareConfirmation?: true;
   voiceLevelVerified?: true;
@@ -74,6 +79,60 @@ const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 const BATCH_ROW_COST = 256;
 let boundProject: Command['session'] | undefined;
+let batchTurn: ReturnType<typeof setTimeout> | undefined;
+let lastRunBatchId: string | undefined;
+const AUTO_BATCH_TURN_MS = 24;
+const AUTO_BATCH_ITEMS_PER_TURN = 2;
+
+function scheduleRehearsalBatchTurn() {
+  if (batchTurn !== undefined || ![...sets.values()].some(set => set.batch?.runner)) return;
+  batchTurn = setTimeout(() => {
+    batchTurn = undefined;
+    const active = [...sets.values()].filter(set => set.batch?.runner);
+    if (!active.length) return;
+    const previous = active.findIndex(set => set.id === lastRunBatchId);
+    const set = active[(previous + 1) % active.length]!;
+    lastRunBatchId = set.id;
+    const batch = set.batch!;
+    const runner = batch.runner!;
+    const finish = (status: AutoBatchStatus) => {
+      batch.autoStatus = status;
+      delete batch.runner;
+    };
+    try {
+      const live = runner.readLive();
+      if (!live || live.instanceId !== runner.session.instanceId || live.project.id !== runner.session.projectId ||
+          boundProject?.sessionId !== runner.session.sessionId || boundProject.projectId !== runner.session.projectId ||
+          boundProject.instanceId !== runner.session.instanceId) {
+        finish('stopped-session');
+      } else if (live.revision !== set.revision) {
+        finish('stopped-revision');
+      } else {
+        const candidateIds = batch.rows.filter(row => row.status === 'pending')
+          .slice(0, AUTO_BATCH_ITEMS_PER_TURN).map(row => row.id);
+        if (candidateIds.length) {
+          const response = executeDesktopRehearsal({ name: 'rehearsal', session: runner.session,
+            action: { kind: 'batch-advance', setId: set.id, expectedRevision: set.revision, candidateIds },
+          }, {
+            current: live,
+            edit: (project, operation) => {
+              if (operation.name !== 'layer.keyframe') throw new Error('Only registered native keyframes may advance.');
+              return applyDesktopLayerKeyframe(project, operation).project;
+            },
+            preview: () => false,
+            commit: () => { throw new Error('Background rehearsal must never edit the formal Project.'); },
+          });
+          if (!response.ok) finish('stopped-error');
+        }
+        if (batch.runner && !batch.rows.some(row => row.status === 'pending')) finish('completed');
+      }
+    } catch {
+      finish('stopped-error');
+    } finally {
+      scheduleRehearsalBatchTurn();
+    }
+  }, AUTO_BATCH_TURN_MS);
+}
 
 function imageLayerBindings(shots: Project['shots'], imageIds: ReadonlySet<string>) {
   return shots.flatMap(shot => shot.layers.flatMap(layer =>
@@ -267,6 +326,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   function batchProgress(set: Set) {
     const rows = set.batch!.rows;
     return { setId: set.id, revision: set.revision, total: rows.length,
+      ...(set.batch!.autoStatus && { autoStatus: set.batch!.autoStatus }),
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
@@ -538,6 +598,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             operation.name !== 'layer.keyframe' || !action.shotIds.includes(operation.shotId)))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的图层关键帧。' };
       }
+      if (action.autoAdvance && !editor.readLive)
+        return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
       const rows: BatchRow[] = action.variants.map(({ label, operations }) => ({
         id: crypto.randomUUID(), label, operations, cost: BATCH_ROW_COST + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
@@ -545,7 +607,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature } };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+      if (action.autoAdvance && editor.readLive) {
+        set.batch!.autoStatus = 'running';
+        set.batch!.runner = { session, readLive: editor.readLive };
+      }
       sets.set(set.id, set);
+      scheduleRehearsalBatchTurn();
       return result({ status: 'batch-registered', ...batchProgress(set) });
     }
 

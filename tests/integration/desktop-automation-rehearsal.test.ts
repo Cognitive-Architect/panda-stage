@@ -1,6 +1,6 @@
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -612,4 +612,56 @@ it('prepares 100 ordinary-image variations in one bounded set and resolves only 
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
   run({ kind: 'release', setId: planId });
+});
+
+it('advances a registered batch without further requests and stops before crossing a live revision', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  editorProjectStore.open('flash-auto-batch.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const run = (action: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    const answer = executeDesktopAutomation(request, () => false);
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.data;
+  };
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  const register = (planId: string) => run({ kind: 'start-batch', planId, autoAdvance: true,
+    expectedRevision: initial.revision, goal: '用户断线后仍完成已登记的普通图尝试', shotIds: [IDS.shot],
+    variants: Array.from({ length: 6 }, (_, index) => ({ label: '第 ' + index + ' 版', operations: [{
+      name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': index + 1 } },
+    }] })),
+  });
+  const status = (setId: string) => run({ kind: 'batch-status', setId });
+  try {
+    expect(register(ids[0]!)).toMatchObject({ autoStatus: 'running', pending: 6, ready: 0 });
+    expect(register(ids[0]!)).toMatchObject({ autoStatus: 'running', pending: 6, ready: 0 });
+    expect(register(ids[1]!)).toMatchObject({ autoStatus: 'running', pending: 6, ready: 0 });
+    await vi.advanceTimersByTimeAsync(24);
+    expect(status(ids[0]!)).toMatchObject({ autoStatus: 'running', pending: 4, ready: 2 });
+    expect(status(ids[1]!)).toMatchObject({ autoStatus: 'running', pending: 6, ready: 0 });
+    await vi.advanceTimersByTimeAsync(24);
+    expect(status(ids[1]!)).toMatchObject({ autoStatus: 'running', pending: 4, ready: 2 });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(status(ids[0]!)).toMatchObject({ autoStatus: 'completed', pending: 0, ready: 6 });
+    expect(status(ids[1]!)).toMatchObject({ autoStatus: 'completed', pending: 0, ready: 6 });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    expect(register(ids[2]!)).toMatchObject({ autoStatus: 'running', pending: 6 });
+    await vi.advanceTimersByTimeAsync(24);
+    editorProjectStore.editProject(value => ({ ...value, name: '导演先继续编辑了' }), '保留新修订');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(status(ids[2]!)).toMatchObject({ autoStatus: 'stopped-revision', pending: 4, ready: 2 });
+    expect(editorProjectStore.getSnapshot()?.project.name).toBe('导演先继续编辑了');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    for (const setId of ids) {
+      try { run({ kind: 'release', setId }); } catch { /* Registration may not have completed. */ }
+    }
+    vi.useRealTimers();
+  }
 });

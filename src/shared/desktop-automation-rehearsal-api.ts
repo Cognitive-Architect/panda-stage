@@ -224,7 +224,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
-      variants: z.array(variant).min(1) }),
+      variants: z.array(variant).min(1), autoAdvance: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
