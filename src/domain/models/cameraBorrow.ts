@@ -7,6 +7,7 @@ const Size = z.strictObject({ width: z.int().positive().max(32_768), height: z.i
 const Pair = z.tuple([Time, Time]).refine(([a, b]) => a < b, 'Two ordered cuts are required.');
 const Sample = z.strictObject({ timeMs: Time, u: z.number().min(-8).max(9), v: z.number().min(-8).max(9),
   zoom: z.number().gt(0).max(32), rotationDeg: z.number().min(-360).max(360), holdToNext: z.literal(true).optional() });
+const ReferenceSample = Sample.extend({ startsFullWeight: z.literal(true).optional() });
 export const SavedCameraSelectionSchema = z.strictObject({
   kind: z.literal('saved-camera'), sourceToken: IdSchema.optional(), sequenceId: IdSchema.optional(),
   firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema,
@@ -38,7 +39,7 @@ export const CameraBorrowReferenceSchema = z.strictObject({
   sourceFoot: z.strictObject({ side: z.enum(['left', 'right']), phase: FootContactPhaseSchema }).optional(),
   anchors: z.tuple([IdSchema, IdSchema, IdSchema]).optional(),
   labels: z.tuple([z.string().min(1).max(300), z.string().min(1).max(300), z.string().min(1).max(300)]),
-  segmentSamples: z.tuple([z.array(Sample).min(1).max(24), z.array(Sample).min(1).max(24), z.array(Sample).min(1).max(24)]),
+  segmentSamples: z.tuple([z.array(ReferenceSample).min(1).max(24), z.array(ReferenceSample).min(1).max(24), z.array(ReferenceSample).min(1).max(24)]),
 }).refine(value => value.startMs <= value.anchorMs && value.anchorMs < value.endMs &&
   value.startMs < value.cuts[0] && value.cuts[1] < value.endMs);
 export const CameraBorrowReceiptSchema = z.strictObject({

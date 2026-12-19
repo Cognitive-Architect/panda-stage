@@ -75,7 +75,11 @@ function effectiveOverrideBlends(active: ShotCameraOverride) {
   const totalBlend = rawIn + rawOut;
   const scale = totalBlend > length ? length / totalBlend : 1;
   return { blendInMs: rawIn * scale, blendOutMs: rawOut * scale };
+}
 
+export function fullManualCameraInterval(override: ShotCameraOverride) {
+  const { blendInMs, blendOutMs } = effectiveOverrideBlends(override);
+  return { startMs: override.startMs + blendInMs, endMs: override.endMs - blendOutMs };
 }
 
 /** True only where the formal camera uses the manual pose throughout [startMs, endMs). */
@@ -86,9 +90,7 @@ export function hasFullManualCameraCoverage(camera: Shot['camera'], startMs: num
   // plateaus may cover a single held key without a blend in between.
   let coveredUntil = startMs;
   for (const override of camera.overrides ?? []) {
-    const { blendInMs, blendOutMs } = effectiveOverrideBlends(override);
-    const fullFrom = override.startMs + blendInMs;
-    const fullUntil = override.endMs - blendOutMs;
+    const { startMs: fullFrom, endMs: fullUntil } = fullManualCameraInterval(override);
     if (fullUntil <= coveredUntil) continue;
     if (fullFrom > coveredUntil) return false;
     coveredUntil = fullUntil;

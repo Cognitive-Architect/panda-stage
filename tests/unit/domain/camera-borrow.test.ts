@@ -174,3 +174,32 @@ it('does not author pure holds while the hybrid camera is fading', () => {
   expect(before.every(sample => !sample.holdToNext)).toBe(true);
   expect(new Set(before.map(sample => sample.u)).size).toBeGreaterThan(1);
 });
+
+it.each([125, 134])('keeps a hybrid hold after the %s ms fade-in and before the cut', blendInMs => {
+  const { old, target, source, match } = cameraBorrowFixture();
+  const fixture = ProjectSchema.parse({ ...old, shots: old.shots.map((shot, i) => i ? shot : { ...shot,
+    camera: { mode: 'hybrid', overrides: [{ id: randomUUID(), startMs: 0, endMs: 1000,
+      blendInMs, blendOutMs: 0, easingIn: 'linear' }], keys: [
+      { timeMs: 0, centerX: 740, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' },
+      { timeMs: 500, centerX: 860, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+    ] } }) });
+  const reference = cameraBorrowReference(fixture, source);
+  const first = reference.segmentSamples[0];
+  expect(first.find(sample => sample.timeMs === 0)?.holdToNext).toBeUndefined();
+  expect(first.find(sample => sample.timeMs === blendInMs)?.holdToNext).toBe(true);
+  const destination = structuredClone(target);
+  destination.editorialSequences![0]!.occurrences[0]!.sourceInMs = 0;
+  const plan = planCameraBorrow(destination, reference, { ...match, markerId: undefined, manualTargetMs: 1500 });
+  if (plan.status !== 'planned') throw new Error(plan.reason);
+  const span = editorialClock(editorialView(plan.project, plan.sequenceId)).spans[0]!;
+  const phase = plan.targetAnchorMs - reference.anchorMs;
+  const at = (timeMs: number) => evaluateManualCamera(span.shot, timeMs);
+  const hold = at(phase + 250).centerX;
+  const cut = frameTimeMs(12);
+  expect(at(span.sourceInMs).centerX).not.toBe(hold);
+  if (blendInMs > 125) expect(at(phase + 125).centerX).not.toBe(hold);
+  expect(at(phase + 167).centerX).toBe(hold);
+  expect(at(phase + 458).centerX).toBe(hold);
+  expect(at(cut - 1).centerX).toBe(hold);
+  expect(at(cut).centerX).toBeGreaterThan(hold);
+});

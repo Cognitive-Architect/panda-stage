@@ -8,11 +8,11 @@ import { assertShotEditable } from '../models/shotFinal';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
-import { hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
+import { fullManualCameraInterval, hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
 import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
 import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
-import { resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { saveEditorialSequence } from './EditorialSequenceService';
 
@@ -76,10 +76,21 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
   if (!anchorSpan || !anchor || !inSource(anchorSpan, anchor.timeMs)) throw new Error('原标记不在选中三段的实际放映范围内。');
   const sampleSpan = (span: EditorialSpan): Sample[] => {
     const camera = prepareShotCamera(saved, span.shot, 'static');
-    const cameraKeys = shotWithRetainedInterpolation(span.shot).camera?.keys ?? [];
+    const authoredCamera = shotWithRetainedInterpolation(span.shot).camera;
+    const cameraKeys = authoredCamera?.keys ?? [];
     const interior = cameraKeys.filter(key => key.timeMs > span.sourceInMs && key.timeMs < span.sourceOutMs - 1);
     if (interior.length > 20) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
+    const fullWeightIntervals = authoredCamera?.mode === 'hybrid'
+      ? (authoredCamera.overrides ?? []).map(fullManualCameraInterval).filter(row => row.startMs < row.endMs) : [];
+    const within = (ms: number) => ms > span.sourceInMs && ms < span.sourceOutMs - 1;
+    const fullStarts = new Set(fullWeightIntervals.map(row => Math.ceil(row.startMs)).filter(within));
+    const fullEnds = fullWeightIntervals.map(row => row.endMs);
+    const beforeFullStarts = [...fullStarts].map(ms => {
+      const nearestFrame = frameIndexForTimeMs(ms, saved.fps);
+      return frameTimeMs(frameTimeMs(nearestFrame, saved.fps) < ms ? nearestFrame : nearestFrame - 1, saved.fps);
+    }).filter(within);
     const authored = new Set([span.sourceInMs, Math.floor((span.sourceInMs + span.sourceOutMs) / 2),
+      ...fullStarts, ...beforeFullStarts, ...fullEnds.map(Math.floor).filter(within),
       ...interior.flatMap(key => [key.timeMs - 1, key.timeMs]), span.sourceOutMs - 1]);
     if (authored.size > 24) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
     const projected = new Map<number, Sample>();
@@ -90,12 +101,14 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
       // A pre-cut 1 ms sample can collapse into the cut's output frame.
       // Carry the genuine hold on earlier samples so it cannot become a pan.
       const previous = [...cameraKeys].reverse().find(key => key.timeMs <= ms);
-      const until = Math.min(cameraKeys.find(key => key.timeMs > ms)?.timeMs ?? span.sourceOutMs, span.sourceOutMs);
+      const until = Math.min(cameraKeys.find(key => key.timeMs > ms)?.timeMs ?? span.sourceOutMs,
+        fullEnds.find(boundary => boundary > ms) ?? span.sourceOutMs, span.sourceOutMs);
       const holdToNext = previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier &&
         hasFullManualCameraCoverage(span.shot.camera, ms, until);
       projected.set(timeMs, { timeMs, u: (sample?.centerX ?? saved.width / 2) / saved.width,
         v: (sample?.centerY ?? saved.height / 2) / saved.height, zoom: sample?.zoom ?? 1,
-        rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0), ...(holdToNext && { holdToNext: true }) });
+        rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0), ...(holdToNext && { holdToNext: true }),
+        ...(fullStarts.has(ms) && { startsFullWeight: true }) });
     }
     return [...projected.values()];
   };
@@ -172,7 +185,12 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
     const first = starts[index]!, stop = ends[index]!;
     const poses = new Map<number, Sample>([[first, samples[0]!]]);
     for (const sample of samples.slice(1)) {
-      const mapped = quantize(clock(sample.timeMs));
+      const clockMs = clock(sample.timeMs);
+      let mapped = quantize(clockMs);
+      if (sample.startsFullWeight && mapped < clockMs) {
+        // A fade completing between frames cannot become fully manual on the prior frame.
+        mapped = frameTimeMs(frameIndexForTimeMs(mapped, project.fps) + 1, project.fps);
+      }
       if (mapped > first && mapped < stop) {
         if (poses.has(mapped)) skippedSamples++;
         poses.set(mapped, sample);
