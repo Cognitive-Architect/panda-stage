@@ -3,10 +3,12 @@ import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../../src/domain';
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../../src/domain/services/EditorialCameraCutService';
 import { editShotTake } from '../../../src/domain/services/ShotTakeService';
+import { shotTakeOverrides } from '../../../src/domain/services/RehearsalChanges';
+import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
-import { prepareShotCamera } from '../../../src/domain/shot-camera';
+import { evaluateManualCamera, prepareShotCamera } from '../../../src/domain/shot-camera';
 import { resolveExportScope } from '../../../src/shared/export-types';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
@@ -140,4 +142,25 @@ it('retimes one of two keys without touching the other and refuses a changed ori
   expect(getCamera(revised)).toEqual(before);
   expect(() => editSceneCut(revised, request)).toThrow('来源机位已改变');
   expect(getCamera(revised)).toEqual(before);
+});
+
+it('keeps a moving saved lens through the whole selected segment without altering the audio source', () => {
+  const { base, input } = sceneCameraCutFixture();
+  const angle = input.angles.find(row => row.angle === 'reaction')!;
+  const source = base.shots[0]!;
+  const lens = { ...source, camera: { mode: 'manual' as const, keys: [
+    { timeMs: 0, centerX: 700, centerY: 450, zoom: 1.1, rotationDeg: 0, interpolationToNext: 'linear' as const },
+    { timeMs: 1600, centerX: 1000, centerY: 480, zoom: 1.3, rotationDeg: 0, interpolationToNext: 'linear' as const },
+  ] } };
+  const withMotion = ProjectSchema.parse({ ...base, shotTakes: base.shotTakes!.map(row => ({
+    ...row, takes: row.takes.map(take => take.id === angle.takeId ? { ...take, overrides: shotTakeOverrides(source, lens) } : take),
+  })) });
+  const plan = planSceneCuts(withMotion, input);
+  const lensAt = (time: number) => evaluateManualCamera(mapProjectTime(editorialView(plan.project, plan.sequenceIds[0]), 1725).shot!, time);
+  for (const frame of [24, 28, 32, 35]) {
+    expect(lensAt(frameTimeMs(frame))).toEqual(evaluateManualCamera(lens, frameTimeMs(frame)));
+  }
+  expect(lensAt(1000)).not.toEqual(lensAt(1250));
+  expect(plan.project.shots).toEqual(withMotion.shots);
+  expect(loadSceneCutComparison(plan.project, plan.sequenceIds[0]).sharesOriginalAudioSchedule).toBe(true);
 });

@@ -10,7 +10,7 @@ import { editorialClock, editorialSequence, editorialView } from '../selectors/e
 import { editorialTimeForSource } from '../selectors/editorialTiming';
 import { mapProjectTime } from '../selectors/projectTime';
 import { prepareShotCamera } from '../shot-camera';
-import { resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 
@@ -40,7 +40,7 @@ function locate(project: Project, sequenceId: string, occurrenceId: string) {
 }
 
 function angleSamplers(project: Project, source: Shot, performance: Shot, angles: SceneCutReceipt['angles']) {
-  const samplers = new Map<SceneAngle, ReturnType<typeof prepareShotCamera>>();
+  const samplers = new Map<SceneAngle, { read: ReturnType<typeof prepareShotCamera>; moves: boolean }>();
   const lenses: { angle: SceneAngle; camera: Shot['camera'] }[] = [];
   const takeSet = project.shotTakes?.find(row => row.shotId === source.id);
   for (const angle of angles) {
@@ -54,7 +54,9 @@ function angleSamplers(project: Project, source: Shot, performance: Shot, angles
       throw new Error('反应或手部没有可用的已存机位；请选实有机位或列为补拍，不假造画面。');
     }
     lenses.push({ angle: angle.angle, camera: shot.camera });
-    samplers.set(angle.angle, prepareShotCamera(project, shot, 'static'));
+    samplers.set(angle.angle, { read: prepareShotCamera(project, shot, 'static'),
+      moves: shot.camera?.mode === 'hybrid' || shot.camera?.mode === 'speaker-focus' ||
+        (shot.camera?.mode === 'manual' && shot.camera.keys.length > 1) });
   }
   return { samplers, sourceCameraDigest: fingerprint({ width: project.width, height: project.height, lenses }) };
 }
@@ -77,18 +79,39 @@ function cameraTrack(project: Project, location: ReturnType<typeof locate>, angl
   if (recipe.soundNotes?.some(row => row.sourceTimeMs < span.sourceInMs || row.sourceTimeMs >= span.sourceOutMs))
     throw new Error('声画错开记录必须属于选择的引用。');
   const picks = [{ angle: recipe.firstAngle, sourceTimeMs: span.sourceInMs }, ...ordered];
-  const keys: ShotCameraKey[] = picks.map(({ angle, sourceTimeMs }, index) => {
+  const before = existing && [{ angle: existing.receipt.firstAngle, sourceTimeMs: span.sourceInMs }, ...existing.receipt.cuts];
+  const keys: ShotCameraKey[] = picks.flatMap(({ angle, sourceTimeMs }, index): ShotCameraKey[] => {
     const keyTimeMs = index === 0 ? 0 : sourceTimeMs;
-    // A cut edit updates only the edited key; hybrid framing can depend on live scene resources.
-    const prior = existing && (index === 0 || sourceTimeMs !== existing.editedTimeMs)
-      ? existing.keys.find(row => row.timeMs === keyTimeMs) : undefined;
-    if (prior) return prior;
-    const sample = samplers.get(angle);
-    if (!sample) throw new Error('请求的机位缺失；请改选现有机位或先补拍。');
-    const pose = sample(sourceTimeMs) ?? { centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0 };
-    // The first frame defines the held opening lens. There is no audio cut here.
-    return { centerX: pose.centerX, centerY: pose.centerY, zoom: pose.zoom, rotationDeg: pose.rotationDeg ?? 0,
-      timeMs: keyTimeMs, interpolationToNext: 'step' };
+    const endMs = picks[index + 1]?.sourceTimeMs ?? span.sourceOutMs;
+    const previous = before?.findIndex(row => row.sourceTimeMs === sourceTimeMs && row.angle === angle) ?? -1;
+    // Preserve an unchanged neighboring segment; changing its boundary only
+    // resamples that segment from the same already-approved source.
+    const fixed = existing && before && previous >= 0 && sourceTimeMs !== existing.editedTimeMs &&
+      endMs === (before[previous + 1]?.sourceTimeMs ?? span.sourceOutMs)
+      ? existing.keys.filter(row => row.timeMs >= keyTimeMs && row.timeMs < endMs) : [];
+    if (fixed.length) return fixed;
+    const lens = samplers.get(angle);
+    if (!lens) throw new Error('请求的机位缺失；请改选现有机位或先补拍。');
+    const pose = (time: number) => {
+      const sample = lens.read(time);
+      return { centerX: sample?.centerX ?? project.width / 2, centerY: sample?.centerY ?? project.height / 2,
+        zoom: sample?.zoom ?? 1, rotationDeg: sample?.rotationDeg ?? 0 };
+    };
+    let last = pose(sourceTimeMs);
+    const sampled: ShotCameraKey[] = [{ ...last, timeMs: keyTimeMs, interpolationToNext: 'step' }];
+    if (!lens.moves) return sampled;
+    const first = frameIndexForTimeMs(sourceTimeMs, project.fps);
+    const endFrame = frameIndexForTimeMs(endMs, project.fps);
+    if (endFrame - first > 720) throw new Error('移动机位段超过本次可保留的 720 帧；请先缩短该段再试。');
+    for (let frame = first; frame <= endFrame; ++frame) {
+      const timeMs = frameTimeMs(frame, project.fps);
+      if (timeMs <= sourceTimeMs || timeMs >= endMs) continue;
+      const next = pose(timeMs);
+      if (same(last, next)) continue;
+      sampled.push({ ...next, timeMs, interpolationToNext: 'step' });
+      last = next;
+    }
+    return sampled;
   });
   return { track: { mode: 'manual' as const, keys }, ordered, sourceCameraDigest };
 }
