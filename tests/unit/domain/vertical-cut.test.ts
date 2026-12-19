@@ -24,6 +24,8 @@ function verticalFixture() {
     { id: rightId, shotId: right.id, sourceInMs: 100, sourceOutMs: 1100, dialogueOffsetMs: 60 },
     { id: otherId, shotId: other.id, sourceInMs: 200, sourceOutMs: 1600 },
   ], markers: [{ id: markerId, occurrenceId: rightId, timeMs: 1420, label: '原剪辑标记' }],
+  reveals: [{ id: randomUUID(), name: '揭晓', audienceTargetMs: 1420, happens: { kind: 'frame', occurrenceId: rightId,
+    shotId: right.id, sourceTimeMs: 320 }, knowledge: [], evidence: [], reactions: [] }],
   subtitleCues: [{ id: randomUUID(), text: '别看我', startMs: 980, endMs: 1200 }, { id: lateCueId, text: '哥看见没', startMs: 1200, endMs: 1500 }],
   audioMix: { buses: { dialogue: { gain: .95 }, music: { gain: .34 } } }, range: { startMs: 60, endMs: 2600 } });
   const input = { sourceSequenceId: sequenceId, leftId, rightId, name: '竖屏复查', orientation: 'portrait' as const,
@@ -61,6 +63,7 @@ it('keeps horizontal output, two cuts and all sound offsets independent, and rem
   expect(result.occurrences[2]?.dialogueOffsetMs).toBe(60);
   expect(result.subtitleCues?.find(row => row.id === lateCueId)).toMatchObject({ startMs: 1600, endMs: 1900 });
   expect(result.markers?.find(row => row.id === markerId)?.timeMs).toBe(1820);
+  expect(result.reveals?.[0]).toEqual({ ...project.editorialSequences![0]!.reveals![0], audienceTargetMs: 1820 });
   expect(result.audioMix).toEqual(project.editorialSequences![0]!.audioMix);
   const landscape = verticalCutPreview(reopened, fork.sequenceId, false), portrait = verticalCutPreview(reopened, fork.sequenceId, true);
   expect(landscape.project.activeEditorialSequenceId).toBe(sequenceId);
@@ -69,11 +72,18 @@ it('keeps horizontal output, two cuts and all sound offsets independent, and rem
   expect(portrait.range).toEqual({ startMs: 200, endMs: 2600 });
   expect(editorialClock(editorialView(reopened, fork.sequenceId)).spans.map(row => row.startMs)).toEqual([0, 1200, 1600, 2600]);
   const edited = saveEditorialSequence(reopened, { ...result, name: '后续重命名保留' });
+  const inside = saveEditorialSequence(edited, { ...result, reveals: result.reveals!.map(row => ({ ...row, audienceTargetMs: 1300 })) });
+  expect(() => removeVerticalInsert(inside, fork.sequenceId, staged.occurrenceId)).toThrow('揭晓点在补镜里');
+  const linked = saveEditorialSequence(edited, { ...result, reveals: result.reveals!.map(row => ({ ...row, happens: {
+    kind: 'frame', occurrenceId: staged.occurrenceId, shotId: insert.id, sourceTimeMs: 200,
+  }})) });
+  expect(() => removeVerticalInsert(linked, fork.sequenceId, staged.occurrenceId)).toThrow('补镜仍用于线索证据');
   const removed = removeVerticalInsert(edited, fork.sequenceId, staged.occurrenceId);
   const compare = removed.editorialSequences!.find(row => row.id === fork.sequenceId)!;
   expect(compare.name).toBe('后续重命名保留');
   expect(compare.occurrences).toEqual(fork.project.editorialSequences![1]!.occurrences);
   expect(compare.subtitleCues).toEqual(fork.project.editorialSequences![1]!.subtitleCues);
+  expect(compare.reveals).toEqual(project.editorialSequences![0]!.reveals);
   expect(compare.markers).toEqual(fork.project.editorialSequences![1]!.markers);
   expect(removed.editorialSequences![0]).toEqual(project.editorialSequences![0]);
   expect(removed.shots).toEqual(project.shots);

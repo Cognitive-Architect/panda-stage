@@ -133,6 +133,11 @@ function shiftSequenceTail(sequence: EditorialSequence, at: number, delta: numbe
     if (inverse && row.timeMs >= at && row.timeMs < end) throw new Error('补镜区间已有新标记；请先处理这些新编辑。');
     return { ...row, timeMs: shiftStart(row.timeMs) };
   }), subtitleCues: sequence.subtitleCues?.map(interval),
+  reveals: sequence.reveals?.map(row => {
+    if (inverse && row.audienceTargetMs >= at && row.audienceTargetMs < end)
+      throw new Error('观众揭晓点在补镜里；请先移到保留的段落再撤回补镜。');
+    return { ...row, audienceTargetMs: shiftStart(row.audienceTargetMs) };
+  }),
   audioMix: mix ? { ...mix, clips: mix.clips?.map(interval) } : undefined,
   range: sequence.range ? { startMs: shiftStart(sequence.range.startMs), endMs: shiftEnd(sequence.range.endMs) } : undefined };
 }
@@ -173,6 +178,12 @@ export function removeVerticalInsert(project: Project, sequenceId: string, expec
       occurrence.transitionIn || occurrence.dialogueOffsetMs || occurrence.rehearsalDraft ||
       occurrence.selectionReason || occurrence.exchange || pair.inserted?.startMs !== insert.atMs) {
     throw new Error('补镜已更改或不再位于该切口，保留现有编辑。');
+  }
+  if (sequence.reveals?.some(row => [
+    row.happens, ...row.knowledge.map(point => point.at), ...row.evidence.map(point => point.at),
+    ...row.reactions.map(point => point.at),
+  ].some(point => 'occurrenceId' in point && point.occurrenceId === occurrence.id))) {
+    throw new Error('补镜仍用于线索证据；请先调整引用再撤回补镜。');
   }
   const nextSequence = { ...shiftSequenceTail(sequence, insert.atMs, -insert.durationMs), verticalCut: { ...receipt, insert: undefined },
     occurrences: sequence.occurrences.filter(row => row.id !== occurrence.id) };
