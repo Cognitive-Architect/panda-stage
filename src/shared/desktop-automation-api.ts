@@ -845,6 +845,8 @@ const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial
     z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional() }),
     z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
     z.strictObject({ kind: z.literal('move'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema, standaloneSoundClipId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('move-visual'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema,
+      evidenceId: z.uuid(), previewOnly: z.literal(true).optional() }),
   ]) });
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,

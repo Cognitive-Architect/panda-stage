@@ -5,7 +5,7 @@ import { occurrenceId } from '../../../src/domain/composition-audio-occurrences'
 import type { EditorialReveal } from '../../../src/domain/models/editorialReveal';
 import { editorialView } from '../../../src/domain/selectors/editorialClock';
 import { resolveEditorialAudioMix } from '../../../src/domain/selectors/editorialMix';
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal } from '../../../src/domain/services/EditorialRevealService';
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../../src/domain/services/EditorialRevealService';
 import { replaceEditorialOccurrences, saveEditorialSequence } from '../../../src/domain/services/EditorialSequenceService';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
@@ -172,3 +172,50 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders real PCM before and
     expect(rms(actualBefore, 3180)).toBeLessThan(0.001);
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 30000);
+
+it('moves the actual native visual reveal one second on one occurrence without touching the sister reaction or mix', async () => {
+  const { model, clue, sequenceId, chosen, first } = fixture();
+  const eventId = randomUUID();
+  const evidenceId = randomUUID();
+  const propLayer = IDS.layerAsset;
+  const staged = ProjectSchema.parse({ ...model, shots: model.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === propLayer ? { ...layer, visible: false } : layer),
+    timelineEvents: [...shot.timelineEvents, { id: eventId, layerId: propLayer, type: 'visibility', visible: true, startMs: 1000, endMs: 1000 }],
+  })) });
+  const saved = saveEditorialReveal(staged, sequenceId, { ...clue,
+    evidence: [...clue.evidence, { id: evidenceId, disposition: 'review', note: '独立手部遮挡解除',
+      at: { kind: 'driver', occurrenceId: chosen, shotId: IDS.shot, driver: { kind: 'event', id: eventId, edge: 'start' } } }],
+  });
+  const { evaluateShotAtTime } = await import('../../../src/domain/evaluate-shot-at-time');
+  const { mapProjectTime } = await import('../../../src/domain/selectors/projectTime');
+  const { editorialClock } = await import('../../../src/domain/selectors/editorialClock');
+  const canSee = (project: typeof model, atMs: number) => {
+    const view = editorialView(project, sequenceId), position = mapProjectTime(view, atMs);
+    if (!position.shot) throw Error('Expected selected occurrence.');
+    return evaluateShotAtTime(position.shot, position.shotLocalTimeMs, view).layers.find(row => row.id === propLayer)?.visible;
+  };
+  const move = (project: typeof model, at: number) => moveEditorialRevealVisual(project, sequenceId, clue.id, evidenceId, at);
+  const baseline = move(saved, 1900);
+  const later = move(saved, 2900);
+  const reopened = await saveAndReopenProject(later.project);
+  expect(later.firstVisibleFrame - baseline.firstVisibleFrame).toBe(24);
+  expect(canSee(saved, baseline.firstVisibleMs)).toBe(true);
+  expect(canSee(reopened, baseline.firstVisibleMs)).toBe(false);
+  expect(canSee(reopened, 2899)).toBe(false);
+  expect(canSee(reopened, later.firstVisibleMs)).toBe(true);
+  expect(canSee(reopened, 1100)).toBe(canSee(saved, 1100));
+  expect(reopened.shots).toEqual(saved.shots);
+  expect(reopened.editorialSequences![0]!.occurrences.find(row => row.id === first)).toEqual(saved.editorialSequences![0]!.occurrences.find(row => row.id === first));
+  expect(inspectEditorialReveal(reopened, sequenceId, clue.id).reactions).toEqual(inspectEditorialReveal(saved, sequenceId, clue.id).reactions);
+  expect(resolveEditorialAudioMix(editorialView(reopened, sequenceId))).toEqual(resolveEditorialAudioMix(editorialView(saved, sequenceId)));
+  expect(editorialClock(editorialView(reopened, sequenceId)).spans[1]?.shot.timelineEvents.find(row => row.id === eventId))
+    .toMatchObject({ startMs: 2000 });
+  const earlier = move(reopened, 1700);
+  expect(canSee(earlier.project, earlier.firstVisibleMs)).toBe(true);
+  expect(canSee(earlier.project, 1699)).toBe(false);
+  const shared = saveEditorialReveal(saved, sequenceId, { ...clue, evidence: saved.editorialSequences![0]!.reveals![0]!.evidence,
+    knowledge: [...clue.knowledge, { kind: 'narrator', at: saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!.at }],
+  });
+  expect(() => move(shared, 2900)).toThrow('同时是其他事实');
+  expect(() => move(saved, 900)).toThrow('同一次');
+});

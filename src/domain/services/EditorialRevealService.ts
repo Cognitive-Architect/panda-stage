@@ -1,3 +1,7 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { assertShotEditable } from '../models/shotFinal';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
+import { shotTakeOverrides } from './RehearsalChanges';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { effectDriverTime } from '../models/effectCue';
 import { EditorialRevealSchema, type EditorialReveal, type RevealPoint } from '../models/editorialReveal';
@@ -166,4 +170,82 @@ export function moveEditorialRevealSound(project: Project, sequenceId: string, c
   if (newLocation.status !== 'located' || newLocation.location.atMs !== audienceTargetMs)
     throw new Error('目标音效不能在所选点进入正式混音；旧方案保留。');
   return { project: next, affected: inspectEditorialReveal(next, sequenceId, clueId).reactions };
+}
+
+/**
+ * Occurrence-local visual gate. Only an explicit, dedicated native visibility
+ * cue backed by an independently authored image can move without guessing
+ * whether a character's pose, camera, effects or recording would be changed.
+ */
+export function moveEditorialRevealVisual(project: Project, sequenceId: string, clueId: string,
+  evidenceId: string, audienceTargetMs: number, createId = () => crypto.randomUUID()) {
+  const { sequence, view, clock } = scope(project, sequenceId);
+  const clue = sequence.reveals?.find(row => row.id === clueId);
+  const evidence = clue?.evidence.find(row => row.id === evidenceId && row.disposition === 'review');
+  const point = evidence?.at;
+  if (!clue || point?.kind !== 'driver' || point.driver.kind !== 'event' || point.driver.edge !== 'start')
+    throw new Error('请选择明确标记为观众依据的独立显示事件。');
+  const eventId = point.driver.id;
+  const span = clock.spans.find(row => row.occurrence?.id === point.occurrenceId && row.shot.id === point.shotId);
+  const picked = span?.occurrence;
+  const at = revealPlayPosition(view, audienceTargetMs);
+  const original = project.shots.find(row => row.id === point.shotId);
+  if (!span || !picked || !original || !at || at.occurrenceId !== picked.id || span.rate !== 1 || span.reverse ||
+      span.transitionMs || clock.spans[span.index + 1]?.transitionMs || picked.exchange || original.sharedSceneLink)
+    throw new Error('只调整同一次正向普通出镜内的独立显示；过渡、裁出范围、共享布景或变速出镜保持原样。');
+  assertShotEditable(project, original.id);
+  const target = span.shot.timelineEvents.find(event => event.id === eventId && event.type === 'visibility' && event.visible);
+  const layer = target && span.shot.layers.find(row => row.id === target.layerId);
+  if (!target || !layer || layer.locked || original.layers.find(row => row.id === layer.id)?.locked || layer.visible || layer.opacity <= 0 ||
+      layer.source.kind !== 'asset' || layer.id === span.shot.backgroundLayerId || !project.assets.some(asset =>
+        asset.id === (layer.source.kind === 'asset' ? layer.source.assetId : undefined) && asset.kind === 'image') ||
+      layer.maskTargets || layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment || layer.effectStack?.length || layer.adjustment || layer.particleEmitter || layer.compositionTiming ||
+      span.shot.layers.some(row => row.id !== layer.id && (row.parentLayerId === layer.id ||
+        row.parentKeys?.some(key => key.parentLayerId === layer.id) || row.maskTargets?.includes(layer.id))) ||
+      span.shot.timelineEvents.some(row => row.layerId === layer.id && row.id !== target.id &&
+        (row.type === 'visibility' || row.type === 'opacity')) ||
+      span.shot.effectCues?.some(cue => cue.anchorLayerId === layer.id || cue.sourceLayerId === layer.id || cue.layerIds.includes(layer.id) ||
+        cue.eventIds.includes(target.id) || cue.driver.kind === 'event' && cue.driver.id === target.id))
+    throw new Error('依据必须是单独的、未锁定且无关联效果的隐藏图层显示事件；人物、遮罩、背景和联动保持原样。');
+  const refers = (row: RevealPoint) => row.kind === 'driver' && row.occurrenceId === picked.id &&
+    row.driver.kind === 'event' && row.driver.id === eventId;
+  if (sequence.reveals?.some(row => refers(row.happens) || row.knowledge.some(item => refers(item.at)) ||
+      row.reactions.some(item => refers(item.at)) || row.evidence.some(item => item.id !== evidenceId && refers(item.at))))
+    throw new Error('该显示事件同时是其他事实、知情或反应的依据，不可只为观众移动。');
+  const previous = resolvePoint(view, clock, point);
+  if (previous.status !== 'located') throw new Error(previous.reason);
+  const candidate = { ...span.shot, timelineEvents: span.shot.timelineEvents.map(row => row.id === eventId
+    ? { ...target, startMs: at.sourceTimeMs, endMs: Math.max(at.sourceTimeMs, target.endMs) } : row) };
+  const isVisible = (shot: typeof candidate, timeMs: number) => {
+    const entry = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === layer.id);
+    return !!entry?.visible && entry.opacity > 0 && !entry.parentSpaceUnavailable;
+  };
+  const firstFrame = exportFrameIndexAtOrAfter(audienceTargetMs, project.fps);
+  const frameMs = exportFrameTimeMs(firstFrame, project.fps);
+  const first = revealPlayPosition(view, frameMs);
+  if (first?.occurrenceId !== picked.id || !isVisible(span.shot, previous.location.sourceTimeMs) ||
+      !isVisible(candidate, first.sourceTimeMs) || at.sourceTimeMs > span.sourceInMs && isVisible(candidate, at.sourceTimeMs - 1))
+    throw new Error('未能验证所选原生出镜的实际可见画格；旧方案保留。');
+  if (previous.location.sourceTimeMs === at.sourceTimeMs) {
+    const moved = moveEditorialReveal(project, sequenceId, clueId, audienceTargetMs);
+    return { ...moved, takeId: picked.takeId, firstVisibleMs: frameMs, firstVisibleFrame: firstFrame };
+  }
+  const id = createId();
+  const base = project.shotTakes?.find(set => set.shotId === original.id);
+  const set = base ?? { shotId: original.id, activeId: createId(), takes: [] };
+  const prior = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+  const label = '观众显示 · ' + (span.index + 1);
+  let name = label;
+  for (let i = 2; prior.some(row => row.name === name); i++) name = label + ' ' + i;
+  const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id),
+    { ...set, takes: [...prior, { id, name, overrides: shotTakeOverrides(original, candidate) }] }] };
+  const next = saveEditorialSequence(withTake, { ...sequence, reveals: sequence.reveals!.map(row =>
+    row.id === clueId ? { ...row, audienceTargetMs } : row), occurrences: sequence.occurrences.map(row =>
+    row.id !== picked.id ? row : { ...row, takeId: id, selectionReason: row.selectionReasonTakeId ? undefined : row.selectionReason,
+      selectionReasonTakeId: undefined, rehearsalDraft: undefined }) });
+  const report = inspectEditorialReveal(next, sequenceId, clueId);
+  const settled = report.evidence.find(row => row.id === evidenceId)?.resolution;
+  if (settled?.status !== 'located' || settled.location.atMs !== audienceTargetMs)
+    throw new Error('保存方案未能复现该显示时刻；旧方案保留。');
+  return { project: next, takeId: id, firstVisibleMs: frameMs, firstVisibleFrame: firstFrame, affected: report.reactions };
 }

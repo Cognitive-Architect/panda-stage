@@ -1,4 +1,4 @@
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
@@ -631,6 +631,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'save') {
         editorProjectStore.updateProject(saveEditorialReveal(current.project, sequenceId, action.clue), '记录线索知情与揭晓');
         return outcome(current.revision, { clueId: action.clue.id });
+      }
+      if (action.kind === 'move-visual') {
+        const visual = moveEditorialRevealVisual(current.project, sequenceId, action.clueId, action.evidenceId, action.audienceTargetMs);
+        const receipt = { clueId: action.clueId, takeId: visual.takeId, firstVisibleMs: visual.firstVisibleMs,
+          firstVisibleFrame: visual.firstVisibleFrame, affected: visual.affected };
+        if (action.previewOnly) {
+          const point = inspectEditorialReveal(visual.project, sequenceId, action.clueId).target;
+          const previewed = !!point && previewDraft({ ...visual.project, activeEditorialSequenceId: sequenceId }, point.shotId, 'project',
+            { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: Math.max(0, point.atMs - 600) });
+          return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+        }
+        if (visual.project !== current.project) editorProjectStore.updateProject(visual.project, '采用独立观众画面揭晓');
+        return outcome(current.revision, receipt);
       }
       const moved = action.standaloneSoundClipId
         ? moveEditorialRevealSound(current.project, sequenceId, action.clueId, action.standaloneSoundClipId, action.audienceTargetMs)

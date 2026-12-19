@@ -1,7 +1,7 @@
 import { useContext, useState } from 'react';
 import type { EditorialReveal, RevealPoint } from '../../../domain/models/editorialReveal';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
@@ -35,6 +35,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     if (!span?.occurrence) throw new Error('请选择具体的镜头引用。');
     const pin = { occurrenceId: span.occurrence.id, shotId: span.occurrence.shotId };
     if (id && kind === 'marker') return { ...pin, kind: 'driver', driver: { kind: 'marker', id } };
+    if (id && kind === 'visual') return { ...pin, kind: 'driver', driver: { kind: 'event', id, edge: 'start' } };
     if (id && kind === 'audio') return { ...pin, kind: 'audio', clipId: id };
     return { ...pin, kind: 'frame', sourceTimeMs: inputInteger(sourceTime) };
   };
@@ -57,7 +58,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     </button> : <span>无法核对：{resolution.reason}</span>;
   return <details>
     <summary>线索：人物知情与观众揭晓</summary>
-    <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。调整的是揭晓计划，不会移动镜头、录音或表情。</p>
+    <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。仅可另行试演已独立标记的显示事件／音效。</p>
     <label>线索<select value={clue?.id ?? ''} onChange={event => {
       const match = sequence?.reveals?.find(row => row.id === event.target.value);
       setSelected(event.target.value); setName(match?.name ?? ''); setTarget(match ? String(match.audienceTargetMs) : ''); setMessage('');
@@ -73,6 +74,8 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     <label>依据<select value={source} onChange={event => setSource(event.target.value)}>
       <option value="frame">人工标明源时刻</option>
       {span?.shot.timelineMarkers?.map(row => <option key={row.id} value={`marker:${row.id}`}>时间轴标记：{row.name}</option>)}
+      {span?.shot.timelineEvents.filter(row => row.type === 'visibility' && row.visible).map(row =>
+        <option key={row.id} value={`visual:${row.id}`}>独立显示：{span.shot.layers.find(item => item.id === row.layerId)?.name} · {row.startMs}ms</option>)}
       {span?.shot.audioClips.map(row => <option key={row.id} value={`audio:${row.id}`}>镜头录音：{row.name}</option>)}
       {sequence?.audioMix?.clips?.map(row => <option key={row.id} value={`mix:${row.id}`}>作品混音：{row.name}</option>)}
     </select></label>
@@ -137,6 +140,21 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
         {row.disposition === 'intentional-early' ? ' · 刻意提前' : row.finding === 'possible-spoiler' ? ' · 疑似泄底' : ''}
         {row.resolution.status === 'located' && row.resolution.basis === 'scheduled-audio' ? ' · 作品音频调度（请试听）' : ''}
         {locate(row.resolution)}
+        {row.disposition === 'review' && row.at.kind === 'driver' && row.at.driver.kind === 'event' &&
+          row.at.driver.edge === 'start' && <>
+          <button type="button" disabled={!preview} onClick={() => {
+            try {
+              const trial = moveEditorialRevealVisual(project, sequenceId, clue!.id, row.id, inputInteger(targetText));
+              const position = inspectEditorialReveal(trial.project, sequenceId, clue!.id).target;
+              if (!position || !preview?.preview(editorialView(trial.project, sequenceId), position.shotId, 'project',
+                { width: project.width, height: project.height, fit: 'contain', startTimeMs: Math.max(0, position.atMs - 600) }))
+                throw new Error('无法打开候选试播，请关闭现有试播后重试。');
+            } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
+          }}>试播独立显示改期</button>
+          <button type="button" onClick={() => edit(() =>
+            moveEditorialRevealVisual(project, sequenceId, clue!.id, row.id, inputInteger(targetText)).project,
+          '已采用这次出镜的独立显示改期，原表演与录音保留。')}>采用独立显示改期</button>
+        </>}
         <button type="button" onClick={() => save(() => ({ ...report.clue, evidence: report.clue.evidence.filter(item => item.id !== row.id) }),
           '观众依据已移除。')}>移除观众依据</button></li>)}</ul>
       <ul>{report.reactions.map(row => <li key={row.id}>依赖：{row.note} {locate(row.resolution)}

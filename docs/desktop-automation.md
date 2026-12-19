@@ -631,6 +631,9 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 
 `editorial.reveal` 使用同一工程的 `session`、`expectedRevision`、`sequenceId` 与 `action`。支持 `list`，`save { clue }`，`inspect { clueId, audition?: "earliest" | "target" }`，以及 `move { clueId, audienceTargetMs, standaloneSoundClipId? }`。工作台入口在「作品序列 → 线索：人物知情与观众揭晓」。
 
+`move-visual { clueId, evidenceId, audienceTargetMs, previewOnly?: true }` 仅接受明确登记为观众依据的独立显示事件起点。先试播再采用，只为同一正向普通出镜建立可编辑演法，验证可见画格；人物表演、知情时间、声音及其他出镜不变。整身画稿里的手、遮罩、联动、过渡及无法独立验证的来源不自动改，沿用剪辑或人工处理。
+
+
 线索包含 `id/name/happens/audienceTargetMs/knowledge/evidence/reactions`。原点可引用 `{kind:"frame",occurrenceId,shotId,sourceTimeMs}`，时间轴标记/事件 `{kind:"driver",occurrenceId,shotId,driver}`，原生镜头录音 `{kind:"audio",occurrenceId,shotId,clipId}`，或跨镜头混音 `{kind:"mix-audio",clipId}`。人物记录是 `{kind:"character",characterId,state,at,note?}`（`saw/heard/misread/pretends/unaware`），叙述者为独立的 `{kind:"narrator",at,note?}`。观众依据为 `{id,at,note,disposition:"review"|"intentional-early"}`。依赖反应/镜头为 `{id,at,note,characterId?}`，只提示这些已登记依赖。
 
 默认只移动导演的作品时间计划，不改原表演、知情、音频或剪辑。显式指定仅供观众的独立作品音效，可以同时移动该原生混音片段；不移动对白、源镜头录音、共享的知情与反应依据、或视觉镜头，不裁短。最早疑似泄底仅按人工标记和正式镜头/音频时钟排序，不推断画面含义或实际可闻性。失效的镜头引用、剪掉的点或无法按 ID 核对的音频保持不可核对，不换成同一镜头的另一重复出镜。试听使用正式序列预览，从指定点前 600ms 开始；混音存在的调度记录不等于已听到内容。
