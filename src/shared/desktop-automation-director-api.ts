@@ -3,6 +3,7 @@ import { RehearsalChangeSchema, ShotArtworkVersionsSchema } from './desktop-auto
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
 const DirectorSelectionSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive(), selectionId: z.uuid().optional() });
+const ConfirmedRehearsalSchema = z.strictObject({ setId: z.uuid(), candidateId: z.uuid(), candidateVersion: z.int().positive() });
 export type DirectorSelection = z.infer<typeof DirectorSelectionSchema>;
 export const directorSelectionKey = ({ candidateId, candidateVersion, selectionId }: DirectorSelection) =>
   `${candidateId}:${candidateVersion}${selectionId ? `:${selectionId}` : ''}`;
@@ -23,6 +24,7 @@ export const DirectorReceiptSchema = z.strictObject({
   sharedShotIds: z.array(z.uuid()).optional(),
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
+  confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   sourceSelectionIds: z.array(z.uuid().nullable()).min(1).max(512).optional(),
@@ -33,7 +35,8 @@ export const DirectorReceiptSchema = z.strictObject({
     beforeRevision: z.number().int().nonnegative(),
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
-}).refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
+}).refine(receipt => !receipt.confirmedRehearsal || (receipt.capture && !receipt.revisionOf),
+  'The original confirmation needs its editor commit proof.').refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
   'Source selection IDs must match the recorded changes.').refine(receipt => receipt.artworkVersions?.every(version =>
     receipt.shotIds.includes(version.shotId) && receipt.changes.some(({ path: [, owner] }) =>
       owner && 'id' in owner && owner.id === version.shotId)) ?? true,
@@ -53,6 +56,8 @@ export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
+    z.strictObject({ kind: z.literal('confirmation'), selection: ConfirmedRehearsalSchema,
+      afterReviewId: z.uuid().optional(), limit: z.int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),
       includeRetainedStill: z.boolean().optional(),
       receiptMode: z.enum(['brief', 'standard', 'detailed', 'diagnostic']).optional(),

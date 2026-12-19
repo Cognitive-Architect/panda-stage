@@ -13,7 +13,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdtemp, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -314,3 +314,117 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     await rm(dir, { recursive: true, force: true });
   }
 }, 10_000);
+
+it('finds the exact confirmed rehearsal after the client drops and distinguishes it from a saved result after restart', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-confirm-recover-'));
+  const root = path.join(dir, 'original.pandastage');
+  const copy = path.join(dir, 'same-id-copy.pandastage');
+  const projects = new ProjectService();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 3 };
+  let droppedClient: Socket | undefined;
+  let deferredAck: (() => void) | undefined;
+  let stop: (() => void) | undefined;
+  let confirmations = 0;
+  const sender = { id: 10, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      const acknowledge = () => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame },
+        { requestId: request.requestId, result });
+      if (request.command.name === 'rehearsal' && request.command.action.kind === 'confirm' &&
+          result.ok && result.data.status === 'confirmed' && result.data.changed) {
+        confirmations++;
+        deferredAck = acknowledge;
+        droppedClient?.destroy();
+      } else acknowledge();
+    } };
+  const start = async () => {
+    stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir,
+      appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    const descriptor = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+    return { descriptor, run: await desktopAutomationSocket(descriptor) };
+  };
+  try {
+    const { project } = await projects.create(root, { name: '确认回访' });
+    const authored = new ShotService().create(project, { name: '原镜头', durationMs: 1000 });
+    await projects.save(root, authored);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const shotId = authored.shots[0]!.id;
+    const startup = await start();
+    const { descriptor } = startup;
+    let run = startup.run;
+    const state = async () => (await run('query', { target: { kind: 'project' } })).data;
+    const before = await state();
+    const rehearsal = (await run('rehearsal', { session: before.session, action: {
+      kind: 'start', goal: '只改镜头名', shotIds: [shotId], expectedRevision: before.revision, variants: [
+        { label: '可恢复的选项', operations: [{ name: 'shot.rename', shotId, title: '新镜头' }] },
+      ],
+    } })).data;
+    const selection = { setId: rehearsal.setId, candidateId: rehearsal.candidates[0].id,
+      candidateVersion: rehearsal.candidates[0].version };
+    const { port, protocol, credential } = JSON.parse(await readFile(descriptor, 'utf8'));
+    let stdout = '';
+    await new Promise<void>((resolve, reject) => {
+      droppedClient = createConnection({ host: '127.0.0.1', port });
+      droppedClient.setTimeout(3000, () => droppedClient?.destroy(new Error('Timed out waiting to drop the receipt connection')));
+      droppedClient.on('data', bytes => { stdout += bytes; });
+      droppedClient.once('error', reject);
+      droppedClient.once('close', () => resolve());
+      droppedClient.once('connect', () => droppedClient?.write(JSON.stringify({
+        protocol, credential, command: { name: 'rehearsal', session: before.session, action: {
+          kind: 'confirm', setId: selection.setId, candidateId: selection.candidateId, expectedRevision: before.revision,
+          directorNote: '只选这版的镜头名',
+        } },
+      }) + '\n'));
+    });
+    expect(stdout).toBe('');
+    expect(deferredAck).toBeTypeOf('function');
+    expect(confirmations).toBe(1);
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('新镜头');
+    const lookup = async (wanted = selection) => {
+      const current = await state();
+      return (await run('director.review', { session: current.session, expectedRevision: current.revision,
+        action: { kind: 'confirmation', selection: wanted },
+      })).data;
+    };
+    expect(await lookup()).toMatchObject({ status: 'not-proven', matches: [], nextReviewId: null });
+    deferredAck?.();
+    let reviewId = '';
+    await vi.waitFor(async () => {
+      const result = await lookup();
+      expect(result).toMatchObject({ status: 'recorded', selection, matches: [
+        { reviewId: expect.any(String), savedTargets: 'not-verified', title: '只选这版的镜头名' },
+      ] });
+      reviewId = result.matches[0].reviewId;
+    });
+    expect(await lookup({ ...selection, candidateVersion: selection.candidateVersion + 1 }))
+      .toMatchObject({ status: 'not-proven', matches: [] });
+    expect(confirmations).toBe(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    stop?.();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    ({ run } = await start());
+    const reopened = await state();
+    expect(reopened.session.sessionId).not.toBe(before.session.sessionId);
+    expect(await lookup()).toMatchObject({ status: 'recorded', matches: [{ reviewId, savedTargets: 'match' }] });
+    expect(confirmations).toBe(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    await cp(root, copy, { recursive: true });
+    editorProjectStore.open(copy, (await projects.openReadOnly(copy)).project);
+    expect((await state()).session.projectId).toBe(reopened.session.projectId);
+    expect(await lookup()).toMatchObject({ status: 'not-proven', matches: [] });
+  } finally {
+    droppedClient?.destroy();
+    stop?.();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
