@@ -13,8 +13,13 @@ import {
   LayerService,
   PROJECT_SCHEMA_VERSION,
   migrateProject,
+  evaluateShotAtTime,
+  frameTimeMs,
 } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
+import { iterateFormalProjectFrameSchedule } from '../../src/shared/export-types';
 
 const temporaryRoots: string[] = [];
 
@@ -100,4 +105,41 @@ describe('layer placement persistence lifecycle', () => {
       }),
     );
   });
+  it('exports the first plain-image root key on its authored frame after saving and reopening', async () => {
+    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-image-key-'));
+    temporaryRoots.push(parent);
+    const projectRoot = path.join(parent, 'first-key.pandastage');
+    const project = migrateProject(exampleProject);
+    const shot = project.shots[0]!;
+    shot.durationMs = 6000;
+    const placed = new LayerService().createFromAsset(project, shot.id, {
+      version: 2, assetId: project.assets[0]!.id, type: 'asset-image', position: { x: 600, y: 330 },
+    });
+    const keyframe = { name: 'layer.keyframe' as const, shotId: shot.id, layerId: placed.layer.id };
+    const keyed = applyDesktopLayerKeyframe(placed.project, { ...keyframe,
+      edit: { kind: 'upsert', timeMs: frameTimeMs(118), values: { 'transform.offsetX': -50 } },
+    }).project;
+    // A held preceding key makes an incorrect 1ms sample visible for a full output frame.
+    const held = applyDesktopLayerKeyframe(keyed, { ...keyframe,
+      edit: { kind: 'easing', timeMs: 0, property: 'transform.offsetX', curve: { kind: 'preset', easing: 'step' } },
+    }).project;
+
+    await mkdir(projectRoot);
+    await writeFile(path.join(projectRoot, 'project.json'), JSON.stringify(project));
+    const projects = new ProjectService();
+    await projects.save(projectRoot, held);
+    const { project: reopened } = await projects.open(projectRoot);
+    const reopenedShot = reopened.shots[0]!;
+    const schedule = [...iterateFormalProjectFrameSchedule(reopened)];
+    const x = (sample: ReturnType<typeof evaluateShotAtTime>) =>
+      sample.layers.find(layer => layer.id === placed.layer.id)?.x;
+    expect(schedule[118]!.shotLocalTimeMs).toBe(frameTimeMs(118) - 1);
+    for (const [frame, expectedX] of [[117, 600], [118, 550]] as const) {
+      expect(x(evaluateShotAtTime(reopenedShot, frameTimeMs(frame), reopened))).toBe(expectedX);
+      expect(x(evaluateExportShotAtTime(reopened, reopenedShot, schedule[frame]!.shotLocalTimeMs))).toBe(expectedX);
+    }
+    // Off-grid times still evaluate at the exact requested time, not the nearest key.
+    expect(x(evaluateExportShotAtTime(reopened, reopenedShot, frameTimeMs(118) - 2))).toBe(600);
+  });
+
 });
