@@ -1056,6 +1056,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '原观察没有可复用的重叠画格，或候选身份不匹配。');
       }
     }
+    function projectVariant(variant: RehearsalObservationVariant) {
+      // Keep only one projected Project resident, not a full clone per candidate.
+      // The batch's validated frozen media is still reused across both passes.
+      const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+      const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
+      const candidate = applyRehearsalChanges(baseline.project, changes, projection);
+      if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
+      rehearsalChanges(baseline.project, candidate.project, baseline.project.shots.map(shot => shot.id), projection);
+      const preview = ProjectSchema.parse(candidate.project);
+      const target = preview.shots.find(shot => shot.id === action.shotId);
+      if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
+      const plan = per.get(variant.id);
+      const times = common ?? (plan && resolveTimes(plan.samples, target));
+      if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
+      return { preview, target, plan, times };
+    }
     const replaceQueuedId = action.continuous?.replaceQueuedJobId;
     const replaced = replaceQueuedId ? batches.get(replaceQueuedId) : undefined;
     if (replaceQueuedId && (!replaced || !waiting.has(replaced) ||
@@ -1063,6 +1079,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         replaced.scope.setId !== action.setId || replaced.scope.shotId !== action.shotId ||
         replaced.audit || replaced.alignment || batch.audit || batch.alignment || previousBatch)) {
       return fail('INVALID_REQUEST', '只能替代同一镜头、版本和排练组中仍在等待的普通观察；原任务未更改。');
+    }
+    if (replaced) {
+      try {
+        // Check each exact projected target before withdrawing the old job.
+        // Do not retain candidate Project copies or acquire the renderer here.
+        for (const variant of variants) {
+          const { target, times } = projectVariant(variant);
+          if (!times.some(time => time < target.durationMs)) throw new Error('Candidate has no requested frame within the Shot.');
+        }
+      } catch (error) {
+        return fail('INVALID_REQUEST', error instanceof Error ? error.message : 'The replacement could not be validated.');
+      }
     }
     // Count both receipts before touching either. A rejected admission must
     // never discard the existing task, and its old ID remains queryable.
@@ -1112,19 +1140,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ];
       const admitted = new Set<string>();
       function prepareVariant(variant: RehearsalObservationVariant) {
-        // Keep only one projected Project resident, not a full clone per candidate.
-        // The batch's validated frozen media is still reused across both passes.
-        const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-        const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
-        const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
-        if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
-        rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
-        const preview = ProjectSchema.parse(candidate.project);
-        const target = preview.shots.find(shot => shot.id === action.shotId);
-        if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
-        const plan = per.get(variant.id);
-        const times = common ?? (plan && resolveTimes(plan.samples, target));
-        if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
+        const { preview, target, plan, times } = projectVariant(variant);
         const cost = delivery.width * delivery.height * times.length;
         if (!admitted.has(variant.id)) {
           if (!geometryOnly && cost > remainingPixels) throw new Error('This candidate exceeds the observation pixel budget.');

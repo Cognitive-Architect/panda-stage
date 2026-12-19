@@ -465,6 +465,10 @@ describe('formal desktop frame observation', () => {
           request.session, root, variants(otherSet))).toMatchObject({ ok: false });
         expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId })))
           .toMatchObject({ status: 'running', queued: true });
+        expect(observation.requestRehearsal({ ...replacement, layerIds: [otherSet] },
+          request.session, root, variants(setId))).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+        expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId })))
+          .toMatchObject({ status: 'running', queued: true });
         const accepted = data(observation.requestRehearsal(replacement, request.session, root, variants(setId)));
         expect(accepted).toMatchObject({ jobId: newId, queued: true, replacesJobId: secondJobId });
         expect(data(observation.requestRehearsal(replacement, request.session, root, variants(setId)))).toEqual(accepted);
