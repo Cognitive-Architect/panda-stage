@@ -538,3 +538,78 @@ it('auditions the two-frame landing follow before commit, refuses a stale lock, 
   expect(audible(snap().project, start)[0]?.clip).toMatchObject({ assetId: spareAudioId, volume: 0.7 });
   expect(snap().project.shots[0]!.effectCues?.[0]?.audioClipIds).toEqual([clipId]);
 });
+
+it('prepares 100 ordinary-image variations in one bounded set and resolves only requested rows', () => {
+  const project = buildProject();
+  const secondLayerId = randomUUID();
+  const shot = project.shots[0]!;
+  const foreground = shot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  shot.layers.push({ ...foreground, id: secondLayerId, name: '第二张图', zIndex: shot.layers.length });
+  editorProjectStore.open('flash-batch.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const run = (action: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+    return executeDesktopAutomation(request, candidate => { preview = candidate; return true; });
+  };
+  const data = (reply: ReturnType<typeof run>) => {
+    if (!reply.ok) throw new Error(reply.message);
+    return reply.data;
+  };
+  const planId = randomUUID(), expectedRevision = initial.revision;
+  const variants = Array.from({ length: 100 }, (_, i) => ({ label: '幅度 ' + (i + 1), operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId: i === 1 ? randomUUID() : i === 98 ? secondLayerId : IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { [i === 98 ? 'transform.rotationDeg' : 'transform.offsetX']: i + 1 } },
+  }] }));
+  const begin = { kind: 'start-batch', planId, expectedRevision, goal: '同一张图试 100 种幅度', shotIds: [IDS.shot], variants };
+  expect(data(run(begin))).toMatchObject({ setId: planId, total: 100, ready: 0, failed: 0, pending: 100 });
+  expect(data(run(begin))).toMatchObject({ setId: planId, total: 100, ready: 0 });
+  expect(run({ ...begin, goal: '这个计划号不能换意图' })).toMatchObject({ ok: false });
+  const head = data(run({ kind: 'batch-status', setId: planId, offset: 0, limit: 2 }));
+  const tail = data(run({ kind: 'batch-status', setId: planId, offset: 99, limit: 2 }));
+  const [first, broken] = head.rows as { id: string }[];
+  const [last] = tail.rows as { id: string }[];
+  const work = { kind: 'batch-advance', setId: planId, expectedRevision, candidateIds: [first!.id, broken!.id, last!.id] };
+  const prepared = data(run(work));
+  expect(prepared).toMatchObject({ total: 100, ready: 2, failed: 1, pending: 97,
+    rows: [{ id: first!.id, status: 'ready', attempts: 1 }, { id: broken!.id, status: 'failed', attempts: 1 },
+      { id: last!.id, status: 'ready', attempts: 1 }] });
+  expect(data(run(work))).toEqual(prepared);
+  const fresh = (data(run({ kind: 'batch-status', setId: planId, offset: 2, limit: 1 })).rows as { id: string }[])[0]!;
+  expect(data(run({ ...work, candidateIds: [broken!.id, fresh.id], retryFailed: true }))).toMatchObject({
+    ready: 2, failed: 1, rows: [{ id: broken!.id, status: 'failed', attempts: 2 }, { id: fresh.id, status: 'pending', attempts: 0 }],
+  });
+  expect(run({ kind: 'batch-advance', setId: planId, expectedRevision: expectedRevision + 1,
+    candidateIds: [last!.id] })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ kind: 'preview', setId: planId, candidateId: last!.id, shotId: IDS.shot }).ok).toBe(true);
+  expect(preview?.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 100 })]));
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  const pending: { id: string }[] = [];
+  let acrossBatchesId: string | undefined;
+  for (let offset = 0; offset < 100; offset += 16) {
+    const page = data(run({ kind: 'batch-status', setId: planId, offset, limit: 16 }));
+    const rows = page.rows as { id: string; status: string; label: string }[];
+    pending.push(...rows.filter(row => row.status === 'pending'));
+    acrossBatchesId ??= rows.find(row => row.label === '幅度 99')?.id;
+  }
+  expect(pending).toHaveLength(97);
+  for (let i = 0; i < pending.length; i += 8) {
+    data(run({ kind: 'batch-advance', setId: planId, expectedRevision, candidateIds: pending.slice(i, i + 8).map(row => row.id) }));
+  }
+  expect(data(run({ kind: 'batch-status', setId: planId }))).toMatchObject({ ready: 99, failed: 1, pending: 0 });
+  const compared = data(run({ kind: 'compare', setId: planId, candidateIds: [acrossBatchesId, last!.id], includeValues: true }));
+  const picks = (compared.candidates as { id: string; paths: unknown[][] }[]).map(row => ({ candidateId: row.id, paths: row.paths }));
+  const combined = data(run({ kind: 'combine', setId: planId, label: '合版', picks })).candidate as { id: string };
+  expect(run({ kind: 'preview', setId: planId, candidateId: combined.id, shotId: IDS.shot }).ok).toBe(true);
+  expect(preview?.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.property).toBe('transform.offsetX');
+  expect(preview?.shots[0]?.layers.find(layer => layer.id === secondLayerId)?.shotMotion?.tracks[0]?.property).toBe('transform.rotationDeg');
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', setId: planId, candidateId: combined.id, expectedRevision }).ok).toBe(true);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+  run({ kind: 'release', setId: planId });
+});
