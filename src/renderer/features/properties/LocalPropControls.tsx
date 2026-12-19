@@ -5,6 +5,8 @@ import type { GenesisVisualEdit, PropExternalReview } from '../../../shared/gene
 import { Button } from '../../ui';
 import { AssetReferenceRegionPicker } from '../assets/AssetVideoReference';
 
+type ExternalReviewEdit = Extract<GenesisVisualEdit, { kind: 'prop-external-review' }>;
+type ExternalApproval = { key: string; bounds: NonNullable<ExternalReviewEdit['bounds']> };
 export function LocalPropControls({ project, projectRoot, shotId, layer, busy, preview, review, invalidate }: {
   project: Project; projectRoot: string; shotId: string; layer: Layer; busy: boolean;
   preview(edit: GenesisVisualEdit): void; review?: PropExternalReview; invalidate(): void;
@@ -17,7 +19,7 @@ export function LocalPropControls({ project, projectRoot, shotId, layer, busy, p
   const [plate, setPlate] = useState('');
   const [fill, setFill] = useState('#8b8c81');
   const [placeholder, setPlaceholder] = useState('#777777');
-  const [declared, setDeclared] = useState(false);
+  const [approval, setApproval] = useState<ExternalApproval>();
   const [cost, setCost] = useState('0');
   const [attempts, setAttempts] = useState('1');
   const [currency, setCurrency] = useState('CNY');
@@ -31,13 +33,20 @@ export function LocalPropControls({ project, projectRoot, shotId, layer, busy, p
   const version = registered?.sourceVersion ?? original?.sha256;
   const source = crop && version ? { shotId, crop, sourceVersion: version, backgroundLayerId: registered?.backgroundLayerId ?? layer.id } : undefined;
   const externalScope = { currency, costMinor: Number(cost), attempts: Number(attempts) };
+  const requestValid = /^[A-Z]{3}$/u.test(currency) && cost.trim() !== '' && Number.isSafeInteger(externalScope.costMinor) &&
+    externalScope.costMinor >= 0 && externalScope.costMinor <= 1_000_000_000 &&
+    Number.isSafeInteger(externalScope.attempts) && externalScope.attempts >= 1 && externalScope.attempts <= 32;
+  const approvalKey = JSON.stringify([project.id, projectRoot, shotId, layer.id, assetId, source?.sourceVersion]);
+  const approved = approval?.key === approvalKey ? approval.bounds : undefined;
+  const declareBounds = (enabled: boolean) => {
+    invalidate();
+    setApproval(enabled && source && requestValid ? { key: approvalKey,
+      bounds: { allowedCrop: { ...source.crop }, currency, maxCostMinor: externalScope.costMinor, maxAttempts: externalScope.attempts } } : undefined);
+  };
   const requestExternal = () => {
     if (!source) return;
-    const allowed = declared && /^[A-Z]{3}$/u.test(currency) && Number.isSafeInteger(externalScope.costMinor) && externalScope.costMinor >= 0 &&
-      Number.isSafeInteger(externalScope.attempts) && externalScope.attempts >= 1 && externalScope.attempts <= 32;
     preview({ ...source, kind: 'prop-external-review', ...(registered ? { propLayerId: layer.id } : {}),
-      ...(allowed ? { bounds: { allowedCrop: source.crop, maxCostMinor: externalScope.costMinor, maxAttempts: externalScope.attempts, currency },
-        requested: externalScope } : {}) });
+      ...(approved && requestValid ? { bounds: approved, requested: externalScope } : {}) });
   };
   const chooseRegion = (picked: { x: number; y: number; width: number; height: number }) => {
     if (!original) return;
@@ -46,7 +55,6 @@ export function LocalPropControls({ project, projectRoot, shotId, layer, busy, p
     const bottom = Math.min(original.height, Math.ceil((picked.y + picked.height) * original.height));
     invalidate();
     setRegion({ x, y, width: right - x, height: bottom - y });
-    setDeclared(false);
   };
   return <details onToggle={event => setOpened(event.currentTarget.open)}>
     <summary>{registered ? '独立道具的来源与补件' : '把桌子拆为独立道具'}</summary>
@@ -89,12 +97,12 @@ export function LocalPropControls({ project, projectRoot, shotId, layer, busy, p
         <summary>只核对外制范围</summary>
         <p>不会调用服务或传出图片。未核准时请直接使用本地占位或人工导入。</p>
         {crop && <p>核对局部：左 {crop.x}，上 {crop.y}，宽 {crop.width}，高 {crop.height}（原图像素）。</p>}
-        <label><input type="checkbox" checked={declared} onChange={event => { invalidate(); setDeclared(event.target.checked); }} />我已核对明确允许这块局部与以下预算和次数</label>
-        {declared && <>
-          <label>货币 <input maxLength={3} value={currency} onChange={event => { invalidate(); setCurrency(event.target.value.toUpperCase()); }} /></label>
-          <label>金额上限（最小货币单位） <input type="number" min={0} value={cost} onChange={event => { invalidate(); setCost(event.target.value); }} /></label>
-          <label>最多次数 <input type="number" min={1} max={32} value={attempts} onChange={event => { invalidate(); setAttempts(event.target.value); }} /></label>
-        </>}
+        <label>货币 <input maxLength={3} value={currency} onChange={event => { invalidate(); setCurrency(event.target.value.toUpperCase()); }} /></label>
+        <label>金额上限（最小货币单位） <input type="number" min={0} value={cost} onChange={event => { invalidate(); setCost(event.target.value); }} /></label>
+        <label>最多次数 <input type="number" min={1} max={32} value={attempts} onChange={event => { invalidate(); setAttempts(event.target.value); }} /></label>
+        <label><input type="checkbox" checked={!!approved} disabled={!approved && (!source || !requestValid)}
+          onChange={event => declareBounds(event.target.checked)} />我已核对明确允许这块局部与以上预算和次数</label>
+        {approved && <p>已核准范围 {approved.allowedCrop.width} × {approved.allowedCrop.height}；{approved.currency} {approved.maxCostMinor}，至多 {approved.maxAttempts} 次。</p>}
         <Button variant="secondary" disabled={busy || !source} onClick={requestExternal}>核对，不发送</Button>
         {review && <p role="status">{review.reason}</p>}
       </details>
