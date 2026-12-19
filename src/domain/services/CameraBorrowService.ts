@@ -8,11 +8,11 @@ import { assertShotEditable } from '../models/shotFinal';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
-import { fullManualCameraInterval, hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
+import { evaluateShotCameraOverrideWeight, fullManualCameraInterval, hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
 import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
-import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
+import { editorialSourceTime, editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
-import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, resolveExportFrameAuthoringTime, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { saveEditorialSequence } from './EditorialSequenceService';
 
@@ -85,32 +85,88 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
     const within = (ms: number) => ms > span.sourceInMs && ms < span.sourceOutMs - 1;
     const fullStarts = new Set(fullWeightIntervals.map(row => Math.ceil(row.startMs)).filter(within));
     const fullEnds = fullWeightIntervals.map(row => row.endMs);
-    const beforeFullStarts = [...fullStarts].map(ms => {
-      const nearestFrame = frameIndexForTimeMs(ms, saved.fps);
-      return frameTimeMs(frameTimeMs(nearestFrame, saved.fps) < ms ? nearestFrame : nearestFrame - 1, saved.fps);
-    }).filter(within);
+    const firstFrame = exportFrameIndexAtOrAfter(span.startMs, saved.fps);
+    const frameLimit = exportFrameIndexAtOrAfter(span.endMs, saved.fps);
+    const renderedFrame = (frame: number) => {
+      const timeMs = exportFrameTimeMs(frame, saved.fps);
+      const sourceMs = resolveExportFrameAuthoringTime(editorialSourceTime(span, timeMs), span.shot.durationMs);
+      return { timeMs, sourceMs };
+    };
+    const frameAtOrAfter = (sourceMs: number) => {
+      let lower = firstFrame, upper = frameLimit;
+      while (lower < upper) {
+        const center = Math.floor((lower + upper) / 2);
+        if (renderedFrame(center).sourceMs < sourceMs) lower = center + 1;
+        else upper = center;
+      }
+      return lower;
+    };
+    const lastDisplayedBefore = (sourceMs: number) => {
+      const frame = frameAtOrAfter(sourceMs) - 1;
+      return frame < firstFrame ? span.sourceInMs : renderedFrame(frame).sourceMs;
+    };
+    const hardCuts = new Set<number>();
+    if (authoredCamera?.mode === 'hybrid') {
+      for (const override of authoredCamera.overrides ?? []) {
+        if (!override.blendInMs && within(override.startMs)) hardCuts.add(override.startMs);
+        if (!override.blendOutMs && within(override.endMs)) hardCuts.add(override.endMs);
+      }
+      for (const [index, key] of cameraKeys.entries()) {
+        const previous = cameraKeys[index - 1];
+        if (within(key.timeMs) && previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier &&
+          evaluateShotCameraOverrideWeight(authoredCamera.overrides, key.timeMs) > 0 &&
+          !hasFullManualCameraCoverage(authoredCamera, Math.max(span.sourceInMs, previous.timeMs), key.timeMs)) {
+          hardCuts.add(key.timeMs);
+        }
+      }
+    }
+    const hardPairs = [...hardCuts].flatMap(sourceMs => {
+      const after = frameAtOrAfter(sourceMs);
+      if (after <= firstFrame || after >= frameLimit) return [];
+      const before = renderedFrame(after - 1), following = renderedFrame(after);
+      const left = camera(before.sourceMs), right = camera(following.sourceMs);
+      // Switching at a nominal boundary can still produce the same two
+      // visible views. It needs no protected pair or additional target slot.
+      if (!left || !right || (Math.abs(left.centerX - right.centerX) < 1e-7 &&
+          Math.abs(left.centerY - right.centerY) < 1e-7 && Math.abs(left.zoom - right.zoom) < 1e-7 &&
+          Math.abs(normalizedRotation((left.rotationDeg ?? 0) - (right.rotationDeg ?? 0))) < 1e-7)) return [];
+      return [{ before, after: following }];
+    });
     const authored = new Set([span.sourceInMs, Math.floor((span.sourceInMs + span.sourceOutMs) / 2),
-      ...fullStarts, ...beforeFullStarts, ...fullEnds.map(Math.floor).filter(within),
-      ...interior.flatMap(key => [key.timeMs - 1, key.timeMs]), span.sourceOutMs - 1]);
-    if (authored.size > 24) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
+      ...interior.map(key => key.timeMs), ...fullStarts, ...[...fullStarts].map(lastDisplayedBefore).filter(within),
+      ...fullEnds.map(Math.floor).filter(within), span.sourceOutMs - 1]);
     const projected = new Map<number, Sample>();
-    for (const ms of [...authored].sort((x, y) => x - y)) {
-      const sample = camera(ms);
-      const timeMs = Math.round(editorialTimeForSource(span, ms));
-      if (timeMs >= span.endMs) continue;
-      // A pre-cut 1 ms sample can collapse into the cut's output frame.
-      // Carry the genuine hold on earlier samples so it cannot become a pan.
-      const previous = [...cameraKeys].reverse().find(key => key.timeMs <= ms);
-      const until = Math.min(cameraKeys.find(key => key.timeMs > ms)?.timeMs ?? span.sourceOutMs,
-        fullEnds.find(boundary => boundary > ms) ?? span.sourceOutMs, span.sourceOutMs);
+    function add(sourceMs: number, timeMs: number, cutFlag?: 'beforeHardCut' | 'hardCut') {
+      if (timeMs >= span.endMs) return;
+      const sample = camera(sourceMs);
+      const previous = [...cameraKeys].reverse().find(key => key.timeMs <= sourceMs);
+      const until = Math.min(cameraKeys.find(key => key.timeMs > sourceMs)?.timeMs ?? span.sourceOutMs,
+        fullEnds.find(boundary => boundary > sourceMs) ?? span.sourceOutMs, span.sourceOutMs);
       const holdToNext = previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier &&
-        hasFullManualCameraCoverage(span.shot.camera, ms, until);
+        hasFullManualCameraCoverage(span.shot.camera, sourceMs, until);
+      const existing = cutFlag ? projected.get(timeMs) : undefined;
       projected.set(timeMs, { timeMs, u: (sample?.centerX ?? saved.width / 2) / saved.width,
         v: (sample?.centerY ?? saved.height / 2) / saved.height, zoom: sample?.zoom ?? 1,
         rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0), ...(holdToNext && { holdToNext: true }),
-        ...(fullStarts.has(ms) && { startsFullWeight: true }) });
+        ...(fullStarts.has(sourceMs) && { startsFullWeight: true }),
+        ...((cutFlag === 'hardCut' || existing?.hardCut) && { hardCut: true }),
+        ...((cutFlag === 'beforeHardCut' || existing?.beforeHardCut) && { beforeHardCut: true }) });
     }
-    return [...projected.values()];
+    for (const sourceMs of [...authored].sort((a, b) => a - b)) {
+      const timeMs = editorialTimeForSource(span, sourceMs);
+      // A key inside a jump's display-frame gap would show the post-cut
+      // framing early if snapped onto the preceding target frame.
+      if (!hardPairs.some(({ before, after }) => timeMs > before.timeMs && timeMs < after.timeMs)) {
+        add(sourceMs, timeMs);
+      }
+    }
+    for (const { before, after } of hardPairs) {
+      add(before.sourceMs, before.timeMs, 'beforeHardCut');
+      add(after.sourceMs, after.timeMs, 'hardCut');
+    }
+    const samples = [...projected.values()].sort((a, b) => a.timeMs - b.timeMs);
+    if (samples.length > 24) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
+    return samples;
   };
   return ready({ provenance: { kind: 'saved-camera', projectId: saved.id, projectName: saved.name, updatedAt: saved.updatedAt,
     sequenceId: input.sequenceId, firstId: input.firstId, anchorEntryId: input.anchorEntryId, markerId: input.markerId },
@@ -181,20 +237,28 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
   }
   const keys: ShotCameraKey[] = [];
   let skippedSamples = 0;
-  reference.segmentSamples.forEach((samples, index) => {
+  for (const [index, samples] of reference.segmentSamples.entries()) {
     const first = starts[index]!, stop = ends[index]!;
     const poses = new Map<number, Sample>([[first, samples[0]!]]);
     for (const sample of samples.slice(1)) {
       const clockMs = clock(sample.timeMs);
       let mapped = quantize(clockMs);
-      if (sample.startsFullWeight && mapped < clockMs) {
-        // A fade completing between frames cannot become fully manual on the prior frame.
+      if ((sample.startsFullWeight || sample.hardCut) && mapped < clockMs) {
+        // A hard cut or end of fade cannot move to a display frame before the boundary.
         mapped = frameTimeMs(frameIndexForTimeMs(mapped, project.fps) + 1, project.fps);
       }
       if (mapped > first && mapped < stop) {
-        if (poses.has(mapped)) skippedSamples++;
+        const existing = poses.get(mapped);
+        if (existing) skippedSamples++;
+        if (existing?.hardCut || existing?.beforeHardCut) {
+          if (sample.hardCut || sample.beforeHardCut) return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
+          continue;
+        }
         poses.set(mapped, sample);
-      } else skippedSamples++;
+      } else {
+        if (sample.hardCut) return unmatched('目标段没有可以保留借用瞬切的帧，请调整锚点或目标段范围。');
+        skippedSamples++;
+      }
     }
     const segment = [...poses.entries()].sort(([a], [b]) => a - b);
     for (const [i, [timeMs, sample]] of segment.entries()) {
@@ -202,9 +266,10 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
         centerY: center.y + bounded((sample.v - relativeBase.v) * reference.size.height * commonScale, -project.height, project.height),
         zoom: bounded(sample.zoom, .05, 20),
         rotationDeg: normalizedRotation((targetCamera?.rotationDeg ?? 0) + sample.rotationDeg - relativeBase.rotationDeg),
-        interpolationToNext: i === segment.length - 1 || sample.holdToNext ? 'step' : 'linear' });
+        interpolationToNext: i === segment.length - 1 || sample.holdToNext ||
+          (sample.beforeHardCut && segment[i + 1]?.[1].hardCut) ? 'step' : 'linear' });
     }
-  });
+  }
   if (!keys.length) return unmatched('没有可写入的影像构图。');
   if (keys[0]!.timeMs !== 0) keys.unshift({ ...keys[0]!, timeMs: 0, interpolationToNext: 'step' });
   // Only the dedicated native take receives these ordinary editable Camera keys.
