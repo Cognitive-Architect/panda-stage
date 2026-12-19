@@ -58,21 +58,20 @@ export function assessSeriesProduction(brief: SeriesProductionBrief, slots: NonN
   if (priority.kind === 'shot' && !selected?.episode.shots.some(shot => shot.block === priority.block))
     throw new Error('优先镜头不属于指定分集。');
   const timeAvailable = brief.deadline === undefined ? undefined : Math.max(0, Date.parse(brief.deadline) - now);
-  const metrics = [
-    budget.timeMs || timeAvailable !== undefined
-      ? { ...budget.timeMs, limit: Math.min(budget.timeMs?.limit ?? Infinity, timeAvailable ?? Infinity),
-          // The default planning allowance is editable; it is not a runtime estimate.
-          reserve: budget.timeMs?.reserve ?? 120_000 }
-      : undefined,
-    budget.cost, budget.calls, budget.visibleQuotaUnits,
-  ];
+  const time = budget.timeMs;
+  // Time spent counts against total allowance, not against the separately
+  // measured wall-clock interval from now to the deadline.
+  const timeRemainder = Math.min((time?.limit ?? Infinity) - (time?.spent ?? 0), timeAvailable ?? Infinity);
   let limited = false, unknown = false;
-  for (const metric of metrics) {
-    if (!metric || metric.limit === undefined || !Number.isFinite(metric.limit)) { unknown = true; continue; }
-    if (metric.spent === undefined || metric.estimated === undefined) unknown = true;
-    const available = metric.limit - (metric.spent ?? 0) - (metric.reserve ?? 0);
-    if (available <= 0 || metric.estimated !== undefined && metric.estimated > available) limited = true;
-  }
+  const assess = (remaining: number, spent: number | undefined, estimated: number | undefined) => {
+    if (!Number.isFinite(remaining)) { unknown = true; return; }
+    if (spent === undefined || estimated === undefined) unknown = true;
+    if (remaining <= 0 || estimated !== undefined && estimated > remaining) limited = true;
+  };
+  // Keep the editable default planning reserve, not a runtime estimate.
+  assess(timeRemainder - (time?.reserve ?? 120_000), time?.spent, time?.estimated);
+  for (const metric of [budget.cost, budget.calls, budget.visibleQuotaUnits])
+    assess((metric?.limit ?? Infinity) - (metric?.spent ?? 0) - (metric?.reserve ?? 0), metric?.spent, metric?.estimated);
   const episodes = (selected ? [selected, ...rows.filter(row => row !== selected)] : rows).map(({ episode }) =>
     priority.kind === 'shot' && episode === selected?.episode
       ? { ...episode, shots: [...episode.shots].sort((a, b) => Number(b.block === priority.block) - Number(a.block === priority.block)) }

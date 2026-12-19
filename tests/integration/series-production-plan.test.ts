@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { CharacterService } from '../../src/domain/services/CharacterService';
 import { type SeriesProductionBrief } from '../../src/shared/series-production-api';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { assessSeriesProduction } from '../../src/main/services/SeriesProductionPlan';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { seriesPlanFocus, visibleSeriesPlan } from '../../src/renderer/shell/series-production-view';
@@ -108,4 +109,22 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
     expect(seriesPlanFocus(rechecked.planning, original)?.shotId).toBe(first!.id);
 
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+
+it('does not deduct spent workload again from the independent deadline clock', () => {
+  const now = Date.parse('2026-01-01T08:00:00Z');
+  const deadline = new Date(now + 20 * 60_000).toISOString();
+  const timeMs = { limit: 60 * 60_000, spent: 30 * 60_000, reserve: 2 * 60_000, estimated: 10 * 60_000 };
+  const metric = { limit: 10, spent: 1, estimated: 1 };
+  const brief: SeriesProductionBrief = { source: 'authorized-text', goal: '粗剪', freedom: 'faithful', mustKeep: [],
+    deliverables: ['editable-cut'], priority: { kind: 'rough-cuts' }, deadline,
+    budget: { timeMs, cost: { ...metric, currency: 'CNY' }, calls: metric, visibleQuotaUnits: metric } };
+  const check = (est: number, limit: number = timeMs.limit, current = now) => assessSeriesProduction({
+    ...brief, budget: { ...brief.budget, timeMs: { ...timeMs, estimated: est * 60_000, limit } },
+  }, [], [], current).budgetStatus;
+  expect(check(10)).toBe('within-plan');
+  expect(check(19)).toBe('limited'); // Deadline allows only eighteen more minutes.
+  expect(check(10, 40 * 60_000)).toBe('limited'); // Total workload allows eight.
+  expect(check(10, timeMs.limit, now + 21 * 60_000)).toBe('limited');
 });
