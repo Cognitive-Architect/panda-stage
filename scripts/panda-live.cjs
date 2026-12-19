@@ -289,10 +289,14 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   };
 }
 
+const parallelStreamReads = new Set(['query', 'state', 'session.info', 'capabilities', 'job.status']);
+const MAX_PARALLEL_STREAM_READS = 4;
 const streamHelp = {
   name: 'stream',
   startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
-  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?}. Read replies by id; EOF closes the client.',
+  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?,parallelRead?}. Read replies by id; EOF closes the client.',
+  parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
+    ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
     sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
@@ -344,15 +348,70 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       if (transport !== candidate) candidate.close();
     }
   }
+  const parallel = new Map();
+  let outputError;
+  let parallelRecovery;
+  const drain = async () => {
+    await Promise.all(parallel.values());
+    parallelRecovery = undefined;
+    if (outputError) throw outputError;
+  };
+
+  async function dispatchParallel(frame, includeStartup) {
+    const readTransport = streamTransport(descriptor);
+    try {
+      let answer;
+      if (needsRebind) {
+        answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify and bind the intended desktop session first.' } };
+      } else {
+        try {
+          answer = await readTransport.send(frame.command, frame.timings === true);
+          if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await (parallelRecovery ??= recovery());
+        } catch {
+          // The expendable read socket can fail while the original editor
+          // binding and its watchers remain healthy. Only explicit auth
+          // rejection above invalidates shared state.
+          answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not read the selected desktop. No command was repeated.' } };
+        }
+      }
+      await writeResult(output, { id: frame.id, ...answer, ...(includeStartup && answer.timing
+        ? { timing: { ...answer.timing, ...startupTiming } } : {}) });
+    } finally { readTransport.close(); }
+  }
+
   try {
     for await (const line of streamLines(input)) {
+      let parsed;
+      try { parsed = JSON.parse(line); } catch { /* existing serial error receipt handles invalid JSON */ }
+      if (parsed?.parallelRead === true) {
+        const id = typeof parsed.id === 'string' && parsed.id.length <= 128 && parsed.id || null;
+        if (id && parallel.has(id)) {
+          await parallel.get(id);
+          await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR', message: 'A parallel read already used this in-flight ID.' } });
+        } else if (!id || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
+            watches.has(id) || (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
+            (parsed.useBoundProject !== undefined && parsed.useBoundProject !== false) ||
+            Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key))) {
+          await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR',
+            message: 'parallelRead only accepts an explicit unbound query, state, session.info, capabilities or job.status with a unique request ID.' } });
+        } else {
+          if (parallel.size >= MAX_PARALLEL_STREAM_READS) await Promise.race(parallel.values());
+          if (outputError) throw outputError;
+          const includeStartup = first && parsed.timings === true;
+          first = false;
+          parallel.set(id, dispatchParallel(parsed, includeStartup).catch(error => { outputError ??= error; })
+            .finally(() => parallel.delete(id)));
+        }
+        continue;
+      }
+      if (parallel.size || parallelRecovery) await drain();
       let id = null, response, startWatch;
       try {
-        const parsed = JSON.parse(line);
         if (parsed && typeof parsed.id === 'string' && parsed.id.length <= 128) id = parsed.id;
         if (!id || !parsed.command || Array.isArray(parsed.command) ||
           typeof parsed.command.name !== 'string' ||
-          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject'].includes(key)) ||
+          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key)) ||
+          (parsed.parallelRead !== undefined && parsed.parallelRead !== false) ||
           (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
@@ -492,8 +551,8 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       startWatch?.();
     }
   } finally {
-    stopWatches();
-    transport.close();
+    try { await drain(); }
+    finally { stopWatches(); transport.close(); }
   }
   return 0;
 }

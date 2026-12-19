@@ -25,6 +25,8 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用编辑器；无会话时启动同包编辑器并等待就绪，不自动打开工程。若有多个会话，先用 `sessions` 列出，再用 `--session <ID>` 明确选择；显式指定的会话找不到时不会启动或改绑。
 
+不依赖彼此的只读帧可带 `parallelRead:true`（`query`、`state`、`session.info`、`capabilities`、`job.status`）；每条使用不同 ID，不使用 `useBoundProject`，需要精确版本时在请求里明确附快照。最多四条在途，按 ID 收结果，不假设回执顺序。其他帧等待前面的并发只读结束，绑定和写入仍依次处理。
+
 1. `{"id":"p","command":{"name":"query","target":{"kind":"project"}},"timings":true}`
 2. 明确选择上一步返回的 `projectId / instanceId`，再发送 `{"id":"bind","command":{"name":"bind","projectId":"<id>","instanceId":12}}`。绑定核对实际打开的工程，不会打开或切换项目。
 3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / list-drafts / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。

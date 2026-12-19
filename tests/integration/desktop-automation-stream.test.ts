@@ -310,6 +310,106 @@ it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundl
   }
 }, 20_000);
 
+it('returns bounded parallel reads by ID without overtaking bind or writes', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-parallel-'));
+  const projectId = randomUUID(), shotId = randomUUID();
+  const arrivals: number[] = [];
+  const controls = new Map<number, () => void>();
+  const waitFor = async (count: number) => {
+    const until = Date.now() + 4000;
+    while (controls.size < count && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(controls.size).toBe(count);
+  };
+  const wire = await openWire(dir, ({ command, sessionId }) => {
+    if (command.name === 'query' && command.target.kind === 'shots') {
+      const offset = command.target.offset ?? 0;
+      arrivals.push(offset);
+      return new Promise(resolve => controls.set(offset, () => resolve({ ok: true, data: { offset } })));
+    }
+    if (command.name === 'query' && command.target.kind === 'project') {
+      arrivals.push(100);
+      return { ok: true, data: { session: { sessionId, projectId, instanceId: 7 }, revision: 8 } };
+    }
+    if (command.name === 'shot.rename') {
+      expect(command.expectedRevision).toBe(8);
+      arrivals.push(101);
+      return { ok: true, data: { revision: 9 } };
+    }
+    throw new Error('Unexpected command');
+  });
+  const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', wire.file, 'stream'],
+    { stdio: ['pipe', 'pipe', 'ignore'] });
+  const reader = createInterface({ input: child.stdout });
+  const lines = reader[Symbol.asyncIterator]();
+  const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
+  const next = async () => JSON.parse((await lines.next()).value);
+  try {
+    // An opted-in write is rejected at framing and never reaches Main.
+    send({ id: 'invalid', parallelRead: true, command: { name: 'shot.rename', shotId, title: '不可写' } });
+    expect(await next()).toMatchObject({ id: 'invalid', result: { ok: false, code: 'CLI_ERROR' } });
+    for (let offset = 0; offset < 5; offset++) send({ id: 'read-' + offset, parallelRead: true,
+      command: { name: 'query', target: { kind: 'shots', offset, limit: 1 } } });
+    send({ id: 'bind', command: { name: 'bind', projectId, instanceId: 7 } });
+    send({ id: 'write', useBoundProject: true, command: { name: 'shot.rename', shotId, title: '剪辑' } });
+    await waitFor(4);
+    expect(arrivals.slice().sort()).toEqual([0, 1, 2, 3]);
+    controls.get(2)!();
+    expect(await next()).toMatchObject({ id: 'read-2', result: { ok: true, data: { offset: 2 } } });
+    await waitFor(5);
+    expect(arrivals).not.toContain(100);
+    for (const offset of [4, 1, 3, 0]) {
+      controls.get(offset)!();
+      expect(await next()).toMatchObject({ id: 'read-' + offset, result: { ok: true, data: { offset } } });
+    }
+    expect(await next()).toMatchObject({ id: 'bind', result: { ok: true } });
+    expect(await next()).toMatchObject({ id: 'write', result: { ok: true, data: { revision: 9 } } });
+    expect(arrivals.slice(-2)).toEqual([100, 101]);
+  } finally {
+    child.stdin.end(); child.kill(); reader.close(); wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);
+
+it('does not clear a healthy project binding when only a parallel read socket drops', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-parallel-drop-'));
+  const projectId = randomUUID(), sessionId = randomUUID(), shotId = randomUUID();
+  const sockets = new Set<import('node:net').Socket>();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    const frames = createInterface({ input: socket });
+    frames.on('line', line => {
+      const { stream: { id }, command } = JSON.parse(line);
+      if (command.name === 'job.status') { socket.destroy(); return; }
+      const data = command.name === 'query' ? { session: { sessionId, projectId, instanceId: 2 }, revision: 4 }
+        : { session: command.session, revision: command.expectedRevision + 1 };
+      socket.write(JSON.stringify({ id, result: { ok: true, data } }) + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const file = path.join(dir, 'session.json');
+  const { port } = server.address() as import('node:net').AddressInfo;
+  await writeFile(file, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port, credential: 'a'.repeat(64) }));
+  const output = await new Promise<string>((resolve, reject) => {
+    const child = execFile(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'],
+      (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin!.end([
+      { id: 'bind', command: { name: 'bind', projectId, instanceId: 2 } },
+      { id: 'drop', parallelRead: true, command: { name: 'job.status', jobId: randomUUID() } },
+      { id: 'write', useBoundProject: true, command: { name: 'shot.rename', shotId, title: '镜头' } },
+    ].map(frame => JSON.stringify(frame)).join('\n') + '\n');
+  }).finally(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  expect(output.trim().split('\n').map(line => JSON.parse(line))).toMatchObject([
+    { id: 'bind', result: { ok: true } },
+    { id: 'drop', result: { ok: false, code: 'UNAVAILABLE' } },
+    { id: 'write', result: { ok: true, data: { session: { projectId, instanceId: 2 }, revision: 5 } } },
+  ]);
+}, 8000);
+
 function startClient(file: string) {
   const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
