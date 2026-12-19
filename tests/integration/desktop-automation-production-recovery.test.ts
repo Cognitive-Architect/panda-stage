@@ -183,9 +183,9 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
       status: 'unknown', eligible: ['independent', 'second-title'], units: [
         { id: 'settled', state: 'verified' },
         { id: 'lost', state: 'unknown', original: { requestId: sent[1]!.requestId } },
-        { id: 'dependent', state: 'pending' },
+        { id: 'dependent', state: 'pending', blockedBy: { kind: 'dependency', unitId: 'lost' } },
         { id: 'changed', state: 'unknown', conflict: 'target-changed' },
-        { id: 'changed-dependent', state: 'pending' },
+        { id: 'changed-dependent', state: 'pending', blockedBy: { kind: 'dependency', unitId: 'changed' } },
         { id: 'independent', state: 'pending' },
         { id: 'second-title', state: 'pending' },
         { id: 'unrelated-title', state: 'unknown', conflict: 'target-changed' },
@@ -691,6 +691,19 @@ it.each(['success', 'partial', 'missing'] as const)('reconciles a pending produc
     ]);
     if (variant === 'missing') {
       expect(await readdir(dir)).not.toContain('交付.pandastage');
+      wire.close();
+      editorProjectStore.clear();
+      editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+      wire = await openRecoveryWire(dir, original.id, { exportJobs });
+      expect((await wire.run('production.reconcile', { operationId, session: wire.session() })).data).toMatchObject({
+        eligible: [], units: [
+          { id: 'prior', state: 'verified' },
+          { id: 'follow', state: 'pending', blockedBy: { kind: 'missing-slot', unitId: 'prior', alias: 'cup' } },
+          { id: 'deliver', state: 'pending', blockedBy: { kind: 'dependency', unitId: 'follow' } },
+          { id: 'independent', state: 'verified' },
+        ],
+      });
+      expect(dispatched).toEqual([prior.script, independent.script]);
     } else {
       const delivered = (await projects.openReadOnly(path.join(dir, '交付.pandastage'))).project;
       expect(delivered.shots.find(shot => shot.name === '续镜')?.layers)

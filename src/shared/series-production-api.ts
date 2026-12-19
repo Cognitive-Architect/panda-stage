@@ -3,6 +3,7 @@ import { SeriesEpisodeOptionsSchema } from '../domain/models/seriesTemplate';
 import { ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { AudioOverrideForSeriesSchema, GenesisRecipeSelectionsSchema, GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { ProjectNameSchema } from './project-api';
+import { ProductionRecoveryBlockerSchema, ProductionRecoveryConflictSchema } from './structured-script-input';
 
 const Location = z.string().trim().min(1).max(4096);
 export const SeriesScriptInputSchema = z.strictObject({
@@ -128,7 +129,9 @@ const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
   restart: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid(),
     status: z.enum(['unverified', 'completed', 'partial', 'unknown', 'interrupted', 'cancelled']),
     units: z.array(z.strictObject({ id: z.string(), state: z.enum(['verified', 'unknown', 'pending', 'failed', 'cancelled']),
-      shotIds: z.array(z.uuid()).optional(), jobId: z.uuid().optional() })), eligible: z.array(z.string()), conditional: z.array(z.string()).optional() })),
+      shotIds: z.array(z.uuid()).optional(), jobId: z.uuid().optional(),
+      blockedBy: ProductionRecoveryBlockerSchema.optional(), conflict: ProductionRecoveryConflictSchema.optional(),
+    })), eligible: z.array(z.string()), conditional: z.array(z.string()).optional() })),
 });
 export type SeriesCutReview = z.infer<typeof SeriesCutReview>;
 const SeriesContinuePreview = z.strictObject({ episodeId: z.uuid(), savedAt: z.string(),

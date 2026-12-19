@@ -74,7 +74,11 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const review = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId, operations: [
       { episodeId: ep1!.episodeId, operationId }, { episodeId: ep2!.episodeId, operationId },
     ] })).review!;
-    expect(review.restart[0]).toMatchObject({ status: 'unknown', eligible: ['independent'] });
+    expect(review.restart[0]).toMatchObject({ status: 'unknown', eligible: ['independent'], units: [
+      { id: 'missing-ack', state: 'unknown' },
+      { id: 'waits', state: 'pending', blockedBy: { kind: 'dependency', unitId: 'missing-ack' } },
+      { id: 'independent', state: 'pending' },
+    ] });
     expect(review.restart[1]).toMatchObject({ status: 'unverified', eligible: [] });
     expect(review.localProviderCalls).toBe(0);
 

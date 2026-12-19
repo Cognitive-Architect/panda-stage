@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionScriptUnit } from '../../shared/structured-script-input';
+import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionRecoveryBlocker, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
@@ -334,24 +334,38 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
     const planned = new Map(plan.map(unit => [unit.id, unit]));
     const canContinue = new Set<string>();
     const conditional: string[] = [];
-    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
+    const blocked = new Map<string, ProductionRecoveryBlocker>();
+    const candidates = plan.flatMap(unit => {
       if (units.find(row => row.id === unit.id)?.state !== 'pending') return [];
       const inputs = productionUnitInputs(unit, id => steps.get(id) ?? (canContinue.has(id) ? { status: 'succeeded' } : undefined));
       // A pending producer is not a receipt. Include only explicitly
       // declared matching products in the conditional dispatch envelope.
       // The live dispatcher still resolves every input against actual steps.
-      const missingSlots = inputs.requiredSlots.filter(({ slot }) => !slot);
-      if (inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot ||
-          missingSlots.some(({ ref }) => {
-            const producer = planned.get(ref.unitId);
-            return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
-              !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
-          })) return [];
+      const missingSlot = inputs.requiredSlots.find(({ ref, slot }) => {
+        if (slot) return false;
+        const producer = planned.get(ref.unitId);
+        return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
+          !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
+      });
+      const dependency = inputs.missingAudio?.id ??
+        ('observe' in unit && !inputs.observedShot ? unit.observe.unitId : inputs.dependency);
+      const reason: ProductionRecoveryBlocker | undefined = missingSlot
+        ? { kind: 'missing-slot', unitId: missingSlot.ref.unitId, alias: missingSlot.ref.alias }
+        : dependency ? { kind: 'dependency', unitId: dependency } : undefined;
+      if (reason) {
+        blocked.set(unit.id, reason);
+        return [];
+      }
       if (unit.dependsOn?.some(id => canContinue.has(id))) conditional.push(unit.id);
       canContinue.add(unit.id);
       return [unit.id];
     });
+    const eligible = journal.status === 'cancelled' ? [] : candidates;
     return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
       status: productionRestartState(journal.status, units, eligible.length),
-      units, eligible, conditional }, steps };
+      units: units.map(row => {
+        const blockedBy = blocked.get(row.id);
+        return { ...row, ...(blockedBy && { blockedBy }) };
+      }),
+      eligible, conditional: journal.status === 'cancelled' ? [] : conditional }, steps };
 }

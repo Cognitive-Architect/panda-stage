@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import type { SeriesBatchAction, SeriesBatchReceipt, SeriesCutGap, SeriesCutReview } from '../../shared/series-production-api';
 
+const blockedReason = {
+  'dependency': '前置工作未核实或未完成',
+  'missing-slot': '没有核实前置角色或道具',
+};
+
 const gapStatus: Record<SeriesCutGap['status'], string> = {
   missing: '缺项', 'silent-draft': '无声对白占位', substitute: '替代物', decision: '待决', unchecked: '未核对',
 };
@@ -57,7 +62,11 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
           completed: '已核对完成', partial: '仅部分核对通过', cancelled: '已取消' }[row.status]}</p>
         {row.units.length > 0 && <ul>{row.units.map(unit => <li key={unit.id}>{unit.id} · {{
           verified: '已核对', unknown: '待核对，不重发', pending: '未开始', failed: '失败', cancelled: '已取消',
-        }[unit.state]}{row.conditional?.includes(unit.id) ? ' · 前置产物到位后可续作' : row.eligible.includes(unit.id) ? ' · 可续作' : ''}</li>)}</ul>}
+        }[unit.state]}{unit.conflict === 'target-changed' ? ' · 目标已变化，需重新确认' :
+          unit.conflict === 'baseline-unavailable' ? ' · 无法核实原目标，需重新确认' : ''}
+          {row.status !== 'cancelled' && unit.blockedBy ? ` · ${blockedReason[unit.blockedBy.kind]}（${unit.blockedBy.unitId}）` :
+            row.conditional?.includes(unit.id) ? ' · 前置产物到位后可续作' : row.eligible.includes(unit.id) ? ' · 可续作' : ''}
+        </li>)}</ul>}
       </section>)}
     </>}
   </details>;

@@ -235,3 +235,12 @@ export const ProductionScriptSchema = z.union([
   z.strictObject({ units: z.array(ProductionUnit).min(1).max(32) }),
 ]);
 export type ProductionScriptUnit = z.infer<typeof ProductionUnit>;
+
+// Read-only restart evidence: the original plan's declared predecessor and
+// product alias, not proof that the predecessor may be repeated.
+export const ProductionRecoveryBlockerSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('dependency'), unitId: key }),
+  z.strictObject({ kind: z.literal('missing-slot'), unitId: key, alias: key }),
+]);
+export type ProductionRecoveryBlocker = z.infer<typeof ProductionRecoveryBlockerSchema>;
+export const ProductionRecoveryConflictSchema = z.enum(['target-changed', 'baseline-unavailable']);
