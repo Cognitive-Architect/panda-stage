@@ -1,5 +1,5 @@
 import type { Project } from '../../domain';
-import { observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
+import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import { prepareDirectorReview } from './desktopAutomationDirector';
 
@@ -27,10 +27,12 @@ export function planDesktopDirectorUnit(project: Project, input: DirectorUnitRev
   const review = authoredReview && input.target.kind === 'root-key' ? { ...authoredReview,
     exactFrame: { shotId: shot.id, layerId: input.target.layerId, timeMs: input.target.timeMs },
   } : authoredReview;
+  const rootNoChangeEvidence = selected === project ? observeDirectorRootTrackEvidence(project, input) : undefined;
   const planningMs = performance.now() - started;
   if (planningMs > input.budget.maxPlanningMs) throw new DirectorUnitBudgetError('The planning time budget was exceeded. No Project edit was made.');
   const verify = (current: Project) => observeDirectorUnitTarget(current, input);
   return { project: selected, review, verify,
     evidence: { shotId: shot.id, goal: input.goal, target: input.target, before, after, candidates, selected: input.select,
+      ...(rootNoChangeEvidence && { rootNoChangeEvidence }),
       verification: input.target.kind === 'root-key' ? 'native-evaluation' : 'formal-value', scope: 'local-shot', fromMs: 0, toMs: shot.durationMs, planningMs } };
 }

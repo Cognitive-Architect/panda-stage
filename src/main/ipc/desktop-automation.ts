@@ -822,7 +822,7 @@ export async function startDesktopAutomation(options: {
         catch { /* No exact output evidence. Never replay the unit. */ }
       } else if ('revise' in unit || 'script' in unit) {
         if (result.data.changed === false) proof = 'revise' in unit
-          ? productionDirectorNoChangeProof(result.data.revisionEvidence) : { kind: 'no-change' };
+          ? productionDirectorNoChangeProof(result.data.revisionEvidence, unit.revise) : { kind: 'no-change' };
         else if ('revise' in unit && step.directorReviewId && step.revision !== undefined) proof = {
           kind: 'director', reviewId: step.directorReviewId, sessionId: job.session.sessionId, instanceId: job.session.instanceId,
           beforeRevision, afterRevision: step.revision,

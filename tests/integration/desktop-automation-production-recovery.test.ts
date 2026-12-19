@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,12 +8,14 @@ import { expect, it } from 'vitest';
 import { DialogueService } from '../../src/domain';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { observeDirectorUnitTarget } from '../../src/domain/services/observeDirectorUnitTarget';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { createProductionRecoveryStore, productionCopyProof, productionRevisionBaseline, productionRoot, productionRestartState, recoveryAliasesExist,
   verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
@@ -621,6 +623,97 @@ it.each(['success', 'partial', 'missing'] as const)('reconciles a pending produc
       expect(delivered.shots.find(shot => shot.name === '续镜')?.layers)
         .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
     }
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('revalidates the actual native same-value X receipt after a saved same-frame Y write without trusting changes to X', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-same-root-key-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'project.pandastage'), { name: '同帧不同属性' });
+    const keyX = (project: ReturnType<typeof buildProject>, value: number) => applyDesktopLayerKeyframe(project, {
+      name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 250, values: { 'transform.offsetX': value } },
+    }).project;
+    const original = { ...buildProject(), id: doc.project.id };
+    original.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.depth = 0;
+    const authored = keyX(new DialogueService().create(original, {
+      shotId: IDS.shot, speakerType: 'narrator', text: '原对白', pointTimeMs: 500,
+    }), 55);
+    const dialogueId = authored.shots[0]!.dialogues[0]!.id;
+    await projects.save(doc.projectRoot, authored);
+    const reopen = async () => {
+      editorProjectStore.clear();
+      editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    };
+    await reopen();
+    let pause!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const observed: Array<{ id: string; revision: number }> = [];
+    wire = await openRecoveryWire(dir, authored.id, {
+      beforeApply: goal => { if (goal === 'interruption') { pause(); return false; } return true; },
+      afterApply: async ({ goal }) => {
+        observed.push({ id: goal, revision: editorProjectStore.getSnapshot()!.revision });
+        await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project);
+        return true;
+      },
+    });
+    const operationId = randomUUID();
+    const units = [revisionUnit('unchanged-x', rootXAt(250), 55),
+      revisionUnit('saved-y', { ...rootXAt(250), property: 'transform.offsetY' }, 104, ['unchanged-x']),
+      revisionUnit('interruption', { kind: 'shot-title' }, '未完成'),
+      revisionUnit('line', { kind: 'dialogue-text', dialogueId }, '续作对白', ['unchanged-x'])];
+    await wire.run('production.submit', { operationId, session: wire.session(), durable: true, expectedRevision: 0, script: { units } });
+    await paused;
+    expect(observed).toEqual([{ id: 'unchanged-x', revision: 0 }, { id: 'saved-y', revision: 1 }]);
+    expect((await createProductionRecoveryStore(dir).read(operationId))?.units[0])
+      .toMatchObject({ id: 'unchanged-x', state: 'settled', proof: { kind: 'director-root-no-change' } });
+    const saved = (await projects.openReadOnly(doc.projectRoot)).project;
+    wire.close();
+    await reopen();
+    wire = await openRecoveryWire(dir, authored.id, {
+      afterApply: async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); return true; },
+    });
+    const identity = () => ({ operationId, session: wire!.session() });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: ['line'], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'verified' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    // Read an older pose-only receipt unchanged, but never release its
+    // dependents: a coincidentally matching sampled frame proves no curve.
+    const journal = createProductionRecoveryStore(dir);
+    const currentProof = (await journal.read(operationId))!;
+    const rootRevision = DirectorUnitRevisionSchema.parse(units[0]!.revise);
+    const oldEvidence = createHash('sha256').update(JSON.stringify([observeDirectorUnitTarget(saved, rootRevision)])).digest('hex');
+    await journal.write({ ...currentProof, units: currentProof.units.map(row => row.id === 'unchanged-x'
+      ? { ...row, proof: { kind: 'director-no-change' as const, targetEvidence: oldEvidence } } : row) });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'unknown' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    await expect(wire.run('production.resume', { ...identity(), expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    await journal.write(currentProof);
+    await projects.save(doc.projectRoot, keyX(saved, 123));
+    await reopen();
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'unknown' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    await expect(wire.run('production.resume', { ...identity(), expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    await projects.save(doc.projectRoot, saved);
+    await reopen();
+    await wire.run('production.resume', { ...identity(), expectedRevision: 0 });
+    await expect.poll(async () => (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!.dialogues[0]!.text).toBe('续作对白');
+    const reopened = (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!;
+    expect(reopened.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 55 })]) }),
+        expect.objectContaining({ property: 'transform.offsetY', keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 104 })]) }),
+      ]));
   } finally {
     wire?.close();
     editorProjectStore.clear();

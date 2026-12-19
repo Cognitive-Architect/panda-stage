@@ -7,7 +7,7 @@ import type { DirectorUnitRevision } from '../../shared/desktop-automation-revis
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
 import { animationTargetIdentity, ShotMotionSchema } from '../../domain/models/animationCore';
-import { observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
+import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
@@ -19,6 +19,7 @@ const FileIdentity = z.strictObject({ size: z.string(), mtime: z.string(), ctime
 const Proof = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('no-change') }),
   z.strictObject({ kind: z.literal('director-no-change'), targetEvidence: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('director-root-no-change'), targetEvidence: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ kind: z.literal('director'), reviewId: z.uuid(), sessionId: z.uuid(), instanceId: z.number(),
     beforeRevision: z.number(), afterRevision: z.number() }),
   z.strictObject({ kind: z.literal('shots'), ids: z.array(z.uuid()).min(1).max(64) }),
@@ -114,9 +115,14 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
 
 /** A proved no-op still depends on the selected result being durable. */
-export function productionDirectorNoChangeProof(evidence: unknown): ProductionRecoveryProof | undefined {
-  const observed = z.object({ before: z.string(), after: z.string() }).safeParse(evidence);
+export function productionDirectorNoChangeProof(evidence: unknown, revision: DirectorUnitRevision): ProductionRecoveryProof | undefined {
+  const observed = z.object({ before: z.string(), after: z.string(),
+    rootNoChangeEvidence: z.string().regex(/^[0-9a-f]{64}$/u).optional() }).safeParse(evidence);
   if (!observed.success || observed.data.before !== observed.data.after) return undefined;
+  if (revision.target.kind === 'root-key') {
+    return observed.data.rootNoChangeEvidence
+      ? { kind: 'director-root-no-change', targetEvidence: observed.data.rootNoChangeEvidence } : undefined;
+  }
   return { kind: 'director-no-change', targetEvidence: digest(observed.data.after) };
 }
 
@@ -191,7 +197,9 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
   try {
     switch (proof.kind) {
       case 'no-change': return !revision; // Legacy revision no-ops lack durable target evidence.
-      case 'director-no-change': return !!revision && proof.targetEvidence === digest(observeDirectorUnitTarget(project, revision));
+      case 'director-root-no-change': return !!revision && proof.targetEvidence === observeDirectorRootTrackEvidence(project, revision);
+      case 'director-no-change': return !!revision && revision.target.kind !== 'root-key' &&
+        proof.targetEvidence === digest(observeDirectorUnitTarget(project, revision));
       case 'director': {
         const receipt = await readDirector(proof.reviewId);
         const capture = receipt.capture;
@@ -307,7 +315,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         }
       }
       const ownerMatches = !revision || row.takeOwner === productionRevisionTakeOwner(project, revision);
-      const proofProject = revision && row.state === 'settled' && (row.proof?.kind === 'director' || row.proof?.kind === 'director-no-change') && ownerMatches
+      const proofProject = revision && row.state === 'settled' && (row.proof?.kind === 'director' || row.proof?.kind === 'director-no-change' || row.proof?.kind === 'director-root-no-change') && ownerMatches
         ? await withoutVerifiedWrites(revision, id => dependencies.get(id)?.has(row.id) === true) : project;
       const verified = row.state === 'settled' && row.step && row.proof && ownerMatches && proofProject &&
         recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt, revision);
