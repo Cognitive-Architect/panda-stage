@@ -23,3 +23,12 @@ export function flatShotProof(project: Project, shot: Shot): FlatShotProof | und
   const projected = { ...project, shots: [shot], updatedAt: undefined };
   return { key: createHash('sha256').update(JSON.stringify(projected)).digest('hex'), assets };
 }
+
+/** Motion is the only input allowed to differ. Hold the formal render model to
+ * independent, unmasked still-image layers and exclude visual-clock consumers. */
+export function flatMotionProof(project: Project, shot: Shot): FlatShotProof | undefined {
+  if (shot.camera || shot.retainedBeyondDuration || shot.layers.some(layer =>
+    layer.visualPlaceholder || layer.startTimeMs || layer.animationPlayback || layer.animationTimeLink ||
+    layer.depthKeys?.length || layer.endEffectorLocks?.length || layer.controllerTracks?.length)) return;
+  return flatShotProof(project, { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) });
+}

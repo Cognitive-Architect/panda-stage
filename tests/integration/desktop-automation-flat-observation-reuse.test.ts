@@ -25,7 +25,7 @@ function tinyPng(red: number, green: number) {
   return encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array([...pixel, ...pixel, ...pixel, ...pixel]) });
 }
 
-it('borrows exact flat Shot frames across an unrelated revision, but captures again after a Shot or image edit', async () => {
+it('reuses only exact flat Shot or edited-motion frames and rejects a changed renderer or image', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-plain-revision-'));
   const assetFile = path.join(root, 'assets/prop.png');
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -98,6 +98,58 @@ it('borrows exact flat Shot frames across an unrelated revision, but captures ag
       return (await run('job.status', { jobId })).data;
     };
     const source = await plan();
+    const originalCandidate = source.action.candidateIds[1]!;
+    const heldId = randomUUID();
+    const motionWindow = { ...source.action.continuous, endFrame: 23 };
+    pendingJobs.add(heldId);
+    await run('rehearsal', { ...source, action: { ...source.action, jobId: heldId,
+      candidateIds: [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
+    const held = await completed(heldId);
+    expect(held).toMatchObject({ status: 'completed', candidates: [{ completedFrames: 24 }] });
+    const derived = (await run('rehearsal', { ...source, action: {
+      kind: 'derive', setId: source.action.setId, candidateId: originalCandidate,
+      variant: { label: '仅编辑后部运动', operations: [{
+        name: 'layer.keyframe', shotId: target.id, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 750, values: { 'transform.offsetX': 81 } },
+      }] },
+    } })).data.candidate.id;
+    const motionId = randomUUID();
+    pendingJobs.add(motionId);
+    const beforeMotion = renders;
+    const motionAction = { ...source.action, jobId: motionId, candidateIds: [derived],
+      continuous: { ...motionWindow, reuseOf: heldId, flatMotionReuse: { candidateId: derived,
+        sourceCandidateId: originalCandidate } } };
+    await run('rehearsal', { ...source, action: motionAction });
+    const motion = await completed(motionId);
+    expect(motion).toMatchObject({ status: 'completed', flatMotionReuse: { status: 'verified' } });
+    const motionFrames: { path: string }[] = motion.candidates[0].frames;
+    const borrowed: number = motion.candidates[0].reusedFrames;
+    expect(borrowed).toBe(13);
+    expect(motionFrames.filter((frame, i) => frame.path === held.candidates[0].frames[i].path)).toHaveLength(borrowed);
+    expect(renders - beforeMotion).toBe(24 - borrowed);
+
+    // Reference the ordinary production capture of all 24 frames without reuse.
+    const freshMotionId = randomUUID();
+    pendingJobs.add(freshMotionId);
+    const beforeFresh = renders;
+    await run('rehearsal', { ...source, action: { ...motionAction, jobId: freshMotionId, continuous: motionWindow } });
+    const freshMotion = await completed(freshMotionId);
+    expect(renders - beforeFresh).toBe(24);
+    for (const [index, frame] of motionFrames.entries()) {
+      expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[0].frames[index].path));
+    }
+
+    const changedMotionRouteId = randomUUID();
+    pendingJobs.add(changedMotionRouteId);
+    visualEpoch = 'fixture-packaged-route-after-motion';
+    const beforeChangedMotionRoute = renders;
+    await run('rehearsal', { ...source, action: { ...motionAction, jobId: changedMotionRouteId } });
+    const changedMotionRoute = await completed(changedMotionRouteId);
+    expect(changedMotionRoute).toMatchObject({ status: 'completed',
+      flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' } });
+    expect(changedMotionRoute.candidates[0]).not.toHaveProperty('reusedFrames');
+    expect(renders - beforeChangedMotionRoute).toBe(24);
+
     await run('rehearsal', source);
     const starting = await completed(source.action.jobId);
     expect(starting).toMatchObject({ status: 'completed',

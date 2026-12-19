@@ -41,6 +41,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 编辑了无关镜头、需要沿用原画格时，可显式传 `continuous:{...,reuseOf:<此前观察 Job ID>,reuseUnchangedShot:true}`。这条跨修订入口只在同一桌面会话、工程根、镜头和成像设置生效，允许重建排练组。只借已经实际留存且可读取的普通图片画格：原镜头、对应候选和除其他镜头／工程更新时间外的目录输入须完全相同，本机原图字节和安装包实际渲染环境须重新核对（开发态或尚无可核验环境时重新取帧）。复杂角色、视频、遮罩、自动跟拍、审片和配音不走此复用；目标、证据或原素材变动时按当前工程重新取帧，绝不拿旧图代替。以 `unchangedShotReuse` 和各版 `reusedFrames` 判断真实少绘；缺帧仍报告缺帧。
 
+同一修订、同一排练组只改普通图片的根动作时，可先用 `continuous.flatMotionReuse:{candidateId:<原候选>}` 为单个候选登记画格；派生后传原观察的 `reuseOf` 和 `flatMotionReuse:{candidateId:<新候选>,sourceCandidateId:<原候选>}`。两次须用同一输出和无选层的静态镜头。只借实际正规绘制指令与素材摘要完全相同、原文件仍可核验的画格，不借用音轨；其余画格正常重画。只按 `flatMotionReuse` 与新候选的 `reusedFrames` 记账，不支持复杂角色、摄像机轨、遮罩、跟拍、审片或开发态。
+
 `observe.frames` 和 `rehearsal` 的 `observe` 可在 `delivery: "geometry"` 时附加 `reachProbe: {tip:{layerId,boneId?,x,y},torsoBox:{layerId,boneId?,x,y,width,height}}`。两个目标独立绑定图层或骨骼，坐标是各自的显式校准局部坐标。按正式求值与摄影机映射返回工程屏幕像素的外伸距离（框内或边上为 0）；不渲染、不回传图像。缺骨骼、对象或不可用变换时对应值为 null。回执区分已测采样、连续帧段与采样峰值，跨未取样的帧不连段。该框是手工校准范围，不是像素蒙皮轮廓；遮挡与可见比例仍是未知。
 
 要测成像而非估算，普通 PNG 独立图层可用 `observe.frames` 的 `silhouetteProbe:{tipLayerId,torsoLayerId,includeProtrusion:true}`，以正式原画布取 1–4 个不同采样时刻。指尖选单独图层，躯干不含这只手臂。外伸量来自两个未夹切的 Alpha 轮廓；可见比例另核正式遮罩及遮挡。伸出但不可见可以同时成立。只把相邻且真实有证据的帧合为区间；复杂合成、骨骼部位拆分及未查采样保持未知。不要用 `reachProbe` 的参考框代替像素，也不要把未查区间报为没有遮挡。

@@ -10,7 +10,7 @@ import type { FrozenExportInput } from './ExportPreparationService';
 /** Use the formal bitmap draw instructions after resolving the camera,
  * speech, head groups, and part order. A cross-job caller must provide
  * verified content digests as source URLs. A local job can use its own IDs. */
-export function prepareRepeatFrame(candidate: FrozenExportInput['candidate'], shot: Shot,
+export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'], 'project' | 'cameraMode' | 'dialogueSilence'>, shot: Shot,
   images: Readonly<Record<string, string>>, fontEnvironment?: string) {
   const { project } = candidate;
   if (shot.sharedSceneLink || shot.layers.some(layer => {

@@ -1,5 +1,7 @@
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
-import { flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
+import { prepareRepeatFrame } from '../services/export-repeat-frame';
+import { isFrozenStill } from '../services/export-still-shot';
+import { flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
@@ -254,6 +256,8 @@ type Job = {
   saved?: SavedObservation; savedVersion?: string;
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
+  recordMotionFrames?: true;
+  motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean;
@@ -324,9 +328,13 @@ type Batch = {
   reusableNativeChanges?: Map<string, string>;
   flatScope?: string;
   flatLanes?: Map<string, FlatShotProof | null>;
+  motionScope?: string;
+  motionCandidateId?: string;
   borrowedFlatEpoch?: string;
   crossRevisionReuse?: { status: 'checking' | 'verified' | 'fresh' | 'invalidated';
     reason?: 'shot-or-source-frame-changed' | 'original-media-not-verified' | 'renderer-epoch-not-verified' };
+  motionReuse?: { status: 'checking' | 'verified' | 'fresh' | 'invalidated';
+    reason?: 'no-equivalent-frames' | 'original-media-not-verified' | 'renderer-epoch-not-verified' };
   borrowedJobs?: Set<Job>;
   invalidated?: true;
   snapshotDirty: boolean;
@@ -431,6 +439,9 @@ function renderSettingsFor(output: ObservationCommand['output']): ExportOutputCo
   return { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? 640, height: output?.height ?? 360,
     fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
 }
+
+const imageDigestUrls = (assets: readonly Asset[]) =>
+  Object.fromEntries(assets.map(({ id, sha256 }) => [id, sha256!]));
 
 function sameSnapshot(current: Snapshot | null, original: Snapshot): current is Snapshot {
   return current?.project.id === original.project.id && current.openInstanceId === original.openInstanceId &&
@@ -668,9 +679,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (epoch && batch.status === 'running' && (readVisualEpoch?.() !== epoch ||
         [...batch.continuousRows!.values()].some(row => row.jobs.some(job => !batch.borrowedJobs?.has(job) &&
           job.status === 'completed' && job.flatRendererEpoch !== epoch)))) {
-      batch.crossRevisionReuse = { status: 'invalidated', reason: 'renderer-epoch-not-verified' };
+      const invalidated = { status: 'invalidated', reason: 'renderer-epoch-not-verified' } as const;
+      if (batch.crossRevisionReuse) batch.crossRevisionReuse = invalidated;
+      if (batch.motionReuse) batch.motionReuse = invalidated;
     }
-    return batch.crossRevisionReuse?.status === 'invalidated';
+    return batch.crossRevisionReuse?.status === 'invalidated' || batch.motionReuse?.status === 'invalidated';
   }
   const retainedContinuousFrames = (batch: Batch, candidateId: string, onlyFrame?: number) => {
     const invalidatedReuse = invalidateFlatReuse(batch);
@@ -791,6 +804,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       : row.job?.status === 'completed').length,
     reusedFrozenImageReads: batch.frozenMedia.hits, temporary: true, retentionMs,
     ...(batch.crossRevisionReuse && { unchangedShotReuse: batch.crossRevisionReuse }),
+    ...(batch.motionReuse && { flatMotionReuse: batch.motionReuse }),
     mode: batch.mode, ...(progress && { progress }),
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
       playbackAvailable: Boolean(!batch.invalidated && !invalidateFlatReuse(batch) && batch.playback &&
@@ -1053,6 +1067,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const shot = frozen.candidate.project.shots.find(shot => shot.id === cmd.shotId)!;
         const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
         const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
+        if (job.recordMotionFrames && job.flatRendererEpoch && !frozen.candidate.stageSize && !job.region && !cmd.layerIds) {
+          const proof = flatMotionProof(frozen.candidate.project, shot);
+          const canRecord = proof && frozen.media.every(isFrozenStill) && proof.assets.every(asset =>
+            frozen.candidate.mediaManifest.some(item => item.assetId === asset.id && item.sha256 === asset.sha256));
+          if (canRecord) {
+            try {
+              const keyFor = prepareRepeatFrame(frozen.candidate, shot, imageDigestUrls(proof.assets));
+              job.motionFrameKeys = new Map(captures.flatMap(({ shotTimeMs }) => {
+                const key = keyFor?.(shotTimeMs);
+                return key ? [[shotTimeMs, key] as const] : [];
+              }));
+            } catch { /* A missing proof must never fail normal capture. */ }
+          }
+        }
         job.frames = captures.map(frame => ({ ...frame, ...evaluateSample(frozen.candidate.project, shot, frame.shotTimeMs, cameraAt, layerIds,
           job.followTargets ? { targets: job.followTargets, output: job.renderSettings } : undefined, job.fixedSupport) }));
       }
@@ -1298,7 +1326,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     let previousBatch: Batch | undefined;
     let sameWindow = false;
     const reuseUnchangedShot = continuous?.reuseUnchangedShot;
-    const admittedFlatEpoch = reuseUnchangedShot ? readVisualEpoch?.() : undefined;
+    const motion = continuous?.flatMotionReuse;
+    const reuseMotion = Boolean(motion?.sourceCandidateId);
+    const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
+    const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
     function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string) {
       const captured = retainedContinuousFrames(source, sourceId);
@@ -1319,7 +1350,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       batch.reusableRenderScope = hash([{ ...action, jobId: undefined, candidateIds: undefined,
         continuous: { ...action.continuous, startFrame: undefined, endFrame: undefined,
-          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined,
+          retryOf: undefined, reuseOf: undefined, flatMotionReuse: undefined, priorityFrames: undefined,
           previewInitialPlayback: undefined, replaceQueuedJobId: undefined,
           // Only automatic targets affect capture. Crop dimensions and manual
           // anchors are reapplied to the original frames after reuse.
@@ -1341,13 +1372,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         sameWindow = previousBatch.continuousFrames?.[0] === frameIndexes?.[0] &&
           previousBatch.continuousFrames?.at(-1) === frameIndexes?.at(-1);
       }
+      if (motion && (!batch.flatScope || action.layerIds || !action.candidateIds.includes(motion.candidateId) ||
+          (motion.sourceCandidateId && motion.sourceCandidateId !== motion.candidateId &&
+            action.candidateIds.includes(motion.sourceCandidateId)))) {
+        return fail('INVALID_REQUEST', '普通图片动作复用要求无裁剪的单独动作候选和静态相机。');
+      }
+      if (reuseMotion && (!previousBatch || previousBatch.scope.setId !== action.setId ||
+          previousBatch.motionCandidateId !== motion?.sourceCandidateId)) {
+        return fail('INVALID_REQUEST', '原观察未登记同一排练组中的指定动作候选。');
+      }
       if (action.continuous.reuseOf && (!previousBatch || previousBatch.status === 'running' ||
           (reuseUnchangedShot ? !batch.flatScope || previousBatch.flatScope !== batch.flatScope
             : previousBatch.reusableRenderScope !== batch.reusableRenderScope || (!sameWindow && batch.audit)))) {
         return fail('INVALID_REQUEST', '原观察已不可复用，或工程、镜头、成像条件及候选身份不匹配。');
       }
       if (reuseUnchangedShot) batch.crossRevisionReuse = { status: 'checking' };
-      if (previousBatch && !reuseUnchangedShot) {
+      if (motion) batch.motionCandidateId = motion.candidateId;
+      if (reuseMotion) batch.motionReuse = { status: 'checking' };
+      if (previousBatch && !verifiedFlatReuse) {
         // Reserve all original identities first. Do not make two new lanes
         // share one source job/owned soundtrack slot in this batch.
         const reserved = new Set(variants.map(variant => variant.id));
@@ -1367,7 +1409,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
       }
-      if (action.continuous.reuseOf && !reuseUnchangedShot && !reusable.size) {
+      if (action.continuous.reuseOf && !verifiedFlatReuse && !reusable.size) {
         return fail('INVALID_REQUEST', '原观察没有可复用的重叠画格，或候选身份不匹配。');
       }
     }
@@ -1437,7 +1479,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
       }
     }
-    if (previousBatch && !reuseUnchangedShot) attachBorrowed(previousBatch, true);
+    if (previousBatch && !verifiedFlatReuse) attachBorrowed(previousBatch, true);
     const replacementPosition = replaced ? [...waiting.keys()].indexOf(replaced) : -1;
     if (replaced && cancelWaiting(replaced)) {
       replaced.replacedByJobId = batch.id;
@@ -1493,6 +1535,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (progress) progress.projectionBuilds++;
         const prepared = projectVariant(variant, frozenBaseline);
         const { preview, target, plan, times } = prepared;
+        if (variant.id === motion?.candidateId && batch.motionScope === undefined) {
+          batch.motionScope = flatMotionProof(preview, target)?.key;
+        }
         if (batch.flatLanes && !batch.flatLanes.has(variant.id)) {
           batch.flatLanes.set(variant.id, flatShotProof(preview, target) ?? null);
         }
@@ -1542,15 +1587,41 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
       async function borrowVerifiedFlatFrames(source: Batch) {
         if (!admittedFlatEpoch || readVisualEpoch?.() !== admittedFlatEpoch) {
-          batch.crossRevisionReuse = { status: 'fresh', reason: 'renderer-epoch-not-verified' };
+          const result = { status: 'fresh', reason: 'renderer-epoch-not-verified' } as const;
+          if (reuseMotion) batch.motionReuse = result;
+          else batch.crossRevisionReuse = result;
           return;
         }
         const images = new Map<string, Asset>();
-        const reserved = new Set<string>();
+        const reserved = new Set<string>(motion?.sourceCandidateId ? [motion.sourceCandidateId] : []);
         let wrongEpoch = false;
+        let matchingMotionFrames = false;
         for (const variant of variants) {
-          try { prepareVariant(variant); }
-          catch { /* Let the usual capture path report this candidate's failure. */ }
+          let prepared: ReturnType<typeof prepareVariant>;
+          try { prepared = prepareVariant(variant); }
+          catch { continue; /* Let the usual capture path report this candidate's failure. */ }
+          if (reuseMotion && variant.id === motion?.candidateId) {
+            const proof = flatMotionProof(prepared.preview, prepared.target);
+            if (proof && proof.key === source.motionScope) {
+              const frames = matchingFrames(source, motion.sourceCandidateId!, admittedFlatEpoch);
+              if (!frames.size && matchingFrames(source, motion.sourceCandidateId!).size) wrongEpoch = true;
+              const keyFor = prepareRepeatFrame({ project: prepared.preview, cameraMode: 'static' }, prepared.target,
+                imageDigestUrls(proof.assets));
+              for (const [frame, job] of frames) {
+                const time = frameTimeMs(frame, frozenBaseline.project.fps);
+                const key = job.motionFrameKeys?.get(time);
+                let matches = false;
+                try { matches = Boolean(key) && keyFor?.(time) === key; } catch { /* Native capture. */ }
+                if (!matches) frames.delete(frame);
+              }
+              if (frames.size) {
+                reusable.set(variant.id, { sourceId: motion.sourceCandidateId!, frames });
+                for (const image of proof.assets) images.set(image.id, image);
+                matchingMotionFrames = true;
+              }
+            }
+            continue;
+          }
           const proof = batch.flatLanes?.get(variant.id);
           if (!proof) continue;
           for (const [sourceId, prior] of source.flatLanes ?? []) {
@@ -1565,7 +1636,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
         if (!reusable.size) {
-          batch.crossRevisionReuse = { status: 'fresh', reason: wrongEpoch ? 'renderer-epoch-not-verified' : 'shot-or-source-frame-changed' };
+          if (reuseMotion) batch.motionReuse = { status: 'fresh',
+            reason: wrongEpoch ? 'renderer-epoch-not-verified' : 'no-equivalent-frames' };
+          else batch.crossRevisionReuse = { status: 'fresh', reason: wrongEpoch ? 'renderer-epoch-not-verified' : 'shot-or-source-frame-changed' };
           return;
         }
         const verified = await batch.frozenMedia.verifyFrozenImages(projectRoot, frozenBaseline.project, [...images.values()],
@@ -1574,12 +1647,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // current Project can have switched; neither may lend now.
         const epochStable = readVisualEpoch?.() === admittedFlatEpoch;
         if (!verified || !epochStable || batches.get(source.id) !== source || batch.cancelling || invalidateStaleContinuous(batch)) {
-          batch.crossRevisionReuse = { status: 'fresh', reason: epochStable ? 'original-media-not-verified' : 'renderer-epoch-not-verified' };
+          const result = { status: 'fresh', reason: epochStable ? 'original-media-not-verified' : 'renderer-epoch-not-verified' } as const;
+          if (reuseMotion) batch.motionReuse = result;
+          else batch.crossRevisionReuse = result;
           reusable.clear();
           batch.frozenMedia = new FrozenObservationMedia(mediaReader, budget, true);
           return;
         }
-        batch.crossRevisionReuse = { status: 'verified' };
+        if (reuseMotion) batch.motionReuse = matchingMotionFrames ? { status: 'verified' }
+          : { status: 'fresh', reason: 'no-equivalent-frames' };
+        else batch.crossRevisionReuse = { status: 'verified' };
         batch.borrowedFlatEpoch = admittedFlatEpoch;
         attachBorrowed(source, false);
       }
@@ -1587,7 +1664,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let releaseRendererReuse: (() => void) | undefined;
       try {
         if (invalidateStaleContinuous(batch)) return;
-        if (reuseUnchangedShot && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
+        if (verifiedFlatReuse && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
@@ -1670,7 +1747,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   cameraMode: action.cameraMode, layerIds: action.layerIds };
                 const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
                   revision: batch.revision, shotId: action.shotId, count: segment.length, status: 'running', cancelling: false,
-                  renderSettings, allowPartialFrames: true, followTargets: action.continuous?.follow?.targets,
+                  renderSettings, allowPartialFrames: true,
+                  ...(motion?.candidateId === variant.id && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
                   fixedSupport: batch.audit?.rules.fixedSupport, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
