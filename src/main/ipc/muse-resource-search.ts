@@ -23,6 +23,8 @@ const fold = (text: string) => text.normalize('NFKC').trim().toLocaleLowerCase()
 const limit = 48;
 const MAX_HITS = 480;
 const MAX_VISUAL_CHECKS = 20;
+const MAX_LIBRARY_VERSIONS = 16;
+const MAX_LIBRARY_CHILDREN = 24;
 const MAX_SHOT_SAMPLES = 720;
 const matchesText = (labels: readonly string[], filters: MuseSearchRequest['filters']) => {
   const values = labels.map(fold);
@@ -45,7 +47,8 @@ function rhythmGapDistance(a: readonly number[], b: readonly number[]) {
   return 1 - Math.min(1, gap + Math.abs(a.length - b.length) / Math.max(a.length, b.length) / 2);
 }
 
-function collectCurrent(project: Project, root: string, filters?: MuseSearchRequest['filters']) {
+function collectCurrent(project: Project, root: string, filters: MuseSearchRequest['filters'], libraryLabels?: readonly string[]) {
+  const matchesLabels = (labels: readonly string[]) => matchesText(libraryLabels ? [...libraryLabels, ...labels] : labels, filters);
   const assets = new Map(project.assets.map(asset => [asset.id, asset]));
   const characters = new Map(project.characters.map(actor => [actor.id, actor]));
   let truncated = false, sampledFrames = 0;
@@ -61,14 +64,15 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
     map.set(key, rows);
   };
   const add = (kind: Hit['kind'], id: string, name: string, labels: string[], uses: Use[], assetId?: string, marks?: number[]) => {
-    if (filters && !matchesText([name, ...labels], filters)) return;
+    if (libraryLabels && kind !== 'part' && kind !== 'character-action' && kind !== 'interaction') return;
+    if (!matchesLabels([name, ...labels])) return;
     if (hits.length >= MAX_HITS) { truncated = true; return; }
     hits.push({ key: JSON.stringify(['project', project.id, kind, id]), kind, name, labels: labels.filter(Boolean),
       locator: { scope: 'project', projectId: project.id, objectId: id, uses },
       ...(assetId ? { media: { project, root, assetId } } : {}), marks });
   };
   const relevant = (shot: Shot) => {
-    if (!filters?.include.length) return false;
+    if (!filters.include.length) return false;
     const labels = [shot.name, ...(shot.effectCues ?? []).map(cue => cue.name)];
     for (const layer of shot.layers) {
       labels.push(layer.name);
@@ -82,7 +86,7 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
         if (actor?.mode === 'adaptive-parts') labels.push(...actor.parts.flatMap(part => part.displayName ? [part.displayName] : []));
       }
     }
-    return matchesText(labels, filters);
+    return matchesLabels(labels);
   };
   // Visit native IDs and labels through all shots; the budget is for visual
   // evaluation, never a cutoff before the text/refinement filter.
@@ -138,7 +142,7 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
       if (!actor || !action) continue;
       usedActions.add(JSON.stringify([actor.id, action.id]));
       const labels = [actor.name, shot.name];
-      if (filters && !matchesText([action.name, ...labels], filters)) continue;
+      if (!matchesLabels([action.name, ...labels])) continue;
       const use = { shotId: shot.id, shotName: shot.name, layerId: layer.id, layerKind: layer.source.kind,
         eventId: event.id, startMs: event.startMs, endMs: event.endMs };
       add('character-action', event.id, action.name, labels, [use],
@@ -199,7 +203,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const projectPool = collectCurrent(current.project, current.projectRoot, filters);
     const libraryHits: Hit[] = [];
     const entries = await access.library.list(directory);
-    let openedVersions = 0;
+    let openedVersions = 0, libraryVersionsUnsearched = 0, libraryTruncated = false;
     for (const entry of entries.slice(0, MAX_HITS)) {
       const version = entry.versions.at(-1);
       if (!version) continue;
@@ -208,18 +212,22 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       libraryHits.push(parent);
       // Open only a bounded number of visible versions, not arbitrary library
       // content paths. Metadata rows remain usable when a version is offline.
+      const inheritedLabels = [...parent.labels, entry.name];
       if (entry.kind === 'audio' || !access.readLibraryProject ||
-        openedVersions >= 16 || filters.exclude.some(term => [entry.name, ...parent.labels].some(label => fold(label).includes(fold(term))))) continue;
+        filters.exclude.some(term => inheritedLabels.some(label => fold(label).includes(fold(term))))) continue;
+      if (openedVersions >= MAX_LIBRARY_VERSIONS) { libraryVersionsUnsearched++; continue; }
       try {
         openedVersions++;
         const resolved = await access.library.resolveVersion(directory, entry.id, version.id);
         const portable = await access.readLibraryProject(resolved.projectRoot);
-        const nested = collectCurrent(portable, resolved.projectRoot).hits;
-        if (entry.kind === 'image') parent.media = nested.find(hit => hit.kind === 'image' && hit.locator.scope === 'project' &&
-          hit.locator.objectId === entry.definitionId)?.media;
-        for (const row of nested.filter(row => row.kind === 'part' || row.kind === 'character-action' || row.kind === 'interaction').slice(0, 24)) {
+        const nested = collectCurrent(portable, resolved.projectRoot, filters, inheritedLabels);
+        if (entry.kind === 'image' && portable.assets.some(row => row.kind === 'image' && row.id === entry.definitionId)) {
+          parent.media = { project: portable, root: resolved.projectRoot, assetId: entry.definitionId };
+        }
+        libraryTruncated ||= nested.truncated || nested.hits.length > MAX_LIBRARY_CHILDREN;
+        for (const row of nested.hits.slice(0, MAX_LIBRARY_CHILDREN)) {
           if (row.locator.scope !== 'project') continue;
-          libraryHits.push({ ...row, key: JSON.stringify([parent.key, row.key]), labels: [...parent.labels, entry.name, ...row.labels],
+          libraryHits.push({ ...row, key: JSON.stringify([parent.key, row.key]), labels: [...inheritedLabels, ...row.labels],
             locator: { scope: 'library', entryId: entry.id, versionId: version.id, definitionId: entry.definitionId, subObjectId: row.locator.objectId, uses: row.locator.uses } });
         }
       } catch { /* Offline catalog evidence is not a verified render. */ }
@@ -328,6 +336,6 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     return { searchId, revision: current.revision, filters, rows: rows.slice(0, limit),
       appearanceMode: !activation ? 'not-requested' : visual?.feature?.length ? 'color-layout' : 'exact-version-only',
       rhythmMode: !basis.rhythm ? 'not-requested' : keys ? 'marked-gaps' : 'not-measured',
-      historyUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || entries.length > MAX_HITS };
+      historyUnavailable, libraryVersionsUnsearched, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || entries.length > MAX_HITS };
   };
 }

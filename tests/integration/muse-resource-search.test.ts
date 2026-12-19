@@ -212,3 +212,72 @@ it('matches the eleventh real action use and the twenty-first layer name before 
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+it('finds a portable part past 24 action uses and discloses unopened library versions', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-muse-library-search-'));
+  try {
+    const projects = new ProjectService();
+    const library = new LocalResourceLibraryService(projects);
+    const sourceRoot = path.join(folder, 'source.pandastage');
+    const workRoot = path.join(folder, 'current.pandastage');
+    const directory = path.join(folder, 'library');
+    await mkdir(directory);
+    const source = await projects.create(sourceRoot, { name: '历史分镜' });
+    const { project } = await projects.create(workRoot, { name: '当前工程' });
+    const fixture = buildBoneFixture(2);
+    const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+    const partId = fixture.partIds[0]!;
+    const actionId = randomUUID();
+    const sceneId = fixture.shotId;
+    const originalScene = fixture.project.shots.find(shot => shot.id === sceneId)!;
+    const portableSource = ProjectSchema.parse({
+      ...fixture.project, id: source.project.id,
+      assets: fixture.project.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath })),
+      characters: fixture.project.characters.map(character => character.id !== actor.id ? character : {
+        ...actor, parts: actor.parts.map(part => part.partId === partId ? { ...part, displayName: '红领带' } : part),
+        actions: [{ id: actionId, name: '普通拍桌', kind: 'layered', tracks: [
+          { partId, property: 'transform.offsetX', keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 1, interpolationToNext: 'linear' }] },
+        ] }],
+      }),
+      shots: [{ ...originalScene, name: '旧镜条目', timelineEvents: Array.from({ length: 24 }, (_, index) => ({
+        id: randomUUID(), type: 'character-action', layerId: fixture.layerId, actionId,
+        startMs: Math.round(index * 1000 / fixture.project.fps), endMs: Math.round((index + 1) * 1000 / fixture.project.fps),
+      })) }],
+    });
+    const pixel = encodeRgbaToPngBuffer({ width: 1, height: 1, data: new Uint8ClampedArray([50, 10, 10, 255]) });
+    await Promise.all(portableSource.assets.map(asset => writeFile(path.join(sourceRoot, asset.relativePath), pixel)));
+    await projects.save(sourceRoot, portableSource);
+    const { entry } = await library.publishResource({ libraryDirectory: directory, sourceProjectRoot: sourceRoot,
+      resource: { kind: 'whole-shot', id: sceneId }, tags: ['旧季授权'] });
+    const current = { projectRoot: workRoot, project, revision: 1, openInstanceId: 1 };
+    const search = createMuseResourceSearch();
+    const access = { library, readSnapshot: () => current, museSearch: search,
+      readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project,
+      resources: { selectSourceProject: async () => { throw Error('Search must remain read-only'); } } } satisfies ResourceLibraryAccess;
+    const filters = { include: ['旧季授权', '红领带'], exclude: [], order: 'text' as const };
+    const initial = await search(access, directory, current, { kind: 'start', basis: {}, filters });
+    const refined = await search(access, directory, current, { kind: 'continue', searchId: initial.searchId, filters });
+    for (const result of [initial, refined]) {
+      expect(MuseSearchResultSchema.parse(result).rows).toEqual([expect.objectContaining({
+        name: '红领带', kind: 'part', locator: expect.objectContaining({ scope: 'library', entryId: entry.id,
+          uses: expect.arrayContaining([expect.objectContaining({ shotId: sceneId, layerId: fixture.layerId })]) }),
+      })]);
+      expect(result.libraryVersionsUnsearched).toBe(0);
+    }
+
+    // Real catalog and saved packages above exercise portable identity; clone
+    // metadata here to exercise the bounded scan without publishing 16 copies.
+    const originalList = library.list.bind(library);
+    const [stored] = await originalList(directory);
+    const distractors = Array.from({ length: 16 }, () => ({ ...stored!, id: randomUUID(), name: '重复条目', tags: [] }));
+    library.list = async () => [...distractors, ...await originalList(directory)];
+    const limited = await search(access, directory, current, { kind: 'start', basis: {}, filters });
+    expect(limited).toMatchObject({ rows: [], libraryVersionsUnsearched: 1, truncated: true });
+    const narrowed = await search(access, directory, current, { kind: 'continue', searchId: limited.searchId,
+      filters: { ...filters, exclude: ['重复条目'] } });
+    expect(narrowed.rows).toEqual(refined.rows);
+    expect(narrowed.libraryVersionsUnsearched).toBe(0);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});

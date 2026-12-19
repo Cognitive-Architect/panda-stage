@@ -154,7 +154,9 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
     {result && <>
       <p>{result.appearanceMode === 'color-layout' ? '只比较颜色布局，不识别画风或姿势。' : '没有可用图像比较，仍可按文字和正式记录筛选。'}
         {result.historyUnavailable > 0 ? ` ${result.historyUnavailable} 段旧作未通过重查，未加入。` : ''}
-        {result.truncated ? ' 只显示有界结果，可继续筛选。' : ''}</p>
+        {result.libraryVersionsUnsearched
+          ? ` 未打开 ${result.libraryVersionsUnsearched} 个库版本的细项，可排除不相关的库条目后继续筛选。`
+          : result.truncated ? ' 只显示有界结果，可继续筛选。' : ''}</p>
       <ul>{result.rows.map(row => <li key={row.key}>
         <strong>{row.name}</strong> · {scopeNames[row.locator.scope]}
         <p>{row.appearance.reason} {row.rhythm.reason}</p>
