@@ -782,6 +782,62 @@ it('shortlists prepared batch directions without rendering, repeating an exact e
   run({ kind: 'release', setId });
 });
 
+it('reranks only the requested prepared batch candidates by a real cue-to-clip offset without rendering or listening', () => {
+  const base = buildProject();
+  const assetId = randomUUID(), clipId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
+  const asset = { id: assetId, name: '接住声', kind: 'audio', relativePath: 'assets/catch.wav', mimeType: 'audio/wav',
+    durationMs: 1000, metadata: { status: 'ready', warnings: [] } };
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, asset], shots: base.shots.map(shot => ({
+    ...shot, timelineMarkers: [{ id: markerId, name: '接住', timeMs: 500 }],
+    effectCues: [{ id: cueId, name: '接住', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [clipId] }],
+    audioClips: [{ id: clipId, assetId, name: '接住声', role: 'sfx', startMs: 525, endMs: 625, offsetMs: 0, volume: 1 }],
+  })) });
+  editorProjectStore.open('flash-batch-clock.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw new Error('Timing triage must not render.'); });
+  const audioEdit = (edit: unknown) => ({ name: 'audio.edit', shotId: IDS.shot, clipId, edit });
+  const move = (startMs: number) => audioEdit({ kind: 'move', startMs });
+  expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '只核对接住时钟', shotIds: [IDS.shot], variants: [
+    { label: '偏晚', direction: '导演偏好', operations: [move(600)] },
+    { label: '对时', direction: '另一方向', operations: [move(550)] },
+    { label: '同向也对时', direction: '另一方向', operations: [move(555)] },
+    { label: '静音', direction: '静音方向', operations: [audioEdit({ kind: 'mute', muted: true })] },
+    { label: '未送检', direction: '也对时', operations: [move(545)] },
+    { label: '未生成', direction: '还在排队', operations: [move(551)] },
+  ] })).toMatchObject({ ok: true, data: { pending: 6 } });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw new Error(page.message);
+  const [late, onTime, sameDirection, muted, unselected, pending] = (page.data.rows as { id: string }[]).map(row => row.id);
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [late, onTime, sameDirection, muted, unselected] }))
+    .toMatchObject({ ok: true, data: { ready: 5, pending: 1 } });
+  const select = { kind: 'batch-shortlist', setId, preferredDirections: ['导演偏好'], limit: 4 };
+  expect(run({ ...select, limit: 1 })).toMatchObject({ ok: true, data: { recommendations: [{ id: late }] } });
+  const contactSound = { shotId: IDS.shot, cueId, clipId, expectedOffsetMs: 50, toleranceMs: 5,
+    candidateIds: [late, onTime, sameDirection, muted, pending] };
+  expect(run({ ...select, contactSound })).toMatchObject({ ok: true, data: {
+    basis: 'declared-direction-exact-native-delta-and-authored-clock', ready: 5, pending: 1,
+    timing: { basis: 'authored-clock', soundReview: 'not-listened', expectedOffsetMs: 50, entries: [
+      { id: late, status: 'outside-tolerance', actualOffsetMs: 100, toleranceMs: 5 },
+      { id: onTime, status: 'within-tolerance', actualOffsetMs: 50, timeMs: 500, toleranceMs: 5 },
+      { id: sameDirection, status: 'within-tolerance', actualOffsetMs: 55, toleranceMs: 5 },
+      { id: muted, status: 'unavailable' },
+    ], notReadyIds: [pending] },
+    recommendations: [{ id: onTime }, { id: sameDirection }, { id: muted }, { id: late }],
+  } });
+  expect(run({ ...select, contactSound: { ...contactSound, shotId: randomUUID() } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run({ ...select, contactSound: { ...contactSound, candidateIds: [randomUUID()] } }))
+    .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  run({ kind: 'release', setId });
+});
+
 it('keeps director-locked paths unchanged across batch generation, derivation and application', () => {
   const project = buildProject();
   editorProjectStore.open('flash-locked-batch.pandastage', project);

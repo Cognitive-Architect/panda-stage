@@ -1,4 +1,4 @@
-import { RehearsalAuditLocatorSchema } from './rehearsal-observation-audit';
+import { RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
 import { CastingAuditionInputSchema } from '../domain/models/castingAudition';
@@ -232,7 +232,10 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
     z.strictObject({ kind: z.literal('batch-shortlist'), setId: z.uuid(),
       limit: z.int().min(1).max(5).optional(),
-      preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional() }),
+      preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional(),
+      contactSound: RehearsalContactSoundSchema.extend({
+        shotId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
+      }).optional() }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
       retryFailed: z.literal(true).optional() }),

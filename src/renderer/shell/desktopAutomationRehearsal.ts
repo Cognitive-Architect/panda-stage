@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
+import { matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
@@ -723,34 +723,82 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (editor.current.revision !== set.revision) {
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
       }
+      const { contactSound } = action;
+      if (contactSound && !set.shotIds.includes(contactSound.shotId)) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '接触声音检查只适用于排练组中的镜头。' };
+      }
+      const selected = contactSound && new Set(contactSound.candidateIds);
+      const scoped = selected ? set.batch.rows.filter(row => selected.has(row.id)) : set.batch.rows;
+      if (selected && scoped.length !== selected.size) {
+        return { ok: false, code: 'NOT_FOUND', message: '候选编号不属于这组排练。' };
+      }
       const limit = action.limit ?? 5;
       const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
-      const ready = set.batch.rows.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
-      const signatures = new Set<string>();
-      const directions = new Set<string>();
-      const firstByDirection = [], overflow = [];
+      const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
+      const signatures = new Map<string, string>();
+      const ranked = [];
+      const timingEntries = [];
       let duplicates = 0, unchanged = 0;
       for (const row of ready) {
         const candidate = set.candidates.get(row.id);
-        if (!candidate?.changes.length) { unchanged++; continue; }
-        // Decide only on stored native differences; never instantiate a Project or request pixels.
+        if (!candidate?.changes.length) {
+          unchanged++;
+          if (contactSound) timingEntries.push({ id: row.id, status: 'unchanged' });
+          continue;
+        }
+        // Deduplicate actual native differences before any optional timing triage.
         const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
           .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
         const signature = bytesToHex(sha256(JSON.stringify(ordered)));
-        if (signatures.has(signature)) { duplicates++; continue; }
-        signatures.add(signature);
-        const entry = { id: row.id, label: row.label, version: candidate.version, ...(row.direction && { direction: row.direction }) };
-        if (!row.direction || directions.has(row.direction)) {
-          if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
-        } else {
-          directions.add(row.direction);
-          if (firstByDirection.length < limit) firstByDirection.push({ ...entry, reason:
-            row.direction && preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+        const duplicateOf = signatures.get(signature);
+        if (duplicateOf) {
+          duplicates++;
+          if (contactSound) timingEntries.push({ id: row.id, status: 'duplicate', duplicateOf });
+          continue;
         }
+        signatures.set(signature, row.id);
+        let tier = 0;
+        if (contactSound) {
+          const shot = candidate.project.shots.find(item => item.id === contactSound.shotId);
+          const clock = shot && readAuditAudioClock(shot, set.base.fps, contactSound);
+          if (clock?.kind === 'checked') {
+            const matches = Math.abs(clock.actualOffsetMs - clock.expectedOffsetMs) <= clock.toleranceMs;
+            timingEntries.push({ id: row.id, status: matches ? 'within-tolerance' : 'outside-tolerance',
+              frame: clock.frame, timeMs: clock.timeMs, actualOffsetMs: clock.actualOffsetMs, toleranceMs: clock.toleranceMs });
+            tier = matches ? 0 : 2;
+          } else {
+            timingEntries.push({ id: row.id, status: 'unavailable' });
+            tier = 1;
+          }
+        }
+        ranked.push({ row, version: candidate.version, tier });
       }
-      return result({ status: 'batch-shortlist', ...batchProgress(set), basis: 'declared-direction-and-exact-native-delta',
-        duplicates, unchanged, recommendations: [...firstByDirection, ...overflow].slice(0, limit) });
+      const directions = new Set<string>();
+      const recommendations = [];
+      const tiers = contactSound ? [0, 1, 2] : [0];
+      for (const tier of tiers) {
+        const distinct = [], overflow = [];
+        for (const { row, version, tier: entryTier } of ranked) {
+          if (entryTier !== tier) continue;
+          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }) };
+          if (!row.direction || directions.has(row.direction)) {
+            if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
+          } else {
+            directions.add(row.direction);
+            if (distinct.length < limit) distinct.push({ ...entry, reason:
+              preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+          }
+        }
+        recommendations.push(...[...distinct, ...overflow].slice(0, limit - recommendations.length));
+        if (recommendations.length === limit) break;
+      }
+      return result({ status: 'batch-shortlist', ...batchProgress(set),
+        basis: contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
+        duplicates, unchanged, recommendations,
+        ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
+          cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
+          entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
     }
     if (action.kind === 'batch-status' || action.kind === 'batch-advance') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
