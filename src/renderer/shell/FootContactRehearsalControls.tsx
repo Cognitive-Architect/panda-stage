@@ -95,7 +95,7 @@ export function FootContactRehearsalControls({ shot, characters, disabled, start
             startRepair({ shotId: shot.id, layerId: layer.id, markerId, sourceEventId, footBoneId, tier: repairTier,
               maxAttempts, maxElapsedMs: 900_000, maxCostMinor: 0,
               range: { startFrame: frameIndexForTimeMs(selected.timeMs), endFrame: frameIndexForTimeMs(landing.timeMs) },
-              ...(support?.markId && { ground: { layerId: support.layerId, markId: support.markId } }),
+              ...(support && { ground: { layerId: support.layerId, markId: support.markId } }),
               ...(alternate?.markId && { alternate: { layerId: alternate.layerId, markId: alternate.markId } }),
             }, operation);
           }}>开启这一次专项复查</Button>

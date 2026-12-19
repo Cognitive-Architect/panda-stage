@@ -104,6 +104,43 @@ describe('single-contact rehearsal', () => {
     expect(mat(delayed, 15)).toEqual(mat(withPlatform, 15));
   });
 
+  it('retains an unmarked moving platform in the exact scoped repair operation', () => {
+    const { base, mat, input } = fixture();
+    const shot = base.shots.find(row => row.id === input.shotId)!;
+    const platform = shot.layers.find(row => row.id === IDS.layerBg)!;
+    const marker = shot.timelineMarkers!.find(row => row.id === input.markerId)!;
+    const moving = ProjectSchema.parse({ ...base, shots: base.shots.map(row => row === shot
+      ? { ...row, timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'move', layerId: platform.id,
+        startMs: times(5), endMs: times(8), from: { x: platform.x, y: platform.y },
+        to: { x: platform.x + 10, y: platform.y - 5 }, easing: 'linear' }] } : row) });
+    editorProjectStore.open('moving-platform-repair.pandastage', moving);
+    try {
+      const before = editorProjectStore.getSnapshot()!;
+      const session = { sessionId: randomUUID(), projectId: moving.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      let preview: Project | undefined;
+      const run = (action: object) => {
+        const reply = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+          deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } }),
+        draft => { preview = draft; return true; });
+        if (!reply.ok) throw new Error(reply.message);
+        return reply.data;
+      };
+      const scope: RepairScope = { shotId: shot.id, layerId: marker.footContact!.layerId,
+        markerId: input.markerId, sourceEventId: input.sourceEventId, footBoneId: input.footBoneId,
+        range: { startFrame: 5, endFrame: 15 }, tier: 'trial', maxAttempts: 3, maxElapsedMs: 20_000, maxCostMinor: 0,
+        ground: { layerId: platform.id } };
+      const open = run({ kind: 'repair-start', expectedRevision: before.revision, scope });
+      const outcome = run({ kind: 'repair-derive', setId: open.setId, expectedRevision: before.revision,
+        attempt: { cause: 'ground', heelLiftDeg: 12, delayFrames: 2 } });
+      expect(outcome).toMatchObject({ status: 'repair-candidate' });
+      run({ kind: 'preview', setId: open.setId, candidateId: (outcome.candidate as { id: string }).id, shotId: shot.id });
+      const origin = mat(moving, 5), result = mat(preview!, 8);
+      expect(Math.hypot(result.tx + 32 * result.a - origin.tx - 32 * origin.a - 10,
+        result.ty + 32 * result.b - origin.ty - 32 * origin.b + 5)).toBeLessThan(0.75);
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+    } finally { editorProjectStore.clear(); }
+  });
+
   it('keeps the transformed toe pinned across animated nonuniform actor scale', () => {
     const { base, mat, input } = fixture();
     const shot = base.shots.find(row => row.id === input.shotId)!;

@@ -28,7 +28,8 @@ export function repairSource(project: Project, scope: RepairScope) {
   }
   for (const support of [scope.ground, scope.alternate]) if (support) {
     const target = shot.layers.find(row => row.id === support.layerId && row.id !== layer.id);
-    if (!target?.contactMarks?.some(row => row.id === support.markId && row.kind === 'ground' && row.end)) {
+    if (!target || (support.markId !== undefined &&
+        !target.contactMarks?.some(row => row.id === support.markId && row.kind === 'ground' && row.end))) {
       throw new Error('支撑面不在授权镜头或不是有效的地面线。');
     }
   }

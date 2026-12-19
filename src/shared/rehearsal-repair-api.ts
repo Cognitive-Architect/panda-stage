@@ -9,7 +9,7 @@ export const RepairScopeSchema = z.strictObject({
   shotId: z.uuid(), layerId: z.uuid(), markerId: z.uuid(), sourceEventId: z.uuid(), footBoneId: z.uuid(),
   range: RepairFrameRangeSchema,
   protectedRanges: z.array(RepairFrameRangeSchema).max(24).optional(),
-  ground: Support.optional(), alternate: Support.optional(),
+  ground: Support.extend({ markId: z.uuid().optional() }).optional(), alternate: Support.optional(),
   tier: z.enum(REPAIR_TIERS),
   maxAttempts: z.int().min(1).max(8), maxElapsedMs: z.int().min(1).max(3_600_000),
   // This capability cannot authorize any paid or remote call.
