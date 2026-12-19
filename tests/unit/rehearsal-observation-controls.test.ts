@@ -52,7 +52,7 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
   }
 });
 
-it('shows a first retained audit hint and returns only the current original version to its editing object', async () => {
+it('shows a first retained audit hint and sends exact original and candidate identities for their separate jumps', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');
   document.body.append(host);
@@ -93,9 +93,11 @@ it('shows a first retained audit hint and returns only the current original vers
     expect(host.textContent).toContain('成像、遮挡和听感未自动检查');
     expect(host.textContent).toContain('窗口以外未查：F39–F70');
     const jumps = [...host.querySelectorAll('button')].filter(row => row.textContent === '回跳');
-    expect(jumps).toHaveLength(1);
+    expect(jumps).toHaveLength(2);
     await act(async () => jumps[0]!.click());
-    expect(jumpToAudit).toHaveBeenCalledWith(shotId, expect.objectContaining(location), 5);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId);
+    await act(async () => jumps[1]!.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId);
   } finally {
     await act(async () => root.unmount());
     host.remove();
