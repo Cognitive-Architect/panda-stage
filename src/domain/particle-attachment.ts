@@ -1,8 +1,6 @@
-import { captureCharacterPartAnimationBasis } from './character-part-animation';
-import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../shared/affine-matrix';
 import { evaluateShotAtTime, type EvaluatedLayer } from './evaluate-shot-at-time';
-import { resolveLayerAttachmentLocalMatrix } from './layer-attachment';
+import { resolveLayerAttachmentLocalMatrix, resolveLayerBoneAttachmentLocalMatrix } from './layer-attachment';
 import { evaluatedLayerWorldMatrix, layerAttachmentWorldMatrix } from './layer-parent-space';
 import { effectDriverTime } from './models/effectCue';
 import type { ParticleEmitter } from './models/particleEmitter';
@@ -22,15 +20,7 @@ function anchorMatrix(project: Project, shot: Shot, layers: readonly EvaluatedLa
   let attachment: AffineMatrix2D | undefined;
   if (target.kind === 'part') attachment = resolveLayerAttachmentLocalMatrix(project, owner, evaluated, { kind: 'character-part', partId: target.partId });
   else if (target.kind === 'graphic') attachment = resolveLayerAttachmentLocalMatrix(project, owner, evaluated, { kind: 'graphic-node', identityPath: target.identityPath });
-  else if (target.kind === 'bone') {
-    const bone = evaluated.characterBonePose?.find(bone => bone.boneId === target.boneId)?.world;
-    const character = resolveLayerCharacter(project, owner);
-    if (bone && character?.mode === 'adaptive-parts') {
-      const center = owner.shotMotion?.adaptiveBasis?.fixedCharacterCenter ??
-        captureCharacterPartAnimationBasis(project, character, owner.id).adaptiveBasis.fixedCharacterCenter;
-      attachment = { ...bone, tx: bone.tx - center.x, ty: bone.ty - center.y };
-    }
-  }
+  else if (target.kind === 'bone') attachment = resolveLayerBoneAttachmentLocalMatrix(project, owner, evaluated, target.boneId);
   else if (target.kind === 'parameter' && owner.source.kind === 'composition') {
     const compositionId = owner.source.compositionId;
     const def = project.compositions?.find(row => row.id === compositionId);

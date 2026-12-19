@@ -15,15 +15,17 @@ import { lstatSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, prepareShotCamera,
+  ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, layerAttachmentWorldMatrix, prepareShotCamera,
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import type { ObserveRehearsalAction, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
+import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
+import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
+import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
@@ -114,40 +116,72 @@ function milestoneSamples(shot: Shot, fps: number, limit: number, layerIds?: rea
 type FollowTargets = NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets']>;
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
   cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
-  follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport']) {
+  follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport'],
+  reachProbe?: ObservationReachProbe) {
   const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
   const camera = cameraAt(cameraTimeMs) ?? null;
   const anomalies = detectFrameObservationAnomalies(project, shot, evaluated, camera, layerIds);
   const projected = evaluated.layers.filter(layer => !layerIds || layerIds.has(layer.id));
+  function projectAnchor(target: { layerId: string; boneId?: string }, visibleOnly: boolean) {
+    const layer = evaluated.layers.find(row => row.id === target.layerId && !row.control && (!visibleOnly || row.visible));
+    if (!layer) return;
+    const plane = resolveLayerCameraTransform(layer, camera ?? undefined, project.width, project.height);
+    let transform: AffineMatrix2D;
+    if (visibleOnly) {
+      // Keep the established follow crop coordinates unchanged.
+      const bone = target.boneId && layer.characterBonePose?.find(row => row.boneId === target.boneId);
+      if (target.boneId && !bone) return;
+      const world = evaluatedLayerWorldMatrix(layer);
+      transform = bone ? multiplyAffineMatrices(world, bone.world) : world;
+    } else {
+      if (!plane || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return;
+      const owner = shot.layers.find(row => row.id === layer.id);
+      if (!owner) return;
+      try {
+        const local = target.boneId ? resolveLayerBoneAttachmentLocalMatrix(project, owner, layer, target.boneId)
+          : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+        if (!local) return;
+        transform = layerAttachmentWorldMatrix(layer, local, layer.parentSpace);
+      } catch {
+        return; // Missing source basis does not invalidate unrelated measurements.
+      }
+    }
+    const angle = (plane?.rotation ?? 0) * Math.PI / 180;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    return (localX: number, localY: number) => {
+      const x = transform.a * localX + transform.c * localY + transform.tx;
+      const y = transform.b * localX + transform.d * localY + transform.ty;
+      const dx = plane ? (x - plane.offsetX) * plane.scaleX : x;
+      const dy = plane ? (y - plane.offsetY) * plane.scaleY : y;
+      return { x: (plane?.x ?? 0) + dx * cos - dy * sin, y: (plane?.y ?? 0) + dx * sin + dy * cos };
+    };
+  }
   let footPoints: { x: number; y: number }[] | undefined;
   if (follow) {
     const output = fitExportRectangle(project.width, project.height, follow.output.width, follow.output.height, follow.output.fit, follow.output.cropPosition);
     const points = follow.targets.map(target => {
-      const layer = evaluated.layers.find(row => row.id === target.layerId && row.visible && !row.control);
-      if (!layer) return undefined;
-      const bone = target.boneId === undefined ? null : layer.characterBonePose?.find(row => row.boneId === target.boneId);
-      if (target.boneId && !bone) return undefined;
-      const world = evaluatedLayerWorldMatrix(layer);
-      const transform = bone ? multiplyAffineMatrices(world, bone.world) : world;
-      const xOffset = target.offsetX ?? 0, yOffset = target.offsetY ?? 0;
-      const point = { x: transform.a * xOffset + transform.c * yOffset + transform.tx,
-        y: transform.b * xOffset + transform.d * yOffset + transform.ty };
-      const plane = resolveLayerCameraTransform(layer, camera ?? undefined, project.width, project.height);
-      const angle = (plane?.rotation ?? 0) * Math.PI / 180;
-      const dx = plane ? (point.x - plane.offsetX) * plane.scaleX : point.x;
-      const dy = plane ? (point.y - plane.offsetY) * plane.scaleY : point.y;
-      const x = (plane?.x ?? 0) + dx * Math.cos(angle) - dy * Math.sin(angle);
-      const y = (plane?.y ?? 0) + dx * Math.sin(angle) + dy * Math.cos(angle);
-      return { x: output.x + x * output.width / project.width, y: output.y + y * output.height / project.height };
+      const point = projectAnchor(target, true)?.(target.offsetX ?? 0, target.offsetY ?? 0);
+      return point && { x: output.x + point.x * output.width / project.width, y: output.y + point.y * output.height / project.height };
     });
     if (points.every(point => point !== undefined)) footPoints = points;
+  }
+  let reachPx: number | null = null;
+  if (reachProbe) {
+    const { tip, torsoBox: box } = reachProbe;
+    const point = projectAnchor(tip, false)?.(tip.x, tip.y);
+    const torsoPoint = projectAnchor(box, false);
+    if (point && torsoPoint) reachPx = distanceOutsideAuthoredBox(point, [
+      torsoPoint(box.x, box.y), torsoPoint(box.x + box.width, box.y),
+      torsoPoint(box.x + box.width, box.y + box.height), torsoPoint(box.x, box.y + box.height),
+    ]);
   }
   const auditSupportPoint = fixedSupport && readAuditSupportPoint(project, shot, evaluated.layers, fixedSupport);
   return {
     ...(auditSupportPoint && { auditSupportPoint }),
     ...(footPoints && { footPoints }),
+    ...(reachProbe && { reachPx }),
     frameIndex: isValidFrameTime(timeMs, project.fps) ? frameIndexForTimeMs(timeMs, project.fps) : null,
     shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs, anomalies,
     state: {
@@ -169,15 +203,16 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
 function readGeometry(project: Project, shot: Shot, times: readonly number[], cmd: ObservationCommand) {
   const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
   const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
-  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected));
-  return geometryFromSamples(project, samples);
+  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected, undefined, undefined, cmd.reachProbe));
+  return geometryFromSamples(project, samples, cmd.reachProbe);
 }
 
-function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[]) {
+function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[], reachProbe?: ObservationReachProbe) {
   const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
   return {
     source: 'formal-evaluation',
     pixelCapture: false,
+    ...(reachProbe && { reach: summarizeAuthoredReach(reachProbe, samples) }),
     samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs, anomalies }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs, ...(anomalies.length && { anomalies }) })),
     camera: samples.map(sample => sample.state.camera ?? {
       centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
@@ -828,7 +863,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describe(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
-    if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
+    if ((geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
     if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
@@ -1196,8 +1231,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (geometryOnly) {
               const camera = prepareShotCamera(preview, target, action.cameraMode ?? 'static');
               const selected = action.layerIds && new Set(action.layerIds);
-              job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected));
-              job.geometry = geometryFromSamples(preview, job.samples);
+              job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected, undefined, undefined, action.reachProbe));
+              job.geometry = geometryFromSamples(preview, job.samples, action.reachProbe);
               delete job.rehearsal;
               job.status = 'completed';
               row.job = job;

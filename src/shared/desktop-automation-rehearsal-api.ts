@@ -10,7 +10,7 @@ import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
 import { AudioAssetSchema, ImageAssetSchema } from '../domain/models/asset';
 import { AnimationInterpolationSchema } from '../domain/models/animationKeys';
-import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
@@ -176,6 +176,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
     beatLabels: z.array(z.string().trim().min(1).max(64)).max(MAX_OBSERVATION_SAMPLES).optional(),
   })).min(1).max(5).optional(),
+  reachProbe: ObservationReachProbeSchema.optional(),
   delivery: z.enum(['png', 'geometry']).optional(), includeContactSheet: z.boolean().optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(), includeTrajectory: z.boolean().optional(),
   output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
@@ -191,6 +192,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
       new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&
       track.frames.every(frame => frame.frameIndex >= a.continuous!.startFrame && frame.frameIndex <= a.continuous!.endFrame)) ?? true)),
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
+  .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 

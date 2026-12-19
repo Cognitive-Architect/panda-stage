@@ -13,6 +13,7 @@ import {
 } from '../../src/shared/desktop-automation-api';
 import { ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
+import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 const jobId = '10000000-0000-4000-8000-000000000100';
 const secondJobId = '10000000-0000-4000-8000-000000000101';
@@ -388,6 +389,43 @@ describe('formal desktop frame observation', () => {
       expect(receipt).toMatchObject({ comparison: { priorRetained: true, frames: [{ beforePath: null }, { beforePath: null }] } });
       expect(await readFile(foreign, 'utf8')).toBe('replacement folder');
     });
+  });
+
+  it('measures the actual mirrored bone tip from the Clip center in project-screen pixels', () => {
+    const rig = buildBoneFixture(1);
+    const boneId = '10000000-0000-4000-8000-000000000120';
+    const clipped = withClip(withBones(rig.project, rig.characterId, [{
+      id: boneId, name: '已标定指尖', parentBoneId: null, restLocal: { x: 140, y: 60, rotationDeg: 0 },
+    }]), rig.shotId, rig.layerId);
+    const project = ProjectSchema.parse({ ...clipped, shots: clipped.shots.map(shot => shot.id !== rig.shotId ? shot : {
+      ...shot, layers: shot.layers.map(layer => layer.id !== rig.layerId ? layer : {
+        ...layer, scaleX: 1, scaleY: 1, flipX: true, rotationDeg: 90,
+        shotMotion: { ...layer.shotMotion, adaptiveBasis: { ...layer.shotMotion!.adaptiveBasis,
+          fixedCharacterCenter: { x: 100, y: 50 } } },
+      }),
+    }) });
+    const render = vi.fn();
+    const observation = createDesktopFrameObservationJobs({
+      getActiveJobId: vi.fn(), getJob: vi.fn(), cancelJob: vi.fn(), startPngSequenceExport: render,
+    }, () => ({ project, revision: 8, dirty: false, openInstanceId: 1 }), undefined, () => false);
+    const request = DesktopAutomationSocketCommandSchema.parse({
+      name: 'observe.frames', jobId, shotId: rig.shotId, delivery: 'geometry', expectedRevision: 8,
+      session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
+      samples: { kind: 'frames', frameIndexes: [0, 0, 1] },
+      reachProbe: {
+        tip: { layerId: rig.layerId, boneId, x: 10, y: 0 },
+        torsoBox: { layerId: rig.layerId, x: 0, y: 0, width: 40, height: 20 },
+      },
+    }) as DesktopFrameObservationCommand;
+    const reply = data(observation.request(request, '/test/project'));
+    expect(reply.geometry).toMatchObject({ reach: {
+      visibility: 'unknown-not-measured', completeConsecutiveFrames: true,
+      outsideSampleRuns: [{ startFrame: 0, endFrame: 1 }],
+      coverage: { requestedSamples: 3, measuredSamples: 3 },
+    } });
+    const geometry = reply.geometry as { reach: { observations: { protrusionPx: number }[] } };
+    for (const row of geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
+    expect(render).not.toHaveBeenCalled();
   });
 
   it('returns changing formal layer and camera trajectories without pixels while a PNG job owns the renderer', async () => {

@@ -224,6 +224,37 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(comparison.candidates[1].diffFromFirst).not.toHaveProperty('differingFiles');
     expect(loads).toHaveLength(count);
     expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    const probe = {
+      tip: { layerId: IDS.layerChar, x: 120, y: 10 },
+      torsoBox: { layerId: IDS.layerChar, x: 0, y: 0, width: 100, height: 100 },
+    };
+    const geometryInput = { shotId: IDS.shot, delivery: 'geometry', expectedRevision: revision,
+      samples: { kind: 'frames', frameIndexes: [0, 1, 3] }, reachProbe: probe };
+    const reachId = randomUUID();
+    const reachResult = (await run('observe.frames', { ...geometryInput, session, jobId: reachId })).data;
+    expect(reachResult.geometry).toMatchObject({ pixelCapture: false, reach: {
+      basis: 'authored-torso-box', visibility: 'unknown-not-measured', coordinateSpace: 'project-screen-pixels',
+      coverage: { requestedSamples: 3, measuredSamples: 3 }, completeConsecutiveFrames: false,
+      outsideSampleRuns: [{ startFrame: 0, endFrame: 1 }, { startFrame: 3, endFrame: 3 }],
+      peakOutsideSample: { frameIndex: 0 },
+    } });
+    for (const row of reachResult.geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
+
+    const unknownId = randomUUID();
+    await run('rehearsal', { session, action: { kind: 'observe', ...geometryInput, jobId: unknownId,
+      setId: started.setId, candidateIds: candidateIds.slice(0, 2),
+      reachProbe: { ...probe, tip: { ...probe.tip, boneId: randomUUID() } },
+    } });
+    await observation.whenSettled(unknownId);
+    const unknownReach = (await run('job.status', { jobId: unknownId })).data;
+    expect(unknownReach.candidates).toHaveLength(2);
+    for (const row of unknownReach.candidates) expect(row.geometry.reach).toMatchObject({
+      visibility: 'unknown-not-measured', coverage: { requestedSamples: 3, measuredSamples: 0 },
+      outsideSampleRuns: [], peakOutsideSample: null,
+    });
+    expect(loads).toHaveLength(count);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
     const continuousId = randomUUID();
     const continuousCandidates = [started.setId, ...candidateIds.slice(0, 4)];
     const continuousAction = {

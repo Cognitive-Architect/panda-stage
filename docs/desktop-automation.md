@@ -48,6 +48,8 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程和成像条件下，替换候选或移动普通跟拍选段时，可传 `continuous.reuseOf` 指向原观察任务。只用身份和内容均未变的候选在重叠范围已核验的原景画格，`reusedFrames` 记录实际保留数；范围改变时按新窗口重新准备同期声与跟拍框。带审片规则的请求仅在选段不变时允许复用；无可用重叠画格时拒绝，不会静默改为重画。此参数与 `retryOf` 不同时使用。导演面板在改版或改选段、有可用重叠画格时提供「复用原组画格」。 普通连续观察可传 `continuous.previewInitialPlayback: true`；范围超过 12 帧且未启用审片规则或落脚对齐时，优先补齐各版开头。任务进行中返回实际可播放的共同连续前缀 `prefixPlaybackFrames` 与 `prefixPlaybackPath`。面板的「先看开头」只播放这个已留档的片段，选中版可试听同窗口同期声；它不会自动延长。完成后打开「播放对照」查看完整范围。
 
+`observe.frames` 和 `rehearsal` 的 `observe` 可在 `delivery: "geometry"` 时附加 `reachProbe: {tip:{layerId,boneId?,x,y},torsoBox:{layerId,boneId?,x,y,width,height}}`。两个目标独立绑定图层或骨骼，坐标是各自的显式校准局部坐标。按正式求值与摄影机映射返回工程屏幕像素的外伸距离（框内或边上为 0）；不渲染、不回传图像。缺骨骼、对象或不可用变换时对应值为 null。回执区分已测采样、连续帧段与采样峰值，跨未取样的帧不连段。该框是手工校准范围，不是像素蒙皮轮廓；遮挡与可见比例仍是未知。
+
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
 
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。

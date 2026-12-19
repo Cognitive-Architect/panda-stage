@@ -414,6 +414,18 @@ export function buildLayerAttachmentTargetLookup(
   return lookup;
 }
 
+/** A resolved instance Bone is in source Character space; attachment consumers use Clip-local space. */
+export function resolveLayerBoneAttachmentLocalMatrix(
+  project: Project, owner: Layer, evaluated: EvaluatedLayer, boneId: string,
+): AffineMatrix2D | undefined {
+  const bone = evaluated.characterBonePose?.find(row => row.boneId === boneId)?.world;
+  const character = resolveLayerCharacter(project, owner);
+  if (!bone || character?.mode !== 'adaptive-parts') return;
+  const center = owner.shotMotion?.adaptiveBasis?.fixedCharacterCenter ??
+    captureCharacterPartAnimationBasis(project, character, owner.id).adaptiveBasis.fixedCharacterCenter;
+  return { ...bone, tx: bone.tx - center.x, ty: bone.ty - center.y };
+}
+
 export function resolveLayerAttachmentLocalMatrix(
   project: Project,
   owner: Layer,
