@@ -11,6 +11,7 @@ import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
+import { PropHandoffTimingSchema } from './propHandoff';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
 import { FlaInstanceColorSchema } from '../../shared/fla-instance-color';
@@ -347,7 +348,7 @@ const ContactPassSchema = z.strictObject({
     keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
       after: AnimationKeySchema.optional() })).max(256) })).max(2),
   locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
-  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(),
+  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(),
   handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
 });
 export type ContactPass = z.infer<typeof ContactPassSchema>;

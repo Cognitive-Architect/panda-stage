@@ -14,3 +14,5 @@ export const PropHandoffSchema = z.strictObject({
   cut: z.strictObject({ shotId: IdSchema, propId: IdSchema, afterFrame: Frame, ownerId: IdSchema.nullable(), carry: z.literal(true).optional() }).optional(),
 });
 export type PropHandoff = z.input<typeof PropHandoffSchema>;
+
+export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, editorialCut: true, cut: true });

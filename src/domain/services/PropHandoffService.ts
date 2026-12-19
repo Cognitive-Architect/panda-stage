@@ -5,13 +5,13 @@ import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-tim
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { ContactPass, HandoffLink, Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
-import { PropHandoffSchema, type PropHandoff } from '../models/propHandoff';
+import { PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
@@ -36,6 +36,51 @@ function visible(at: ReturnType<typeof pose>, layer: Layer) {
 function pivot(row: EvaluatedLayer): Point {
   const matrix = evaluatedLayerWorldMatrix(row);
   return { x: matrix.tx, y: matrix.ty };
+}
+
+/** Restore the workbench draft from the accepted plan. Older projects can
+ * recover a legacy draft only when the generated hands and marks agree. */
+export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pass: ContactPass): ContactPass['handoffTiming'] {
+  if (pass.kind !== 'handoff' || pass.handoffSource || pass.shotId !== shot.id || pass.layerId !== prop.id) return;
+  if (pass.handoffTiming) return pass.handoffTiming;
+  if (pass.locks.length !== 2) return;
+  try {
+    const grips = pass.locks.flatMap(({ layerId, value }) => {
+      const range = value.activeRange;
+      if (!range || !value.targetSamples?.length) return [];
+      const matrix = evaluatedLayerWorldMatrix(visible(pose(project, shot, range.startMs), prop));
+      const marks = prop.contactMarks?.filter(mark => {
+        if (mark.kind !== 'grip') return false;
+        const point = pointThroughContactMatrix(matrix, mark.start);
+        return Math.hypot(point.x - value.target.x, point.y - value.target.y) <= 1e-5;
+      });
+      return marks?.length === 1 ? [{ actorId: layerId, handId: value.boneId, markId: marks[0]!.id,
+        graspFrame: frameIndexForTimeMs(range.startMs), releaseFrame: frameIndexForTimeMs(range.endMs) }] : [];
+    }).sort((a, b) => a.graspFrame - b.graspFrame);
+    const first = grips[0], second = grips[1];
+    if (!first || !second || first.graspFrame === second.graspFrame || first.markId === second.markId ||
+      frameTimeMs(first.graspFrame) !== pass.startMs) return;
+    const overlapEnd = Math.min(first.releaseFrame, second.releaseFrame);
+    const parent = (frame: number) => resolveLayerParentBindingAtTime(prop, frameTimeMs(frame)).parentLayerId;
+    let leadSwitchFrame: number | undefined;
+    for (let frame = second.graspFrame; frame < overlapEnd; frame++) {
+      const owner = parent(frame);
+      if (owner === second.actorId) leadSwitchFrame ??= frame;
+      else if (owner !== first.actorId || leadSwitchFrame !== undefined) return;
+    }
+    const release = Math.max(first.releaseFrame, second.releaseFrame);
+    const at = (frame: number) => pivot(visible(pose(project, shot, frameTimeMs(frame)), prop));
+    const a = at(release - 1), b = at(release), c = at(release + 1);
+    const depthMode = pass.parents.find(key => key.timeMs === pass.startMs)?.after?.depthMode;
+    const x = c.x - 2 * b.x + a.x, y = c.y - 2 * b.y + a.y;
+    if (!depthMode || Math.abs(x) > 100 + 1e-5 || Math.abs(y) > 100 + 1e-5) return;
+    const timing = PropHandoffTimingSchema.safeParse({
+      first, second, leadSwitchFrame, flightEndFrame: frameIndexForTimeMs(pass.endMs),
+      releasePush: { x: Math.max(-100, Math.min(100, x)), y: Math.max(-100, Math.min(100, y)) },
+      depthMode,
+    });
+    if (timing.success) return timing.data;
+  } catch { /* Unverifiable legacy evidence must not become a replacement draft. */ }
 }
 
 function handDefinition(project: Project, actor: Layer, handId: string) {
@@ -195,7 +240,10 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     } else next = linked.project;
     transfer = linked.receipt;
   }
-  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link }),
+  const { first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releasePush, depthMode } = input;
+  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link, handoffTiming: {
+    first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releasePush, depthMode,
+  } }),
     changes, launch, velocity, maxResidual, ...(transfer && { transfer }) };
 }
 
