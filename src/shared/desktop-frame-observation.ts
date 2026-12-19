@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const MAX_OBSERVATION_SAMPLES = 12;
+export const MAX_OBSERVATION_FRAME_CHUNK_BYTES = 48 * 1024;
 
 export const ExportObservationRegionSchema = z.strictObject({
   x: z.number().int().min(0).max(8190),

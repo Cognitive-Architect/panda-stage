@@ -52,7 +52,7 @@ import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
@@ -409,6 +409,11 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 }).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
+export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.literal('rehearsal.frame.read'), ...GuardedScene, jobId: z.uuid(),
+  candidateId: z.uuid(), frameIndex: TimeMsSchema, byteOffset: TimeMsSchema.optional(),
+  byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
+export type DesktopRehearsalFrameReadCommand = z.infer<typeof DesktopRehearsalFrameReadCommandSchema>;
+
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
 const SkinReplacementTargetIdentity = { characterId: z.uuid(), skinId: z.uuid() };
 const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
@@ -1526,6 +1531,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,
+  DesktopRehearsalFrameReadCommandSchema,
   DesktopReferenceFootContactSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,

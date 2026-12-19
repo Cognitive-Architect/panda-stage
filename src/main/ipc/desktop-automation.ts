@@ -310,8 +310,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -1981,6 +1981,12 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'observe.frames' || command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
+      }
+      if (command.name === 'rehearsal.frame.read') {
+        const read = options.frameObservation?.readRehearsalFrame;
+        if (!read) reply(failure('UNAVAILABLE', 'Retained rehearsal frame reading is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => read(command, root));
+        return;
       }
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;

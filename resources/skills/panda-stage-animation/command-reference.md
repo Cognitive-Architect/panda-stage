@@ -45,6 +45,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。工程修订变化后不会在另一版上继续生成；这是会话内的显式分批入口，不会自主后台续作。
 
+连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
+
 读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
 
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。

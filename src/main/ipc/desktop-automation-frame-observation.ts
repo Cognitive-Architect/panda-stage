@@ -21,8 +21,8 @@ import {
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import type { ObserveRehearsalAction, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
-import type { DesktopAutomationResult, DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
+import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand } from '../../shared/desktop-automation-api';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
@@ -560,11 +560,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }),
     };
   };
-  const retainedContinuousFrames = (batch: Batch, candidateId: string) => {
+  const retainedContinuousFrames = (batch: Batch, candidateId: string, onlyFrame?: number) => {
     const row = batch.continuousRows?.get(candidateId);
     return new Map(row?.jobs.flatMap(job => {
       const verify = verifiedFrameReader(job);
-      return job.frames?.flatMap(frame => frame.frameIndex !== null &&
+      return job.frames?.flatMap(frame => frame.frameIndex !== null && (onlyFrame === undefined || frame.frameIndex === onlyFrame) &&
         (!batch.borrowedJobs?.has(job) || row.borrowedFrames?.get(frame.frameIndex) === job) && verify(frame.path)
         ? [[frame.frameIndex, { frame, job }] as const] : []) ?? [];
     }) ?? []);
@@ -1520,17 +1520,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return job;
   }
 
-  async function readCapturedFrame(job: Job, file: string | null, batch?: Batch) {
+  async function readCapturedFrame(job: Job, file: string | null, batch?: Batch,
+    range?: { offset: number; length: number }) {
     const limit = (batch ? 8 : 1) * 1024 * 1024;
     const expected = file && job.owned?.files.get(file);
-    if (!file || !expected || expected.size > BigInt(limit) || !verifiedFrameReader(job)(file)) return undefined;
+    if (!file || !expected || (!range && expected.size > BigInt(limit)) ||
+        (range && (expected.size > BigInt(Number.MAX_SAFE_INTEGER) || range.offset >= Number(expected.size))) ||
+        !verifiedFrameReader(job)(file)) return undefined;
     const handle = await open(file, 'r').catch(() => null);
     if (!handle) return undefined;
     try {
       if (!sameFileIdentity(await handle.stat({ bigint: true }), expected)) return undefined;
-      const bytes = Buffer.alloc(Number(expected.size) + 1);
-      const read = await handle.read(bytes, 0, bytes.length, 0);
-      if (read.bytesRead !== Number(expected.size) || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
+      const size = Number(expected.size);
+      const offset = range?.offset ?? 0;
+      const requested = range ? Math.min(range.length, size - offset) : size;
+      const bytes = Buffer.alloc(range ? requested : requested + 1);
+      const read = await handle.read(bytes, 0, bytes.length, offset);
+      if (read.bytesRead !== requested || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
         (batch ? batches.get(batch.id) !== batch : jobs.get(job.id) !== job) || !verifiedFrameReader(job)(file)) return undefined;
       return bytes.subarray(0, read.bytesRead);
     } catch { return undefined; }
@@ -1538,6 +1544,36 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   return {
+    async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
+      root: string): Promise<DesktopAutomationResult> {
+      const { jobId, session, expectedRevision, candidateId, frameIndex, shotId, byteOffset = 0,
+        byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES } = command;
+      const batch = batches.get(jobId);
+      if (!batch || !matchesObservationScope(batch, root, session, expectedRevision) ||
+          batch.scope.shotId !== shotId || !batch.continuousFrames?.includes(frameIndex)) {
+        return fail('NOT_FOUND', '此排练观察不包含所选画格，或已不属于当前工程。');
+      }
+      const snapshot = getSnapshot(root);
+      if (!snapshot || snapshot.revision !== expectedRevision || snapshot.openInstanceId !== session.instanceId ||
+          snapshot.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const captured = retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex);
+      const file = captured && captured.job.owned?.files.get(captured.frame.path);
+      if (!captured || !file) return fail('NOT_FOUND', '这张画格尚未留档，或已不可读。');
+      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= Number(file.size) ||
+          !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
+        return fail('INVALID_REQUEST', '画格读取范围无效。');
+      }
+      const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch, { offset: byteOffset, length: byteLimit });
+      if (!bytes) return fail('NOT_FOUND', '这张画格已不可读，请检查观察状态。');
+      if (!sameSnapshot(getSnapshot(root), snapshot) || batches.get(jobId) !== batch) {
+        return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
+      }
+      const totalBytes = Number(file.size), next = byteOffset + bytes.length;
+      return ok({ jobId, candidateId, shotId, revision: batch.revision, frameIndex, shotTimeMs: captured.frame.shotTimeMs,
+        width: captured.frame.width, height: captured.frame.height, mimeType: 'image/png',
+        byteOffset, byteCount: bytes.length, totalBytes, nextOffset: next < totalBytes ? next : null,
+        chunkBase64: bytes.toString('base64') });
+    },
     reviewComparison(jobId: string, scope: ReviewScope) {
       const job = reviewJob(jobId, scope);
       if (!job?.comparison) return undefined;

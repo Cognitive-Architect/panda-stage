@@ -457,6 +457,29 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     for (const row of pngs) expect(decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')))
       .toMatchObject({ width: 2, height: 2 });
     expect(stills.data).not.toHaveProperty('playbackPath');
+    const frameRead = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
+      candidateId: prioritized.candidateIds[0], frameIndex: 27, byteLimit: 17 };
+    const chunks: Buffer[] = [];
+    let offset: number | null = 0;
+    for (let i = 0; offset !== null && i < 16; i++) {
+      const read = (await run('rehearsal.frame.read', { ...frameRead, byteOffset: offset })).data;
+      expect(read).toMatchObject({ candidateId: frameRead.candidateId, frameIndex: 27,
+        byteOffset: offset, width: 2, height: 2, mimeType: 'image/png' });
+      expect(read).not.toHaveProperty('path');
+      const bytes = Buffer.from(read.chunkBase64, 'base64');
+      expect(bytes.length).toBe(read.byteCount);
+      expect(bytes.length).toBeLessThanOrEqual(17);
+      chunks.push(bytes);
+      offset = read.nextOffset;
+    }
+    expect(offset).toBeNull();
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from(pngs[0]!.pngBase64, 'base64'));
+    await expect(run('rehearsal.frame.read', { ...frameRead, byteOffset: 10000 })).rejects.toThrow(/读取范围/);
+    await expect(run('rehearsal.frame.read', { ...frameRead, candidateId: randomUUID() })).rejects.toThrow(/尚未留档/);
+    await expect(run('rehearsal.frame.read', { ...frameRead, frameIndex: 35 })).rejects.toThrow(/不包含/);
+    await expect(run('rehearsal.frame.read', { ...frameRead, session: { ...session, instanceId: session.instanceId + 1 } }))
+      .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
+
     expect(await observation.readPriorityFrame(prioritized.jobId, root, session, revision, 28)).toMatchObject({ ok: false });
     expect(await observation.readPriorityFrame(prioritized.jobId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 27))
       .toMatchObject({ ok: false });
@@ -510,6 +533,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
     expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
     expect(damagedResult.candidates[0].missing).toEqual([{ startFrame: 27, endFrame: 27 }]);
+    await expect(run('rehearsal.frame.read', { ...frameRead, jobId: damaged.jobId })).rejects.toThrow(/尚未留档/);
     expect(renderedTimes.slice(beforeDamaged)).toHaveLength(60);
     const repairedPriority = { ...damaged, jobId: randomUUID(), continuous: { ...damaged.continuous, retryOf: damaged.jobId } };
     const beforeRepair = renderedTimes.length;
