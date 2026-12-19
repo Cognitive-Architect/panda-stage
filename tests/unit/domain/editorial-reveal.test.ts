@@ -217,5 +217,12 @@ it('moves the actual native visual reveal one second on one occurrence without t
     knowledge: [...clue.knowledge, { kind: 'narrator', at: saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!.at }],
   });
   expect(() => move(shared, 2900)).toThrow('同时是其他事实');
+  const reusedId = saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!;
+  const copiedClue = saveEditorialReveal(saved, sequenceId, { ...clue, id: randomUUID(), name: '保留另一条刻意提前的线索',
+    evidence: [{ ...reusedId, disposition: 'intentional-early' }], reactions: [], knowledge: [] });
+  const originalClock = editorialView(copiedClue, sequenceId);
+  expect(() => move(copiedClue, 2900)).toThrow('同时是其他事实');
+  expect(canSee(copiedClue, baseline.firstGateFrameMs)).toBe(true);
+  expect(editorialView(copiedClue, sequenceId)).toEqual(originalClock);
   expect(() => move(saved, 900)).toThrow('同一次');
 });

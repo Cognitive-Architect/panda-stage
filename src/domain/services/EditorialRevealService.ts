@@ -210,7 +210,8 @@ export function moveEditorialRevealVisual(project: Project, sequenceId: string, 
   const refers = (row: RevealPoint) => row.kind === 'driver' && row.occurrenceId === picked.id &&
     row.driver.kind === 'event' && row.driver.id === eventId;
   if (sequence.reveals?.some(row => refers(row.happens) || row.knowledge.some(item => refers(item.at)) ||
-      row.reactions.some(item => refers(item.at)) || row.evidence.some(item => item.id !== evidenceId && refers(item.at))))
+      row.reactions.some(item => refers(item.at)) || row.evidence.some(item =>
+        (row.id !== clueId || item.id !== evidenceId) && refers(item.at))))
     throw new Error('该显示事件同时是其他事实、知情或反应的依据，不可只为观众移动。');
   const previous = resolvePoint(view, clock, point);
   if (previous.status !== 'located') throw new Error(previous.reason);
