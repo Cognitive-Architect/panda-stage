@@ -36,7 +36,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [previewed, setPreviewed] = useState(false);
   const [landscape, setLandscape] = useState(true);
   const [portrait, setPortrait] = useState(true);
-  const [master, setMaster] = useState(false);
+  const [masters, setMasters] = useState<ReadonlySet<string>>(() => new Set());
   const [inspection, setInspection] = useState<SeriesArtifactInspection>();
   const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
@@ -54,7 +54,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     clearRetarget(); setResults(rows); setInspection(undefined); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
-    setPaths(next); setTargets([]); replaceResults([]); setPreviewed(false);
+    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false);
   }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
@@ -67,17 +67,32 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     catch (failure) { setIssue(failure instanceof Error ? failure.message : String(failure)); }
     finally { setBusy(false); }
   }
+  function presetFor(target: Target, orientation: 'landscape' | 'portrait') {
+    const horizontal = orientation === 'landscape';
+    return { id: horizontal ? target.landscapeId : target.portraitId,
+      label: horizontal ? '横版' : '竖版', format, profileId: horizontal ? target.landscapeProfile : target.portraitProfile,
+      output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: horizontal ? 1920 : 1080,
+        height: horizontal ? 1080 : 1920, fit: horizontal ? 'fit' as const : 'crop' as const, fps } };
+  }
+  function approvalKey(target: Target, preset: ReturnType<typeof presetFor>) {
+    return target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
+      target.root.updatedAt, target.sequenceId, target.selectedRange ?? false, preset]) : undefined;
+  }
+  function approvedPreset(target: Target, orientation: 'landscape' | 'portrait') {
+    const preset = presetFor(target, orientation);
+    const key = approvalKey(target, preset);
+    const approval = key && masters.has(key)
+      ? { kind: 'master' as const, approved: true as const } : { kind: 'rough-cut' as const };
+    return { ...preset, approval };
+  }
   function targetFor(kind: 'preview' | 'submit'): SeriesDeliveryAction {
-    const approval = master ? { kind: 'master' as const, approved: true as const } : { kind: 'rough-cut' as const };
     return { kind, batch: { batchId, directory, pattern, startPaused, sources: targets.map(target => ({
       projectRoot: target.root.root, projectId: target.root.projectId, expectedUpdatedAt: target.root.updatedAt,
       expectedSourceSignature: target.root.sourceSignature,
       sequenceId: target.sequenceId || undefined, selectedRange: target.selectedRange || undefined,
       presets: [
-        ...(landscape ? [{ id: target.landscapeId, label: '横版', format, profileId: target.landscapeProfile, approval,
-          output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1920, height: 1080, fit: 'fit' as const, fps } }] : []),
-        ...(portrait ? [{ id: target.portraitId, label: '竖版', format, profileId: target.portraitProfile, approval,
-          output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1080, height: 1920, fit: 'crop' as const, fps } }] : []),
+        ...(landscape ? [approvedPreset(target, 'landscape')] : []),
+        ...(portrait ? [approvedPreset(target, 'portrait')] : []),
       ],
     })) } };
   }
@@ -104,7 +119,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           if (!loaded.some(target => target.root.root === model.root))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
-        setTargets(loaded); replaceResults([]); setPreviewed(false);
+        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
         const used = new Set(targets.filter(item => item !== target && item.root.root === target.root.root).map(item => item.sequenceId));
@@ -135,6 +150,22 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
               <option value="">默认画幅和取景</option>
               {profileOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.name} · {opt.width}×{opt.height}</option>)}
             </select></label>)}
+          {(['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
+            .map(orientation => {
+              const preset = presetFor(target, orientation);
+              const key = approvalKey(target, preset);
+              return <label key={preset.id}><input type="checkbox" disabled={!key} checked={!!key && masters.has(key)}
+                onChange={event => {
+                  if (!key) return;
+                  const checked = event.target.checked;
+                  setMasters(previous => {
+                    const next = new Set(previous);
+                    if (checked) next.add(key); else next.delete(key);
+                    return next;
+                  });
+                  setPreviewed(false);
+                }} />确认{preset.label}为本机母版（未确认是粗剪）</label>;
+            })}
         </fieldset>;
       })}
       <label>输出目录<input value={directory} onChange={event => { setDirectory(event.target.value); setPreviewed(false); }} /></label>
@@ -146,8 +177,6 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <label><input type="checkbox" checked={startPaused} onChange={event => { setPaused(event.target.checked); setPreviewed(false); }} />入队后先暂停</label>
       <label><input type="checkbox" checked={landscape} onChange={event => { setLandscape(event.target.checked); setPreviewed(false); }} />输出横版</label>
       <label><input type="checkbox" checked={portrait} onChange={event => { setPortrait(event.target.checked); setPreviewed(false); }} />输出竖版</label>
-      <label><input type="checkbox" checked={master} onChange={event => { setMaster(event.target.checked); setPreviewed(false); }} />
-        我确认把所选规格作为本机母版；不勾选则标为粗剪</label>
       <button type="button" disabled={!directory || !targets.length || !landscape && !portrait} onClick={() => void operate(async () => {
         const value = await run(targetFor('preview'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
