@@ -596,6 +596,36 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       .toEqual(priorityResult.candidates[i].frames.map((f: { path: string }) => f.path));
     expect(reusedResult.candidates[3].id).toBe(continuousCandidates[4]);
 
+    const equivalent = (await run('rehearsal', { session, action: { kind: 'derive', setId: started.setId,
+      variant: { label: '同一演法 · 新名字', operations: [move(offsets[0]!)] } } })).data.candidate;
+    const newName = { ...prioritized, jobId: randomUUID(),
+      candidateIds: [equivalent.id, ...prioritized.candidateIds.slice(2)],
+      continuous: { ...prioritized.continuous, previewInitialPlayback: undefined, reuseOf: prioritized.jobId } };
+    const aliasStart = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: newName })).ok).toBe(true);
+    await observation.whenSettled(newName.jobId);
+    const aliasReceipt = (await run('job.status', { jobId: newName.jobId })).data;
+    expect(aliasReceipt).toMatchObject({ status: 'completed', completedCandidates: 3 });
+    expect(renderedTimes).toHaveLength(aliasStart);
+    expect(aliasReceipt.candidates[0]).toMatchObject({ id: equivalent.id, label: '同一演法 · 新名字', reusedFrames: 15 });
+    expect(aliasReceipt.candidates[0].frames.map((frame: { path: string }) => frame.path))
+      .toEqual(priorityResult.candidates[1].frames.map((frame: { path: string }) => frame.path));
+    if (testAudio) expect(aliasReceipt.candidates[0].audioPath).toBe(priorityResult.candidates[1].audioPath);
+    const aliasFrame = await run('rehearsal.frame.read', { ...frameRead, jobId: newName.jobId, candidateId: equivalent.id });
+    expect(aliasFrame.data).toMatchObject({ jobId: newName.jobId, candidateId: equivalent.id, frameIndex: 27 });
+    await expect(run('rehearsal.frame.read', { ...frameRead, jobId: newName.jobId, candidateId: continuousCandidates[1] }))
+      .rejects.toThrow(/尚未留档/);
+    // If the old lane is also requested, do not double-assign its owned files.
+    const both = { ...newName, jobId: randomUUID(), candidateIds: [equivalent.id, continuousCandidates[1]!] };
+    const beforeBoth = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: both })).ok).toBe(true);
+    await observation.whenSettled(both.jobId);
+    expect(renderedTimes.slice(beforeBoth)).toHaveLength(15);
+    const bothReceipt = (await run('job.status', { jobId: both.jobId })).data;
+    expect(bothReceipt.candidates[0]).toMatchObject({ id: equivalent.id });
+    expect(bothReceipt.candidates[0]).not.toHaveProperty('reusedFrames');
+    expect(bothReceipt.candidates[1]).toMatchObject({ id: continuousCandidates[1], reusedFrames: 15 });
+
     const shifted = { ...prioritized, jobId: randomUUID(),
       continuous: { startFrame: 31, endFrame: 38, priorityFrames: [32], reuseOf: prioritized.jobId } };
     await expect(run('rehearsal', { session, action: { ...shifted, jobId: randomUUID(),

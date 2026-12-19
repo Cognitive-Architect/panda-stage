@@ -291,6 +291,7 @@ type Batch = {
   frozenRequest?: string;
   reusableRenderScope?: string;
   reusableVariants?: Map<string, string>;
+  reusableNativeChanges?: Map<string, string>;
   borrowedJobs?: Set<Job>;
   invalidated?: true;
   snapshotDirty: boolean;
@@ -1092,7 +1093,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     let previousBatch: Batch | undefined;
     let sameWindow = false;
-    const reusable = new Map<string, Map<number, Job>>();
+    const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
     if (action.continuous) {
       const previousId = action.continuous.retryOf ?? action.continuous.reuseOf;
       previousBatch = previousId ? batches.get(previousId) : undefined;
@@ -1106,6 +1107,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           follow: action.continuous.follow?.targets } },
         session, projectRoot, baseline.dirty, baseline.project.fps]);
       batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
+      // Labels and candidate IDs are not image inputs. Only plain native
+      // projections can borrow a renamed/equivalent lane; audits bind IDs.
+      if (!batch.audit && !batch.alignment) {
+        batch.reusableNativeChanges = new Map(variants.map(variant => [variant.id, hash(variant.changes)]));
+      }
       batch.frozenRequest = hash([{ ...action, jobId: undefined,
         continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined, replaceQueuedJobId: undefined } }, session, projectRoot, variants]);
       if (action.continuous.retryOf && (!previousBatch || previousBatch.status === 'running' || previousBatch.replacedByJobId ||
@@ -1121,15 +1127,27 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '原观察已不可复用，或工程、镜头、成像条件及候选身份不匹配。');
       }
       if (previousBatch) {
+        // Reserve all original identities first. Do not make two new lanes
+        // share one source job/owned soundtrack slot in this batch.
+        const reserved = new Set(variants.map(variant => variant.id));
         for (const variant of variants) {
-          if (action.continuous.reuseOf &&
-              previousBatch.reusableVariants?.get(variant.id) !== batch.reusableVariants?.get(variant.id)) continue;
-          const captured = retainedContinuousFrames(previousBatch, variant.id);
-          const matching = new Map(frameIndexes!.flatMap(frame => {
-            const retained = captured.get(frame);
-            return retained ? [[frame, retained.job] as const] : [];
-          }));
-          if (matching.size) reusable.set(variant.id, matching);
+          const exact = !action.continuous.reuseOf ||
+            previousBatch.reusableVariants?.get(variant.id) === batch.reusableVariants.get(variant.id);
+          const evidence = batch.reusableNativeChanges?.get(variant.id);
+          const sources = exact ? [variant.id] : evidence ? [...previousBatch.reusableNativeChanges ?? []]
+            .flatMap(([id, key]) => key === evidence && !reserved.has(id) ? [id] : []) : [];
+          for (const sourceId of sources) {
+            const captured = retainedContinuousFrames(previousBatch, sourceId);
+            const frames = new Map(frameIndexes!.flatMap(frame => {
+              const retained = captured.get(frame);
+              return retained ? [[frame, retained.job] as const] : [];
+            }));
+            if (frames.size) {
+              reusable.set(variant.id, { sourceId, frames });
+              reserved.add(sourceId);
+              break;
+            }
+          }
         }
       }
       if (action.continuous.reuseOf && !reusable.size) {
@@ -1180,7 +1198,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (previousBatch) {
       batch.frozenMedia.matchFrozenSource(previousBatch.frozenMedia);
       batch.borrowedJobs = new Set();
-      for (const [id, frames] of reusable) {
+      for (const [id, { sourceId, frames }] of reusable) {
         const row = batch.continuousRows!.get(id)!;
         row.borrowedFrames = frames;
         for (const job of new Set(frames.values())) {
@@ -1188,7 +1206,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           row.jobs.push(job);
           batch.borrowedJobs.add(job);
         }
-        const sound = previousBatch.continuousRows?.get(id)?.soundtrack;
+        const sound = previousBatch.continuousRows?.get(sourceId)?.soundtrack;
         if (sameWindow && sound && row.jobs.includes(sound.owner) && verifiedFrameReader(sound.owner)(sound.path)) {
           retainedSoundtracks.set(sound, (retainedSoundtracks.get(sound) ?? 1) + 1);
           row.soundtrack = sound;
