@@ -146,6 +146,7 @@ export function RehearsalObservationControls({
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
   const [occludedFrameText, setOccludedFrameText] = useState('');
+  const [manualFollow, setManualFollow] = useState<{ scope: string; byCandidate: Record<string, string> }>();
 
   const requestOrder = useRef(0);
   const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
@@ -284,16 +285,38 @@ export function RehearsalObservationControls({
   const occludedNames = occludedFrameText.trim() ? occludedFrameText.trim().split(/[,，、\s]+/u) : [];
   const occludedFrames = occludedNames.map(Number);
   const trialBlocked = busy || invalid || selectedCandidates.length !== 3 || !parsedMethod?.success ||
+    occludedFrames.length > 24 ||
     occludedNames.some((name, i) => !/^\d+$/u.test(name) || occludedFrames[i]! < first || occludedFrames[i]! > last) ||
     new Set(occludedFrames).size !== occludedFrames.length;
+  // These are output pixels for this exact actor, revision and comparison, not reusable method inputs.
+  const manualScope = JSON.stringify([scope, shotId, output.width, output.height, selectedCandidates, trialActor]);
+  const manualText = manualFollow?.scope === manualScope ? manualFollow.byCandidate : {};
+  const tracks: NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['methodTrial']>['tracks']> = [];
+  let manualInvalid = false;
+  for (const candidateId of selectedCandidates) {
+    const frames: typeof tracks[number]['frames'] = [];
+    for (const row of (manualText[candidateId] ?? '').split(/\r?\n/u)) {
+      if (!row.trim()) continue;
+      const parts = row.trim().split(/[,，\s]+/u);
+      const [frameIndex, x, y] = parts.map(Number) as [number, number, number];
+      if (parts.length !== 3 || parts.some(part => !/^\d+(?:\.\d+)?$/u.test(part)) ||
+          !occludedFrames.includes(frameIndex) || frames.some(frame => frame.frameIndex === frameIndex) ||
+          !(x >= 0 && x < output.width && y >= 0 && y < output.height)) {
+        manualInvalid = true;
+        break;
+      }
+      frames.push({ frameIndex, points: [{ x, y }] });
+    }
+    if (frames.length) tracks.push({ candidateId, frames });
+  }
 
   function trialFollowMethod(skipFollow: boolean) {
-    if (trialBlocked || !parsedMethod?.success || (skipFollow ? false : !trialActor)) return;
+    if (trialBlocked || !parsedMethod?.success || (!skipFollow && (!trialActor || manualInvalid))) return;
     return perform({
       kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output,
       continuous: { startFrame: first, endFrame: last, methodTrial: {
-        method: parsedMethod.data, ...(skipFollow ? {} : { target: trialActor }), occludedFrames,
+        method: parsedMethod.data, ...(skipFollow ? {} : { target: trialActor, ...(tracks.length && { tracks }) }), occludedFrames,
       } },
     });
   }
@@ -456,7 +479,19 @@ export function RehearsalObservationControls({
       <label>我已确认遮挡的帧（逗号分隔）<input maxLength={180} value={occludedFrameText} disabled={busy}
         onChange={event => setOccludedFrameText(event.target.value)} /></label>
       <p>选原版和两个演法。在「落脚对齐」选本镜演员并绑定本演员的跟拍骨点；已标遮挡的帧保留原景，可补手标再试。</p>
-      <Button variant="secondary" disabled={trialBlocked || !trialActor} onClick={() => void trialFollowMethod(false)}>按新演员试用</Button>
+      {!trialBlocked && trialActor && (occludedFrames.length > 0 || Object.values(manualText).some(value => value.trim())) && <details>
+        <summary>为遮挡帧补手标（可选）</summary>
+        <p>每行填「帧号 X Y」，坐标从 {output.width}×{output.height} 原景左上角算。只填已标遮挡的帧；留空就保留原景。</p>
+        {[{ id: setId, label: '原版' }, ...chosen].map(row => <label key={row.id}>{row.label} 手标
+          <textarea maxLength={1500} value={manualText[row.id] ?? ''} onChange={event => {
+            const value = event.currentTarget.value;
+            setManualFollow(previous => ({ scope: manualScope,
+              byCandidate: { ...(previous?.scope === manualScope ? previous.byCandidate : {}), [row.id]: value } }));
+          }} />
+        </label>)}
+        {manualInvalid && <p role="alert">请删除或更正无效手标：每个版本的帧号须在已标遮挡列表内且不重复，坐标须落在原景内。</p>}
+      </details>}
+      <Button variant="secondary" disabled={trialBlocked || !trialActor || manualInvalid} onClick={() => void trialFollowMethod(false)}>按新演员试用</Button>
       <Button variant="secondary" disabled={trialBlocked} onClick={() => void trialFollowMethod(true)}>跳过跟拍，试原景三版</Button>
       {receipt?.methodTrial && <p role="status">本次仅试用，收益未测。</p>}
     </details>

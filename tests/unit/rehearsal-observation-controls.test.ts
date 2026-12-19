@@ -484,3 +484,61 @@ it('lets the director request a 720p observation with the exact 440×520 follow 
     vi.unstubAllGlobals();
   }
 });
+
+it('sends only the marked candidate and obscured frame through the borrowed follow method', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), layerId = crypto.randomUUID(), boneId = crypto.randomUUID();
+  const candidates = ['近景', '远景'].map(label => ({ id: crypto.randomUUID(), label }));
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({ ok: true as const, data: {
+    revision: 4, status: 'completed', playbackAvailable: false, candidates: [],
+  } }));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent === label)!;
+  const control = (label: string) => [...host.querySelectorAll('label')].find(node => node.textContent?.startsWith(label))!;
+  const enter = (label: string, value: string) => act(async () => {
+    const node = control(label).querySelector('textarea, input')!;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates, currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 },
+      followTargets: [{ layerId, boneId }], contactLayers: [{ id: layerId, label: '新演员' }], submit,
+    })));
+    const method = { version: 1, kind: 'three-view-foot-follow', widthRatio: 0.5, heightRatio: 0.5 };
+    await enter('方法文本', JSON.stringify(method));
+    await enter('我已确认遮挡的帧', '21');
+    await act(async () => {
+      const select = control('落脚对齐').querySelector('select')!;
+      select.value = layerId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await enter('近景 手标', '21 320 100');
+    expect(button('按新演员试用').disabled).toBe(true);
+    await enter('近景 手标', '21 160 100\n21 150 100');
+    expect(button('按新演员试用').disabled).toBe(true);
+    await enter('近景 手标', '21 160 100');
+    await enter('我已确认遮挡的帧', '22');
+    expect(button('按新演员试用').disabled).toBe(true);
+    await enter('我已确认遮挡的帧', '21,22');
+    await act(async () => button('按新演员试用').click());
+    expect(submit).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      candidateIds: [setId, ...candidates.map(candidate => candidate.id)],
+      continuous: { startFrame: 20, endFrame: 38, methodTrial: {
+        method, target: { layerId, boneId }, occludedFrames: [21, 22],
+        tracks: [{ candidateId: candidates[0]!.id, frames: [{ frameIndex: 21, points: [{ x: 160, y: 100 }] }] }],
+      } },
+    }));
+    await act(async () => button('跳过跟拍，试原景三版').click());
+    expect(submit).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      continuous: { startFrame: 20, endFrame: 38, methodTrial: { method, occludedFrames: [21, 22] } },
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
