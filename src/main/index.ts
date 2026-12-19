@@ -872,6 +872,8 @@ async function initialize(): Promise<void> {
   });
   const autoRigJobService = new AutoRigJobService();
   removeAutoRigIpcHandlers = registerAutoRigIpcHandlers({
+    projectService,
+    getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     getMainWindow: () => mainWindow,
     autoRigJobService,
     assetImportService,

@@ -1,6 +1,8 @@
+import { commitTrackedGenesisProject } from '../services/GenesisActorCreation';
+import type { ProjectService } from '../services/ProjectService';
 import path from 'node:path';
 import { dialog } from 'electron';
-import { assertPsdImportScope, importLayeredPsd } from '../services/autorig/LayeredPsdImport';
+import { assertPsdImportScope, importLayeredPsd, type PsdImportReceipt } from '../services/autorig/LayeredPsdImport';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import type { AutoRigPlannedBone, Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
@@ -14,6 +16,8 @@ export interface AutoRigIpcDependencies {
   readonly getMainWindow: () => BrowserWindow | null;
   readonly autoRigJobService: AutoRigJobService;
   readonly assetImportService: AssetImportService;
+  readonly projectService?: ProjectService;
+  readonly getSavedProject?: (root: string) => Project | null;
   readonly getCurrentProjectSnapshot?: (root: string) => AssetImportRevisionSnapshot | null;
   readonly settleRecoveredSave?: (
     projectRoot: string,
@@ -162,22 +166,51 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     );
   });
 
+  // Exact descriptive receipt for the active session attempt; the character
+  // and layer can also be found again through their stored operation identity.
+  let psdReceipt: { operationId: string; projectId: string; receipt: PsdImportReceipt } | undefined;
   ipc.handle(autorigInvoke.importLayeredPsd, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.importLayeredPsd.channel);
     const req = autorigInvoke.importLayeredPsd.request.parse(rawRequest);
     const readScope = deps.getCurrentProjectSnapshot;
-    if (!readScope) throw new Error('PSD 导入没有可验证的 Main 工程会话。');
-    assertPsdImportScope(req, readScope);
-    const window = deps.getMainWindow();
-    if (!window) throw new Error('当前编辑窗口已关闭。');
-    const sourcePath = req.sourcePath ?? (await dialog.showOpenDialog(window, {
-      properties: ['openFile'], title: '导入分层 PSD 试演', filters: [{ name: '分层 Photoshop 画稿', extensions: ['psd'] }],
-    })).filePaths[0];
-    if (!sourcePath) return null;
-    const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
-    const result = await importLayeredPsd({ ...req, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
-      saved => deps.settleRecoveredSave?.(req.projectRoot, saved, req.baseRevision, req.openInstanceId) ?? false, readScope, deps.autoRigJobService);
-    return autorigInvoke.importLayeredPsd.response.parse(result);
+    if (!readScope || !deps.projectService) throw new Error('PSD 导入没有可验证的 Main 工程会话。');
+    const formalReceipt = (project: Project): PsdImportReceipt | undefined => {
+      const actor = project.characters.find(row => row.id === req.operationId);
+      const shot = project.shots.find(row => row.id === req.shotId);
+      const layer = shot?.layers.find(row => row.source.kind === 'character' && row.source.characterId === req.operationId);
+      if (actor?.mode !== 'adaptive-parts' || !layer || !actor.parts.some(row =>
+        row.source.sourceId.startsWith('psd-layer:' + req.operationId + ':'))) return undefined;
+      if (psdReceipt?.operationId === req.operationId && psdReceipt.projectId === project.id) return psdReceipt.receipt;
+      return { characterId: actor.id, layerId: layer.id, matchedSlots: actor.bones?.flatMap(bone => bone.semanticSlot ? [bone.semanticSlot] : []) ?? [],
+        skinPartIds: actor.bitmapSkins?.map(skin => skin.partId) ?? [], omitted: [], warnings: ['已从保存工程核对角色，原拆件提示不再可用。'] };
+    };
+    let canceled = false;
+    const result = await commitTrackedGenesisProject(req, deps.projectService, readScope,
+      deps.getSavedProject ?? (() => null), deps.settleRecoveredSave ?? (() => false), {
+        identity: ['layered-psd', req.shotId, req.sourcePath, req.name],
+        hasCommit: project => Boolean(formalReceipt(project)),
+        success: project => {
+          const receipt = formalReceipt(project);
+          return receipt ? { ok: true as const, operationId: req.operationId, project, savedRevision: req.baseRevision + 1, ...receipt }
+            : { ok: false as const, uncertain: true as const, message: '保存结果无法核对，请查询同一次 PSD 导入。' };
+        },
+        async create(settle) {
+          assertPsdImportScope(req, readScope);
+          const window = deps.getMainWindow();
+          if (!window) throw new Error('当前编辑窗口已关闭。');
+          const sourcePath = req.sourcePath ?? (await dialog.showOpenDialog(window, {
+            properties: ['openFile'], title: '导入分层 PSD 试演', filters: [{ name: '分层 Photoshop 画稿', extensions: ['psd'] }],
+          })).filePaths[0];
+          if (!sourcePath) { canceled = true; return { ok: false, message: '已取消 PSD 导入。' }; }
+          const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
+          const imported = await importLayeredPsd({ ...req, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
+            settle, readScope, deps.autoRigJobService, { capture: receipt => {
+              psdReceipt = { operationId: req.operationId, projectId: req.project.id, receipt };
+            } });
+          return imported.project;
+        },
+      });
+    return autorigInvoke.importLayeredPsd.response.parse(canceled ? null : result);
   });
 
   ipc.handle(autorigInvoke.prepareImage, async (event, rawRequest: unknown) => {

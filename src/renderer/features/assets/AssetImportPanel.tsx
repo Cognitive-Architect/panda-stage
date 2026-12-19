@@ -1,3 +1,4 @@
+import { pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
 import { shotStore } from '../../stores/shotStore';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
@@ -375,6 +376,7 @@ export function AssetImportPanel({
 
   const [psdMessage, setPsdMessage] = useState('');
   const psdBridge = typeof window === 'undefined' ? undefined : window.pandaStage?.autorig;
+  const pendingPsd = pendingLayeredPsdOperation(editorProjectStore.getProjectInstanceId());
   const importPsd = async () => {
     if (!psdBridge) return;
     const live = editorProjectStore.getEditingSnapshot();
@@ -384,16 +386,12 @@ export function AssetImportPanel({
     setBusy(true);
     setPsdMessage('');
     try {
-      const lease = editorProjectStore.acquireProjectOperationLease({ projectRoot: live.projectRoot,
-        projectId: live.project.id, revision: live.revision, openInstanceId });
-      try {
-        const result = await psdBridge.importLayeredPsd({ projectRoot: live.projectRoot,
-          project: live.project, shotId, baseRevision: live.revision, openInstanceId, operationId: crypto.randomUUID() });
-        if (!result) return;
-        editorProjectStore.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '导入 PSD 分层角色');
-        setPsdMessage(['已导入可编辑拆件，原 PSD 未改动。', ...result.warnings,
-          ...result.omitted.map(row => row.name + '：' + row.reason)].join(' '));
-      } finally { editorProjectStore.releaseProjectOperationLease(lease); }
+      const result = await runLayeredPsdImport(psdBridge.importLayeredPsd, { projectRoot: live.projectRoot,
+        project: live.project, shotId, baseRevision: live.revision, openInstanceId,
+        operationId: pendingPsd ?? crypto.randomUUID() });
+      if (!result) return;
+      setPsdMessage(result.ok ? ['已导入可编辑拆件，原 PSD 未改动。', ...result.warnings,
+        ...result.omitted.map(row => row.name + '：' + row.reason)].join(' ') : result.message);
     } catch (cause) { setPsdMessage(cause instanceof Error ? cause.message : 'PSD 导入未完成。'); }
     finally { setBusy(false); }
   };
@@ -430,7 +428,7 @@ export function AssetImportPanel({
         {psdBridge && <div className="asset-import-actions">
           <button className="asset-import-fla-button" type="button" disabled={!snapshot || busy}
             onClick={() => void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
-            <span>导入分层 PSD 角色</span></button>
+            <span>{pendingPsd ? '查询 PSD 导入结果' : '导入分层 PSD 角色'}</span></button>
           {psdMessage && <p role="status">{psdMessage}</p>}
         </div>}
         {showFlaAction ? (

@@ -127,14 +127,14 @@ export const autorigInvoke = {
     request: z.strictObject({
       projectRoot: ProjectRootSchema, project: ProjectSchema, shotId: z.uuid(),
       baseRevision: z.number().int().nonnegative(), openInstanceId: z.number().int().nonnegative(),
-      operationId: z.uuid(), name: z.string().trim().min(1).max(48).optional(),
+      operationId: z.uuid(), checkOnly: z.literal(true).optional(), name: z.string().trim().min(1).max(48).optional(),
       sourcePath: z.string().trim().min(1).max(32_767).optional(),
     }),
-    response: z.strictObject({
-      project: ProjectSchema, savedRevision: z.number().int().nonnegative(),
+    response: z.discriminatedUnion('ok', [z.strictObject({
+      ok: z.literal(true), operationId: z.uuid(), project: ProjectSchema, savedRevision: z.number().int().nonnegative(),
       characterId: z.uuid(), layerId: z.uuid(), matchedSlots: z.array(z.string()), skinPartIds: z.array(z.uuid()), warnings: z.array(z.string()),
       omitted: z.array(z.strictObject({ name: z.string(), reason: z.string() })),
-    }).nullable(),
+    }), z.strictObject({ ok: z.literal(false), message: z.string(), uncertain: z.literal(true).optional() })]).nullable(),
   },
   prepareImage: {
     channel: IPC_CHANNELS.AUTORIG_PREPARE_IMAGE,

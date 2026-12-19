@@ -111,9 +111,12 @@ export function assertPsdImportScope(input: Pick<LayeredPsdImportInput, 'project
   if (!live.project.shots.some(row => row.id === input.shotId)) throw new Error('找不到目标镜头，尚未读取原稿。');
 }
 
+export type PsdImportReceipt = { characterId: string; layerId: string; matchedSlots: string[]; warnings: string[]; skinPartIds: string[]; omitted: Omission[] };
+
 export async function importLayeredPsd(input: LayeredPsdImportInput, assets: AssetImportService,
   settleRecoveredSave: AssetImportCompletion['settleRecoveredSave'],
-  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>) {
+  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>,
+  lifecycle: { capture?: (receipt: PsdImportReceipt) => void; removeTemporary?: typeof rm } = {}) {
   assertPsdImportScope(input, readScope);
   if (!path.isAbsolute(input.sourcePath) || path.extname(input.sourcePath).toLowerCase() !== '.psd') {
     throw new Error('需要明确选择本机的 .psd 文件。');
@@ -141,7 +144,7 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
     decoded = readLayeredPsd(bytes);
   } finally { await source.close(); }
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-'));
-  let receipt: { characterId: string; layerId: string; matchedSlots: string[]; warnings: string[]; skinPartIds: string[] } | undefined;
+  let receipt: PsdImportReceipt | undefined;
   try {
     const files = await Promise.all(decoded.cuts.map(async (cut, i) => {
       const filePath = path.join(dir, String(i + 1).padStart(2, '0') + '.png');
@@ -178,7 +181,7 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
         }) });
         assertShotEditable(checked, input.shotId);
         const name = input.name.trim();
-        const materialized = new CharacterService().createAdaptiveParts(checked, { name, parts });
+        const materialized = new CharacterService({ createCharacterId: () => input.operationId }).createAdaptiveParts(checked, { name, parts });
         const characterId = materialized.characters.at(-1)!.id;
         const plan = planPartAutoRig(materialized, characterId, { mode: 'supplement' });
         const warnings = [...plan.warnings];
@@ -209,7 +212,8 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
         }
         const placed = new LayerService().createFromAdaptiveCharacter(rigged, input.shotId, characterId,
           { x: imported.width / 2, y: imported.height / 2 });
-        receipt = { characterId, layerId: placed.layer.id, matchedSlots, warnings, skinPartIds };
+        receipt = { characterId, layerId: placed.layer.id, matchedSlots, warnings, skinPartIds, omitted: decoded.skipped };
+        lifecycle.capture?.(receipt);
         return placed.project;
       },
     };
@@ -218,6 +222,11 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
     if (!receipt || !output.projectChanged || !output.project.characters.some(row => row.id === receipt!.characterId)) {
       throw new Error('PSD 事务未提交；未创建半成品角色。');
     }
-    return { project: output.project, savedRevision: output.savedRevision, ...receipt, omitted: decoded.skipped };
-  } finally { await rm(dir, { recursive: true, force: true }); }
+    return { project: output.project, savedRevision: output.savedRevision, ...receipt };
+  } finally {
+    // Temp cleanup is not the transaction result. In particular Windows can
+    // hold a file briefly after Save has durably committed it.
+    try { await (lifecycle.removeTemporary ?? rm)(dir, { recursive: true, force: true }); }
+    catch { receipt?.warnings.push('临时拆件清理延迟；不影响本次保存结果。'); }
+  }
 }

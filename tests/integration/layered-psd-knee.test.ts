@@ -47,12 +47,21 @@ it('reads a real layered PSD, imports native original-position parts and safely 
     const autoRig = new AutoRigJobService({ disableWorkerThreads: true });
     const shotId = scene.shots[0]!.id;
     const importFixture = async (name: string, color: number, hidden = false) => {
+      const operationId = randomUUID();
+      const cleanupBlocked = name === '原画';
       const sourcePath = path.join(dir, name + '.psd'), bytes = layeredFixture(color, hidden);
       await writeFile(sourcePath, bytes);
       const read = readLayeredPsd(bytes);
       expect(read.cuts.some(row => row.name === 'Left Shin')).toBe(!hidden);
       const result = await importLayeredPsd({ sourcePath, projectRoot: pathRoot, project: snapshot.project, shotId,
-        baseRevision: snapshot.revision, openInstanceId: 3, operationId: randomUUID(), name }, importer, () => false, () => snapshot, autoRig);
+        baseRevision: snapshot.revision, openInstanceId: 3, operationId, name }, importer, () => false, () => snapshot, autoRig, { async removeTemporary(directory, options) {
+          await rm(directory, options);
+          if (cleanupBlocked) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+        } });
+      expect(result.characterId).toBe(operationId);
+      if (cleanupBlocked) expect(result.warnings).toContain('临时拆件清理延迟；不影响本次保存结果。');
+      const disk = (await service.openReadOnly(pathRoot)).project;
+      expect(disk.characters.filter(row => row.id === operationId)).toHaveLength(1);
       expect(await readFile(sourcePath)).toEqual(bytes);
       expect(result.omitted.some(row => row.name === 'Original guide group')).toBe(true);
       snapshot = { ...snapshot, project: result.project, revision: result.savedRevision };
