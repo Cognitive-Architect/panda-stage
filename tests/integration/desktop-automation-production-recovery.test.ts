@@ -806,3 +806,96 @@ it('revalidates the actual native same-value X receipt after a saved same-frame 
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it('recovers the original saved director receipt if the final unit checkpoint was lost, without resending the edit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-original-proof-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '继续制作' });
+    const root = doc.projectRoot;
+    const original = new DialogueService().create({ ...buildProject(), id: doc.project.id }, {
+      shotId: IDS.shot, speakerType: 'narrator', text: '原对白', pointTimeMs: 250,
+    });
+    const dialogueId = original.shots[0]!.dialogues[0]!.id;
+    await projects.save(root, original);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const operationId = randomUUID();
+    const store = createProductionRecoveryStore(dir);
+    const dispatched: string[] = [];
+    let dispatchStopped!: () => void;
+    const barrier = new Promise<void>(resolve => { dispatchStopped = resolve; });
+    const open = () => openRecoveryWire(dir, original.id, {
+      beforeApply: goal => {
+        dispatched.push(goal);
+        if (goal !== 'barrier') return true;
+        dispatchStopped();
+        return false;
+      },
+      afterApply: async () => {
+        await projects.save(root, editorProjectStore.getSnapshot()!.project);
+        return true;
+      },
+    });
+    wire = await open();
+    await wire.run('production.submit', {
+      operationId, session: wire.session(), expectedRevision: 0, durable: true, script: { units: [
+        revisionUnit('first', { kind: 'shot-title' }, '已确认的第一步'),
+        revisionUnit('barrier', { kind: 'shot-title' }, '未收到回执的单元'),
+        revisionUnit('dependent', { kind: 'dialogue-text', dialogueId }, '只接着做未派发的单元', ['first']),
+      ] },
+    });
+    await barrier;
+    wire.close();
+    const saved = (await projects.openReadOnly(root)).project;
+    const journal = (await store.read(operationId))!;
+    const first = journal.units[0]!;
+    expect(first.state).toBe('settled');
+    // Simulate only the checkpoint window: keep the actual Main-authenticated
+    // Director file and saved project, but lose the last stamp for this row.
+    const interrupted = { ...first, state: 'in-flight' as const, step: undefined, proof: undefined };
+    const checkpoint = { ...journal, units: [interrupted, ...journal.units.slice(1)] };
+    await store.write(checkpoint);
+    const reopenWith = async (project: typeof saved) => {
+      await projects.save(root, project);
+      editorProjectStore.clear();
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      wire = await open();
+      return { operationId, session: wire.session() };
+    };
+    let identity = await reopenWith({ ...saved, shots: saved.shots.map(shot => ({ ...shot, name: '后来手改的镜头名' })) });
+    const blocked = { data: { eligible: [], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'first', state: 'unknown' }),
+      expect.objectContaining({ id: 'dependent', state: 'pending', blockedBy: { kind: 'dependency', unitId: 'first' } }),
+    ]) } };
+    expect(await wire.run('production.reconcile', identity)).toMatchObject(blocked);
+    wire.close();
+    identity = await reopenWith(saved);
+    // Neither the matching native result nor the real receipt's request ID
+    // can substitute for an exact original dispatch capture.
+    const dispatch = interrupted.directorDispatch!;
+    await store.write({ ...checkpoint, units: [
+      { ...interrupted, directorDispatch: { ...dispatch, beforeRevision: dispatch.beforeRevision + 1 } },
+      ...checkpoint.units.slice(1),
+    ] });
+    expect(await wire.run('production.reconcile', identity)).toMatchObject(blocked);
+    await store.write(checkpoint);
+    expect(await wire.run('production.reconcile', identity)).toMatchObject({ data: {
+      eligible: ['dependent'], units: expect.arrayContaining([
+        expect.objectContaining({ id: 'first', state: 'verified', step: expect.objectContaining({ status: 'succeeded', directorReviewId: first.original?.requestId }) }),
+        expect.objectContaining({ id: 'barrier', state: 'unknown' }),
+      ]),
+    } });
+    expect(dispatched).toEqual(['first', 'barrier']);
+    await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status).toBe('partial');
+    expect(dispatched).toEqual(['first', 'barrier', 'dependent']);
+    const final = (await projects.openReadOnly(root)).project.shots[0]!;
+    expect(final.name).toBe('已确认的第一步');
+    expect(final.dialogues.find(line => line.id === dialogueId)?.text).toBe('只接着做未派发的单元');
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

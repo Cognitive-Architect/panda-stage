@@ -789,9 +789,12 @@ export async function startDesktopAutomation(options: {
         message: 'The revision receipt did not match the original unit, Shot or revision. Do not replay it.' });
     }
     if (data.changed === false) return Promise.resolve({ ok: true as const, data });
-    const receipt = DirectorReceiptSchema.safeParse({ ...(directorReceipt as object), capture: {
-      sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: proof.revision, afterRevision: revision,
-    } });
+    const receipt = DirectorReceiptSchema.safeParse({ ...(directorReceipt as object),
+      // The original durable dispatch already owns this ID. It can recover
+      // the native review without a second ledger if its final stamp is lost.
+      ...(job.recovery ? { id: proof.requestId } : {}), capture: {
+        sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: proof.revision, afterRevision: revision,
+      } });
     if (!receipt.success || receipt.data.shotIds.length !== 1 || receipt.data.shotIds[0] !== proof.unit.directorShotId) {
       return Promise.resolve({ ok: true as const, data: { ...data, directorReviewStatus: 'unavailable' } });
     }
@@ -896,6 +899,9 @@ export async function startDesktopAutomation(options: {
         if (row?.state === 'pending' && job.recovery) {
           row.state = 'in-flight';
           row.original = 'script' in unit || 'revise' in unit ? { requestId: randomUUID() } : { jobId: randomUUID() };
+          if ('revise' in unit) row.directorDispatch = {
+            sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: revision,
+          };
           // Persist the original identity before any call that can write. If
           // no trusted result arrives, this row can never be resent on restart.
           void recoveryStore.write(job.recovery).then(() => {

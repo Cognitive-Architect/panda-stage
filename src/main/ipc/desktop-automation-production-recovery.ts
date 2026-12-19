@@ -47,7 +47,9 @@ const journalSchema = z.strictObject({
   status: z.enum(['active', 'stopped', 'cancelled']),
   units: z.array(z.strictObject({ id: UnitId, state: UnitState,
     step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
-    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
+    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
+    directorDispatch: z.strictObject({ sessionId: z.uuid(), instanceId: z.int().nonnegative(),
+      beforeRevision: z.int().nonnegative() }).optional() })).min(1).max(32),
 }).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
   new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
     plan.units[index]?.id === row.id && (!row.step || row.step.id === row.id)), 'Production checkpoint does not match its original unit plan.');
@@ -265,6 +267,27 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       receipts.set(id, pending);
       return pending;
     };
+    // The Main-owned Director file is written before the journal can mark the
+    // unit settled. Recover that exact proof, never a matching saved value by
+    // itself, if interruption left the original dispatch without a final stamp.
+    const originalRows = await Promise.all(journal.units.map(async row => {
+      const revision = revisions.get(row.id);
+      const reviewId = row.original?.requestId;
+      const dispatch = row.directorDispatch;
+      if (!revision || !reviewId || !dispatch || (row.state !== 'in-flight' && row.state !== 'unknown')) return row;
+      const saved = await receipt(reviewId).catch(() => undefined);
+      const afterRevision = dispatch.beforeRevision + 1;
+      if (!saved?.capture || saved.id !== reviewId || saved.revisionOf || saved.shotIds.length !== 1 ||
+          saved.shotIds[0] !== revision.shotId || saved.capture.sessionId !== dispatch.sessionId ||
+          saved.capture.instanceId !== dispatch.instanceId || saved.capture.beforeRevision !== dispatch.beforeRevision ||
+          saved.capture.afterRevision !== afterRevision) return row;
+      const proof: ProductionRecoveryProof = { kind: 'director', reviewId, ...dispatch, afterRevision };
+      const step: ProductionRecoveryStep = { id: row.id, status: 'succeeded', revision: afterRevision,
+        shotIds: saved.shotIds, directorReviewId: reviewId };
+      // Keep the original dispatch metadata and let the same saved native target
+      // and take-owner verification below determine whether it counts as settled.
+      return { ...row, state: 'settled' as const, proof, step };
+    }));
     // The original plan is topological. Only explicitly declared ancestors
     // can supply a successor's expected write (never an unrelated sibling).
     const dependencies = new Map<string, ReadonlySet<string>>();
@@ -288,7 +311,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       let baseline = project;
       // Reverse authenticated writes in this baseline scope on an in-memory projection
       // only. The real current Project is never altered by restart inspection.
-      for (const row of [...journal.units].reverse()) {
+      for (const row of [...originalRows].reverse()) {
         if (!include(row.id)) continue;
         const write = revisions.get(row.id);
         if (!write || writeScope(write) !== wanted || row.state !== 'settled' ||
@@ -302,7 +325,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       }
       return baseline;
     }
-    const units = await Promise.all(journal.units.map(async row => {
+    const units = await Promise.all(originalRows.map(async row => {
       const revision = revisions.get(row.id);
       if (row.state === 'pending' && revision) {
         const original = row.baselineDigest
