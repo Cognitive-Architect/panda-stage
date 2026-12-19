@@ -47,6 +47,7 @@ export async function openExportFrameCheckpoint(
   solidClear: boolean,
   unavailable?: (reason: string) => void,
   fontEnvironment?: string,
+  retainComplexFrames = false,
 ): Promise<ExportFrameCheckpoint | undefined> {
   const { candidate } = input;
   const miss = (reason: string) => { unavailable?.(reason); return undefined; };
@@ -58,7 +59,7 @@ export async function openExportFrameCheckpoint(
   const identity = frameCheckpointIdentity(candidate, visual, rendererIdentity, type, solidClear);
   const { width, height } = candidate.renderSettings;
   try {
-    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4, visual.complex) ?? miss('checkpoint-storage');
+    return await ExportFrameCheckpoint.open(directory, identity, type, width * height * 4, visual.complex && !retainComplexFrames) ?? miss('checkpoint-storage');
   } catch { return miss('checkpoint-storage'); }
 }
 
@@ -69,7 +70,7 @@ export class ExportFrameCheckpoint {
   private readonly files = new Map<string, CheckpointFile>();
   private bytes = 0;
   private writesDisabled = false;
-  private writeTail = Promise.resolve();
+  private writeTail = Promise.resolve(false);
 
   private constructor(
     private readonly directory: string,
@@ -154,19 +155,19 @@ export class ExportFrameCheckpoint {
     finally { await file.close().catch(() => {}); }
   }
 
-  retain(index: number, bytes: Uint8Array): Promise<void> {
+  retain(index: number, bytes: Uint8Array): Promise<boolean> {
     const write = this.writeTail.then(() => this.retainOne(index, bytes));
     this.writeTail = write;
     return write;
   }
 
-  private async retainOne(index: number, bytes: Uint8Array): Promise<void> {
+  private async retainOne(index: number, bytes: Uint8Array): Promise<boolean> {
     const name = this.name(index);
-    if (!name || this.writesDisabled || !bytes.byteLength || bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+    if (!name || this.writesDisabled || !bytes.byteLength || bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return false;
     const pending = path.join(this.directory, name + '.' + randomUUID() + '.pending');
     try {
       const payload = this.type === 'rgba' ? await compress(bytes, { level: 1 }) : bytes;
-      if (payload.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return;
+      if (payload.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) return false;
       const size = payload.byteLength + digestBytes;
       const existing = this.files.get(name)?.size ?? 0;
       if (this.files.size + Number(!existing) > maxFiles || this.bytes - existing + size > maxBytes) {
@@ -179,7 +180,7 @@ export class ExportFrameCheckpoint {
         }
         if (this.files.size + Number(!existing) > maxFiles || this.bytes - existing + size > maxBytes) {
           this.writesDisabled = true;
-          return;
+          return false;
         }
       }
       const handle = await open(pending, 'wx', 0o600);
@@ -194,8 +195,10 @@ export class ExportFrameCheckpoint {
       const stat = await lstat(destination);
       this.files.set(name, { size, device: stat.dev, inode: stat.ino });
       this.bytes += size - existing;
+      return true;
     } catch {
       this.writesDisabled = true;
+      return false;
     } finally { await unlink(pending).catch(() => {}); }
   }
 }

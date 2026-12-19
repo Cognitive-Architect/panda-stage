@@ -13,7 +13,7 @@ import type { ExportService, IdleRenderResult } from './ExportService';
 type Identity = { root: string; projectId: string; instanceId: number };
 type Target = Identity & { revision: number };
 type Work = Target & { plan: IdleRenderPlan };
-type Render = (work: Work, signal: AbortSignal, progress: (completed: number, total: number) => void) => Promise<IdleRenderResult>;
+type Render = (work: Work, signal: AbortSignal, progress: (completed: number, total: number, retained?: number) => void) => Promise<IdleRenderResult>;
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
 type ScopeEvidence = {
   shot: Project['shots'][number];
@@ -22,7 +22,7 @@ type ScopeEvidence = {
 };
 type Task = Work & {
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
-  result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence;
+  result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number;
 };
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
 
@@ -71,6 +71,7 @@ export class IdleRenderService {
       if (task.phase === 'preparing' || task.phase === 'rendering') this.activity();
     }
     if (action.kind === 'pause') {
+      if (task.phase === 'preparing' || task.phase === 'rendering') this.preserveInterruptedPrefix(task);
       task.phase = 'paused';
       this.interrupt();
     } else if (action.kind === 'resume' && task.phase === 'paused') {
@@ -89,12 +90,16 @@ export class IdleRenderService {
     if (!task || root !== task.root) return;
     if (task.projectId !== projectId || task.instanceId !== instanceId) { this.stop(); return; }
     task.revision = revision;
-    // Preparation still requires the exact revision. After frozen rendering starts,
-    // retain work only if the scoped Shot, project clock and shared inputs are unchanged.
-    if (task.evidence && (task.phase === 'rendering' || task.phase === 'ready') &&
-        isDeepStrictEqual(task.evidence, this.scopeEvidence(task, revision))) return;
-    task.evidence = undefined;
-    task.completedFrames = task.totalFrames = 0;
+    // Preparation still requires the exact revision. Active attempts and stopped
+    // prefixes remain eligible only when the scoped Shot, clock and shared inputs agree.
+    const sameScope = task.evidence && isDeepStrictEqual(task.evidence, this.scopeEvidence(task, revision));
+    if (sameScope && (task.phase === 'rendering' || task.phase === 'ready' ||
+        ((task.phase === 'waiting' || task.phase === 'paused') && task.retainedFrames))) return;
+    if (!sameScope) task.retainedFrames = undefined;
+    if (!sameScope || !task.retainedFrames) {
+      task.evidence = undefined;
+      task.completedFrames = task.totalFrames = 0;
+    }
     task.result = task.reason = undefined;
     if (task.phase === 'paused') return;
     task.phase = 'waiting';
@@ -104,9 +109,15 @@ export class IdleRenderService {
   activity() {
     const task = this.task;
     if (!task || !['waiting', 'preparing', 'rendering'].includes(task.phase)) return;
+    if (task.phase === 'preparing' || task.phase === 'rendering') this.preserveInterruptedPrefix(task);
     task.phase = 'waiting';
     this.interrupt();
     this.arm();
+  }
+
+  private preserveInterruptedPrefix(task: Task) {
+    // Encoder input or a rendered frame alone is not an interruption checkpoint.
+    task.completedFrames = task.evidence ? task.retainedFrames ?? 0 : 0;
   }
 
   clearing(root: string, projectId: string, all: boolean) {
@@ -146,23 +157,34 @@ export class IdleRenderService {
     const controller = this.running = new AbortController();
     const { signal } = controller;
     task.phase = 'preparing';
-    task.completedFrames = 0;
     task.reason = undefined;
     task.result = undefined;
     try {
       const { root, projectId, instanceId, revision, plan } = task;
       const work = { root, projectId, instanceId, revision, plan };
-      task.evidence = this.scopeEvidence(work, revision);
-      const result = await this.render(work, signal, (completed, total) => {
+      const evidence = this.scopeEvidence(work, revision);
+      if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
+      task.evidence = evidence;
+      this.preserveInterruptedPrefix(task);
+      const result = await this.render(work, signal, (completed, total, retained) => {
         if (signal.aborted || this.task !== task) return;
+        if (completed === 0 && task.phase === 'preparing') return;
         task.phase = 'rendering';
         task.completedFrames = completed;
         task.totalFrames = total;
+        task.retainedFrames = retained;
       });
       if (signal.aborted || this.task !== task) return;
-      if (result.reason === 'busy') { task.phase = 'waiting'; return; }
+      if (result.reason === 'busy') {
+        task.phase = 'waiting';
+        return;
+      }
       task.phase = result.status;
       task.result = result;
+      if (result.status === 'skipped') {
+        task.completedFrames = 0;
+        task.retainedFrames = undefined;
+      }
       task.totalFrames = result.totalFrames;
     } catch {
       if (!signal.aborted && this.task === task) {
