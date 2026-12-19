@@ -802,10 +802,12 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
   }), () => { throw new Error('Timing triage must not render.'); });
   const audioEdit = (edit: unknown) => ({ name: 'audio.edit', shotId: IDS.shot, clipId, edit });
   const move = (startMs: number) => audioEdit({ kind: 'move', startMs });
+  const catchPoint = (x: number) => ({ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': x } } });
   expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '只核对接住时钟', shotIds: [IDS.shot], variants: [
     { label: '偏晚', direction: '导演偏好', operations: [move(600)] },
-    { label: '对时', direction: '另一方向', operations: [move(550)] },
-    { label: '同向也对时', direction: '另一方向', operations: [move(555)] },
+    { label: '对时', direction: '另一方向', operations: [move(550), catchPoint(40)] },
+    { label: '同向也对时', direction: '另一方向', operations: [move(555), catchPoint(30)] },
     { label: '静音', direction: '静音方向', operations: [audioEdit({ kind: 'mute', muted: true })] },
     { label: '未送检', direction: '也对时', operations: [move(545)] },
     { label: '未生成', direction: '还在排队', operations: [move(551)] },
@@ -832,6 +834,33 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
   expect(run({ ...select, contactSound: { ...contactSound, shotId: randomUUID() } }))
     .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
   expect(run({ ...select, contactSound: { ...contactSound, candidateIds: [randomUUID()] } }))
+    .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  const geometry = { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 500, y: 600 }, scalePx: 10, weight: 10 };
+  const sound = { shotId: IDS.shot, cueId, clipId, expectedOffsetMs: 50, scaleMs: 10, weight: 1 };
+  const ranking = { geometry, sound, candidateIds: contactSound.candidateIds };
+  expect(run({ ...select, ranking })).toMatchObject({ ok: true, data: {
+    basis: 'weighted-stage-point-and-optional-authored-clock',
+    recommendations: [{ id: late }, { id: sameDirection }, { id: onTime }],
+    ranking: { pixelCapture: false, soundReview: 'not-listened', candidatesRequested: 5, candidatesReady: 4,
+      candidatesMeasured: 4, candidatesScored: 3, notReadyIds: [pending], rows: [
+        { id: late, status: 'scored', geometry: { distancePx: 0 }, sound: { errorMs: 50 } },
+        { id: onTime, status: 'scored', geometry: { point: { x: 540, y: 600 }, distancePx: 40 }, sound: { errorMs: 0 } },
+        { id: sameDirection, status: 'scored', geometry: { distancePx: 30 }, sound: { errorMs: 5 } },
+        { id: muted, status: 'insufficient-evidence', geometry: { status: 'checked' }, sound: { status: 'unavailable' } },
+      ] },
+  } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, weight: 1 }, sound: { ...sound, weight: 10 } }, limit: 1 }))
+    .toMatchObject({ ok: true, data: { recommendations: [{ id: onTime }] } });
+  expect(run({ ...select, ranking: { ...ranking, sound: undefined, candidateIds: [muted] } })).toMatchObject({ ok: true, data: {
+    recommendations: [{ id: muted, error: 0 }], ranking: { soundReview: 'not-requested', candidatesScored: 1 },
+  } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, boneId: randomUUID() } } }))
+    .toMatchObject({ ok: true, data: { recommendations: [], ranking: { candidatesScored: 0,
+      rows: [expect.objectContaining({ status: 'insufficient-evidence', geometry: { status: 'unavailable' } }),
+        expect.anything(), expect.anything(), expect.anything()] } } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, frameIndex: 1000 } } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run({ ...select, ranking: { ...ranking, candidateIds: [unselected, randomUUID()] } }))
     .toMatchObject({ ok: false, code: 'NOT_FOUND' });
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);

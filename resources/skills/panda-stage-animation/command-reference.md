@@ -47,6 +47,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 同组参数组合可用 `grid:{version:1,labelPrefix,axes}` 替代 `variants`。每轴用 `label,shotId,kind,values`。轴类型/额外字段：`layer-root-key:{layerId,timeMs,property}`、`camera-zoom:{timeMs}`、`audio-volume:{clipId}`、`artwork-source:{layerId,originalAssetId}`（值为已导入的替换素材 ID）。轴按声明顺序穷举，末轴变化最快；最多四轴、总计 100 版。用 `batch-status` 的 `gridRow.number/parameters` 核对参数，再用同一候选 ID 继续或只重试失败项。锁定和正式采纳合同不变。v1 不抽样、不读其他批次结果，也不新增或自动选角色；跨会话重建的编号可复现，临时候选 ID 不保证不变。
 
+按实际落点和接触声排程初选：用 `batch-shortlist / ranking:{candidateIds,geometry:{shotId,layerId,boneId?,frameIndex,target:{x,y},scalePx,weight},sound?:{shotId,cueId,clipId,expectedOffsetMs,scaleMs,weight}}`，与旧 `contactSound` 二选一。最多点名 12 版，先去除零差量与重复原生差量，再求所选帧的舞台世界锚点（指定骨点或图层原点）与指定声效排程。各分量按给定尺度折算误差，再按权重求平均；越小越贴近指定目标，先挑不同方向再补同向，最多返回五个。缺锚点、静音或缺失声效等记为证据不足，不当成零误差；保留待生成、重复与缺证据编号。没有截帧、检查遮挡或试听，不是艺术评分；拿返回的候选编号再观察、合版或返工，绝不自动采纳。
+
 连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
 
 若只想快速比较代表帧，`rehearsal.frame.summary` 使用同一个任务及 `session,expectedRevision,shotId,jobId`。先考虑明确的 `focusFrames`、请求优先帧和已有的像素变化、求值疑点；以同一帧横看各版，不为了摘要再渲染。 `budget:{level}` 有 `minimal`（4 张）、`economy`（6 张）、`balanced`（默认 8 张）、`detailed`（24 张）和 `custom`（传 `maxImages`，1–48 张）。结果只返回读取引用、各版缺失和未入选范围；预算不足或某版缺失的关注帧列在 `focusIncomplete`。需看片时逐个用返回的 `rehearsal.frame.read` 引用加当前会话与修订；摘要本身不传 PNG，不能代替全段看片或证明无穿帮。

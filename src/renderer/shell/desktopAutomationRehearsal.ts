@@ -17,7 +17,8 @@ import { prepareDirectorReview, recordDirectorSourceSelections } from './desktop
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
-import { resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { scoreRehearsalBatchCandidate } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
@@ -823,11 +824,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (editor.current.revision !== set.revision) {
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
       }
-      const { contactSound } = action;
+      const { contactSound, ranking } = action;
       if (contactSound && !set.shotIds.includes(contactSound.shotId)) {
         return { ok: false, code: 'INVALID_REQUEST', message: '接触声音检查只适用于排练组中的镜头。' };
       }
-      const selected = contactSound && new Set(contactSound.candidateIds);
+      if (ranking) {
+        const shot = set.base.shots.find(row => row.id === ranking.geometry.shotId);
+        if (!shot || !set.shotIds.includes(shot.id) || !shot.layers.some(row => row.id === ranking.geometry.layerId) ||
+            frameTimeMs(ranking.geometry.frameIndex, set.base.fps) >= shot.durationMs ||
+            (ranking.sound && !set.shotIds.includes(ranking.sound.shotId))) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '加权初选须指定排练范围内的真实图层、镜头内帧及接触声镜头。' };
+        }
+      }
+      const scopeIds = ranking?.candidateIds ?? contactSound?.candidateIds;
+      const selected = scopeIds && new Set(scopeIds);
       const scoped = selected ? set.batch.rows.filter(row => selected.has(row.id)) : set.batch.rows;
       if (selected && scoped.length !== selected.size) {
         return { ok: false, code: 'NOT_FOUND', message: '候选编号不属于这组排练。' };
@@ -837,14 +847,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
-      const ranked = [];
+      const ranked: { row: BatchRow; version: number; tier: number; error?: number }[] = [];
       const timingEntries = [];
+      const evidence = [];
       let duplicates = 0, unchanged = 0;
       for (const row of ready) {
         const candidate = set.candidates.get(row.id);
         if (!candidate?.changes.length) {
           unchanged++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'unchanged' });
+          if (ranking) evidence.push({ id: row.id, status: 'unchanged' });
           continue;
         }
         // Deduplicate actual native differences before any optional timing triage.
@@ -855,9 +867,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (duplicateOf) {
           duplicates++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'duplicate', duplicateOf });
+          if (ranking) evidence.push({ id: row.id, status: 'duplicate', duplicateOf });
           continue;
         }
         signatures.set(signature, row.id);
+        if (ranking) {
+          const score = scoreRehearsalBatchCandidate(candidate.project, ranking);
+          evidence.push({ id: row.id, version: candidate.version, ...score,
+            status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
+          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error });
+          continue;
+        }
         let tier = 0;
         if (contactSound) {
           const shot = candidate.project.shots.find(item => item.id === contactSound.shotId);
@@ -874,14 +894,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         ranked.push({ row, version: candidate.version, tier });
       }
+      if (ranking) ranked.sort((a, b) => (a.error ?? 0) - (b.error ?? 0));
       const directions = new Set<string>();
       const recommendations = [];
       const tiers = contactSound ? [0, 1, 2] : [0];
       for (const tier of tiers) {
         const distinct = [], overflow = [];
-        for (const { row, version, tier: entryTier } of ranked) {
+        for (const { row, version, tier: entryTier, error } of ranked) {
           if (entryTier !== tier) continue;
-          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }) };
+          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }),
+            ...(error !== undefined && { error }) };
           if (!row.direction || directions.has(row.direction)) {
             if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
           } else {
@@ -894,8 +916,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (recommendations.length === limit) break;
       }
       return result({ status: 'batch-shortlist', ...batchProgress(set),
-        basis: contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
+        basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
+          contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
         duplicates, unchanged, recommendations,
+        ...(ranking && { ranking: { geometry: ranking.geometry,
+          ...(ranking.sound && { sound: ranking.sound }),
+          pixelCapture: false, soundReview: ranking.sound ? 'not-listened' : 'not-requested',
+          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged,
+          candidatesScored: ranked.length, rows: evidence, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }),
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });

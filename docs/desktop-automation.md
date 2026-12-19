@@ -66,6 +66,8 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 
 可将 `variants` 替换为 `grid:{version:1,labelPrefix,axes}`，不混用。每轴提供 `label,shotId,kind,values`，可选类型：`layer-root-key`（另给 `layerId,timeMs,property`）、`camera-zoom`（`timeMs`）、`audio-volume`（`clipId`）、`artwork-source`（`layerId,originalAssetId`，值是已导入素材 ID）。最多 4 轴，每轴至少 2 个不同值，组合总数最多 100。按声明顺序穷举，最后一轴变得最快；10×10 会在同组登记百版。用 `batch-status` 查询 `gridRow.number` 和明确参数；按返回的候选 ID 单独推进、重试或合版。现有锁定与修订保护仍生效，登记不写正式工程。v1 不抽样、不随机选材、不运行表达式，不支持自动选角或引用另一批的结果；重启后如需重建，用同一参数找回编号，不假定临时候选 ID 跨会话保留。
 
+按实际落点和接触声排程初选：用 `batch-shortlist / ranking:{candidateIds,geometry:{shotId,layerId,boneId?,frameIndex,target:{x,y},scalePx,weight},sound?:{shotId,cueId,clipId,expectedOffsetMs,scaleMs,weight}}`，与旧 `contactSound` 二选一。最多点名 12 版，先去除零差量与重复原生差量，再求所选帧的舞台世界锚点（指定骨点或图层原点）与指定声效排程。各分量按给定尺度折算误差，再按权重求平均；越小越贴近指定目标，先挑不同方向再补同向，最多返回五个。缺锚点、静音或缺失声效等记为证据不足，不当成零误差；保留待生成、重复与缺证据编号。没有截帧、检查遮挡或试听，不是艺术评分；拿返回的候选编号再观察、合版或返工，绝不自动采纳。
+
 如果要先按接触声的时间筛一轮，给同一个 `batch-shortlist` 附 `contactSound:{shotId,cueId,clipId,expectedOffsetMs,toleranceMs?,candidateIds}`。从 `batch-status` 选最多 32 个候选；先做原生差量去重，再用候选镜头的正式事件 cue 和绑定音频计算实际偏移。公差内优先，无法核对排其次，已知超公差放最后；同一档仍按方向分散。回执列出实际偏移、公差、未就绪编号，以及由于无变化或重复而未继续检查的候选。它只核对工程时间，不是试听、像素检查或审美分数。可把入选编号交给后续观察，也可换一批重排；候选和正式工程均不改动。
 
 连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。

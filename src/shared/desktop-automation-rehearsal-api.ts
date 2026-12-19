@@ -24,6 +24,19 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+const BatchRankWeight = z.number().min(0.01).max(100);
+export const RehearsalBatchRankingSchema = z.strictObject({
+  candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length),
+  geometry: z.strictObject({
+    shotId: z.uuid(), layerId: z.uuid(), boneId: z.uuid().optional(), frameIndex: TimeMsSchema,
+    target: z.strictObject({ x: z.number().min(-100_000).max(100_000), y: z.number().min(-100_000).max(100_000) }),
+    scalePx: z.number().min(0.01).max(100_000), weight: BatchRankWeight,
+  }),
+  sound: RehearsalContactSoundSchema.extend({
+    shotId: z.uuid(), scaleMs: z.number().min(0.01).max(20_000), weight: BatchRankWeight,
+  }).optional(),
+});
+export type RehearsalBatchRanking = z.infer<typeof RehearsalBatchRankingSchema>;
 const MAX_GRID_CANDIDATES = 100;
 const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
 const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
@@ -267,7 +280,9 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional(),
       contactSound: RehearsalContactSoundSchema.extend({
         shotId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
-      }).optional() }),
+      }).optional(),
+      ranking: RehearsalBatchRankingSchema.optional(),
+    }).refine(action => !(action.ranking && action.contactSound), 'Choose weighted ranking or the standalone contact clock.'),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
       retryFailed: z.literal(true).optional() }),
