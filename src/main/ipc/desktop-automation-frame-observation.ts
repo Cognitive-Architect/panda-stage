@@ -585,15 +585,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const lost = new Set(prefix.soundtracks.filter(track => !verifiedFrameReader(track.owner)(track.path)).map(track => track.path));
     if (!lost.size) return { file: verify(prefix.path), frames: prefix.frames, audioUnavailable: false };
     const owned = prefix.owner.owned;
-    if (lost.size < prefix.soundtracks.length && owned && verify(prefix.path)) {
+    // The first retained frame owns the directory. A different page may
+    // still be usable even when the original HTML is no longer there.
+    if (lost.size < prefix.soundtracks.length && owned && verify(prefix.candidates[0]?.frames[0]?.path ?? null)) {
       // Status and open are synchronous. Create one small immutable page only
       // on a new partial loss, then reuse it without touching the WAVs.
       const mask = prefix.candidates.map(row => row.audioPath && lost.has(row.audioPath) ? '1' : '0').join('');
-      let page = prefix.variants.get(mask);
+      let page = verify(prefix.variants.get(mask) ?? null);
       if (!page) {
         const candidates = prefix.candidates.map((row, index) => mask[index] === '1'
           ? { ...row, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' } : row);
-        const file = path.join(owned.directory, 'continuous-comparison-' + batch.id + '-start-' + mask + '.html');
+        const file = path.join(owned.directory, 'continuous-comparison-' + randomUUID() + '.html');
         try {
           const html = comparisonHtml(owned.directory, batch.fps!, candidates, undefined, { endFrame: batch.continuousFrames!.at(-1)! });
           const fd = openSync(file, 'wx');

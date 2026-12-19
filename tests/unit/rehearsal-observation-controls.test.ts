@@ -383,7 +383,8 @@ it('expires a missing observation without advertising stale frames or blocking a
   }
 });
 
-it('distinguishes a missing priority still from an expired finished observation', async () => {
+it.each(['completed', 'running'])('refreshes a missing priority still after a %s observation without expiring it', async initialStatus => {
+  vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', preload.api);
   const host = document.createElement('div');
@@ -396,9 +397,15 @@ it('distinguishes a missing priority still from an expired finished observation'
     candidates: [{ id: candidateId, label: '候选 A', completedFrames: 19, totalFrames: 19, missing: [] }],
   };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
-    .mockResolvedValueOnce({ ok: true, data: receipt });
-  preload.invoke.mockReset()
-    .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '优先画格已不可读，请补取缺帧。' })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: initialStatus } });
+  let finishRead!: () => void;
+  const reading = new Promise<void>(resolve => { finishRead = resolve; });
+  preload.invoke.mockReset().mockImplementationOnce(async () => {
+    await reading;
+    return { ok: false, code: 'NOT_FOUND', message: '优先画格已不可读，请补取缺帧。' };
+  });
+  if (initialStatus === 'running') preload.invoke.mockResolvedValueOnce({ ok: true, data: receipt });
+  preload.invoke
     .mockResolvedValueOnce({ ok: true, data: { ...receipt, priorityFramesReady: false,
       candidates: [{ ...receipt.candidates[0], completedFrames: 18, missing: [{ startFrame: 20, endFrame: 20 }] }] } })
     .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '对照播放已不可用，请重新观察。' })
@@ -412,6 +419,11 @@ it('distinguishes a missing priority still from an expired finished observation'
     await act(async () => button('连续对照')!.click());
     expect(button('补取缺帧')).toBeUndefined();
     await act(async () => button('查看 F20 对照')!.click());
+    if (initialStatus === 'running') {
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(button('停止取帧')).toBeUndefined();
+    }
+    await act(async () => { finishRead(); });
     expect(button('查看 F20 对照')).toBeUndefined();
     expect(host.textContent).toContain('优先画格已不可读');
     expect(host.textContent).not.toContain('已过期');
@@ -425,6 +437,7 @@ it('distinguishes a missing priority still from an expired finished observation'
   } finally {
     await act(async () => root.unmount());
     host.remove();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

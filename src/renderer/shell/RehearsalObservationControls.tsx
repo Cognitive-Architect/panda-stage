@@ -1,6 +1,6 @@
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -38,7 +38,14 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
-type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; statusError?: string; controlError?: string; expired?: true };
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true };
+// Order responses by when status was requested, not when a prior file read began.
+function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
+  if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
+      (entry.receipt.status !== 'running' && next.status === 'running')) return entry;
+  return { ...entry, receipt: next, receiptOrder: order, statusError: undefined };
+}
+
 const PriorityPreview = z.object({
   jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
     id: z.uuid(), label: z.string(), pngBase64: z.string(),
@@ -125,6 +132,7 @@ export function RehearsalObservationControls({
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
+  const requestOrder = useRef(0);
   const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
   const [busy, setBusy] = useState(false);
   const [readingPriority, setReadingPriority] = useState(false);
@@ -190,6 +198,7 @@ export function RehearsalObservationControls({
       timer = window.setTimeout(poll, transportDelay);
     };
     const poll = async () => {
+      const order = ++requestOrder.current;
       try {
         const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
           operation: 'status', jobId, session: { sessionId, projectId, instanceId }, expectedRevision: revision,
@@ -202,7 +211,7 @@ export function RehearsalObservationControls({
         }
         const next = ObservationReceipt.parse(result.data);
         transportDelay = 300;
-        update(entry => ({ ...entry, statusError: undefined, receipt: next }));
+        updateEntry(jobId, entry => applyReceipt(entry, next, order));
         if (next.status === 'running') timer = window.setTimeout(poll, 300);
       } catch {
         retry('暂时无法读取观察状态，正在重试。');
@@ -213,6 +222,7 @@ export function RehearsalObservationControls({
   }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry, markExpired]);
 
   async function checkExpired(id: string) {
+    const order = ++requestOrder.current;
     // Individual playback/priority files can go missing while the job and its other frames remain valid.
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
@@ -223,9 +233,7 @@ export function RehearsalObservationControls({
         return;
       }
       const next = ObservationReceipt.parse(result.data);
-      // A poll or a later control may already have replaced this snapshot.
-      if (next.revision === revision) updateEntry(id, entry => entry.receipt === receipt
-        ? { ...entry, receipt: next, statusError: undefined } : entry);
+      updateEntry(id, entry => applyReceipt(entry, next, order));
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
@@ -330,6 +338,7 @@ export function RehearsalObservationControls({
 
   async function control(operation: 'open' | 'cancel') {
     if (!jobId || expired) return;
+    const order = ++requestOrder.current;
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation, jobId, session, expectedRevision: revision,
@@ -342,8 +351,7 @@ export function RehearsalObservationControls({
         }
       } else {
         const next = operation === 'cancel' ? ObservationReceipt.parse(result.data) : undefined;
-        updateEntry(jobId, entry => ({ ...entry, controlError: undefined,
-          ...(next && { receipt: next, statusError: undefined }) }));
+        updateEntry(jobId, entry => ({ ...(next ? applyReceipt(entry, next, order) : entry), controlError: undefined }));
       }
     } catch { updateEntry(jobId, entry => ({ ...entry, controlError: '无法操作这次观察。' })); }
   }

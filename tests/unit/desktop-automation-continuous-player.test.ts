@@ -219,6 +219,13 @@ it('holds on buffering, resumes with the track and ignores recovery after muting
     advance(50);
     expect(frame()).toBe('F22');
     audio.dispatchEvent(new view.Event('waiting'));
+    listen.value = '2';
+    listen.dispatchEvent(new view.Event('change'));
+    audio.dispatchEvent(new view.Event('playing'));
+    expect(queuedCount()).toBe(0);
+    await Promise.resolve();
+    expect(queuedCount()).toBe(1);
+    audio.dispatchEvent(new view.Event('waiting'));
     listen.value = 'mute';
     listen.dispatchEvent(new view.Event('change'));
     audio.dispatchEvent(new view.Event('playing'));

@@ -442,6 +442,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           firstPrefixAudioDuration = (await sound.probeAudioFile(first)).durationSeconds;
           await unlink(path.resolve(path.dirname(file), decodeURIComponent(audioSources.at(-1)![1]!)));
           openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+          if (!openedPartialPrefix.ok) throw new Error('Expected a partial player.');
+          await unlink(openedPartialPrefix.data.playbackPath as string);
+          openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
           for (const source of audioSources.slice(0, -1)) {
             await unlink(path.resolve(path.dirname(file), decodeURIComponent(source[1]!)));
           }
