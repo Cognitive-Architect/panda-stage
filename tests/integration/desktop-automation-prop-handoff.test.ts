@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import type { Project } from '../../src/domain/models/project';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -96,6 +98,29 @@ it('previews both release orders, applies only the accepted cut, and preserves e
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(beforeReorder.project);
     expect(editor.redo()).toBe(true);
+    const alternateId = randomUUID();
+    const withUnrelated = new ShotService().duplicate(changed, shotId);
+    const unrelatedShot = withUnrelated.shots.find(row => !changed.shots.some(old => old.id === row.id))!;
+    const staged = { ...withUnrelated,
+      activeEditorialSequenceId: alternateId, editorialSequences: [...changed.editorialSequences!, {
+        id: alternateId, name: '无关剪辑', occurrences: [{
+          id: randomUUID(), shotId: unrelatedShot.id, sourceInMs: 0, sourceOutMs: unrelatedShot.durationMs,
+        }],
+      }] };
+    editor.open(root, staged);
+    const beforePreview = editor.getSnapshot()!;
+    const show = vi.fn<(project: Project) => boolean>(() => true);
+    expect(executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { name: 'prop.handoff.plan', session: { sessionId, projectId: staged.id, instanceId: editor.getProjectInstanceId() },
+        expectedRevision: beforePreview.revision, shotId, input: { ...input, editorialCut }, previewInEditor: true },
+    }), show)).toMatchObject({ ok: true, data: { previewed: true } });
+    const view = show.mock.calls[0]?.[0];
+    expect(view?.activeEditorialSequenceId).toBe(sequenceId);
+    expect(mapProjectTime(view!, frameTimeMs(8) + 1).shot?.id).toBe(link.rightShotId);
+    expect(editor.getSnapshot()).toBe(beforePreview);
+    expect(editor.getSnapshot()?.project.activeEditorialSequenceId).toBe(alternateId);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
     const edited = { ...changed, shots: changed.shots.map(row => row.id !== link.rightShotId ? row : {
       ...row, layers: row.layers.map(layer => layer.id !== rightFirst ? layer : { ...layer,
         endEffectorLocks: layer.endEffectorLocks?.map(lock => ({ ...lock, target: { ...lock.target, x: lock.target.x + 1 } })),

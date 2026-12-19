@@ -2,6 +2,7 @@ import { contactHandBones } from '../../../domain/character-semantic-slots';
 import { useState } from 'react';
 import type { Layer, Project, Shot } from '../../../domain';
 import type { PropHandoff } from '../../../domain/models/propHandoff';
+import { editorialView } from '../../../domain/selectors/editorialClock';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { resolveLayerParentBindingAtTime } from '../../../domain/layer-parent-space';
 import { planPropHandoff } from '../../../domain/services/PropHandoffService';
@@ -133,7 +134,9 @@ export function PropHandoffControl({ snapshot, shot, layer, suspended, onPreview
           {result.result.transfer && ' · 下一镜衔接已核对'}
           {result.result.split && ' · 作品序列已排入独立接续镜头'}</output>
         {onPreview && <Button variant="secondary" onClick={() => {
-          if (live()) onPreview(result.result.project, result.start, Boolean(result.result.split || result.result.transfer));
+          if (!live()) return;
+          const { project, split, transfer } = result.result;
+          onPreview(split ? editorialView(project, split.sequenceId) : project, result.start, Boolean(split || transfer));
         }}>预览</Button>}
         <Button onClick={() => {
           if (!live()) return;
