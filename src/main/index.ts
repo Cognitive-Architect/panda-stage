@@ -389,6 +389,8 @@ async function initialize(): Promise<void> {
     signal => exportService!.acquireForegroundRenderer(signal),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
+    () => visualIntermediate?.active && hiddenWindowManager
+      ? JSON.stringify([visualIntermediate.rendererIdentity, hiddenWindowManager.visualCacheIdentity]) : undefined,
   );
   exportService.subscribe((update) => {
     const window = mainWindow;

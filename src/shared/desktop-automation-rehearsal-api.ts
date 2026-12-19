@@ -189,6 +189,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
+    reuseUnchangedShot: z.literal(true).optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
     previewInitialPlayback: z.boolean().optional(),
     replaceQueuedJobId: z.uuid().optional(),
@@ -209,8 +210,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
         })).max(24),
       })).max(5).optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId }) =>
+  }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot }) =>
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
+    (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
     endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
