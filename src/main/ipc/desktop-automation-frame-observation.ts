@@ -1,3 +1,4 @@
+import type { RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
@@ -7,7 +8,7 @@ import { alignFootContacts, footContactObservation, type FootContactObservation 
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
-import { comparisonHtml, continuousFootRegions, writeContinuousComparison } from './desktop-automation-continuous-observation';
+import { comparisonHtml, continuousFootRegions, relativePlaybackSource, writeContinuousComparison } from './desktop-automation-continuous-observation';
 import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
@@ -1871,6 +1872,43 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
       }
       return ok({ jobId, frameIndex, rows });
+    },
+    playbackTail(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
+      file: string): (() => Promise<RehearsalPlaybackTail | null>) | undefined {
+      const batch = batches.get(jobId);
+      const prefix = batch?.prefixPlayback;
+      if (!batch || !prefix || batch.status !== 'running' || prefix.path !== file ||
+          !matchesObservationScope(batch, root, session, expectedRevision)) return;
+      return async () => {
+        await batch.completion;
+        const current = getSnapshot(root);
+        if (batches.get(jobId) !== batch || batch.status !== 'completed' || batch.invalidated ||
+            current?.project.id !== session.projectId || current.openInstanceId !== session.instanceId ||
+            current.revision !== expectedRevision || current.dirty !== batch.snapshotDirty) return null;
+        const needed = batch.continuousFrames!;
+        const frameNumbers = needed.slice(prefix.frames.length);
+        const afterFrame = prefix.frames.at(-1)!;
+        if (!frameNumbers.length) return null;
+        const directory = path.dirname(file);
+        const lanes: RehearsalPlaybackTail['lanes'] = [];
+        for (const item of batch.assessment) {
+          const retained = retainedContinuousFrames(batch, item.id);
+          // A missing frame cannot silently be treated as a completed interval.
+          if (needed.some(frameIndex => !retained.has(frameIndex))) return null;
+          const lane = batch.continuousRows!.get(item.id)!;
+          const sound = lane.soundtrack;
+          const audio = sound && verifiedFrameReader(sound.owner)(sound.path);
+          lanes.push({
+            frames: frameNumbers.map((frameIndex, index) => ({
+              frameIndex, src: relativePlaybackSource(directory, retained.get(frameIndex)!.frame.path),
+              region: lane.regions[prefix.frames.length + index] ?? null,
+            })),
+            audioSrc: audio ? relativePlaybackSource(directory, audio) : null,
+            audioError: lane.audioError ?? (sound && !audio ? '补齐画格的同期声已失效；只能静音查看这版。' : undefined),
+          });
+        }
+        return { afterFrame, lanes };
+      };
     },
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const batch = batches.get(jobId);

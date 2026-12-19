@@ -16,6 +16,7 @@ import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-she
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -159,7 +160,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     return { ok: true, status: 'ready', assetId: image.assetId, mimeType: 'image/png', width: 2, height: 2,
       byteLength: png.length, bytes: Uint8Array.from(png) };
   });
+  let openedTail: Promise<RehearsalPlaybackTail | null> | undefined;
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
+    openRehearsalObservation: async (_file, tail) => {
+      openedTail = tail?.();
+      return '';
+    },
     frameObservation: observation, exportJobs: { has: id => id === reservedExportId, request: vi.fn(), inspect: vi.fn(),
       cache: vi.fn(), whenCopySettled: vi.fn(), whenPrepared: vi.fn(), whenExportSettled: vi.fn() }, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   const jobId = randomUUID();
@@ -458,6 +464,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       if (renderedTimes.length === workBeforePriority + 49) {
         prefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
         openedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+        const control = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1];
+        expect(await control({ sender, senderFrame }, { session, expectedRevision: revision, jobId: prioritized.jobId, operation: 'open' }))
+          .toMatchObject({ ok: true, data: { opened: true } });
+        expect(openedTail).toBeDefined();
         if (testAudio && openedPrefix.ok) {
           const file = openedPrefix.data.playbackPath as string;
           const html = await readFile(file, 'utf8');
@@ -496,6 +506,16 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     if (!openedPrefix?.ok) throw new Error('The playable prefix was not available during capture.');
     const initialPlayer = await readFile(openedPrefix.data.playbackPath as string, 'utf8');
     expect(initialPlayer).toContain('可先看 F20–F31；完整范围至 F34');
+    const tail = await openedTail;
+    expect(tail?.afterFrame).toBe(31);
+    expect(tail?.lanes.map(row => row.frames.map(frame => frame.frameIndex))).toEqual(Array.from({ length: 4 }, () => [32, 33, 34]));
+    const openingDirectory = path.dirname(String(openedPrefix.data.playbackPath));
+    const fromOpening = (relative: string) => path.resolve(openingDirectory, decodeURIComponent(relative));
+    for (const row of tail!.lanes) {
+      for (const frame of row.frames) expect(decodeRgbaPng(await readFile(fromOpening(frame.src)))).toMatchObject({ width: 2, height: 2 });
+      if (testAudio) expect((await sound.probeAudioFile(fromOpening(row.audioSrc!))).durationSeconds).toBeCloseTo(15 / project.fps, 2);
+      else expect(row.audioSrc).toBeNull();
+    }
     if (testAudio) {
       expect(firstPrefixAudioDuration).toBeCloseTo(12 / project.fps, 2);
       if (!openedPartialPrefix?.ok) throw new Error('Healthy tracks must remain playable.');

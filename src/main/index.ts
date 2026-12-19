@@ -35,6 +35,7 @@ import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeries
 import { FFmpegAdapter } from './services/FFmpegAdapter';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
+import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { resolveMediaToolPaths } from './services/production-resources';
 import { runPackagedGateA } from './gate-a-runner';
@@ -1260,7 +1261,7 @@ async function initialize(): Promise<void> {
           render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
         } : undefined, flaEmbeddedVideoService ?? undefined),
       frameObservation: frameObservationJobs ?? undefined,
-      openRehearsalObservation: file => shell.openPath(file),
+      openRehearsalObservation: openRehearsalPlayer,
       idleRenderer: idleRendering,
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: desktopExportJobs,

@@ -58,11 +58,15 @@ export async function writeContinuousComparison(directory: string, fps: number,
   return file;
 }
 
+export function relativePlaybackSource(directory: string, file: string): string {
+  return path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/');
+}
+
 export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
   reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true },
 ): string {
   const relative = (file: string | null | undefined) =>
-    file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
+    file ? relativePlaybackSource(directory, file) : null;
   const data = JSON.stringify(candidates.map(candidate => ({
     label: candidate.label, alignment: candidate.alignment, audioSrc: relative(candidate.audioPath), audioError: candidate.audioError, audit: candidate.audit,
     frames: candidate.frames.map(frame => ({
@@ -81,7 +85,7 @@ body{color:#eee;background:#171920;font:16px system-ui;margin:16px}header{displa
 #lanes{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}section{min-width:0}canvas{max-width:100%;height:auto;background:#101115;display:block;margin-block:8px}canvas[hidden]{display:none}
 button,select,input{font:inherit}h1,h2{font-size:1em}
 </style><h1>连续排练对照</h1>
-${prefix ? '<p role="status">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
+${prefix ? '<p role="status" id="opening-range">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
       candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
 ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
 <header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
@@ -162,9 +166,12 @@ const columns=candidates.map(candidate=>{
     return {...row,image};
   })};
 });
-const length=columns[0]?.frames.length??0;
+let length=columns[0]?.frames.length??0;
+const opening=byId('opening-range'), openingLength=length;
+let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
+let heldAtFrontier=false, tailAudio;
 seek.max=String(Math.max(0,length-1));
-let loopStart=0, loopEnd=Math.max(0,length-1);
+let loopStart=0, loopEnd=Math.max(0,length-1), explicitLoopEnd=false;
 const lastFrame=()=>loop.checked?loopEnd:length-1;
 function renderLoop(){
   loopRange.hidden=!loop.checked||!length;
@@ -226,7 +233,7 @@ function render(){
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if((wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
+      if((tailAudio&&position===openingLength) || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
     }
@@ -244,7 +251,7 @@ function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
-  audio.onwaiting=audio.onplaying=audio.onerror=null;
+  audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=null;
   audio.pause();
   return epoch;
 }
@@ -253,11 +260,16 @@ function startClock(epoch,position=index){
   start=position;clock=performance.now();
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
+function selectedSound(position){
+  const candidate=Number(listen.value);
+  return (tailAudio&&position>=openingLength?tailAudio:candidates)[candidate];
+}
 function syncAudio(){
-  const muted=listen.value==='mute', selected=candidates[Number(listen.value)];
+  const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
   if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
+  if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
     if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
     audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
@@ -277,6 +289,10 @@ function syncAudio(){
     stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
   };
   audio.onerror=failed;
+  if(opening&&index<openingLength)audio.onended=()=>{
+    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
+    startClock(epoch,audio.currentTime*fps);
+  };
   audio.play().then(()=>{
     if(epoch!==audioEpoch||!playing)return;
     let buffering=false;
@@ -298,8 +314,9 @@ function syncAudio(){
   },failed);
 }
 function stop(){
-  playing=false;invalidateClock();play.textContent='播放';
-  if(audioStatus.textContent===audioLoading)audioStatus.textContent='';
+  playing=false;
+  if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
+  heldAtFrontier=false;invalidateClock();play.textContent='播放';
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -313,6 +330,10 @@ function queueSeek(){
     if(pendingSeek!==null)move(pendingSeek);
   });
 }
+function holdFrontier(){
+  index=length-1;heldAtFrontier=true;invalidateClock();render();
+  audioStatus.textContent='正在补齐后续画格…';
+}
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
@@ -323,14 +344,33 @@ function tick(now,epoch){
   if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
     start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
   }
-  if(offset>=length&&!loop.checked){move(length-1);return;}
+  // A nearby RAF clock can be slightly ahead of the media. Do not replace a
+  // still-playing opening WAV before it has actually reached its boundary.
+  if(audible&&(awaitingTail||tailAudio)&&index<openingLength&&offset>=openingLength&&
+      !audio.ended&&audio.currentTime<openingLength/fps)offset=openingLength-1;
+  if(tailAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
+      selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
+  if(offset>=length&&!loop.checked){
+    if(!awaitingTail){move(length-1);return;}
+    // Audio is physically limited to the verified opening. Preserve intent to
+    // play, but keep the shared cursor inside the available frame intersection.
+    holdFrontier();return;
+  }
   const wrapped=loop.checked&&offset>loopEnd;
   // Restart audible playback at the marked entry, even after a late refresh.
   // Only the silent clock can carry the remaining fraction into the next lap.
   const next=loop.checked
     ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
     : offset;
-  if(next!==index){index=next;render();}
+  if(next!==index){
+    // Keep the already playing WAV through the opening boundary. At the first
+    // new frame seek the full, same-origin soundtrack on its original clock.
+    const crossesTail=!!tailAudio&&((index<openingLength)!==(next<openingLength));
+    const changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
+    index=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
+    render();
+    if(changeSound){syncAudio();return;}
+  }
   if(wrapped){
     if(audible){syncAudio();return;}
     // Subtract whole laps without losing the fractional part of this refresh.
@@ -340,6 +380,9 @@ function tick(now,epoch){
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
+  if(awaitingTail&&!loop.checked&&index===lastFrame()){
+    playing=true;play.textContent='暂停';holdFrontier();return;
+  }
   if(loop.checked ? index<loopStart||index>=lastFrame() : index===lastFrame())index=loop.checked?loopStart:0;
   playing=true;play.textContent='暂停';render();syncAudio();
 };
@@ -348,17 +391,17 @@ function setLoopBoundary(edge){
   const position=pendingSeek??index;
   if(edge==='start'){
     loopStart=position;
-    if(loopStart>loopEnd)loopEnd=length-1;
+    if(loopStart>loopEnd){loopEnd=length-1;explicitLoopEnd=false;}
   }else if(edge==='end'){
-    loopEnd=position;
+    loopEnd=position;explicitLoopEnd=true;
     if(loopEnd<loopStart)loopStart=0;
-  }else{loopStart=0;loopEnd=length-1;}
+  }else{loopStart=0;loopEnd=length-1;explicitLoopEnd=false;}
   move(position);renderLoop();syncAudio();
 }
 loop.onchange=()=>{
   renderLoop();
-  if(playing&&loop.checked&&(index<loopStart||index>loopEnd)){
-    index=loopStart;render();syncAudio();
+  if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
+    heldAtFrontier=false;index=loopStart;render();syncAudio();
   }else render();
 };
 byId('mark-loop-start').onclick=()=>setLoopBoundary('start');
@@ -371,5 +414,55 @@ viewClock.onchange=()=>{stop();render();syncAudio();};
 full.onchange=render;overlay.onchange=renderOverlay;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();renderLoop();render();</script></html>`;
+syncAudio();renderLoop();render();
+if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
+if(awaitingTail)globalThis.rehearsalPlayback.onTail(update=>{
+  const failTail=()=>{
+    awaitingTail=false;
+    if(heldAtFrontier)stop();
+    opening.textContent='目前仅有已核验的开头画格，后续未能完整补齐。';
+  };
+  const boundary=columns[0].frames.at(-1).frameIndex;
+  const additional=update?.lanes[0]?.frames.length??0;
+  if(!additional||update.afterFrame!==boundary||update.lanes.length!==columns.length||
+      update.lanes.some(lane=>lane.frames.length!==additional||
+        lane.frames.some((row,i)=>row.frameIndex!==boundary+i+1||!row.src))){
+    failTail();return;
+  }
+  const rows=update.lanes.map(lane=>lane.frames.map(row=>({...row,image:new Image()})));
+  const first=rows.map(lane=>lane[0]);
+  let remaining=first.length;
+  function publishTail(){
+    awaitingTail=false;
+    for(const [i,column] of columns.entries()){
+      for(const row of rows[i])row.image.onload=row.image.onerror=render;
+      column.frames.push(...rows[i]);
+    }
+    tailAudio=update.lanes;
+    const oldLength=length;
+    length+=additional;seek.max=String(length-1);
+    if(!explicitLoopEnd)loopEnd=length-1;
+    opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+'。';
+    if(heldAtFrontier){
+      heldAtFrontier=false;index=oldLength;render();syncAudio();
+    }else render();
+    renderLoop();
+  }
+  // File ownership was checked in Main. The playback boundary also waits
+  // for one real decoded frame in every lane, not just a readable filename.
+  const invalidImage=()=>{
+    if(!awaitingTail)return;
+    for(const row of first){row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');}
+    failTail();
+  };
+  for(const row of first){
+    row.image.onload=()=>{
+      if(!row.image.naturalWidth||!row.image.naturalHeight){invalidImage();return;}
+      if(--remaining===0&&awaitingTail)publishTail();
+    };
+    row.image.onerror=invalidImage;
+    row.image.src=row.src;
+  }
+});
+</script></html>`;
 }

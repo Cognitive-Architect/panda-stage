@@ -6,9 +6,10 @@ if (
   entryName !== 'index' &&
   entryName !== 'hidden' &&
   entryName !== 'fla-parser' &&
-  entryName !== 'fla-static-snapshot'
+  entryName !== 'fla-static-snapshot' &&
+  entryName !== 'rehearsal-player'
 ) {
-  throw new Error('PRELOAD_ENTRY must be "index", "hidden", "fla-parser", or "fla-static-snapshot".');
+  throw new Error('PRELOAD_ENTRY must be "index", "hidden", "fla-parser", "fla-static-snapshot", or "rehearsal-player".');
 }
 
 export default defineConfig({

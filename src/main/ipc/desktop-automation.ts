@@ -310,8 +310,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -331,7 +331,7 @@ export async function startDesktopAutomation(options: {
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
     analyze: (input: Parameters<typeof analyzeReferenceFootContacts>[0]) => ReturnType<typeof analyzeReferenceFootContacts>;
   };
-  openRehearsalObservation?: (filePath: string) => Promise<string>;
+  openRehearsalObservation?: typeof import('../windows/rehearsal-player').openRehearsalPlayer;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   readSavedCameraBorrowSource?: (projectRoot: string, sourceToken?: string, videoAssetId?: string) => Promise<import('../../domain').Project>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -2816,7 +2816,8 @@ export async function startDesktopAutomation(options: {
     if (operation !== 'open' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
-    const error = await options.openRehearsalObservation(file).catch(() => 'unavailable');
+    const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);
+    const error = await options.openRehearsalObservation(file, tail, window).catch(() => 'unavailable');
     return error ? failure('UNAVAILABLE', '无法打开对照播放。') : { ok: true, data: { opened: true } };
   });
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
