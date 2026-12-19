@@ -25,7 +25,6 @@ import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRe
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
-import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
@@ -128,35 +127,26 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
     const layer = evaluated.layers.find(row => row.id === target.layerId && !row.control && (!visibleOnly || row.visible));
     if (!layer) return;
     const plane = resolveLayerCameraTransform(layer, camera ?? undefined, project.width, project.height);
-    let transform: AffineMatrix2D;
-    if (visibleOnly) {
-      // Keep the established follow crop coordinates unchanged.
-      const bone = target.boneId && layer.characterBonePose?.find(row => row.boneId === target.boneId);
-      if (target.boneId && !bone) return;
-      const world = evaluatedLayerWorldMatrix(layer);
-      transform = bone ? multiplyAffineMatrices(world, bone.world) : world;
-    } else {
-      if (!plane || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return;
-      const owner = shot.layers.find(row => row.id === layer.id);
-      if (!owner) return;
-      try {
-        const local = target.boneId ? resolveLayerBoneAttachmentLocalMatrix(project, owner, layer, target.boneId)
-          : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-        if (!local) return;
-        transform = layerAttachmentWorldMatrix(layer, local, layer.parentSpace);
-      } catch {
-        return; // Missing source basis does not invalidate unrelated measurements.
-      }
+    if (!plane || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return;
+    const owner = shot.layers.find(row => row.id === layer.id);
+    if (!owner) return;
+    try {
+      const local = target.boneId ? resolveLayerBoneAttachmentLocalMatrix(project, owner, layer, target.boneId)
+        : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+      if (!local) return;
+      const transform = layerAttachmentWorldMatrix(layer, local, layer.parentSpace);
+      const angle = plane.rotation * Math.PI / 180;
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      return (localX: number, localY: number) => {
+        const x = transform.a * localX + transform.c * localY + transform.tx;
+        const y = transform.b * localX + transform.d * localY + transform.ty;
+        const dx = (x - plane.offsetX) * plane.scaleX, dy = (y - plane.offsetY) * plane.scaleY;
+        const point = { x: plane.x + dx * cos - dy * sin, y: plane.y + dx * sin + dy * cos };
+        return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : undefined;
+      };
+    } catch {
+      return; // Missing source basis does not invalidate unrelated measurements.
     }
-    const angle = (plane?.rotation ?? 0) * Math.PI / 180;
-    const cos = Math.cos(angle), sin = Math.sin(angle);
-    return (localX: number, localY: number) => {
-      const x = transform.a * localX + transform.c * localY + transform.tx;
-      const y = transform.b * localX + transform.d * localY + transform.ty;
-      const dx = plane ? (x - plane.offsetX) * plane.scaleX : x;
-      const dy = plane ? (y - plane.offsetY) * plane.scaleY : y;
-      return { x: (plane?.x ?? 0) + dx * cos - dy * sin, y: (plane?.y ?? 0) + dx * sin + dy * cos };
-    };
   }
   let footPoints: { x: number; y: number }[] | undefined;
   if (follow) {
@@ -172,10 +162,15 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
     const { tip, torsoBox: box } = reachProbe;
     const point = projectAnchor(tip, false)?.(tip.x, tip.y);
     const torsoPoint = projectAnchor(box, false);
-    if (point && torsoPoint) reachPx = distanceOutsideAuthoredBox(point, [
-      torsoPoint(box.x, box.y), torsoPoint(box.x + box.width, box.y),
-      torsoPoint(box.x + box.width, box.y + box.height), torsoPoint(box.x, box.y + box.height),
-    ]);
+    if (point && torsoPoint) {
+      const topLeft = torsoPoint(box.x, box.y);
+      const topRight = torsoPoint(box.x + box.width, box.y);
+      const bottomRight = torsoPoint(box.x + box.width, box.y + box.height);
+      const bottomLeft = torsoPoint(box.x, box.y + box.height);
+      if (topLeft && topRight && bottomRight && bottomLeft) {
+        reachPx = distanceOutsideAuthoredBox(point, [topLeft, topRight, bottomRight, bottomLeft]);
+      }
+    }
   }
   const auditSupportPoint = fixedSupport && readAuditSupportPoint(project, shot, evaluated.layers, fixedSupport);
   return {

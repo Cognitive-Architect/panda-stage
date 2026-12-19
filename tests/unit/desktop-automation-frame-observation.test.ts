@@ -1,9 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../../src/domain';
+import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
@@ -14,6 +16,7 @@ import {
 } from '../../src/shared/desktop-automation-api';
 import { ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
+import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 const jobId = '10000000-0000-4000-8000-000000000100';
@@ -40,7 +43,7 @@ async function fixture(run: (setup: {
   reopenProject(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -55,7 +58,7 @@ async function fixture(run: (setup: {
     timelineEvents: [{ id: '10000000-0000-4000-8000-000000000118', type: 'move', layerId: controlId,
       startMs: 0, endMs: 1500, from: { x: 120, y: 90 }, to: { x: 270, y: 90 }, easing: 'linear' }],
   } : {}) };
-  let project = ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
+  let project = projectOverride ?? ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
   if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
     text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
   }] }).project;
@@ -463,6 +466,56 @@ describe('formal desktop frame observation', () => {
         await observation.whenSettled(comparisonId);
       }
     });
+  });
+
+  it('follows the fixed-center bone through mirror, rotation, parent space and output fit without inventing hidden points', async () => {
+    const rig = buildBoneFixture(1);
+    const boneId = '10000000-0000-4000-8000-000000000130';
+    const setId = '10000000-0000-4000-8000-000000000131';
+    const hiddenId = '10000000-0000-4000-8000-000000000132';
+    const clipped = withClip(withBones(rig.project, rig.characterId, [{
+      id: boneId, name: '固定中心脚点', parentBoneId: null, restLocal: { x: 140, y: 60, rotationDeg: 0 },
+    }]), rig.shotId, rig.layerId);
+    const shot = clipped.shots[0]!;
+    const parent = shot.layers.find(layer => layer.id === IDS.layerAsset)!;
+    const character = shot.layers.find(layer => layer.id === rig.layerId)!;
+    const png = encodeRgbaPng({ width: 640, height: 640, data: new Uint8Array(640 * 640 * 4).fill(255) });
+    const project = ProjectSchema.parse({ ...clipped,
+      assets: clipped.assets.map(asset => asset.id !== IDS.assetChar ? asset : {
+        ...asset, relativePath: 'assets/char.png', sha256: createHash('sha256').update(png).digest('hex'),
+      }),
+      shots: [{ ...shot, backgroundLayerId: null, layers: [
+        { ...parent, source: { kind: 'asset', assetId: IDS.assetChar }, x: 400, y: 200, scaleX: 2, scaleY: 2, rotationDeg: 0, depth: 0, zIndex: 0 },
+        { ...character, parentLayerId: parent.id, x: 200, y: 150, scaleX: 1, scaleY: 1, flipX: true,
+          rotationDeg: 90, depth: 0, zIndex: 1, shotMotion: { ...character.shotMotion, adaptiveBasis: {
+            ...character.shotMotion!.adaptiveBasis, fixedCharacterCenter: { x: 100, y: 50 },
+          } } },
+      ] }],
+    });
+    const hidden: Project = { ...project, shots: project.shots.map(row => ({ ...row,
+      layers: row.layers.map(layer => layer.id === rig.layerId ? { ...layer, visible: false } : layer),
+    })) };
+    await fixture(async ({ root, observation, request, result }) => {
+      await mkdir(path.join(root, 'assets'));
+      await writeFile(path.join(root, 'assets', 'char.png'), png);
+      const action = { kind: 'observe' as const, setId, shotId: rig.shotId, expectedRevision: request.expectedRevision,
+        jobId, candidateIds: [setId, hiddenId], output: { width: 320, height: 240, fit: 'fit' as const },
+        continuous: { startFrame: 0, endFrame: 1, follow: { width: 20, height: 20,
+          targets: [{ layerId: rig.layerId, boneId, offsetX: 10 }],
+          tracks: [{ candidateId: hiddenId, frames: [{ frameIndex: 1, points: [{ x: 80, y: 90 }] }] }],
+        } },
+      };
+      expect(data(observation.requestRehearsal(action, request.session, root, [
+        { id: setId, label: '原版', version: 1, changes: [] },
+        { id: hiddenId, label: '隐藏角色', version: 1, changes: RehearsalChangeSchema.array().parse(rehearsalChanges(project, hidden, [rig.shotId])) },
+      ]))).toMatchObject({ status: 'running' });
+      // Clip-local (50, 10) -> mirrored/rotated child (190, 100) -> world
+      // (780, 400) -> fitted output (130, 96.67), including 30px letterbox.
+      expect(await result()).toMatchObject({ status: 'completed', candidates: [
+        { frames: [{ region: { x: 120, y: 87, width: 20, height: 20 } }, { region: { x: 120, y: 87 } }] },
+        { frames: [{ region: null }, { region: { x: 70, y: 80, width: 20, height: 20 } }] },
+      ] });
+    }, false, false, undefined, undefined, project);
   });
 
   it('explicitly replaces only a queued observation in the same rehearsal scope', async () => {
