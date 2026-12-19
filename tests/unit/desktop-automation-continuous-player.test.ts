@@ -312,3 +312,44 @@ it('overlays the selected same-size real-time pair on the shared scrub clock and
     expect(canvas.hasAttribute('hidden')).toBe(false);
     expect(frame()).toBe('F23');
   }, true));
+
+it('loops marked source frames and restarts the selected soundtrack at the exact loop entry', () =>
+  withComparisonPlayer(async ({ view, seek, loop, listen, audio, play, frame, queuedCount, advance, playLabel }) => {
+    const starts: Array<() => void> = [];
+    vi.spyOn(audio, 'play').mockImplementation(() => new Promise<void>(resolve => starts.push(resolve)));
+    const click = (selector: string) => view.document.querySelector(selector)!.dispatchEvent(new view.Event('click'));
+    const seekTo = (position: number) => {
+      seek.value = String(position);
+      seek.dispatchEvent(new view.Event('change'));
+    };
+    loop.checked = true;
+    loop.dispatchEvent(new view.Event('change'));
+    seekTo(2);
+    click('#mark-loop-start');
+    seekTo(4);
+    click('#mark-loop-end');
+    expect(view.document.querySelector('#loop-frames')!.textContent).toBe('F22–F24');
+    listen.value = '1';
+    listen.dispatchEvent(new view.Event('change'));
+    play();
+    expect(frame()).toBe('F22');
+    expect(audio.currentTime).toBe(2 / 24);
+    expect(queuedCount()).toBe(0);
+    starts[0]!();
+    await Promise.resolve();
+    advance(100);
+    expect(frame()).toBe('F24');
+    advance(75); // A late refresh crosses more than one frame beyond the loop boundary.
+    expect(frame()).toBe('F22');
+    expect(audio.currentTime).toBe(2 / 24);
+    expect(queuedCount()).toBe(0);
+    starts[1]!();
+    await Promise.resolve();
+    expect(queuedCount()).toBe(1);
+    play();
+    seekTo(6);
+    expect(frame()).toBe('F26');
+    play();
+    expect(frame()).toBe('F22');
+    expect(playLabel()).toBe('暂停');
+  }));
