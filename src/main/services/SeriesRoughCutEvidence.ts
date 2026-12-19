@@ -11,10 +11,14 @@ export const MAX_ROUGH_CUT_GAPS = 120;
 
 export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
   const result: SeriesCutGap[] = [];
-  let omitted = 0;
+  let omitted = 0, historicalOmitted = 0;
   const add = (gap: SeriesCutGap) => {
     if (result.length < MAX_ROUGH_CUT_GAPS) result.push({ ...gap, label: gap.label.slice(0, 500) });
-    else omitted++;
+    else {
+      omitted++;
+      // Exact owned voice rows can be rediscovered from the current saved script.
+      if (gap.kind !== 'voice' || !gap.shotId || !gap.dialogueId) historicalOmitted++;
+    }
   };
   for (const scene of plan.scenePlan.blocks) {
     if (!scene.included) continue;
@@ -55,7 +59,7 @@ export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
     add({ kind: 'performance', status: 'decision', label: row.issueMessage || row.actionLabel,
       shotId: row.shotId ?? undefined, layerId: row.layerId ?? undefined, block: row.blockIndex });
   }
-  return { gaps: result, omitted };
+  return { gaps: result, omitted, historicalOmitted };
 }
 
 export function roughCutPropBinding(project: Project, gap: SeriesCutGap, fills: readonly RoughCutPropFill[]) {

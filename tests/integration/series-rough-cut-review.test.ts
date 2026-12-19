@@ -369,3 +369,67 @@ it('counts gaps outside the bounded review instead of calling them checked', asy
   expect(result.gaps).toHaveLength(120);
   expect(result.omitted).toBe(10);
 });
+
+it('separates undisplayed current voice gaps from historical gaps without saved identities', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'series-omitted-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(dir, 'Pilot', { name: 'Pilot' });
+    const voice = { id: randomUUID(), name: '实录', kind: 'audio' as const, durationMs: 1000,
+      relativePath: 'assets/voice.wav', mimeType: 'audio/wav' };
+    const wav = Buffer.alloc(16_044);
+    wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+    wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+    await writeFile(path.join(pilot.projectRoot, voice.relativePath), wav);
+    const project = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: [...pilot.project.assets, voice] })).project;
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [] };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project, revision: 0,
+      parentDirectory: dir, templateName: 'Count proof', series });
+    const batchId = randomUUID(), episodeId = randomUUID();
+    const rawScript = '镜头：有旁白\n时长：180s\n对白：\n' +
+      Array.from({ length: 121 }, (_, i) => `旁白：第 ${i + 1} 句。`).join('\n') +
+      '\n表演：\n1｜角色动作｜不存在的动作';
+    const journal = path.join(dir, 'series-production');
+    const work = new SeriesProductionService(journal, projects);
+    await work.command({ kind: 'submit', value: {
+      batchId, parentDirectory: dir, templateRoot: template.projectRoot, episodes: [{
+        name: '有待决项', episode: { episodeId, operationId: randomUUID(), templateVersionId: series.versionId,
+          productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen' },
+        input: { script: rawScript, allowPartial: true },
+      }],
+    } });
+    await work.settled(batchId);
+    const review = async () => SeriesBatchReceiptSchema.parse(await new SeriesProductionService(journal, projects)
+      .command({ kind: 'review-cuts', batchId })).review!.episodes[0]!;
+    const initial = await review(), root = initial.cut!.projectRoot;
+    expect(initial).toMatchObject({ coverage: 'tracked', omittedGaps: 1, historicalOmittedGaps: 1 });
+    expect(initial.gaps).toHaveLength(120);
+    const { DialogueService } = await import('../../src/domain/services/DialogueService');
+    const dialogues = new DialogueService();
+    const fill = async (count: number) => {
+      let current = (await projects.openReadOnly(root)).project;
+      const shot = current.shots.find(item => item.id === initial.cut!.shotIds[0])!;
+      expect(shot.dialogues).toHaveLength(121);
+      for (const line of shot.dialogues.slice(0, count)) {
+        current = dialogues.bindAudio(current, { shotId: shot.id, dialogueId: line.id, assetId: voice.id,
+          sourceStartMs: 0, sourceEndMs: 200 });
+      }
+      await projects.save(root, current);
+    };
+    await fill(1);
+    const first = await review();
+    expect(first).toMatchObject({ omittedGaps: 0, historicalOmittedGaps: 1 });
+    expect(first.gaps).toHaveLength(120);
+    await fill(121);
+    expect(await review()).toMatchObject({ gaps: [], omittedGaps: 0, historicalOmittedGaps: 1 });
+
+    const journalFile = path.join(journal, batchId + '.json');
+    const legacy = JSON.parse(await readFile(journalFile, 'utf8'));
+    delete legacy.episodes[0].historicalOmittedGaps;
+    await writeFile(journalFile, JSON.stringify(legacy));
+    expect(await review()).toMatchObject({ gaps: [], omittedGaps: 0, historicalOmittedGaps: 2 });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 20_000);

@@ -44,6 +44,7 @@ const Receipt = z.strictObject({
     shotId: z.uuid().optional(), dialogueId: z.uuid().optional() })).max(64).optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).max(1000).optional(),
   gaps: z.array(SeriesCutGapSchema).max(MAX_ROUGH_CUT_GAPS).optional(), omittedGaps: z.number().int().nonnegative().optional(),
+  historicalOmittedGaps: z.number().int().nonnegative().optional(),
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
@@ -379,9 +380,10 @@ export class SeriesProductionService {
         return { ...info, recovery, cut: { kind: 'editable-rough-cut', projectId: project.id, projectRoot: document!.projectRoot,
           savedAt: project.updatedAt, shotIds }, coverage: row.gaps ? 'tracked' : 'unverified',
           gaps: gaps.slice(0, MAX_ROUGH_CUT_GAPS),
-          // Historical omitted rows have no identities and may overlap current
-          // omitted voice checks. Do not count them twice.
-          omittedGaps: Math.max(row.omittedGaps ?? 0, gaps.length - MAX_ROUGH_CUT_GAPS),
+          omittedGaps: Math.max(0, gaps.length - MAX_ROUGH_CUT_GAPS),
+          // Older totals have no kind breakdown. Report their uncertainty
+          // separately without treating them as additional current gaps.
+          historicalOmittedGaps: row.historicalOmittedGaps ?? row.omittedGaps ?? 0,
           localProps: project.assets.flatMap(asset => asset.kind === 'image' && row.gaps?.some(gap => gap.kind === 'prop' &&
             normalizeSceneResourceName(gap.label) === normalizeSceneResourceName(asset.name))
             ? [{ id: asset.id, name: asset.name }] : []).slice(0, 100) };
@@ -602,6 +604,7 @@ export class SeriesProductionService {
         const evidence = captureRoughCutGaps(planned.plan);
         row.gaps = evidence.gaps;
         row.omittedGaps = evidence.omitted;
+        row.historicalOmittedGaps = evidence.historicalOmitted;
       }
       row.pendingToken = planned.token;
       row.priorSignature = digest(project);

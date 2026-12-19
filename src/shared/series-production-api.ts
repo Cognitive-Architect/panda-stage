@@ -122,6 +122,7 @@ const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
     kind: z.literal('editable-rough-cut'), shotIds: z.array(z.uuid()).min(1) }).optional(),
   coverage: z.enum(['tracked', 'unverified']),
   gaps: z.array(SeriesCutGapSchema), omittedGaps: z.number().int().nonnegative().optional(),
+  historicalOmittedGaps: z.number().int().nonnegative().optional(),
   localProps: z.array(z.strictObject({ id: z.uuid(), name: z.string() })).optional(),
 })), localProviderCalls: z.literal(0), untrackedSpend: z.literal('unknown'),
   restart: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid(),

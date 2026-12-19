@@ -39,7 +39,8 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
         {row.recovery === 'verify-first' && <p>上次保存待核对，不重复运行。</p>}
         {row.recovery === 'resume-local' && <p>还有未开始的本地分集，可用原批次恢复。</p>}
         {row.coverage === 'unverified' && <p>缺项未逐项核对。</p>}
-        {!!row.omittedGaps && <p>另有 {row.omittedGaps} 项超出本清单，仍未核对。</p>}
+        {!!row.omittedGaps && <p>本次另有 {row.omittedGaps} 项已发现但未展示。</p>}
+        {!!row.historicalOmittedGaps && <p>旧清单另有 {row.historicalOmittedGaps} 项未记录位置，无法逐项核对。</p>}
         <ul>{row.gaps.map((gap, index) => <li key={[gap.kind, gap.block, gap.item, gap.dialogueId, index].join(':')}>
           {gapStatus[gap.status]} · {gap.label}{gap.detail ? ` · ${gap.detail}` : ''}
           {row.cut && gap.shotId && <button type="button" onClick={() => onOpen(row.cut!.projectRoot, {
