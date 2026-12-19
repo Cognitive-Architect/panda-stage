@@ -299,7 +299,7 @@ type Batch = {
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
   alignment?: { referenceId: string; layerId: string };
-  prefixPlayback?: { owner: Job; path: string; frames: number[] };
+  prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string };
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
@@ -580,8 +580,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
     const prefix = batch.prefixPlayback;
     if (!prefix || batch.cancelling || batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
-    const file = verifiedFrameReader(prefix.owner)(prefix.path);
-    return file ? { file, frames: prefix.frames } : undefined;
+    const audioUnavailable = prefix.soundtracks.some(({ owner, path }) => !verifiedFrameReader(owner)(path));
+    const file = verifiedFrameReader(prefix.owner)(audioUnavailable ? prefix.silentPath ?? null : prefix.path);
+    return { file, frames: prefix.frames, audioUnavailable };
   };
   const describeBatch = (batch: Batch, gui = false) => {
     const pictureRule = batch.audit?.rules.pictureComparison;
@@ -608,7 +609,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
       playbackAvailable: Boolean(!batch.invalidated && batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
       ...(!gui && !batch.invalidated && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }),
-      ...(prefix && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }) }),
+      ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
+      ...(prefix?.audioUnavailable && { prefixAudioUnavailable: true }) }),
     ...(batch.sheet && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
       manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
     ...(batch.sheetError && { sheetError: gui && batch.invalidated ? '工程或打开实例已变化，请重新观察。' : gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
@@ -714,7 +716,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (batch.expiry) clearTimeout(batch.expiry);
     batches.delete(batch.id);
     if (batch.prefixPlayback) {
-      void clearObservation(batch.prefixPlayback.owner, new Set([batch.prefixPlayback.path]));
+      const { owner, path, silentPath } = batch.prefixPlayback;
+      void clearObservation(owner, new Set(silentPath ? [path, silentPath] : [path]));
     }
     if (batch.referenceFiles) {
       if (batch.playback?.owner === batch.referenceFiles.owner) batch.referenceFiles.files.add(batch.playback.path);
@@ -1413,15 +1416,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const owner = lanes[0]?.captures.get(frames[0]!)?.job;
       if (!owner?.owned) return;
       const owned = owner.owned;
-      const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, lanes.map(lane => ({
-        label: lane.label, audioPath: lane.row.prefixSoundtrack &&
-          verifiedFrameReader(lane.row.prefixSoundtrack.owner)(lane.row.prefixSoundtrack.path),
+      const soundtracks = lanes.flatMap(lane => lane.row.prefixSoundtrack ? [lane.row.prefixSoundtrack] : []);
+      const candidates = lanes.map(lane => ({
+        label: lane.label, audioPath: lane.row.prefixSoundtrack?.path,
         audioError: lane.row.prefixAudioError, frames: frames.map((frameIndex, i) => ({
           frameIndex, path: lane.captures.get(frameIndex)!.frame.path, region: lane.row.regions[i] ?? null,
         })),
-      })), (file, identity) => { owned.files.set(file, identity); }, currentBatch.id + '-start', undefined,
-      { endFrame: requested.at(-1)! });
-      currentBatch.prefixPlayback = { owner, path: playbackPath, frames };
+      }));
+      const register = (file: string, identity: BigIntStats) => { owned.files.set(file, identity); };
+      const prefix = { endFrame: requested.at(-1)! };
+      const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
+        register, currentBatch.id + '-start', undefined, prefix);
+      const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks };
+      currentBatch.prefixPlayback = record;
+      if (soundtracks.length) {
+        // Keep a truly silent player ready without rewriting the original or
+        // reading, remixing, or exposing an invalidated WAV on a later open.
+        record.silentPath = await writeContinuousComparison(owned.directory, currentBatch.fps!,
+          candidates.map(candidate => ({ ...candidate, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' })),
+          register, currentBatch.id + '-start-muted', undefined, { ...prefix, muted: true });
+      }
     }
 
     async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project, target: Shot,
@@ -1797,7 +1811,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (playbackPath) return ok({ playbackPath });
         const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
         const prefix = verifiedPrefix(batch, retained);
-        return prefix ? ok({ playbackPath: prefix.file }) : fail('NOT_FOUND', '对照播放已不可用，请重新观察。');
+        return prefix?.file ? ok({ playbackPath: prefix.file, ...(prefix.audioUnavailable && { prefixAudioUnavailable: true }) })
+          : fail('NOT_FOUND', prefix?.audioUnavailable ? '开头同期声已失效，静音预览不可用。' : '对照播放已不可用，请重新观察。');
       }
       if (action === 'cancel' && batch.status === 'running' && !batch.cancelling && !cancelWaiting(batch)) {
         batch.cancelling = true;

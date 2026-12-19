@@ -96,7 +96,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   let stopAfterNextLoad: (() => void) | undefined;
   const loads: ExportLoadFormalRequest[] = [];
   const renderedTimes: number[] = [];
-  let onRenderedTime: (() => void) | undefined;
+  let onRenderedTime: (() => void | Promise<void>) | undefined;
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('The observation must use the formal renderer.'); },
     loadFormal: async request => {
@@ -110,7 +110,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     },
     renderFrame: async request => {
       renderedTimes.push(request.shotLocalTimeMs!);
-      onRenderedTime?.();
+      await onRenderedTime?.();
       // The adapter projects the formal evaluated candidate into a visible
       // pixel. The rest of the dispatch, freeze, staging and publish is real.
       const draft = ProjectSchema.parse(loaded.project);
@@ -417,7 +417,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     let firstDigest: ReturnType<typeof observation.summarizeRehearsalFrames> | undefined;
     let prefix: ReturnType<typeof observation.inspect> | undefined;
     let openedPrefix: ReturnType<typeof observation.controls> | undefined;
-    onRenderedTime = () => {
+    let prefixAfterAudioLoss: ReturnType<typeof observation.inspect> | undefined;
+    let openedMutedPrefix: ReturnType<typeof observation.controls> | undefined;
+    let firstPrefixAudioDuration: number | undefined;
+    onRenderedTime = async () => {
       if (renderedTimes.length === workBeforePriority + 5) {
         firstRound = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
         firstDigest = observation.summarizeRehearsalFrames({
@@ -427,6 +430,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       if (renderedTimes.length === workBeforePriority + 49) {
         prefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
         openedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+        if (testAudio && openedPrefix.ok) {
+          const file = openedPrefix.data.playbackPath as string;
+          const html = await readFile(file, 'utf8');
+          // Delete a selectable non-default lane. Checking only the first
+          // WAV would still advertise the original player as healthy.
+          const audioSources = [...html.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)];
+          expect(audioSources).toHaveLength(prioritized.candidateIds.length);
+          const first = path.resolve(path.dirname(file), decodeURIComponent(audioSources[0]![1]!));
+          firstPrefixAudioDuration = (await sound.probeAudioFile(first)).durationSeconds;
+          await unlink(path.resolve(path.dirname(file), decodeURIComponent(audioSources.at(-1)![1]!)));
+          prefixAfterAudioLoss = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+          openedMutedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+        }
       }
     };
     expect((await run('rehearsal', { session, action: prioritized })).ok).toBe(true);
@@ -446,10 +462,18 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const initialPlayer = await readFile(openedPrefix.data.playbackPath as string, 'utf8');
     expect(initialPlayer).toContain('可先看 F20–F31；完整范围至 F34');
     if (testAudio) {
-      const startAudio = initialPlayer.match(/"audioSrc":"([^"]+\.wav)"/u)?.[1];
-      expect(startAudio).toBeDefined();
-      const bounded = path.resolve(path.dirname(openedPrefix.data.playbackPath as string), decodeURIComponent(startAudio!));
-      expect((await sound.probeAudioFile(bounded)).durationSeconds).toBeCloseTo(12 / project.fps, 2);
+      expect(firstPrefixAudioDuration).toBeCloseTo(12 / project.fps, 2);
+      expect(prefixAfterAudioLoss).toMatchObject({ ok: true, data: { status: 'running', prefixAudioUnavailable: true,
+        prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i) } });
+      expect(openedMutedPrefix).toMatchObject({ ok: true, data: { prefixAudioUnavailable: true, playbackPath: expect.any(String) } });
+      if (!openedMutedPrefix?.ok) throw new Error('The silent prefix should remain available.');
+      expect(openedMutedPrefix.data.playbackPath).not.toBe(openedPrefix.data.playbackPath);
+      const mutedPlayer = await readFile(openedMutedPrefix.data.playbackPath as string, 'utf8');
+      expect(mutedPlayer).toContain('开头同期声已失效，当前为静音预览。');
+      expect(mutedPlayer).not.toMatch(/"audioSrc":"[^"]+\.wav"/u);
+    } else {
+      expect(initialPlayer).not.toContain('开头同期声已失效');
+      expect(openedPrefix.data).not.toHaveProperty('prefixAudioUnavailable');
     }
     const priorityResult = (await run('job.status', { jobId: prioritized.jobId })).data;
     expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,

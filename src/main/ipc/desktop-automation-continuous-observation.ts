@@ -43,7 +43,7 @@ export async function writeContinuousComparison(directory: string, fps: number,
   register: (file: string, identity: BigIntStats) => void,
   retryId?: string,
   reference?: ReferenceLane,
-  prefix?: { endFrame: number },
+  prefix?: { endFrame: number; muted?: true },
 ): Promise<string> {
   const relative = (file: string | null | undefined) =>
     file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
@@ -70,6 +70,7 @@ button,select,input{font:inherit}h1,h2{font-size:1em}
 </style><h1>连续排练对照</h1>
 ${prefix ? '<p role="status">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
       candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
+${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
 <header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
