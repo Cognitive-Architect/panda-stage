@@ -490,7 +490,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const chunks: Buffer[] = [];
     let offset: number | null = 0;
     for (let i = 0; offset !== null && i < 16; i++) {
-      const read = (await run('rehearsal.frame.read', { ...frameRead, byteOffset: offset })).data;
+      const read: { chunkBase64: string; byteCount: number; nextOffset: number | null } =
+        (await run('rehearsal.frame.read', { ...frameRead, byteOffset: offset })).data;
       expect(read).toMatchObject({ candidateId: frameRead.candidateId, frameIndex: 27,
         byteOffset: offset, width: 2, height: 2, mimeType: 'image/png' });
       expect(read).not.toHaveProperty('path');

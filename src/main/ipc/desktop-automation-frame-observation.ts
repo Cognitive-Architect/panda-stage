@@ -1595,10 +1595,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       let remaining = limit;
       const picked = new Map<string, Set<number>>();
-      const groups = [];
+      type FrameReference = { candidateId: string; label: string; width: number; height: number;
+        read: Pick<DesktopRehearsalFrameReadCommand, 'name' | 'jobId' | 'shotId' | 'candidateId' | 'frameIndex'> };
+      const groups: { frameIndex: number; reason: Reason; completeGroup: boolean; references: FrameReference[] }[] = [];
       for (const [frameIndex, reason] of order) {
         const available = lanes.filter(lane => lane.frames.has(frameIndex));
-        const references = available.slice(0, remaining).map(lane => {
+        const references = available.slice(0, remaining).map((lane): FrameReference => {
           const captured = lane.frames.get(frameIndex)!;
           const selected = picked.get(lane.id) ?? new Set<number>();
           selected.add(frameIndex);
