@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
+import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import { buildFormalExportAudioMixPlan } from '../../domain/export-audio-mix-plan';
 import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { Project } from '../../domain/models';
@@ -35,9 +37,8 @@ function sourceLine(project: Project, series: Context['series'], episodeId: stri
   const line = shot?.dialogues.find(row => row.id === dialogueId);
   if (!shot || !line?.characterId || !line.voiceProfileId || line.speakerType === 'narrator' ||
     line.endMs <= line.startMs || line.endMs > shot.durationMs) return undefined;
-  const ids = new Set(series.bindings.filter(binding => binding.kind === 'character' && binding.episodeId === episodeId &&
-    (binding.objectId === line.characterId || binding.objectId === line.speakerLayerId && shot.layers.some(layer =>
-      layer.id === line.speakerLayerId && layer.source.kind === 'character' && layer.source.characterId === line.characterId)))
+  const layer = resolveDialogueSpeakerLayer(shot, line);
+  const ids = new Set(matchingCharacterBindings(series.bindings, episodeId, line.characterId, layer?.id)
     .map(binding => binding.identityId));
   if (ids.size !== 1 || !ids.has(identityId)) return undefined;
   return { shot, line, characterId: line.characterId, voiceProfileId: line.voiceProfileId };

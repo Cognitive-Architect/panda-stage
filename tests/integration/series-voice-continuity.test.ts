@@ -44,10 +44,15 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
   try {
     const projects = new ProjectService();
     const voices = new DialogueService();
+    const secondAppearance = randomUUID();
     async function episode(episodeId: string, order: number, captions: string[]) {
       const root = path.join(parent, `${episodeId}.pandastage`);
       const created = await projects.create(root, { name: episodeId });
       let project = ProjectSchema.parse({ ...buildProject(), id: created.project.id, name: episodeId });
+      if (episodeId === 'ep3') project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => {
+        const speaker = shot.layers.find(layer => layer.id === IDS.layerChar)!;
+        return { ...shot, layers: [...shot.layers, { ...speaker, id: secondAppearance, name: '双胞胎出场', zIndex: 100 }] };
+      }) });
       const recordings = captions.map((_, index) => ({ id: randomUUID(), bytes: wave(31 + index),
         relativePath: `assets/take-${index}.wav` }));
       for (const recording of recordings) await writeFile(path.join(root, recording.relativePath), recording.bytes);
@@ -58,6 +63,8 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
       for (const [index, text] of captions.entries()) {
         project = voices.create(project, { shotId: IDS.shot, characterId: IDS.character, text, pointTimeMs: 100 + index * 600 });
         const dialogueId = project.shots[0]!.dialogues.at(-1)!.id;
+        if (episodeId === 'ep3') project = voices.update(project, { shotId: IDS.shot, dialogueId,
+          speakerLayerId: index === 0 ? secondAppearance : IDS.layerChar });
         project = voices.setTiming(project, { shotId: IDS.shot, dialogueId, startMs: 100 + index * 600, endMs: (episodeId === 'ep2' ? 400 : 500) + index * 600 });
         project = voices.bindAudio(project, { shotId: IDS.shot, dialogueId, assetId: recordings[index]!.id, sourceStartMs: 200, sourceEndMs: 600 });
       }
@@ -70,7 +77,7 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
     }
     const first = await episode('ep1', 1, ['放下！', '对不起']);
     const second = await episode('ep2', 2, ['放下！']);
-    const third = await episode('ep3', 3, ['放下！']);
+    const third = await episode('ep3', 3, ['放下！', '另一句']);
     const files = await Promise.all([first, second, third].map(row => readFile(path.join(row.root, 'project.json'))));
     let active = first;
     let duringAudition: (() => Promise<void>) | undefined;
@@ -169,6 +176,21 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
     expect(await studio(audition)).toMatchObject({ ok: false, message: expect.stringContaining('回传前') });
     duringAudition = undefined;
     await writeFile(targetPath, files[1]!);
+    const split = { episodeId: 'ep3', objectId: secondAppearance, fromIdentityId: 'boss', toIdentityId: 'twin', toLabel: '双胞胎' };
+    await data(agent({ action: 'bind-appearance', episodeId: 'ep3', objectId: secondAppearance, identityId: 'boss', label: '老板' }));
+    const splitPreview = await data(agent({ action: 'preview-identity-split', ...split }));
+    await data(agent({ action: 'apply-identity-split', ...split, expectedImpact: splitPreview.expectedImpact }));
+    run = session();
+    active = third;
+    const [twinLine, bossLine] = third.selections;
+    const reopened = await data(studio({ action: 'voice-list' }));
+    expect(reopened).toMatchObject({ targets: [
+      { dialogueId: twinLine!.dialogueId, identityId: 'twin' },
+      { dialogueId: bossLine!.dialogueId, identityId: 'boss' },
+    ] });
+    expect(await studio({ action: 'voice-review', identityId: 'boss', samples: [twinLine] })).toMatchObject({ ok: false });
+    expect(await studio({ action: 'voice-review', identityId: 'twin', samples: [twinLine] })).toMatchObject({ ok: true });
+    expect(await studio({ action: 'voice-review', identityId: 'boss', samples: [bossLine] })).toMatchObject({ ok: true });
     for (const [index, row] of [first, second, third].entries())
       expect(await readFile(path.join(row.root, 'project.json'))).toEqual(files[index]);
 

@@ -24,6 +24,7 @@ import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from '
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
 import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
+import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
 const ProjectionSchema = z.strictObject({
@@ -93,13 +94,11 @@ function sample(project: Project, binding: Binding, evidence: z.infer<typeof Ser
     visible: evaluated.visible, parentLayerId: resolveLayerParentBindingAtTime(layer, evidence.timeMs)?.parentLayerId ?? null,
   };
 }
-/** An explicitly bound appearance overrides its assembly default. Resolve
- * before filtering by identity so one saved appearance cannot prove two roles. */
 function matchingLayerBindings(project: Project, bindings: readonly Binding[], episodeId: string,
   shot: Project['shots'][number], layer: Project['shots'][number]['layers'][number]) {
-  const matching = bindings.filter(binding => binding.episodeId === episodeId && matchesLayer(project, binding, shot, layer));
-  const exact = matching.filter(binding => binding.kind === 'character' && binding.objectId === layer.id);
-  return exact.length ? exact : matching;
+  if (layer.source.kind === 'character')
+    return matchingCharacterBindings(bindings, episodeId, layer.source.characterId, layer.id);
+  return bindings.filter(binding => binding.episodeId === episodeId && matchesLayer(project, binding, shot, layer));
 }
 
 function matchingEvidenceBinding(project: Project, bindings: readonly Binding[], episodeId: string, identityId: string,
