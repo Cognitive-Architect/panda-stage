@@ -102,6 +102,19 @@ it('sends explicit notes for each selected run and keeps a cleared field unknown
     await act(async () => host.querySelector('button')!.click());
     expect(send.mock.lastCall?.[0]).toMatchObject({ compare: { currentNotes: { directorNotes: '保留收势' } } });
     expect(send.mock.lastCall?.[0]).not.toHaveProperty(['compare', 'earlierNotes']);
+    await write(field(previous!, '人工用时'), '30');
+    const batch = 'ac44d27f-ccde-4596-a011-479c65941402';
+    await write(field(host, '批次编号'), batch);
+    await act(async () => host.querySelector('button')!.click());
+    expect(send.mock.lastCall?.[0]).toMatchObject({ generation: batch });
+    expect(send.mock.lastCall?.[0]).not.toHaveProperty(['compare', 'earlierNotes']);
+    expect(send.mock.lastCall?.[0]).not.toHaveProperty(['compare', 'currentNotes']);
+    expect((field(previous!, '人工用时') as HTMLInputElement).value).toBe('');
+    expect((field(next!, '导演意见') as HTMLInputElement).value).toBe('');
+    await write(field(next!, '导演意见'), '本批手修');
+    await write(field(host, '批次编号'), batch + ' ');
+    await act(async () => host.querySelector('button')!.click());
+    expect(send.mock.lastCall?.[0]).toMatchObject({ generation: batch, compare: { currentNotes: { directorNotes: '本批手修' } } });
   } finally {
     await act(async () => root.unmount());
     host.remove();

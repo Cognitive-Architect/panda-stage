@@ -147,7 +147,13 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
     </div>
     <details>
       <summary>批次编号和人工补记</summary>
-      <label>批次编号（旧任务可不填）<input value={generation} disabled={busy} onChange={e => { setGeneration(e.target.value); reset(); }} /></label>
+      <label>批次编号（旧任务可不填）<input value={generation} disabled={busy} onChange={e => { const next = e.target.value;
+        setGeneration(next);
+        if (next.trim() !== generation.trim()) {
+          setEarlierNotes({});
+          setCurrentNotes({});
+          reset();
+        } }} /></label>
       <p>补记只用于本次对照，不保存，也不代表应用实测。等待区间重叠时只算一次。</p>
       <div className="performance-note-row">
         <NoteInputs title="上次补记" notes={earlierNotes} disabled={busy}
