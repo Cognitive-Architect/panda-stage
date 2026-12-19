@@ -4,7 +4,8 @@ import { ProjectSchema } from '../../../src/domain';
 import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../../../src/domain/selectors/editorialCameraSoundReferences';
 import { editorialView } from '../../../src/domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
-import { planSceneCuts } from '../../../src/domain/services/EditorialCameraCutService';
+import { loadSceneCutComparison, planSceneCuts, reanchorSceneCutToSound } from '../../../src/domain/services/EditorialCameraCutService';
+import { saveAndReopenProject } from '../../helpers/saveAndReopenProject';
 import { sceneCameraCutFixture } from '../../helpers/sceneCameraCutFixture';
 
 it('uses a real scheduled clip in the chosen occurrence to move picture before/after it without rescheduling sound', () => {
@@ -34,4 +35,32 @@ it('uses a real scheduled clip in the chosen occurrence to move picture before/a
   const schedule = (id: string) => selectExportAudioGroups(editorialView(result.project, id));
   expect(schedule(result.sequenceIds[0])).toEqual(schedule(input.sourceSequenceId));
   expect(schedule(result.sequenceIds[1])).toEqual(schedule(input.sourceSequenceId));
+});
+
+
+it('reanchors only the chosen saved picture cut and preserves actual scheduled sound after reopening', async () => {
+  const { base, input, previousId } = sceneCameraCutFixture();
+  const source = base.editorialSequences![0]!, asset = base.assets.find(item => item.kind === 'audio')!;
+  const project = ProjectSchema.parse({ ...base, editorialSequences: [{ ...source, audioMix: { ...source.audioMix,
+    clips: [{ id: randomUUID(), assetId: asset.id, name: '回调参照', bus: 'effects',
+      startMs: 1800, endMs: 1950, offsetMs: 0, gain: 1 }],
+  } }] });
+  const planned = planSceneCuts(project, input);
+  const original = await saveAndReopenProject(planned.project);
+  const sequenceId = planned.sequenceIds[0], originalCut = input.variants[0].cuts[0]!;
+  const request = { sequenceId, occurrenceId: input.occurrenceId, cutSourceTimeMs: originalCut.sourceTimeMs,
+    soundAtMs: 1800, intent: 'sound-first' as const };
+  const candidate = reanchorSceneCutToSound(original, request);
+  expect(candidate.sourceTimeMs).toBe(1292);
+  const comparison = (value: typeof project) => loadSceneCutComparison(value, sequenceId);
+  const after = await saveAndReopenProject(candidate.project);
+  expect(comparison(after).variants[0]!.cuts).toMatchObject([
+    { angle: originalCut.angle, sourceTimeMs: 1292, atMs: 1892 }, input.variants[0].cuts[1],
+  ]);
+  expect(comparison(original).variants[0]!.cuts[0]).toMatchObject(originalCut);
+  expect(comparison(after).variants.slice(1)).toEqual(comparison(original).variants.slice(1));
+  const schedule = (value: typeof project, id: string) => selectExportAudioGroups(editorialView(value, id));
+  expect(schedule(after, sequenceId)).toEqual(schedule(original, input.sourceSequenceId));
+  expect(() => reanchorSceneCutToSound(original, { ...request, soundAtMs: 1799 })).toThrow('原声参照已变化');
+  expect(() => reanchorSceneCutToSound(original, { ...request, occurrenceId: previousId })).toThrow('原声参照已变化');
 });

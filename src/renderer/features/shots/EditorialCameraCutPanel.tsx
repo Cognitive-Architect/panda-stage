@@ -3,7 +3,7 @@ import type { EditorialSequence } from '../../../domain/models/editorialSequence
 import type { SceneAngle, SceneCutRequest } from '../../../domain/models/editorialCameraCut';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../../../domain/selectors/editorialCameraSoundReferences';
-import { editSceneCut, loadSceneCutComparison, planSceneCuts, SCENE_ANGLE_LABELS } from '../../../domain/services/EditorialCameraCutService';
+import { editSceneCut, loadSceneCutComparison, planSceneCuts, reanchorSceneCutToSound, SCENE_ANGLE_LABELS } from '../../../domain/services/EditorialCameraCutService';
 import { resolveTimelineFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -20,6 +20,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
   const [soundReference, setSoundReference] = useState('');
   const [notice, setNotice] = useState('');
   const [plan, setPlan] = useState<{ source: EditorProjectSnapshot; candidate: ReturnType<typeof planSceneCuts> }>();
+  const [reanchor, setReanchor] = useState<{ source: EditorProjectSnapshot; sequenceId: string; project: EditorProjectSnapshot['project'] }>();
   const project = snapshot.project;
   const chosen = editorialClock(editorialView(project, sequence.id)).spans.find(row => row.occurrence?.id === occurrenceId);
   const takes = project.shotTakes?.find(row => row.shotId === chosen?.shot.id)?.takes ?? [];
@@ -63,6 +64,10 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
     try { return loadSceneCutComparison(project, sequence.id); } catch { return undefined; }
   })();
   const current = comparison?.variants.find(row => row.id === sequence.id);
+  const savedSounds = comparison && current?.cuts.length
+    ? editorialCameraSoundReferences(project, comparison.sourceSequenceId, comparison.occurrenceId) : [];
+  const savedSound = savedSounds.find(row => String(row.atMs) === soundReference);
+  const pendingReanchor = reanchor?.source === snapshot && reanchor.sequenceId === sequence.id ? reanchor : undefined;
   const activelyEdited = !!sequence.cameraCut && project.shotTakes?.find(row => row.shotId === sequence.cameraCut?.shotId)?.activeId === sequence.cameraCut?.takeId;
   const candidate = plan?.source === snapshot ? plan.candidate : undefined;
   return <details><summary>{sequence.cameraCut ? '同表演三版 · 原钟复核' : '同表演试剪三版'}</summary>
@@ -74,19 +79,43 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
           {comparison.variants.map(item => <p key={item.id}>{item.label}：{item.cuts.length
             ? item.cuts.map(cut => SCENE_ANGLE_LABELS[cut.angle] + ' @ ' + cut.atMs + ' ms').join('、') : '保留长镜头'}
             {item.manualCameraChanged && ' · 相机已手修，请直接用相机键编辑'} </p>)}
-          {current?.soundNotes.map(note => <p key={note.sourceTimeMs + note.kind}>声画意图（不改声音） · {note.note}</p>)}
+          {current?.soundNotes.map(note => <p key={note.sourceTimeMs + note.kind}>初始试剪声画备注 · {note.note}</p>)}
           {activelyEdited && <p>此版本正在原位编辑，直接用已有相机键调整。</p>}
-          {current?.cuts.map(row => <label key={row.sourceTimeMs}>{SCENE_ANGLE_LABELS[row.angle]} · 回调剪辑点（ms）
+          {savedSounds.length > 0 && <fieldset disabled={activelyEdited || current?.manualCameraChanged}>
+            <legend>用原音频回调已保存切点</legend>
+            <label>原声音参照<select value={soundReference} onChange={event => {
+              setSoundReference(event.target.value); setReanchor(undefined);
+            }}>
+              <option value="">选择原音频入点</option>
+              {savedSounds.map(item => <option key={item.atMs} value={item.atMs}>{item.label} · {item.atMs} ms</option>)}
+            </select></label>
+            <label>声画先后<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setReanchor(undefined); }}>
+              <option value="hold">就近对齐画格</option><option value="sound-first">先声后画</option>
+              <option value="picture-first">先画后声</option>
+            </select></label>
+          </fieldset>}
+          {current?.cuts.map(row => <div key={row.sourceTimeMs}><label>{SCENE_ANGLE_LABELS[row.angle]} · 回调剪辑点（ms）
             <input type="number" min={0} max={comparison.durationMs} key={row.atMs} defaultValue={row.atMs}
               disabled={current.manualCameraChanged || activelyEdited} onBlur={event => {
                 const atMs = Math.round(Number(event.currentTarget.value));
                 if (atMs !== row.atMs) guard(() => editorProjectStore.updateProject(editSceneCut(project, {
                   sequenceId: sequence.id, occurrenceId: comparison.occurrenceId, atMs, angle: row.angle, replaceSourceTimeMs: row.sourceTimeMs,
                 }).project, '回调摄影切点'));
-              }} />
+              }} /></label>
             <Button variant="secondary" onClick={() => { shotStore.select(comparison.shotId);
               timelineUiStore.seek(row.sourceTimeMs, project.shots.find(item => item.id === comparison.shotId)?.durationMs ?? 0); }}>回到原画格</Button>
-          </label>)}
+            {savedSound && <Button variant="secondary" disabled={!actions || activelyEdited || current.manualCameraChanged}
+              onClick={() => guard(() => {
+                const retimed = reanchorSceneCutToSound(project, { sequenceId: sequence.id, occurrenceId: comparison.occurrenceId,
+                  cutSourceTimeMs: row.sourceTimeMs, soundAtMs: savedSound.atMs, intent: sound });
+                preview(retimed.project, sequence.id, savedSound.atMs);
+                setReanchor({ source: snapshot, sequenceId: sequence.id, project: retimed.project });
+              })}>按原声试听此切点</Button>}
+          </div>)}
+          {pendingReanchor && <Button onClick={() => guard(() => {
+            editorProjectStore.updateProject(pendingReanchor.project, '按原声回调摄影切点');
+            setReanchor(undefined);
+          })}>保留试听切点</Button>}
         </> : <p>源演法、时长或引用变化，不能在同一个播放头跳版。</p>}
       </> : <>
         <label>锁定原出镜<select value={occurrenceId} onChange={event => {

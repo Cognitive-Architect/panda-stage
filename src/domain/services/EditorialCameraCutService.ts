@@ -7,6 +7,7 @@ import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
 import { assertShotEditable } from '../models/shotFinal';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../selectors/editorialCameraSoundReferences';
 import { editorialTimeForSource } from '../selectors/editorialTiming';
 import { mapProjectTime } from '../selectors/projectTime';
 import { prepareShotCamera } from '../shot-camera';
@@ -268,4 +269,29 @@ export function editSceneCut(project: Project, raw: SceneCutEdit) {
   next = saveEditorialSequence(next, { ...location.sequence, cameraCut: updatedReceipt });
   loadSceneCutComparison(next, input.sequenceId);
   return { project: next, sequenceId: input.sequenceId, sourceTimeMs: time.cutSourceTimeMs, occurrenceId: input.occurrenceId };
+}
+
+
+/** Preview-only candidate; sound remains on the original editorial schedule. */
+export function reanchorSceneCutToSound(project: Project, input: {
+  sequenceId: string; occurrenceId: string; cutSourceTimeMs: number; soundAtMs: number;
+  intent: 'hold' | 'sound-first' | 'picture-first';
+}) {
+  const comparison = loadSceneCutComparison(project, input.sequenceId);
+  const original = locate(project, comparison.sourceSequenceId, input.occurrenceId);
+  const cut = comparison.variants.find(row => row.id === input.sequenceId)?.cuts.find(row => row.sourceTimeMs === input.cutSourceTimeMs);
+  const sound = editorialCameraSoundReferences(project, comparison.sourceSequenceId, input.occurrenceId)
+    .find(row => row.atMs === input.soundAtMs);
+  if (comparison.occurrenceId !== input.occurrenceId || !cut || !sound) throw new Error('所选切点或原声参照已变化，请重新选择。');
+  const { span } = original;
+  const sourceTimeMs = cameraCutRelativeToSound(sound.sourceTimeMs, project.fps, span.shot.durationMs,
+    span.sourceInMs, span.sourceOutMs, input.intent);
+  if (sourceTimeMs === undefined) throw new Error('这个声画先后会把画面切点推出本次出镜，请另选声音参照。');
+  const result = editSceneCut(project, {
+    sequenceId: input.sequenceId, occurrenceId: input.occurrenceId,
+    atMs: Math.round(editorialTimeForSource(span, sourceTimeMs)), angle: cut.angle,
+    replaceSourceTimeMs: input.cutSourceTimeMs,
+  });
+  if (result.sourceTimeMs !== sourceTimeMs) throw new Error('当前播放速率无法稳定对齐所选原始画格。');
+  return result;
 }
