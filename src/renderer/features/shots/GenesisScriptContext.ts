@@ -8,6 +8,16 @@ import type {
   GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse,
 } from '../../../shared/genesis-script-api';
 
+export interface EditorialPreviewGeometry {
+  width: number;
+  height: number;
+  fit: 'contain' | 'cover';
+  cropPosition?: number;
+  startTimeMs?: number;
+  startPaused?: boolean;
+  sceneCutEdits?: 'saved-version';
+}
+
 export interface GenesisScriptActions {
   plan(request: GenesisScriptPlanRequest): Promise<GenesisScriptPlanResponse>;
   commit(request: GenesisScriptCommitRequest, label: string,
@@ -19,7 +29,7 @@ export interface GenesisScriptActions {
   restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;
   planVisual?(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse>;
   commitVisual?(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse>;
-  preview(project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number }): boolean;
+  preview(project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry): boolean;
 }
 
 export const GenesisScriptContext = createContext<GenesisScriptActions | null>(null);

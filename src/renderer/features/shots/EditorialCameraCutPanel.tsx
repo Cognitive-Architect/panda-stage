@@ -28,10 +28,10 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
     if (disabled || editorProjectStore.getSnapshot() !== snapshot) { setNotice('工程已变更，请重新检查试剪。'); return; }
     try { setNotice(''); action(); } catch (cause) { setNotice(cause instanceof Error ? cause.message : String(cause)); }
   };
-  const preview = (model: typeof project, id: string, fromMs?: number) => {
+  const preview = (model: typeof project, id: string, fromMs?: number, editSavedVersion = false) => {
     const item = loadSceneCutComparison(model, id);
     if (!actions?.preview(editorialView(model, id), item.shotId, 'project',
-      { width: model.width, height: model.height, fit: 'contain', startTimeMs: fromMs === undefined ? item.startMs : Math.max(item.startMs, Math.round(fromMs - 550)) })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
+      { width: model.width, height: model.height, fit: 'contain', ...(editSavedVersion && { sceneCutEdits: 'saved-version' as const }), startTimeMs: fromMs === undefined ? item.startMs : Math.max(item.startMs, Math.round(fromMs - 550)) })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
   };
   const soundReferences = chosen ? editorialCameraSoundReferences(project, sequence.id, occurrenceId) : [];
   const selectedSound = (reaction || hand) ? soundReferences.find(row => String(row.atMs) === soundReference) : undefined;
@@ -73,7 +73,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
   return <details><summary>{sequence.cameraCut ? '同表演三版 · 原钟复核' : '同表演试剪三版'}</summary>
     <fieldset disabled={disabled}>
       {sequence.cameraCut ? <>
-        <Button variant="secondary" disabled={!comparison || !actions} onClick={() => guard(() => preview(project, sequence.id))}>原速切换三版</Button>
+        <Button variant="secondary" disabled={!comparison || !actions} onClick={() => guard(() => preview(project, sequence.id, undefined, true))}>原速切换三版</Button>
         {comparison ? <>
           <p>原时长 {comparison.durationMs} ms · 共用录音、字幕和原帧时钟。</p>
           {comparison.variants.map(item => <p key={item.id}>{item.label}：{item.cuts.length

@@ -1,3 +1,4 @@
+import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
 import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
@@ -422,7 +423,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number; startPaused?: boolean }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -953,7 +954,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { ok: true, data: { ...comparison,
           ...(action.atMs !== undefined && { location: locateSceneCut(current.project, action.sequenceId, action.atMs) }),
           previewed: !!action.preview && previewDraft(editorialView(current.project, action.sequenceId), comparison.shotId, 'project',
-            { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: action.atMs ?? comparison.startMs }),
+            { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: action.atMs ?? comparison.startMs, sceneCutEdits: 'saved-version' }),
           revision: current.revision } };
       }
       const digest = sceneCutPlanDigest(current.revision, action.request, command.session);

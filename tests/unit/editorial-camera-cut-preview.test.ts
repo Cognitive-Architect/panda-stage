@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
-import { loadSceneCutComparison, planSceneCuts } from '../../src/domain/services/EditorialCameraCutService';
+import { editSceneCut, loadSceneCutComparison, planSceneCuts } from '../../src/domain/services/EditorialCameraCutService';
 import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
 import { createPreviewSceneCutEditor } from '../../src/renderer/shell/previewSceneCutEditor';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -63,8 +63,13 @@ it('allows two edits from one preview but rejects a stale edit after an unrelate
   const plan = planSceneCuts(base, input);
   const store = new EditorProjectStore();
   store.open('/tmp/camera-cut-preview-edits', plan.project);
-  const editor = createPreviewSceneCutEditor(store);
   const sequenceId = plan.sequenceIds[0];
+  const saved = store.getSnapshot()!;
+  const reanchored = editSceneCut(saved.project, { sequenceId, occurrenceId: targetId, atMs: 1892,
+    angle: 'reaction', replaceSourceTimeMs: 1000 });
+  expect(createPreviewSceneCutEditor(store, editorialView(reanchored.project, sequenceId))).toBeUndefined();
+  expect(store.getSnapshot()).toBe(saved);
+  const editor = createPreviewSceneCutEditor(store, editorialView(saved.project, sequenceId))!;
   expect(editor({ sequenceId, occurrenceId: targetId, atMs: 1725, angle: 'reaction', replaceSourceTimeMs: 1000 }))
     .toContain('1125 ms');
   expect(editor({ sequenceId, occurrenceId: targetId, atMs: 2225, angle: 'hand', replaceSourceTimeMs: 1500 }))
