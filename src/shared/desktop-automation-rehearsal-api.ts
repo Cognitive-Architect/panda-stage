@@ -146,6 +146,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
+    priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
     // Optional explicitly calibrated shoe anchors in composed output pixels.
@@ -163,7 +164,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
         })).max(24),
       })).max(5).optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame, audit }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+  }).refine(({ startFrame, endFrame, audit, priorityFrames }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+    (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
+      priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
     [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),

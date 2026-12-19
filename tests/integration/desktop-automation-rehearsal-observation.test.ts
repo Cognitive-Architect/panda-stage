@@ -84,6 +84,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   let stopAfterNextLoad: (() => void) | undefined;
   const loads: ExportLoadFormalRequest[] = [];
   const renderedTimes: number[] = [];
+  let onRenderedTime: (() => void) | undefined;
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('The observation must use the formal renderer.'); },
     loadFormal: async request => {
@@ -97,6 +98,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     },
     renderFrame: async request => {
       renderedTimes.push(request.shotLocalTimeMs!);
+      onRenderedTime?.();
       // The adapter projects the formal evaluated candidate into a visible
       // pixel. The rest of the dispatch, freeze, staging and publish is real.
       const draft = ProjectSchema.parse(loaded.project);
@@ -112,11 +114,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   const service = new ExportService(renderer, new FileSystemService(dir), testAudio ? sound : undefined);
   let dropFirstChunkFrame = false;
   let collidePlayback = false;
+  let dropPriorityFrame = false;
   const observation = createDesktopFrameObservationJobs({
     getActiveJobId: service.getActiveJobId.bind(service), getJob: service.getJob.bind(service), cancelJob: service.cancelJob.bind(service),
     renderObservationSoundtrack: service.renderObservationSoundtrack.bind(service),
     startPngSequenceExport: (...args) => {
       const job = service.startPngSequenceExport(...args);
+      if (dropPriorityFrame) {
+        dropPriorityFrame = false;
+        return { ...job, completion: job.completion.then(async result => {
+          await unlink(path.join(result.outputPath, 'frame_000000.png'));
+          return result;
+        }) };
+      }
       if (!dropFirstChunkFrame && !collidePlayback) return job;
       const missing = dropFirstChunkFrame;
       dropFirstChunkFrame = false;
@@ -349,6 +359,46 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         status: 'partial', completedCandidates: 1, playbackAvailable: false, sheetError: '暂时无法生成同步播放，可以重新生成。',
       } });
     }
+    const workBeforePriority = renderedTimes.length;
+    const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
+      continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27] } };
+    let firstRound: ReturnType<typeof observation.inspect> | undefined;
+    onRenderedTime = () => {
+      if (renderedTimes.length === workBeforePriority + 5) {
+        firstRound = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+      }
+    };
+    expect((await run('rehearsal', { session, action: prioritized })).ok).toBe(true);
+    await observation.whenSettled(prioritized.jobId);
+    onRenderedTime = undefined;
+    expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
+      candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
+        frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
+    const priorityResult = (await run('job.status', { jobId: prioritized.jobId })).data;
+    expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,
+      priorityFrames: [27], priorityFramesReady: true });
+    const priorityWork = renderedTimes.slice(workBeforePriority);
+    expect(priorityWork).toHaveLength(60);
+    expect(priorityWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(27, project.fps)));
+    expect(priorityResult.candidates.every((row: { completedFrames: number }) => row.completedFrames === 15)).toBe(true);
+
+    const damaged = { ...prioritized, jobId: randomUUID() };
+    const beforeDamaged = renderedTimes.length;
+    dropPriorityFrame = true;
+    expect((await run('rehearsal', { session, action: damaged })).ok).toBe(true);
+    await observation.whenSettled(damaged.jobId);
+    const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
+    expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
+    expect(damagedResult.candidates[0].missing).toEqual([{ startFrame: 27, endFrame: 27 }]);
+    expect(renderedTimes.slice(beforeDamaged)).toHaveLength(60);
+    const repairedPriority = { ...damaged, jobId: randomUUID(), continuous: { ...damaged.continuous, retryOf: damaged.jobId } };
+    const beforeRepair = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: repairedPriority })).ok).toBe(true);
+    await observation.whenSettled(repairedPriority.jobId);
+    expect((await run('job.status', { jobId: repairedPriority.jobId })).data)
+      .toMatchObject({ status: 'completed', priorityFramesReady: true });
+    expect(renderedTimes.slice(beforeRepair)).toEqual([frameTimeMs(27, project.fps)]);
+
     const afterId = randomUUID();
     const confirmAction = { kind: 'confirm' as const, setId: started.setId,
       candidateId: candidateIds[1], expectedRevision: revision, directorNote: '落地',
