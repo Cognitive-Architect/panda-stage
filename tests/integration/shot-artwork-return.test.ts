@@ -65,6 +65,13 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     const original = IDS.assetChar, replacement = IDS.assetChar2;
     const input = { originalAssetId: original, replacementAssetId: replacement };
     const assets = [...assembled.assets, { ...assembled.assets.find(asset => asset.id === original)!, id: bad, width: 6, height: 3, relativePath: 'assets/ill.png' }];
+    const prop = first.layers.find(layer => layer.id === fixture.input.grip.propLayerId)!;
+    if (prop.source.kind !== 'asset') throw Error('ordinary picture missing');
+    const propAssetId = prop.source.assetId;
+    const propAsset = assets.find(asset => asset.id === propAssetId)!;
+    const artA = randomUUID(), artB = randomUUID();
+    assets.push({ ...propAsset, id: artA, relativePath: 'assets/picture-a.png' },
+      { ...propAsset, id: artB, relativePath: 'assets/picture-b.png' });
     assembled = await (async () => {
       const baked = await Promise.all(assets.map(async (asset, i) => {
         if (asset.kind !== 'image') return asset;
@@ -84,9 +91,9 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     editor.open(root, (await projects.openReadOnly(root)).project);
     const before = editor.getSnapshot()!.project;
     const run = await desktopAutomationSocket(path.join(directory, (await readdir(directory)).find(file => file.startsWith('desktop-automation-'))!));
-    const wire = async (action: object, workbench = false, name = 'rehearsal') => {
+    const wire = async (action: { kind: string; [key: string]: unknown }, workbench = false, name = 'rehearsal') => {
       const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
-      const command = { session, action: { ...action, ...((action as { kind: string }).kind === 'preview' || name === 'director.review' ? {} : { expectedRevision }) } };
+      const command = { session, action: { ...action, ...(['preview', 'batch-status', 'compare', 'derive'].includes(action.kind) || name === 'director.review' ? {} : { expectedRevision }) } };
       if (workbench) return ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
         { sender, senderFrame }, { name, ...command, ...(name === 'director.review' ? { expectedRevision } : {}) });
       return run(name, { ...command, ...(name === 'director.review' ? { expectedRevision } : {}) });
@@ -169,6 +176,73 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(await wire(restore, false, 'director.review')).toMatchObject({ ok: true, data: { status: 'restored', changed: true } });
     expect(editor.getSnapshot()!.project.shots[0]).toEqual(adopted.shots[0]);
     expect(editor.getSnapshot()!.project.shots[1]).toEqual(adopted.shots[1]);
+    // Use the production socket and Main's two-phase retention, not a renderer-only confirm.
+    const initial = editor.getSnapshot()!;
+    const set = randomUUID();
+    const picture = (replacementAssetId: string, originalAssetId = propAssetId) => ({
+      name: 'shot.artwork-return', shotId: first.id,
+      input: { originalAssetId, replacementAssetId, targets: [{ layerId: prop.id }] },
+    });
+    expect(await wire({ kind: 'start-batch', planId: set, shotIds: [first.id], goal: '合版时仅确认选中的画稿',
+      variants: [
+        { label: 'A', operations: [picture(artA)] },
+        { label: 'B', operations: [picture(artB), { name: 'camera.edit', shotId: first.id, edit: { kind: 'mode', mode: 'manual' } }] },
+      ] })).toMatchObject({ ok: true, data: { pending: 2 } });
+    const batch = await wire({ kind: 'batch-status', setId: set });
+    const candidateIds = batch.data.rows.map((row: { id: string }) => row.id);
+    expect(await wire({ kind: 'batch-advance', setId: set, candidateIds })).toMatchObject({ ok: true, data: { ready: 2 } });
+    const compared = await wire({ kind: 'compare', setId: set, candidateIds });
+    const [a, b] = compared.data.candidates as { id: string; paths: { field?: string }[][] }[];
+    await expect(wire({ kind: 'derive', setId: set, candidateId: a!.id, variant: {
+      label: '在 A 稿上继续换 B 稿', operations: [picture(artB, artA)],
+    } })).rejects.toThrow('同一位置不能连续换源');
+    const unrelated = first.layers.find(layer => layer.name === '视线目标')!;
+    const derived = await wire({ kind: 'derive', setId: set, candidateId: a!.id, variant: {
+      label: '保留 A 稿，删无关图层', operations: [{ name: 'layer.edit', shotId: first.id, layerId: unrelated.id,
+        edit: { kind: 'delete', timeMs: 0 } }],
+    } });
+    const propFile = path.join(root, before.assets.find(asset => asset.id === propAssetId)!.relativePath);
+    const propBytes = await readFile(propFile);
+    await writeFile(propFile, 'not the undo artwork');
+    await expect(wire({ kind: 'confirm', setId: set, candidateId: derived.data.candidate.id })).rejects.toThrow('旧画稿不可恢复');
+    expect(editor.getSnapshot()).toBe(initial);
+    await writeFile(propFile, propBytes);
+    const combined = await wire({ kind: 'combine', setId: set, label: 'A稿B运镜', picks: [
+      { candidateId: a!.id, paths: a!.paths },
+      { candidateId: b!.id, paths: b!.paths.filter(row => row[2]?.field === 'camera') },
+    ] });
+    expect(combined).toMatchObject({ ok: true, data: { candidate: { id: expect.any(String) } } });
+    expect(editor.getSnapshot()).toBe(initial);
+    const unusedFile = path.join(root, 'assets/picture-b.png');
+    await rm(unusedFile);
+    const selectedFile = path.join(root, 'assets/picture-a.png');
+    const selectedBytes = await readFile(selectedFile);
+    const adoption = { kind: 'confirm', setId: set, candidateId: combined.data.candidate.id };
+    await writeFile(selectedFile, 'not the chosen artwork');
+    await expect(wire(adoption)).rejects.toThrow('新画稿缺失');
+    expect(editor.getSnapshot()).toBe(initial);
+    await writeFile(selectedFile, selectedBytes);
+    expect(await wire(adoption)).toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
+    const composed = editor.getSnapshot()!.project.shots[0]!;
+    expect(composed.layers.find(layer => layer.id === prop.id)?.source).toEqual({ kind: 'asset', assetId: artA });
+    expect(composed.layers.filter(layer => layer.id !== prop.id)).toEqual(initial.project.shots[0]!.layers.filter(layer => layer.id !== prop.id));
+    expect(composed.camera?.mode).toBe('manual');
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(initial.project);
+
+    const resumed = await wire({ kind: 'resume', draftId: combined.data.candidate.id });
+    expect(resumed).toMatchObject({ ok: true, data: { status: 'resumed', setId: expect.any(String) } });
+    const resumedId = resumed.data.setId, resumedCandidate = resumed.data.candidate.id;
+    const resumedComparison = await wire({ kind: 'compare', setId: resumedId, candidateIds: [resumedCandidate] });
+    const cameraPaths = (resumedComparison.data.candidates[0].paths as { field?: string }[][])
+      .filter(row => row[2]?.field === 'camera');
+    const cameraOnly = await wire({ kind: 'combine', setId: resumedId, label: '重开后只取运镜',
+      picks: [{ candidateId: resumedCandidate, paths: cameraPaths }] });
+    await rm(selectedFile); // A was deliberately dropped; this is only an edit to the camera.
+    expect(await wire({ kind: 'confirm', setId: resumedId, candidateId: cameraOnly.data.candidate.id }))
+      .toMatchObject({ ok: true, data: { changed: true } });
+    expect(editor.getSnapshot()!.project.shots[0]).toEqual({ ...initial.project.shots[0], camera: composed.camera });
+
     expect(await readFile(otherFile)).toEqual(otherBefore);
     expect(await readFile(delivery, 'utf8')).toBe('already-delivered');
   } finally {

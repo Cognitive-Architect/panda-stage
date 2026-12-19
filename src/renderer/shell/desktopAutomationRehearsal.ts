@@ -40,8 +40,9 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
+type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; retained?: RehearsalDraft; combined?: true };
+  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -53,6 +54,7 @@ type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
+  explicitBatchArtwork?: true;
   castingOnly?: true;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
@@ -129,6 +131,24 @@ function scheduleRehearsalBatchTurn() {
       scheduleRehearsalBatchTurn();
     }
   }, AUTO_BATCH_TURN_MS);
+}
+
+function isExplicitBatchArtwork(operation: Variant['operations'][number]) {
+  return operation.name === 'shot.artwork-return' && operation.input.targets?.every(target => target.partId === undefined);
+}
+
+function ordinaryArtworkChanges(base: Project, result: Project, shotIds: readonly string[]) {
+  return shotIds.flatMap(shotId => {
+    const before = base.shots.find(shot => shot.id === shotId);
+    const after = result.shots.find(shot => shot.id === shotId);
+    if (!before || !after || before.layers === after.layers) return [];
+    const afterLayers = new Map(after.layers.map(layer => [layer.id, layer.source]));
+    return before.layers.flatMap(layer => {
+      const source = afterLayers.get(layer.id);
+      return layer.source.kind === 'asset' && source?.kind === 'asset' && source.assetId !== layer.source.assetId
+        ? [{ shotId, layerId: layer.id, before: layer.source.assetId, after: source.assetId }] : [];
+    });
+  });
 }
 
 function imageLayerBindings(shots: Project['shots'], imageIds: ReadonlySet<string>) {
@@ -290,7 +310,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string) {
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = []) {
     if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
       throw new Error('候选改动了导演锁定的内容。');
     }
@@ -299,11 +319,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
     const used = totalUse() + (sets.get(set.id) === set ? 0 : use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
+    // The Main confirmation receipt keeps only evidence for exact artwork edits
+    // that survived the picks, not all artwork other parents tried in the same Shot.
+    const explicitArtwork = set.batch || set.explicitBatchArtwork;
+    const bindings = [...parents.flatMap(parent => parent.batchArtworkBindings ?? []), ...batchArtwork];
+    const selectedArtwork = explicitArtwork ? ordinaryArtworkChanges(set.base, project, set.shotIds).map(change => {
+      const exact = bindings.find(({ layerId, version }) => layerId === change.layerId && version.shotId === change.shotId &&
+        version.before.id === change.before && version.after.id === change.after);
+      // A stepped A→B→C edit does not independently establish an A→C binding.
+      if (!exact) throw new Error('同一位置不能连续换源；请从原画直接选择最终画稿。');
+      return exact;
+    }) : [];
+    const selectedVersions = explicitArtwork ? selectedArtwork.map(binding => binding.version)
+      : [...parents.flatMap(parent => parent.artworkVersions), ...artworkVersions]
+        .filter(({ shotId }) => changes.some(({ path: [, owner] }) => owner && 'id' in owner && shotId === owner.id));
     const fields: Omit<Candidate, 'project'> = { id: compactId ?? crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
       parentIds: parents.map(parent => parent.id), changes, followingPaths, cost,
-      artworkVersions: [...new Map([...parents.flatMap(parent => parent.artworkVersions), ...artworkVersions]
-        .filter(({ shotId }) => changes.some(({ path: [, owner] }) => owner && 'id' in owner && shotId === owner.id))
-        .map(row => [JSON.stringify(row), row])).values()],
+      artworkVersions: [...new Map(selectedVersions.map(row => [JSON.stringify(row), row])).values()],
+      ...(selectedArtwork.length && { batchArtworkBindings: selectedArtwork }),
       retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
     const candidate = compactId ? compactCandidate(set.base, set.scopeOptions, fields) : { ...fields, project };
     if (compactId && rehearsalChanges(candidate.project, project, set.shotIds, set.scopeOptions).length) {
@@ -357,9 +390,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
     ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    const explicitArtwork = set.batch || set.explicitBatchArtwork;
+    if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
+      throw new Error('轻量批次换源只支持明确指定的普通图片图层。');
+    }
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
     const project = followEffectCues(base, direct);
+    const batchArtwork: BatchArtworkBinding[] = [];
     const artworkVersions = variant.operations.flatMap(operation => {
       if (operation.name !== 'shot.artwork-return') return [];
       const version = (id: string) => {
@@ -367,11 +405,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!asset?.sha256) throw new Error('画稿的来源校验已失效。');
         return { id, sha256: asset.sha256 };
       };
-      return [{ shotId: operation.shotId, before: version(operation.input.originalAssetId),
-        after: version(operation.input.replacementAssetId) }];
+      const artwork = { shotId: operation.shotId, before: version(operation.input.originalAssetId),
+        after: version(operation.input.replacementAssetId) };
+      if (explicitArtwork) {
+        for (const target of operation.input.targets ?? []) batchArtwork.push({ layerId: target.layerId, version: artwork });
+        return [];
+      }
+      return [artwork];
     });
     if (project === direct && !parent?.followingPaths.length) {
-      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions, compactId);
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }
     const explicit = changeKeys(rehearsalChanges(base, direct, set.shotIds, set.scopeOptions));
     const inherited = pathKeys(parent?.followingPaths ?? []);
@@ -380,7 +423,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const key = pathKey(change.path);
       if (!explicit.has(key)) inherited.add(key);
     }
-    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions, compactId);
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions, compactId, batchArtwork);
   }
 
   try {
@@ -620,8 +663,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
           action.variants.some(variant => variant.operations.some(operation =>
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
-              operation.name !== 'audio.place' && operation.name !== 'audio.edit') || !action.shotIds.includes(operation.shotId)))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的普通图片关键帧、摄影机及音频编辑。' };
+              operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
+              !isExplicitBatchArtwork(operation)) ||
+            !action.shotIds.includes(operation.shotId)))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '轻量批次只接收已声明镜头的普通图片关键帧、显式位置换源、摄影机及音频编辑。' };
       }
       const { lockedPaths } = action;
       if (lockedPaths && (pathKeys(lockedPaths).size !== lockedPaths.length ||
@@ -701,13 +746,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const verifiedProject = parseProjection(presentation);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
         revision: editor.current.revision, base: parseProjection(base), scopeOptions, retainedOrigin: draft,
+        explicitBatchArtwork: draft.explicitBatchArtwork,
         originalAudioIds: new Set([
           ...scopedAudioIds(verifiedProject, draft.shotIds),
           ...(draft.audio ?? []).map(asset => asset.id),
           ...(draft.unfrozenMedia ?? []).filter(asset => asset.kind === 'audio').map(asset => asset.id),
         ]),
         candidates: new Map() };
-      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources), pathKeys(draft.followingPaths ?? []), draft.artworkVersions);
+      // A retained batch draft already contains only effective pairs. Bind
+      // them back to the precise native slots before it can be recombined.
+      const batchArtwork = draft.explicitBatchArtwork ? ordinaryArtworkChanges(set.base, verifiedProject, draft.shotIds).map(change => {
+        const version = draft.artworkVersions?.find(row => row.shotId === change.shotId &&
+          row.before.id === change.before && row.after.id === change.after);
+        if (!version) throw new Error('留存画稿没有与此位置对应的换源凭证。');
+        return { layerId: change.layerId, version };
+      }) : [];
+      const candidate = makeCandidate(set, draft.label, verifiedProject, [], draft.changes, draft.changes.some(change => !!change.sources),
+        pathKeys(draft.followingPaths ?? []), draft.artworkVersions, undefined, batchArtwork);
       candidate.parentIds = [draft.source.candidateId];
       candidate.version = draft.source.candidateVersion + 1;
       if (draft.repairReadOnly) set.repairReadOnly = true;
@@ -989,6 +1044,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(keepBaseline ? { baselineShots } : {}),
         ...(images.length ? { images } : {}),
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
+        ...(set.batch || set.explicitBatchArtwork ? { explicitBatchArtwork: true } : {}),
         ...(audio.length ? { audio } : {}),
         ...(layerSources.length ? { imageLayerSources: layerSources.slice(0, 128) } : {}),
         ...(allImages.length > 128 || layerSources.length > 128 ? { imageManifestTruncated: true } : {}),

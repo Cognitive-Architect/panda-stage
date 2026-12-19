@@ -930,3 +930,52 @@ it('advances a registered batch without further requests and stops before crossi
     vi.useRealTimers();
   }
 });
+
+it('uses distinct verified picture choices in one bounded batch without replacing other instances', () => {
+  const initialFixture = buildProject();
+  const shot = initialFixture.shots[0]!;
+  const layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
+  if (layer.source.kind !== 'asset') throw new Error('Expected an ordinary image layer.');
+  const originalAssetId = layer.source.assetId;
+  const image = initialFixture.assets.find(row => row.id === originalAssetId)!;
+  const extras = [randomUUID(), randomUUID()];
+  const otherLayerId = randomUUID();
+  shot.layers.push({ ...layer, id: otherLayerId, name: '未选中的同素材实例', zIndex: shot.layers.length });
+  const project = ProjectSchema.parse({ ...initialFixture, assets: [
+    ...initialFixture.assets.map(row => row.id === originalAssetId ? { ...row, sha256: 'a'.repeat(64) } : row),
+    ...extras.map((id, i) => ({ ...image, id, relativePath: 'assets/asset-' + i + '.png', sha256: (i ? 'c' : 'b').repeat(64) })),
+  ] });
+  editorProjectStore.open('flash-artwork-batch.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { preview = candidate; return true; });
+  const setId = randomUUID(), expectedRevision = initial.revision;
+  const picture = (replacementAssetId: string, targets?: { layerId: string }[]) => ({
+    name: 'shot.artwork-return', shotId: IDS.shot, input: { originalAssetId, replacementAssetId, targets },
+  });
+  const begin = { kind: 'start-batch', planId: setId, shotIds: [IDS.shot], expectedRevision, goal: '同一位置试两张画' };
+  expect(run({ ...begin, variants: [{ label: '不声明具体位置', operations: [picture(extras[0]!)] }] })).toMatchObject({ ok: false });
+  expect(run({ ...begin, variants: [...extras, randomUUID()].map((id, i) => ({
+    label: '画稿 ' + i, operations: [picture(id, [{ layerId: layer.id }])],
+  })) })).toMatchObject({ ok: true, data: { pending: 3 } });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw new Error(page.message);
+  const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: ids })).toMatchObject({ ok: true, data: { ready: 2, failed: 1 } });
+  for (let i = 0; i < extras.length; i++) {
+    expect(run({ kind: 'preview', setId, candidateId: ids[i], shotId: IDS.shot }).ok).toBe(true);
+    expect(preview?.shots[0]?.layers.find(row => row.id === layer.id)?.source).toEqual({ kind: 'asset', assetId: extras[i] });
+    expect(preview?.shots[0]?.layers.find(row => row.id === otherLayerId)?.source).toEqual({ kind: 'asset', assetId: originalAssetId });
+  }
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', setId, candidateId: ids[0], expectedRevision })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.layers.find(row => row.id === layer.id)?.source)
+    .toEqual({ kind: 'asset', assetId: extras[0] });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+  run({ kind: 'release', setId });
+});

@@ -67,6 +67,7 @@ export const RehearsalDraftSchema = z.strictObject({
   imageLayerSources: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid() })).max(128).optional(),
   missingImageIds: z.array(z.uuid()).max(128).optional(),
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
+  explicitBatchArtwork: z.literal(true).optional(),
   imageManifestTruncated: z.literal(true).optional(),
   omittedImageCount: z.int().nonnegative().optional(),
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
