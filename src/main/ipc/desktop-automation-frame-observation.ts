@@ -778,7 +778,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         alignedFrames: 'alignment' in lane ? lane.alignment?.alignedFrames : undefined,
       }))) && description.candidates.every(lane => {
         const regions = batch.continuousRows?.get(lane.id)?.regions;
-        return lane.completedFrames === batch.continuousFrames?.length &&
+        return 'completedFrames' in lane && lane.completedFrames === batch.continuousFrames?.length &&
           regions?.length === batch.continuousFrames?.length && regions?.every(Boolean);
       }) ? batch.followMethod : undefined;
     const reviewGroups = batch.audit && batch.status !== 'running'

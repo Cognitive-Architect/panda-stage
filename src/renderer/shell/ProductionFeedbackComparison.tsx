@@ -1,5 +1,5 @@
 import { ProductionFeedbackDraft, type FeedbackDraftState } from './ProductionFeedbackDraft';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { DesktopProductionComparisonWorkbenchSchema } from '../../shared/desktop-automation-api';
 import { ProductionFeedbackNotesSchema } from '../../shared/production-feedback-comparison';
@@ -105,8 +105,8 @@ function NoteInputs({ title, notes, disabled, change }: {
   </fieldset>;
 }
 
-export function ProductionFeedbackComparison({ projectId, instanceId, draftState, onDraftState }: {
-  projectId: string; instanceId: number; draftState: FeedbackDraftState; onDraftState: (state: FeedbackDraftState) => void;
+export function ProductionFeedbackComparison({ projectId, instanceId, onDraftState }: {
+  projectId: string; instanceId: number; onDraftState?: (state: FeedbackDraftState) => void;
 }) {
   const [earlier, setEarlier] = useState('');
   const [current, setCurrent] = useState('');
@@ -116,7 +116,11 @@ export function ProductionFeedbackComparison({ projectId, instanceId, draftState
   const [result, setResult] = useState<z.infer<typeof comparison>>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const draftEditing = draftState !== 'clean';
+  const [draftEditing, setDraftEditing] = useState(false);
+  const reportDraftState = useCallback((state: FeedbackDraftState) => {
+    setDraftEditing(state !== 'clean');
+    onDraftState?.(state);
+  }, [onDraftState]);
   const epoch = useRef(0);
   useEffect(() => () => { epoch.current++; }, []);
   const selectable = [earlier, current].every(id => z.uuid().safeParse(id.trim()).success) &&
@@ -183,6 +187,6 @@ export function ProductionFeedbackComparison({ projectId, instanceId, draftState
       {result.steps && <p>只在上次：{result.steps.onlyInEarlier.join('、') || '无'}；只在这次：{result.steps.onlyInCurrent.join('、') || '无'}</p>}
     </>}
     <ProductionFeedbackDraft key={current.trim() + ':' + generation.trim()} projectId={projectId} instanceId={instanceId}
-      operationId={current.trim()} generation={generation.trim() || undefined} onEditingChange={onDraftState} />
+      operationId={current.trim()} generation={generation.trim() || undefined} onEditingChange={reportDraftState} />
   </details>;
 }

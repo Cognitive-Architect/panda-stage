@@ -265,7 +265,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy || draftState === 'busy'} onClick={() => void closeNotes()}>关闭</Button></header>
     {issue && <p role="alert">{issue}</p>}
     <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId}
-      draftState={draftState} onDraftState={setDraftState} />
+      onDraftState={setDraftState} />
     {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
