@@ -508,11 +508,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations) && proposal.limitations.length) setNotice(proposal.limitations.join(' '));
       })} />
-    <CastingAuditionControls key={shot.id} shot={shot} characters={characters} disabled={!session || pending || !visible}
+    <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
       receipt={candidates[0]?.castingOnly ? audition : undefined}
-      submit={input => handle(async run => {
+      submit={(input, requestId) => handle(async run => {
         const proposal = await run({ kind: 'casting-audition', input, expectedRevision: revision });
-        setAudition({ audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
+        setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
       })} />
     <VoiceAuditionControls key={shot.id + ':' + revision} shot={shot} shots={shots}
@@ -535,7 +535,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         const data = await run({ kind: 'voice-audition-reveal', setId, candidateId });
         if (data.status === 'voice-audition-revealed') done(data.evidence as ReturnType<typeof buildVoiceAudition>[number]['evidence']);
       })} />
-    {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
+    {candidates.length > 0 && <section aria-label={candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}>
+      <h3>{candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
         {!!candidate.followingEffects?.length && <details>

@@ -8,14 +8,18 @@ import { Button } from '../ui';
 type BeatKind = CastingAuditionInput['requiredBeats'][number]['kind'];
 type DraftChoice = { characterId: string; try: Partial<Record<BeatKind, { actionId?: string; partId?: string; pointConfirmed?: true }>> };
 export type CastingAuditionReceipt = {
+  requestId: string;
+  revision: number;
+  input: CastingAuditionInput;
   audition: { name?: string; characterId: string; unavailable?: string; evidence?: ReturnType<typeof assessCastingAudition> }[];
   context: ReturnType<typeof auditionReferenceContext>;
 };
 const roles = { 'table-slam': '拍桌', kneel: '下跪', grip: '握住' } as const;
 const statusLabels = { supported: '此场接触已验证', 'needs-alternative': '需替代', missing: '缺件', 'not-tried': '未试' };
 
-export function CastingAuditionControls({ shot, characters, disabled, submit, receipt }: {
-  shot: Shot; characters: Project['characters']; disabled: boolean; submit(input: CastingAuditionInput): void;
+export function CastingAuditionControls({ shot, characters, revision, disabled, submit, receipt }: {
+  shot: Shot; characters: Project['characters']; revision: number; disabled: boolean;
+  submit(input: CastingAuditionInput, requestId: string): void;
   receipt?: CastingAuditionReceipt;
 }) {
   const actorLayers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character');
@@ -23,6 +27,7 @@ export function CastingAuditionControls({ shot, characters, disabled, submit, re
   const [preference, setPreference] = useState('');
   const [voice, setVoice] = useState('');
   const [bakedTable, setBakedTable] = useState(false);
+  const [requestId, setRequestId] = useState<string>();
   const [chosen, setChosen] = useState<DraftChoice[]>([]);
   const longest = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
   const [beats, setBeats] = useState<{ kind: BeatKind; frame: number; target: string; checked: boolean }[]>([
@@ -44,7 +49,7 @@ export function CastingAuditionControls({ shot, characters, disabled, submit, re
       ...row, try: { ...row.try, [kind]: { ...row.try[kind], pointConfirmed: undefined } },
     }) : row));
   };
-  const start = () => {
+  const currentInput = (): CastingAuditionInput | undefined => {
     if (!canSubmit) return;
     const requiredBeats = selected.map((beat, index) => {
       const previous = selected[index - 1], next = selected[index + 1];
@@ -54,14 +59,23 @@ export function CastingAuditionControls({ shot, characters, disabled, submit, re
         endMs: frameTimeMs(Math.min(longest + 1, beat.frame + 8, next ? Math.ceil((next.frame + beat.frame) / 2) : longest + 1)),
         ...(mark ? { target: { layerId: mark.layerId, markId: mark.markId } } : {}) };
     });
-    submit({ shotId: shot.id, actorLayerId, requiredBeats,
+    return { shotId: shot.id, actorLayerId, requiredBeats,
       ...(preference.trim() ? { stylePreference: preference.trim() } : {}),
       ...(selectedVoice ? { dialogueId: selectedVoice.id } : {}),
       ...(bakedTable && shot.backgroundLayerId ? { table: { backgroundLayerId: shot.backgroundLayerId, propName: '桌' } } : {}),
       candidates: chosen.map(entry => ({ characterId: entry.characterId, try: selected.flatMap(beat => {
         const choice = entry.try[beat.kind];
         return choice?.actionId ? [{ kind: beat.kind, actionId: choice.actionId, partId: choice.partId, pointConfirmed: choice.pointConfirmed }] : [];
-      }) })) });
+      }) })) };
+  };
+  const draft = currentInput();
+  const matchedReceipt = receipt && draft && receipt.requestId === requestId && receipt.revision === revision &&
+    JSON.stringify(receipt.input) === JSON.stringify(draft) ? receipt : undefined;
+  const start = () => {
+    if (!draft || disabled) return;
+    const next = crypto.randomUUID();
+    setRequestId(next);
+    submit(draft, next);
   };
   if (!actorLayers.length) return null;
   return <details>
@@ -128,13 +142,14 @@ export function CastingAuditionControls({ shot, characters, disabled, submit, re
       </details>;
     })}
     <Button disabled={disabled || !canSubmit} onClick={start}>排入原场试镜</Button>
-    {receipt && <>
-      {receipt.context.dialogue && <p>对白：{receipt.context.dialogue.reason}</p>}
-      {receipt.context.table && <div>
-        {receipt.context.table.candidates.length > 0 && <p>待试桌子变体：{receipt.context.table.candidates.map(row => row.name).join('、')}</p>}
-        <ul>{receipt.context.table.options.map(option => <li key={option}>{option}</li>)}</ul>
+    {chosen.length > 0 && !matchedReceipt && <p role="status">当前试镜配置：未试。{receipt ? '上次结果仅作历史。' : ''}</p>}
+    {matchedReceipt && <>
+      {matchedReceipt.context.dialogue && <p>对白：{matchedReceipt.context.dialogue.reason}</p>}
+      {matchedReceipt.context.table && <div>
+        {matchedReceipt.context.table.candidates.length > 0 && <p>待试桌子变体：{matchedReceipt.context.table.candidates.map(row => row.name).join('、')}</p>}
+        <ul>{matchedReceipt.context.table.options.map(option => <li key={option}>{option}</li>)}</ul>
       </div>}
-      {receipt.audition.map(row => <details open key={row.characterId}>
+      {matchedReceipt.audition.map(row => <details open key={row.characterId}>
         <summary>{row.name ?? '未找到候选'}</summary>
         {row.unavailable && <p>{row.unavailable}</p>}
         {row.evidence?.map(beat => <div key={beat.kind}>
