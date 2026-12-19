@@ -17,6 +17,7 @@ import { prepareDirectorReview, recordDirectorSourceSelections } from './desktop
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
+import { resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
@@ -40,11 +41,15 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
+type BatchStart = Extract<Action, { kind: 'start-batch' }>;
+type Grid = NonNullable<BatchStart['grid']>;
+type GridRow = { number: number; parameters: readonly { label: string; value: string | number }[] };
+type BatchVariant = Variant & { direction?: string; gridRow?: GridRow };
 type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
   followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; combined?: true };
 
-type BatchRow = { id: string; label: string; direction?: string; operations?: Variant['operations']; cost: number; attempts: number;
+type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
@@ -80,6 +85,8 @@ type Editor = {
 const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 const BATCH_ROW_COST = 256;
+const retainedBatchRowCost = (row: Pick<BatchRow, 'gridRow'>) =>
+  BATCH_ROW_COST + (row.gridRow ? JSON.stringify(row.gridRow).length * 2 : 0);
 let boundProject: Command['session'] | undefined;
 let batchTurn: ReturnType<typeof setTimeout> | undefined;
 let lastRunBatchId: string | undefined;
@@ -135,6 +142,37 @@ function scheduleRehearsalBatchTurn() {
 
 function isExplicitBatchArtwork(operation: Variant['operations'][number]) {
   return operation.name === 'shot.artwork-return' && operation.input.targets?.every(target => target.partId === undefined);
+}
+
+function gridStep(axis: Grid['axes'][number], index: number): Variant['operations'][number] {
+  const shot = { shotId: axis.shotId };
+  switch (axis.kind) {
+    case 'layer-root-key': return { ...shot, name: 'layer.keyframe', layerId: axis.layerId,
+      edit: { kind: 'upsert', timeMs: axis.timeMs, values: { [axis.property]: axis.values[index]! } } };
+    case 'camera-zoom': return { ...shot, name: 'camera.edit',
+      edit: { kind: 'key.set', timeMs: axis.timeMs, changes: { zoom: axis.values[index]! } } };
+    case 'audio-volume': return { ...shot, name: 'audio.edit', clipId: axis.clipId,
+      edit: { kind: 'volume', volume: axis.values[index]! } };
+    case 'artwork-source': return { ...shot, name: 'shot.artwork-return',
+      input: { originalAssetId: axis.originalAssetId, replacementAssetId: axis.values[index]!, targets: [{ layerId: axis.layerId }] } };
+  }
+}
+
+function expandBatchGrid(grid: Grid): BatchVariant[] {
+  const count = grid.axes.reduce((product, axis) => product * axis.values.length, 1);
+  return Array.from({ length: count }, (_, row) => {
+    // Mixed radix in declaration order: the last selected axis changes fastest.
+    let stride = count, remainder = row;
+    const indexes = grid.axes.map(axis => {
+      stride /= axis.values.length;
+      const index = Math.floor(remainder / stride);
+      remainder %= stride;
+      return index;
+    });
+    const number = row + 1;
+    return { label: `${grid.labelPrefix} ${number}`, operations: grid.axes.map((axis, i) => gridStep(axis, indexes[i]!)),
+      gridRow: { number, parameters: grid.axes.map((axis, i) => ({ label: axis.label, value: axis.values[indexes[i]!]! })) } };
+  });
 }
 
 function ordinaryArtworkChanges(base: Project, result: Project, shotIds: readonly string[]) {
@@ -387,8 +425,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
-  const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
-    ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
+  const batchRow = ({ id, label, direction, gridRow, status, attempts, error }: BatchRow) =>
+    ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
     const explicitArtwork = set.batch || set.explicitBatchArtwork;
     if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
@@ -659,9 +697,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (existing.batch?.signature === signature) return result({ status: 'batch-registered', ...batchProgress(existing) });
         return { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
       }
-      if (new Set(action.shotIds).size !== action.shotIds.length ||
+      if (action.grid?.axes.some(axis => {
+        if (axis.kind !== 'camera-zoom') return false;
+        const { fps, shots } = editor.current.project;
+        const shot = shots.find(row => row.id === axis.shotId);
+        return !shot || resolveTimelineFrameTime(axis.timeMs, shot.durationMs, fps) !== axis.timeMs;
+      })) return { ok: false, code: 'INVALID_REQUEST', message: '摄影机参数轴必须指向镜头内准确的原生帧。' };
+      const variants: BatchVariant[] = action.grid ? expandBatchGrid(action.grid) : action.variants ?? [];
+      if (!variants.length || new Set(action.shotIds).size !== action.shotIds.length ||
           action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
-          action.variants.some(variant => variant.operations.some(operation =>
+          variants.some(variant => variant.operations.some(operation =>
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
               operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
               !isExplicitBatchArtwork(operation)) ||
@@ -680,8 +725,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
-      const rows: BatchRow[] = action.variants.map(({ label, direction, operations }) => ({
-        id: crypto.randomUUID(), label, direction, operations, cost: BATCH_ROW_COST + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
+      const rows: BatchRow[] = variants.map(({ label, direction, gridRow, operations }) => ({
+        id: crypto.randomUUID(), label, direction, gridRow, operations, cost: retainedBatchRowCost({ gridRow }) + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
         revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
@@ -872,7 +917,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const planCost = row.cost;
         // Convert reservation to actual delta size, and preserve only failed
         // instructions for explicit retry. Siblings are never regenerated.
-        row.cost = BATCH_ROW_COST;
+        row.cost = retainedBatchRowCost(row);
         row.attempts++;
         try {
           for (const operation of operations) {
@@ -1663,7 +1708,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const row = set.batch?.rows.find(row => row.id === action.candidateId);
           if (row) {
             row.status = 'released';
-            row.cost = BATCH_ROW_COST;
+            row.cost = retainedBatchRowCost(row);
             delete row.operations;
             delete row.error;
           }

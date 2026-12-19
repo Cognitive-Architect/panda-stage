@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
 import { AudioAssetSchema, ImageAssetSchema } from '../domain/models/asset';
-import { AnimationInterpolationSchema } from '../domain/models/animationKeys';
+import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
+import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
 import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
@@ -23,6 +24,34 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+const MAX_GRID_CANDIDATES = 100;
+const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
+const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
+  .refine(values => new Set(values).size === values.length, 'Use distinct values on each variation axis.');
+const GridAxisSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...GridAxisFields, kind: z.literal('layer-root-key'), layerId: z.uuid(), timeMs: TimeMsSchema,
+    property: TransformAnimationPropertySchema, values: gridValues(z.number().finite()) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('camera-zoom'), timeMs: TimeMsSchema,
+    values: gridValues(ManualCameraPoseSchema.shape.zoom) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('audio-volume'), clipId: z.uuid(),
+    values: gridValues(z.number().min(0).max(2)) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('artwork-source'), layerId: z.uuid(), originalAssetId: z.uuid(),
+    values: gridValues(z.uuid()) }),
+]);
+export const RehearsalBatchGridSchema = z.strictObject({
+  version: z.literal(1), labelPrefix: z.string().trim().min(1).max(110),
+  axes: z.array(GridAxisSchema).min(1).max(4),
+}).refine(({ axes }) => axes.reduce((count, axis) => count * axis.values.length, 1) <= MAX_GRID_CANDIDATES,
+  'A variation grid can produce up to 100 candidates.')
+  .refine(({ axes }) => new Set(axes.map(axis => axis.label)).size === axes.length &&
+    new Set(axes.map(axis => {
+      switch (axis.kind) {
+        case 'layer-root-key': return JSON.stringify([axis.kind, axis.shotId, axis.layerId, axis.timeMs, axis.property]);
+        case 'camera-zoom': return JSON.stringify([axis.kind, axis.shotId, axis.timeMs]);
+        case 'audio-volume': return JSON.stringify([axis.kind, axis.shotId, axis.clipId]);
+        case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
+      }
+    })).size === axes.length, 'Choose a unique label and native target for each axis.');
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(1).max(32),
@@ -226,9 +255,11 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
-      variants: z.array(variant.extend({ direction: direction.optional() })).min(1),
+      variants: z.array(variant.extend({ direction: direction.optional() })).min(1).optional(),
+      grid: RehearsalBatchGridSchema.optional(),
       lockedPaths: z.array(z.array(RehearsalSelectorSchema).min(3).max(32)).min(1).max(32).optional(),
-      autoAdvance: z.literal(true).optional() }),
+      autoAdvance: z.literal(true).optional() }).refine(action => Boolean(action.variants) !== Boolean(action.grid),
+      'Choose exactly one of explicit variants or a parameter grid.'),
     z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
     z.strictObject({ kind: z.literal('batch-shortlist'), setId: z.uuid(),
