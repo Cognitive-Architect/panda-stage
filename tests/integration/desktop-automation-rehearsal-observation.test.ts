@@ -554,6 +554,48 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       }
     }
 
+    const trackedId = randomUUID();
+    const trackedCandidateId = started.setId;
+    const tracked = { ...prioritized, jobId: trackedId, candidateIds: [trackedCandidateId],
+      continuous: { startFrame: 20, endFrame: 34, follow: { width: 2, height: 2,
+        tracks: [{ candidateId: trackedCandidateId, frames: [
+          { frameIndex: 20, points: [{ x: 1, y: 1 }] }, { frameIndex: 22, points: [{ x: 1, y: 1 }] },
+        ] }] } } };
+    expect((await run('rehearsal', { session, action: tracked })).ok).toBe(true);
+    await observation.whenSettled(trackedId);
+    const beforeTracked = (await run('job.status', { jobId: trackedId })).data.candidates[0];
+    const trackedShift = { ...tracked, jobId: randomUUID(), continuous: {
+      startFrame: 21, endFrame: 35, reuseOf: trackedId, follow: { ...tracked.continuous.follow,
+        tracks: [{ candidateId: trackedCandidateId, frames: [
+          { frameIndex: 35, points: [{ x: 1, y: 1 }] },
+        ] }],
+      },
+    } };
+    // Inferred tracking samples are captured with each PNG and must not be
+    // taken from a request that captured different targets.
+    await expect(run('rehearsal', { session, action: { ...trackedShift, jobId: randomUUID(), continuous: {
+      ...trackedShift.continuous, follow: { ...trackedShift.continuous.follow, targets: [{ layerId: IDS.layerChar }] },
+    } } })).rejects.toThrow(/不匹配/);
+    await expect(run('rehearsal', { session, action: { ...tracked, jobId: randomUUID(), continuous: {
+      ...tracked.continuous, retryOf: trackedId, follow: { ...tracked.continuous.follow, tracks: [] },
+    } } })).rejects.toThrow(/不可重取/);
+    const startTrackedShift = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: trackedShift })).ok).toBe(true);
+    await observation.whenSettled(trackedShift.jobId);
+    const afterTracked = (await run('job.status', { jobId: trackedShift.jobId })).data.candidates[0];
+    expect(afterTracked).toMatchObject({ reusedFrames: 14, completedFrames: 15, missing: [] });
+    expect(renderedTimes.slice(startTrackedShift)).toEqual([frameTimeMs(35, project.fps)]);
+    expect(afterTracked.frames.slice(0, 14).map((f: { path: string }) => f.path))
+      .toEqual(beforeTracked.frames.slice(1).map((f: { path: string }) => f.path));
+    expect(beforeTracked.frames[2].region).toEqual({ x: 0, y: 0, width: 2, height: 2 });
+    expect(afterTracked.frames[1].region).toBeNull();
+    expect(afterTracked.frames[14].region).toEqual({ x: 0, y: 0, width: 2, height: 2 });
+    if (testAudio) {
+      expect(afterTracked.audioPath).toEqual(expect.any(String));
+      expect(afterTracked.audioPath).not.toBe(beforeTracked.audioPath);
+      expect((await sound.probeAudioFile(afterTracked.audioPath)).durationSeconds).toBeCloseTo(15 / project.fps, 2);
+    }
+
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;
     dropPriorityFrame = true;
