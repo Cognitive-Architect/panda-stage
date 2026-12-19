@@ -66,14 +66,14 @@ async function withComparisonPlayer(test: (player: {
     function PlaybackImage() {
       // No default decoder/network event races with the explicitly released
       // image loads in this test; keep standard Image state and callbacks.
-      const image = {
+      const image: HTMLImageElement = {
         src: '', onload: null, onerror: null,
-        get complete() { return readyImages.has(this as unknown as HTMLImageElement); },
-        get naturalWidth() { return this.complete ? 128 : 0; },
-        get naturalHeight() { return this.complete ? 72 : 0; },
-        getAttribute(name: string) { return name === 'src' ? this.src || null : null; },
-        hasAttribute(name: string) { return name === 'src' && !!this.src; },
-        removeAttribute(name: string) { if (name === 'src') this.src = ''; },
+        get complete() { return readyImages.has(image); },
+        get naturalWidth() { return image.complete ? 128 : 0; },
+        get naturalHeight() { return image.complete ? 72 : 0; },
+        getAttribute(name: string) { return name === 'src' ? image.src || null : null; },
+        hasAttribute(name: string) { return name === 'src' && !!image.src; },
+        removeAttribute(name: string) { if (name === 'src') image.src = ''; },
       } as unknown as HTMLImageElement;
       pendingImages.push(image);
       return image;

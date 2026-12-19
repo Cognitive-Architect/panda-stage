@@ -665,7 +665,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
               operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
               !isExplicitBatchArtwork(operation)) ||
-            !action.shotIds.includes(operation.shotId)))) {
+            !('shotId' in operation) || !action.shotIds.includes(operation.shotId)))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '轻量批次只接收已声明镜头的普通图片关键帧、显式位置换源、摄影机及音频编辑。' };
       }
       const { lockedPaths } = action;
