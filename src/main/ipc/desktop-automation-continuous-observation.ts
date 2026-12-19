@@ -233,7 +233,7 @@ function render(){
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if((tailAudio&&position===openingLength) || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
+      if(row.appendBoundary || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
     }
@@ -416,37 +416,45 @@ for(const column of columns)for(const row of column.frames)if(row.image){row.ima
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 syncAudio();renderLoop();render();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
-if(awaitingTail)globalThis.rehearsalPlayback.onTail(update=>{
+let decodingTail=false, queuedTail;
+function receiveTail(update){
+  if(!awaitingTail)return;
+  if(decodingTail){queuedTail={update};return;}
   const failTail=()=>{
     awaitingTail=false;
     if(heldAtFrontier)stop();
-    opening.textContent='目前仅有已核验的开头画格，后续未能完整补齐。';
+    opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
   };
   const boundary=columns[0].frames.at(-1).frameIndex;
   const additional=update?.lanes[0]?.frames.length??0;
   if(!additional||update.afterFrame!==boundary||update.lanes.length!==columns.length||
+      ((update.more||length>openingLength)&&(candidates.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc)))||
       update.lanes.some(lane=>lane.frames.length!==additional||
         lane.frames.some((row,i)=>row.frameIndex!==boundary+i+1||!row.src))){
     failTail();return;
   }
-  const rows=update.lanes.map(lane=>lane.frames.map(row=>({...row,image:new Image()})));
+  decodingTail=true;
+  const rows=update.lanes.map(lane=>lane.frames.map((row,i)=>({...row,image:new Image(),appendBoundary:i===0})));
   const first=rows.map(lane=>lane[0]);
   let remaining=first.length;
   function publishTail(){
-    awaitingTail=false;
+    awaitingTail=update.more===true;
+    decodingTail=false;
     for(const [i,column] of columns.entries()){
       for(const row of rows[i])row.image.onload=row.image.onerror=render;
       column.frames.push(...rows[i]);
     }
-    tailAudio=update.lanes;
+    if(!update.more)tailAudio=update.lanes;
     const oldLength=length;
     length+=additional;seek.max=String(length-1);
     if(!explicitLoopEnd)loopEnd=length-1;
-    opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+'。';
+    opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
     if(heldAtFrontier){
       heldAtFrontier=false;index=oldLength;render();syncAudio();
     }else render();
     renderLoop();
+    const next=queuedTail;queuedTail=undefined;
+    if(next&&awaitingTail)receiveTail(next.update);
   }
   // File ownership was checked in Main. The playback boundary also waits
   // for one real decoded frame in every lane, not just a readable filename.
@@ -463,6 +471,7 @@ if(awaitingTail)globalThis.rehearsalPlayback.onTail(update=>{
     row.image.onerror=invalidImage;
     row.image.src=row.src;
   }
-});
+}
+if(awaitingTail)globalThis.rehearsalPlayback.onTail(receiveTail);
 </script></html>`;
 }

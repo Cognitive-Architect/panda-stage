@@ -161,9 +161,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       byteLength: png.length, bytes: Uint8Array.from(png) };
   });
   let openedTail: Promise<RehearsalPlaybackTail | null> | undefined;
+  const intermediateTails: RehearsalPlaybackTail[] = [];
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
     openRehearsalObservation: async (_file, tail) => {
-      openedTail = tail?.();
+      openedTail = tail?.(update => intermediateTails.push(update));
       return '';
     },
     frameObservation: observation, exportJobs: { has: id => id === reservedExportId, request: vi.fn(), inspect: vi.fn(),
@@ -461,6 +462,21 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           name: 'rehearsal.frame.summary', session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
         }, root);
       }
+      if (!testAudio && renderedTimes.length === workBeforePriority + 57) {
+        const during = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+        expect(during).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false } });
+        const intermediate = intermediateTails[0];
+        expect(intermediate).toMatchObject({ afterFrame: 31, more: true });
+        const directory = path.dirname(String(openedPrefix?.ok && openedPrefix.data.playbackPath));
+        for (const lane of intermediate!.lanes) {
+          expect(lane.audioSrc).toBeNull();
+          expect(lane.frames.map(row => row.frameIndex)).toEqual([32, 33]);
+          for (const row of lane.frames) {
+            const captured = await readFile(path.resolve(directory, decodeURIComponent(row.src)));
+            expect(decodeRgbaPng(captured)).toMatchObject({ width: 2, height: 2 });
+          }
+        }
+      }
       if (renderedTimes.length === workBeforePriority + 49) {
         prefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
         openedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
@@ -507,8 +523,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     const initialPlayer = await readFile(openedPrefix.data.playbackPath as string, 'utf8');
     expect(initialPlayer).toContain('可先看 F20–F31；完整范围至 F34');
     const tail = await openedTail;
-    expect(tail?.afterFrame).toBe(31);
-    expect(tail?.lanes.map(row => row.frames.map(frame => frame.frameIndex))).toEqual(Array.from({ length: 4 }, () => [32, 33, 34]));
+    expect(intermediateTails).toHaveLength(testAudio ? 0 : 1);
+    expect(tail?.afterFrame).toBe(testAudio ? 31 : 33);
+    expect(tail?.lanes.map(row => row.frames.map(frame => frame.frameIndex)))
+      .toEqual(Array.from({ length: 4 }, () => testAudio ? [32, 33, 34] : [34]));
     const openingDirectory = path.dirname(String(openedPrefix.data.playbackPath));
     const fromOpening = (relative: string) => path.resolve(openingDirectory, decodeURIComponent(relative));
     for (const row of tail!.lanes) {

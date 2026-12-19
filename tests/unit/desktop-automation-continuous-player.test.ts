@@ -14,7 +14,7 @@ async function withComparisonPlayer(test: (player: {
   receiveTail: (update: RehearsalPlaybackTail | null) => void;
   decodeBoundary: (count?: number, error?: boolean) => void;
   overlayDraws: { source: string | null; alpha: number }[];
-}) => void | Promise<void>, pictured = false, opening = false) {
+}) => void | Promise<void>, pictured = false, opening = false, silentOpening = false) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
@@ -24,9 +24,9 @@ async function withComparisonPlayer(test: (player: {
     }));
     const file = await writeContinuousComparison(directory, 24, [
       { label: '原版', frames: frames('original') },
-      { label: '候选', frames: frames('candidate'), audioPath: path.join(directory, 'audition.wav'),
+      { label: '候选', frames: frames('candidate'), audioPath: silentOpening ? undefined : path.join(directory, 'audition.wav'),
         ...(pictured && { alignment: { alignedFrames: [{ frameIndex: 23, timeMs: 958, deltaMs: 125 }], unmatchedReference: [], unmatchedCandidate: [] } }) },
-      { label: '第二候选', frames: frames('alternate'), audioPath: path.join(directory, 'alternate.wav') },
+      { label: '第二候选', frames: frames('alternate'), audioPath: silentOpening ? undefined : path.join(directory, 'alternate.wav') },
     ], () => undefined, undefined, undefined, opening ? { endFrame: 29 } : undefined);
     const html = await readFile(file, 'utf8');
     const doc = view.document;
@@ -73,7 +73,7 @@ async function withComparisonPlayer(test: (player: {
         get naturalHeight() { return image.complete ? 72 : 0; },
         getAttribute(name: string) { return name === 'src' ? image.src || null : null; },
         hasAttribute(name: string) { return name === 'src' && !!image.src; },
-        removeAttribute(name: string) { if (name === 'src') image.src = ''; },
+        removeAttribute(name: string) { if (name === 'src') { image.src = ''; readyImages.delete(image); } },
       } as unknown as HTMLImageElement;
       pendingImages.push(image);
       return image;
@@ -490,3 +490,75 @@ it.each(['prefix-audible', 'tail-only-audio'])('keeps the soundtrack handoff aft
     expect(audio.getAttribute('src')).toBe('complete.wav');
     expect(audio.currentTime).toBe(8 / 24);
   }, false, true));
+
+it('plays a silent common append before the final range without rewinding', () =>
+  withComparisonPlayer(({ seek, play, frame, status, advance, receiveTail, decodeBoundary }) => {
+    const silent = (afterFrame: number, frameIndex: number, more?: true): RehearsalPlaybackTail => ({
+      afterFrame, ...(more && { more }),
+      lanes: Array.from({ length: 3 }, () => ({
+        frames: [{ frameIndex, src: 'frame-' + frameIndex + '.png', region: null }], audioSrc: null,
+      })),
+    });
+    play();
+    advance(380);
+    expect(frame()).toBe('F27');
+    expect(status()).toBe('正在补齐后续画格…');
+    receiveTail(silent(27, 28, true));
+    decodeBoundary(2);
+    expect(frame()).toBe('F27');
+    decodeBoundary(1);
+    expect(frame()).toBe('F28');
+    expect(seek.max).toBe('8');
+    advance(100);
+    expect(frame()).toBe('F28');
+    expect(status()).toBe('正在补齐后续画格…');
+    receiveTail(silent(28, 29));
+    decodeBoundary();
+    expect(frame()).toBe('F29');
+    expect(seek.max).toBe('9');
+  }, false, true, true));
+
+it('serializes the final silent append behind an intermediate frame still decoding', () =>
+  withComparisonPlayer(({ seek, play, frame, advance, receiveTail, decodeBoundary }) => {
+    play();
+    advance(380);
+    const packet = (afterFrame: number, more?: true): RehearsalPlaybackTail => ({
+      afterFrame, ...(more && { more }), lanes: Array.from({ length: 3 }, () => ({
+        frames: [{ frameIndex: afterFrame + 1, src: 'still.png', region: null }], audioSrc: null,
+      })),
+    });
+    receiveTail(packet(27, true));
+    receiveTail(packet(28));
+    expect(seek.max).toBe('7');
+    decodeBoundary();
+    expect(frame()).toBe('F28');
+    expect(seek.max).toBe('8');
+    decodeBoundary();
+    expect(frame()).toBe('F28');
+    expect(seek.max).toBe('9');
+    advance(50);
+    expect(frame()).toBe('F29');
+  }, false, true, true));
+
+it('keeps both decoded boundaries ready when silent appends arrive well ahead of a paused cursor', () =>
+  withComparisonPlayer(({ view, frame, play, advance, receiveTail, decodeBoundary }) => {
+    const packet = (afterFrame: number, more?: true): RehearsalPlaybackTail => ({
+      afterFrame, ...(more && { more }), lanes: Array.from({ length: 3 }, () => ({
+        frames: [{ frameIndex: afterFrame + 1, src: 'still-' + (afterFrame + 1) + '.png', region: null }], audioSrc: null,
+      })),
+    });
+    receiveTail(packet(27, true));
+    decodeBoundary();
+    receiveTail(packet(28));
+    decodeBoundary();
+    expect(frame()).toBe('F20');
+    const allLanesVisible = () => [...view.document.querySelectorAll('canvas[aria-label="原景"]')]
+      .every(row => !row.hasAttribute('hidden'));
+    play();
+    advance(8 / 24 * 1000 + 2);
+    expect(frame()).toBe('F28');
+    expect(allLanesVisible()).toBe(true);
+    advance(1 / 24 * 1000 + 2);
+    expect(frame()).toBe('F29');
+    expect(allLanesVisible()).toBe(true);
+  }, false, true, true));

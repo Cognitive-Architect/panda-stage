@@ -1,9 +1,9 @@
 import { BrowserWindow, shell } from 'electron';
 import path from 'node:path';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
-import type { RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
+import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 
-export async function openRehearsalPlayer(file: string, tail?: () => Promise<RehearsalPlaybackTail | null>, editor?: BrowserWindow): Promise<string> {
+export async function openRehearsalPlayer(file: string, tail?: RehearsalPlaybackSource, editor?: BrowserWindow): Promise<string> {
   if (!tail) return shell.openPath(file);
   const window = new BrowserWindow({
     width: 1120, height: 780, show: false,
@@ -30,8 +30,9 @@ export async function openRehearsalPlayer(file: string, tail?: () => Promise<Reh
   if (window.isDestroyed()) return '';
   window.show();
   // A closed viewer never cancels the job or affects another open viewer.
-  void tail().catch(() => null).then(update => {
+  const deliver = (update: RehearsalPlaybackTail | null) => {
     if (!window.isDestroyed()) window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_TAIL, update);
-  }).catch(() => { /* Closed while delivering. */ });
+  };
+  void tail(deliver).catch(() => null).then(deliver).catch(() => { /* Closed while delivering. */ });
   return '';
 }
