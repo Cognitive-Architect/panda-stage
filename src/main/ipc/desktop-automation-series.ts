@@ -433,6 +433,11 @@ export function createDesktopAutomationSeries(options: {
       .update([stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')).digest('hex') : undefined;
   };
 
+  // Linked episodes persist a real path; a live editor can use a Windows short
+  // path or a junction spelling. Project IDs alone do not authorize a scope.
+  const canonicalEditorRoot = (root: string) =>
+    path.isAbsolute(root) ? realpath(root).catch(() => undefined) : undefined;
+
   const matchedEditor = (scope: WorkbenchPerformanceScope) => {
     const live = options.readLiveOpeningSnapshot?.(scope.projectRoot);
     return live && live.project.id === scope.projectId && live.revision === scope.revision &&
@@ -461,9 +466,11 @@ export function createDesktopAutomationSeries(options: {
 
   async function listSearchRanges(current: Project, currentRoot: string) {
     await tail;
+    const editorRoot = await canonicalEditorRoot(currentRoot);
+    if (!editorRoot) return [];
     const { series } = await read();
     return series.flatMap(row => {
-      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, currentRoot));
+      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
       if (!work) return [];
       const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work.episodeId;
       return row.resources.flatMap(resource => {
@@ -492,10 +499,12 @@ export function createDesktopAutomationSeries(options: {
 
   async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string) {
     await tail;
+    const editorRoot = await canonicalEditorRoot(currentRoot);
+    if (!editorRoot) return null;
     const series = (await read()).series.find(item => item.id === request.seriesId);
     const resource = series?.resources.find(row => row.id === request.resourceRecordId);
     const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
-    const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, currentRoot));
+    const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, editorRoot));
     if (!series || !resource || !episode || !work || !resource.sourcePin) return null;
     const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work?.episodeId;
     if (resource.recommendationExclusions?.some(scoped)) return null;
@@ -517,10 +526,7 @@ export function createDesktopAutomationSeries(options: {
     const store = await read();
     const editor = workbench && matchedEditor(workbench);
     if (workbench && !editor) return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
-    // link-episode stores a real path. An open editor can present a Windows short
-    // path or a junction spelling; do not equate nearby paths or Project IDs alone.
-    const editorRoot = workbench && path.isAbsolute(workbench.projectRoot)
-      ? await realpath(workbench.projectRoot).catch(() => undefined) : undefined;
+    const editorRoot = workbench ? await canonicalEditorRoot(workbench.projectRoot) : undefined;
     if (workbench && !matchedEditor(workbench)) {
       return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
     }
