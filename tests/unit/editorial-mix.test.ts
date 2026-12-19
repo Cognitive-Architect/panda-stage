@@ -57,8 +57,10 @@ describe('editorial sound buses', () => {
       id, name: bus, bus, assetId: tone, startMs: 4500, endMs: 5100, offsetMs: 0, gain: 1,
     });
     const effects = id('12'), ambient = id('13');
+    const priorClips = sequence.audioMix?.clips;
+    if (!priorClips) throw new Error('The fixture must include the authored music bed.');
     const mixed = saveEditorialSequence(project, { ...sequence, audioMix: { ...sequence.audioMix,
-      clips: [...sequence.audioMix!.clips, extra(effects, 'effects'), extra(ambient, 'ambience')],
+      clips: [...priorClips, extra(effects, 'effects'), extra(ambient, 'ambience')],
     } });
     const groups = selectExportAudioGroups(mixed);
     const all = groups.flatMap(group => group.clips);
