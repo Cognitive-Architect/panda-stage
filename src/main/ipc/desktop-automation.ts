@@ -1,4 +1,4 @@
-import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject,
+import { createProductionRecoveryStore, productionCopyProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -1472,6 +1472,12 @@ export async function startDesktopAutomation(options: {
         const live = production.get(productionKey(operationId, 'generation' in command ? command.generation : undefined));
         const sameLive = live && sameProductionSession(live.session, command.session);
         const durableSubmit = command.name === 'production.submit' && command.durable;
+        if (durableSubmit && live && (!sameLive || !live.recovery)) {
+          // A settled non-durable receipt is still the sole owner of its ID.
+          // Changing persistence mode is not authorization to start it again.
+          reply(failure(sameLive ? 'INVALID_REQUEST' : 'NOT_FOUND', 'This operation already owns a receipt. Read its original status.'));
+          return;
+        }
         const start = durableSubmit || command.name === 'production.resume';
         const historical = (command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') &&
           (!sameLive || command.name === 'production.cancel' && live.recovery && live.result);
@@ -1556,10 +1562,15 @@ export async function startDesktopAutomation(options: {
                     reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
                     return;
                   }
+                  const baseline = units.some(unit => 'revise' in unit)
+                    ? await savedProductionProject(scope.root, command.session.projectId) : undefined;
                   journal = { version: 1, operationId, root: await productionRoot(scope.root), projectId: command.session.projectId,
                     signature: createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex'),
                     baseRevision: command.expectedRevision, plan: { units }, status: 'active',
-                    units: units.map(unit => ({ id: unit.id, state: 'pending' })) };
+                    units: units.map(unit => {
+                      const baselineDigest = baseline && 'revise' in unit ? productionRevisionBaseline(baseline, unit.revise) : undefined;
+                      return { id: unit.id, state: 'pending', ...(baselineDigest ? { baselineDigest } : {}) };
+                    }) };
                 }
                 if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');
                 journal.status = 'active';

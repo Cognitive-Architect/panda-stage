@@ -85,10 +85,17 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
   const laterDialogue = new DialogueService().create(editorProjectStore.getSnapshot()!.project, {
     shotId: IDS.shot, speakerType: 'narrator', text: '待续作', pointTimeMs: 800,
   });
-  await projects.save(root, laterDialogue);
+  const withIndependentDialogue = new DialogueService().create(laterDialogue, {
+    shotId: IDS.shot, speakerType: 'narrator', text: '独立待续作', pointTimeMs: 1400,
+  });
+  await projects.save(root, withIndependentDialogue);
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const laterId = laterDialogue.shots[0]!.dialogues.find(line => line.id !== dialogueId)!.id;
-  script.units[3] = unit('independent', { kind: 'dialogue-text', dialogueId: laterId }, '继续独立部分', ['settled']);
+  const independentId = withIndependentDialogue.shots[0]!.dialogues.find(line => line.id !== dialogueId && line.id !== laterId)!.id;
+  script.units[2] = unit('dependent', { kind: 'dialogue-text', dialogueId: independentId }, '不能执行', ['lost']);
+  script.units[3] = unit('changed', { kind: 'dialogue-text', dialogueId: laterId }, '旧候选不得覆盖人工修改', ['settled']);
+  script.units.push(unit('changed-dependent', { kind: 'dialogue-text', dialogueId: independentId }, '不能依附冲突继续', ['changed']),
+    unit('independent', { kind: 'dialogue-text', dialogueId: independentId }, '继续独立部分', ['settled']));
 
   let wire = await openWire();
   try {
@@ -101,7 +108,9 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
       .toMatchObject({ data: { status: 'running' } });
     wire.close();
     const current = (await projects.openReadOnly(root)).project;
-    await projects.save(root, { ...current, name: '重启前人工修订' });
+    await projects.save(root, { ...current, name: '重启前人工修订', shots: current.shots.map(shot => ({ ...shot,
+      dialogues: shot.dialogues.map(line => line.id === laterId ? { ...line, text: '断线后人工修改' } : line),
+    })) });
     editorProjectStore.clear();
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     withhold = false;
@@ -113,6 +122,8 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
         { id: 'settled', state: 'verified' },
         { id: 'lost', state: 'unknown', original: { requestId: sent[1]!.requestId } },
         { id: 'dependent', state: 'pending' },
+        { id: 'changed', state: 'unknown', conflict: 'target-changed' },
+        { id: 'changed-dependent', state: 'pending' },
         { id: 'independent', state: 'pending' },
       ],
     } });
@@ -128,7 +139,8 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
     expect(reopened.shots[0]!.name).toBe('已保存');
     expect(reopened.shots[0]!.dialogues).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: dialogueId, text: '未知回执已经写入' }),
-      expect.objectContaining({ id: laterId, text: '继续独立部分' }),
+      expect.objectContaining({ id: laterId, text: '断线后人工修改' }),
+      expect.objectContaining({ id: independentId, text: '继续独立部分' }),
     ]));
     expect(await wire.run('production.cancel', prior)).toMatchObject({ data: { status: 'cancelled', eligible: [] } });
     wire.close();

@@ -3,6 +3,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/structured-script-input';
+import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
 import type { Project } from '../../domain/models/project';
@@ -41,7 +42,7 @@ const journalSchema = z.strictObject({
   plan: ProductionScriptSchema.refine(plan => typeof plan !== 'string'),
   status: z.enum(['active', 'stopped', 'cancelled']),
   units: z.array(z.strictObject({ id: UnitId, state: UnitState,
-    step: Step.optional(), proof: Proof.optional(),
+    step: Step.optional(), proof: Proof.optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
     original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
 }).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
   new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
@@ -109,6 +110,28 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
 
+// Hash the declared native write target, not the Project/revision. Other
+// dialogues and metadata may legitimately change while the editor is offline.
+export function productionRevisionBaseline(project: Project, revision: DirectorUnitRevision): string | undefined {
+  const { target, shotId } = revision;
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || shot.sharedSceneLink) return undefined;
+  if (target.kind === 'shot-title') return digest(shot.name);
+  if (target.kind === 'dialogue-text') {
+    const line = shot.dialogues.find(row => row.id === target.dialogueId);
+    return line && digest([line.text, line.audioClipId, line.preparedAudio,
+      shot.dialogueAnchors?.filter(row => row.dialogueId === line.id) ?? []]);
+  }
+  const layer = shot.layers.find(row => row.id === target.layerId);
+  if (!layer || target.timeMs >= shot.durationMs) return undefined;
+  const base = {
+    'transform.offsetX': layer.x, 'transform.offsetY': layer.y, 'transform.rotationDeg': layer.rotationDeg,
+    'transform.scaleX': layer.scaleX, 'transform.scaleY': layer.scaleY,
+  }[target.property];
+  return digest([layer.source, base, layer.shotMotion?.tracks.filter(track =>
+    track.target.kind === 'layer' && track.property === target.property) ?? []]);
+}
+
 export async function productionCopyProof(root: string, projectId: string, jobId: string): Promise<Extract<ProductionRecoveryProof, { kind: 'copy' }>> {
   const canonical = await productionRoot(root);
   const file = path.join(canonical, PROJECT_FILE_NAME);
@@ -159,7 +182,16 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
 export async function inspectProductionRestart(journal: ProductionRecoveryJournal, project: Project,
   readDirector: (reviewId: string) => Promise<DirectorReceipt>) {
     const steps = new Map<string, ProductionRecoveryStep>();
-    const units = await Promise.all(journal.units.map(async row => {
+    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
+    const units = await Promise.all(journal.units.map(async (row, index) => {
+      const unit = plan[index];
+      const conflict = row.state === 'pending' && unit && 'revise' in unit &&
+        (!row.baselineDigest || row.baselineDigest !== productionRevisionBaseline(project, unit.revise));
+      if (conflict) {
+        steps.set(row.id, { id: row.id, status: 'blocked' });
+        return { id: row.id, state: 'unknown' as const,
+          conflict: row.baselineDigest ? 'target-changed' as const : 'baseline-unavailable' as const };
+      }
       const verified = row.state === 'settled' && row.step && row.proof && recoveryAliasesExist(row.step, project) &&
         await verifyProductionRecoveryProof(row.proof, project,
         readDirector);
@@ -175,7 +207,6 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         ...(row.original ? { original: row.original } : {}) };
 
     }));
-    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
     const canContinue = new Set(units.filter(row => row.state === 'verified' && row.step?.status === 'succeeded').map(row => row.id));
     const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
       if (units.find(row => row.id === unit.id)?.state !== 'pending' ||
