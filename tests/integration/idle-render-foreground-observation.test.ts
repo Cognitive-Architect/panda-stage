@@ -63,8 +63,9 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
       expect(loaded.jobId).toBe(request.jobId);
       const x = loaded.project.shots.find(shot => shot.id === request.shotId)?.layers[0]?.x;
       if (x === undefined) throw Error('missing frozen layer position');
-      return { ...request, width: 2, height: 2, pngBytes: encodeRgbaPng({ width: 2, height: 2,
-        data: Uint8Array.from({ length: 16 }, (_, i) => [x, request.frameIndex, 0, 255][i % 4]!) }) };
+      const png = encodeRgbaPng({ width: 2, height: 2,
+        data: Uint8Array.from({ length: 16 }, (_, i) => [x, request.frameIndex, 0, 255][i % 4]!) });
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) };
     },
     cancelJob: id => { cancelled.push(id); return true; },
   };
