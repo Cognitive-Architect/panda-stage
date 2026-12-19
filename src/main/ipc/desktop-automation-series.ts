@@ -17,6 +17,7 @@ import {
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
+import { inspectGenesisAsset, type GenesisAssetHealth } from '../services/genesis-asset-health';
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
 import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
@@ -358,7 +359,7 @@ function matchesRecommendationScope(scope: NonNullable<Resource['approval']>['sc
 }
 
 function performanceEvidence(project: Project, resource: Resource,
-  performance: NonNullable<Resource['selection']>) {
+  performance: NonNullable<Resource['selection']>, dependencies?: Set<string>) {
   if (resource.kind !== 'character-action') return undefined;
   const shot = project.shots.find(item => item.id === performance.shotId);
   const layer = shot?.layers.find(item => item.id === performance.layerId);
@@ -378,6 +379,7 @@ function performanceEvidence(project: Project, resource: Resource,
     ...[...look.animations].map(id => ({ kind: 'animation' as const, id })),
   ]);
   for (const asset of assets) look.assets.add(asset.id);
+  if (dependencies) for (const id of look.assets) dependencies.add(id);
   const versions = new Map(project.assets.filter(asset => look.assets.has(asset.id)).map(asset => [asset.id, asset.sha256]));
   const { actions, importProvenance, name: actorName, ...performer } = actor;
   const { name: layerName, ...occurrence } = layer;
@@ -1051,12 +1053,13 @@ export function createDesktopAutomationSeries(options: {
     const active = await verify(episode);
     if (active.status !== 'verified') return reject('无法核对当前分集的已保存版本。');
     const seriesRef = fingerprint(series.id);
-    const refFor = (source: Project, owner: Episode, row: Resource, targetEpisodeId?: string): SeriesPerformanceHandoffRef | undefined => {
+    const refFor = (source: Project, owner: Episode, row: Resource, targetEpisodeId?: string,
+      dependencies?: Set<string>): SeriesPerformanceHandoffRef | undefined => {
       if (row.kind !== 'character-action' || !row.sourcePin || resourceEvidence(source, row).status !== 'verified' ||
           row.recommendationExclusions?.some(scope => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetEpisodeId)) return;
       const permission = approvalsOf(row).find(approval => approval.scope.kind === 'series' && approval.performance?.usage === 'example' &&
         approval.performance.styleChoice?.motive !== 'constraint' && approval.performanceHash &&
-        performanceEvidence(source, row, approval.performance) === approval.performanceHash);
+        performanceEvidence(source, row, approval.performance, dependencies) === approval.performanceHash);
       if (!permission?.performance || !permission.performanceHash) return;
       const { shotId, layerId, eventId, startMs, endMs } = permission.performance;
       const layer = source.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
@@ -1066,7 +1069,7 @@ export function createDesktopAutomationSeries(options: {
       // Deliberately rebuild the packet; paths, free-text notes and asset bytes never enter it.
       return { projectId: source.id, actionId: row.resourceId, shotId, layerId, eventId, startMs, endMs,
         definitionHash: row.sourcePin.definitionHash, performanceHash: permission.performanceHash,
-        identityRef: fingerprint(bindings[0]!.identityId) };
+        identityRef: fingerprint(bindings[0]!.identityId), recordRef: fingerprint(row.id) };
     };
     if (command.action === 'prepare-performance-handoff') {
       const rows = command.resourceRecordIds.map(id => {
@@ -1081,6 +1084,7 @@ export function createDesktopAutomationSeries(options: {
     if (seriesRef !== command.packet.seriesRef) return reject('交接清单不是本系列。');
     const verified = new Map<string, ReturnType<typeof verify>>([[episode.episodeId, Promise.resolve(active)]]);
     const rows = [];
+    const checkedMedia = new Map<string, GenesisAssetHealth>();
     for (const ref of command.packet.performances) {
       const owners = series.episodes.filter(row => row.projectId === ref.projectId);
       const source = owners[0];
@@ -1089,8 +1093,10 @@ export function createDesktopAutomationSeries(options: {
       if (!check) verified.set(source.episodeId, check = verify(source));
       const sourceProject = await check;
       if (sourceProject.status !== 'verified') { rows.push({ reference: ref, status: 'missing-source' }); continue; }
+      const dependencies = new Set<string>();
       const records = series.resources.filter(row => row.episodeId === source.episodeId && row.resourceId === ref.actionId &&
-        JSON.stringify(refFor(sourceProject.project, source, row, episode.episodeId)) === JSON.stringify(ref));
+        fingerprint(row.id) === ref.recordRef &&
+        JSON.stringify(refFor(sourceProject.project, source, row, episode.episodeId, dependencies)) === JSON.stringify(ref));
       if (records.length !== 1) { rows.push({ reference: ref, status: records.length ? 'ambiguous-source' : 'stale-or-not-approved' }); continue; }
       const targetCharacters = new Set(series.bindings.filter(row => row.episodeId === episode.episodeId &&
         row.kind === 'character' && fingerprint(row.identityId) === ref.identityRef).flatMap(binding => [
@@ -1100,6 +1106,23 @@ export function createDesktopAutomationSeries(options: {
       ]));
       if (targetCharacters.size !== 1) {
         rows.push({ reference: ref, status: targetCharacters.size ? 'ambiguous-target' : 'missing-target' });
+        continue;
+      }
+      // Use the same dependencies as the approved selection. Check each at most
+      // once per preview, without putting paths or file contents in the packet.
+      const mediaIssues = [];
+      const assets = new Map(sourceProject.project.assets.map(asset => [asset.id, asset]));
+      for (const assetId of dependencies) {
+        const key = ref.projectId + '/' + assetId;
+        const asset = assets.get(assetId);
+        const health = checkedMedia.get(key) ?? (asset ? await inspectGenesisAsset(sourceProject.root, asset) : 'missing');
+        checkedMedia.set(key, health);
+        if (health !== 'ready') mediaIssues.push({ assetId, health });
+      }
+      if (mediaIssues.length) {
+        const status = mediaIssues.some(item => item.health === 'missing') ? 'missing-media'
+          : mediaIssues.some(item => item.health === 'damaged') ? 'damaged-media' : 'unverified-media';
+        rows.push({ reference: ref, status, mediaIssues });
         continue;
       }
       rows.push({ reference: ref, status: 'mapping-ready', resourceRecordId: records[0]!.id, characterId: [...targetCharacters][0] });
@@ -1241,7 +1264,7 @@ export function createDesktopAutomationSeries(options: {
     const collectStyle = (resource: Resource, approval: Approval) => {
       const performance = approval.performance;
       const choice = performance?.styleChoice;
-      if (!style || approval.scope.kind !== 'style' || approval.scope.label !== style || !performance || !choice || !approval.note) return;
+      if (!style || approval.scope.kind !== 'style' || approval.scope.label !== style || !performance || !choice?.purpose || !approval.note) return;
       const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
       const key = JSON.stringify([comparable(choice.purpose), comparable(performance.conditions)]);
       let group = styleGroups.get(key);

@@ -12,8 +12,10 @@ const fields = [
   ['workaround', '这次如何绕开', 800], ['remaining', '下次还要核什么', 800],
 ] as const;
 
+export type FeedbackDraftState = 'clean' | 'dirty' | 'busy';
+
 export function ProductionFeedbackDraft({ projectId, instanceId, operationId, generation, onEditingChange }: {
-  projectId: string; instanceId: number; operationId: string; generation?: string; onEditingChange: (editing: boolean) => void;
+  projectId: string; instanceId: number; operationId: string; generation?: string; onEditingChange: (state: FeedbackDraftState) => void;
 }) {
   const [draft, setDraft] = useState<FeedbackDraft['fields']>(empty);
   const [saved, setSaved] = useState<FeedbackDraft['fields']>(empty);
@@ -24,8 +26,8 @@ export function ProductionFeedbackDraft({ projectId, instanceId, operationId, ge
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const epoch = useRef(0);
-  useEffect(() => () => { epoch.current++; onEditingChange(false); }, [onEditingChange]);
-  useEffect(() => { onEditingChange(dirty || busy); }, [dirty, busy, onEditingChange]);
+  useEffect(() => () => { epoch.current++; onEditingChange('clean'); }, [onEditingChange]);
+  useEffect(() => { onEditingChange(busy ? 'busy' : dirty ? 'dirty' : 'clean'); }, [dirty, busy, onEditingChange]);
   const selectable = z.uuid().safeParse(operationId).success && (!generation || z.uuid().safeParse(generation).success);
   function update(change: Partial<FeedbackDraft['fields']>) {
     setDraft(previous => ({ ...previous, ...change }));

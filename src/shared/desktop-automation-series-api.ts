@@ -110,7 +110,7 @@ const performanceRange = performanceSelection.refine(item => item.startMs < item
 const performanceContext = performanceSelection.extend({
   reasonAuthor: label, conditions: label, usage: z.enum(['example', 'counterexample']),
   styleChoice: z.strictObject({
-    purpose: label, motive: z.enum(['intentional', 'constraint']), exception: label.optional(),
+    purpose: label.optional(), motive: z.enum(['intentional', 'constraint']), exception: label.optional(),
   }).optional(),
 }).refine(item => item.startMs < item.endMs, 'Expected a nonempty selected range.');
 const recommendationScope = z.discriminatedUnion('kind', [
@@ -140,7 +140,7 @@ export interface SeriesStyleSuggestion {
 }
 const handoffRef = z.strictObject({
   projectId: z.uuid(), actionId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid(),
-  startMs: clock, endMs: clock, definitionHash, performanceHash: reviewHash, identityRef: reviewHash,
+  startMs: clock, endMs: clock, definitionHash, performanceHash: reviewHash, identityRef: reviewHash, recordRef: reviewHash.optional(),
 }).refine(({ startMs, endMs }) => startMs < endMs);
 export const SeriesPerformanceHandoffPacketSchema = z.strictObject({
   version: z.literal(1), seriesRef: reviewHash, performances: z.array(handoffRef).min(1).max(8),

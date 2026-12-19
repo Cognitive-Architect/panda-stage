@@ -3,7 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
+import { frameTimeMs as exportTime } from '../../../src/shared/export-types';
 import { ProjectSchema, evaluateShotAtTime } from '../../../src/domain';
+import { hasSharedFollowAnchor } from '../../../src/domain/services/FootContactAlignment';
 import { rehearseComicPerfCue } from '../../../src/domain/services/ComicPerfCueService';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../../src/domain/services/EditorialTransitionChoiceService';
 import { editorialView } from '../../../src/domain/selectors/editorialClock';
@@ -30,6 +33,18 @@ function projectWithPunchline() {
 const trigger = { dialogueId: say, token: '三千八', offsetFrames: 2, durationFrames: 4 };
 
 describe('comic beats in the formal Shot', () => {
+  it('shows single-frame visibility and expression cues on the same export frame', () => {
+    const cue = { ...trigger, offsetFrames: 1, durationFrames: 1 };
+    const hidden = rehearseComicPerfCue(projectWithPunchline(), IDS.shot, { cue,
+      target: { kind: 'visibility', layerId: IDS.layerAsset, visible: false } });
+    const project = rehearseComicPerfCue(hidden, IDS.shot, { cue,
+      target: { kind: 'expression', layerId: IDS.layerChar, expressionId: IDS.expressionAngry } });
+    const samples = [12, 13, 14].map(frame => evaluateExportShotAtTime(project, project.shots[0]!, exportTime(frame)).layers);
+    expect(samples.map(layers => layers.find(row => row.id === IDS.layerAsset)?.visible)).toEqual([true, false, true]);
+    expect(samples.map(layers => layers.find(row => row.id === IDS.layerChar)?.currentExpressionId))
+      .toEqual([IDS.expressionNormal, IDS.expressionAngry, IDS.expressionNormal]);
+  });
+
   it('reverts the temporary expression on the authored frame without changing dialogue or source layer', () => {
     const project = projectWithPunchline();
     const next = rehearseComicPerfCue(project, IDS.shot, { cue: trigger,
@@ -55,6 +70,17 @@ describe('comic beats in the formal Shot', () => {
   });
 });
 
+it('requires one common reference frame and the same actor across all three projected takes', () => {
+  const left = { frameIndex: 20 }, right = { frameIndex: 22 };
+  const a = { characterId: IDS.character, alignedFrames: [left, { frameIndex: 21 }, right] };
+  const b = { characterId: IDS.character, alignedFrames: [left, null, null] };
+  const c = { characterId: IDS.character, alignedFrames: [null, null, right] };
+  expect(hasSharedFollowAnchor([a, b, c])).toBe(false);
+  const shifted = { ...c, alignedFrames: [right, null, null] };
+  expect(hasSharedFollowAnchor([a, b, shifted])).toBe(true);
+  expect(hasSharedFollowAnchor([a, b, { ...shifted, characterId: randomUUID() }])).toBe(false);
+});
+
 describe('one scoped cross-shot transition choice', () => {
   const sequenceId = randomUUID(), left = randomUUID(), right = randomUUID(), last = randomUUID(),
     cross = randomUUID(), separate = randomUUID();
@@ -62,6 +88,8 @@ describe('one scoped cross-shot transition choice', () => {
     const project = projectWithPunchline();
     return ProjectSchema.parse({ ...project, editorialSequences: [{ id: sequenceId, name: '正片',
       occurrences: [left, right, last].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })),
+      markers: [{ id: randomUUID(), occurrenceId: last, timeMs: 2200, label: '第三镜击掌' },
+        { id: randomUUID(), timeMs: 2200, label: '绝对节拍' }],
       audioMix: { clips: [{ id: separate, assetId: asset, name: '后镜手修', bus: 'effects', startMs: 2200, endMs: 2300,
         gain: 1, offsetMs: 0 }] },
     }] });
@@ -79,6 +107,8 @@ describe('one scoped cross-shot transition choice', () => {
       const initialized = await disk.create(root, { name: '舞台' });
       const project = { ...fixture(), id: initialized.project.id };
       const planned = planEditorialTransitionChoice(project, input);
+      expect(planned.project.editorialSequences![0]!.markers?.map(row => row.timeMs)).toEqual([2040, 2200]);
+      expect(planEditorialTransitionChoice(planned.project, input).project).toBe(planned.project);
       expect(planned.timing).toMatchObject({ startMs: 840, endMs: 1000, transitionMs: 160 });
       expect(resolveEditorialAudioMix(editorialView(planned.project, sequenceId))?.clips).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: cross, startMs: 790, endMs: 1060 }),
@@ -92,6 +122,7 @@ describe('one scoped cross-shot transition choice', () => {
       const restoredChoice = JSON.parse(JSON.stringify(planned.choice));
       const reversed = applyEditorialTransitionChoice(manual, restoredChoice, true).project;
       expect(reversed.shots).toEqual(project.shots);
+      expect(reversed.editorialSequences![0]!.markers).toEqual(project.editorialSequences![0]!.markers);
       expect(reversed.editorialSequences![0]!.audioMix?.clips).toEqual([expect.objectContaining({ id: separate, gain: 0.5 })]);
       expect(reversed.editorialSequences![0]!.occurrences[1]!.transitionIn).toBeUndefined();
       expect(applyEditorialTransitionChoice(reversed, restoredChoice, false).project.editorialSequences).toEqual(manual.editorialSequences);
@@ -129,6 +160,11 @@ describe('one scoped cross-shot transition choice', () => {
       expect(run({ kind: 'transition.apply', choice: planned.data.choice, preview: true })).toMatchObject({ ok: true });
       expect(editorProjectStore.getSnapshot()!.revision).toBe(before);
       expect(run({ kind: 'transition.apply', choice: planned.data.choice })).toMatchObject({ ok: true });
+      const applied = editorProjectStore.getSnapshot()!;
+      const repeat = run({ kind: 'transition.plan', input });
+      if (!repeat.ok) throw new Error(repeat.message);
+      expect(run({ kind: 'transition.apply', choice: repeat.data.choice })).toMatchObject({ ok: true });
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(applied.revision);
       expect(run({ kind: 'transition.apply', choice: planned.data.choice, reverse: true }, before)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     } finally { editorProjectStore.clear(); }
   });

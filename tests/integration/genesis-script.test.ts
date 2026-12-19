@@ -1388,6 +1388,24 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
     const revisionScript = TWO_SHOTS.replace('来练习。', '只换成收据。').replace('再见。', '别改这句。');
     const update = { sourceId: source.id, sourceRevision: compare, blocks: { '1': first.id, '2': second.id },
       dialogues: { '1': first.dialogues[0]!.id } };
+    // Dialogue IDs are local to each Shot. Only first/X and second/Y are linked.
+    const x = first.dialogues[0]!.id;
+    const y = second.dialogues[0]!.id;
+    const shared = { ...reopened, shots: reopened.shots.map(shot => shot !== second ? shot : { ...shot,
+      dialogues: [{ ...shot.dialogues[0]!, endMs: 500 }, { ...shot.dialogues[0]!, id: x, startMs: 500, endMs: 1000 }] }),
+      genesisScriptSources: [{ ...source, adaptation: { ...source.adaptation!, links: [source.adaptation!.links[0]!,
+        { ...source.adaptation!.links[0]!, block: 2, dialogueOrdinal: 2 }] },
+        adaptationBindings: [source.adaptationBindings![0]!, { index: 1, shotId: second.id, dialogueId: y }],
+        shots: source.shots.map(shot => shot.shotId !== second.id ? shot : { ...shot,
+          dialogues: [{ ...shot.dialogues[0]!, endMs: 500 }, { ...shot.dialogues[0]!, dialogueId: x, startMs: 500, endMs: 1000 }] }),
+      }] };
+    const cross = scripts.plan({ ...revisionCapture, project: shared, script: revisionScript,
+      update: { ...update, dialogues: { '2': x } } });
+    if (!cross.ok) throw new Error(cross.message);
+    expect(cross.update?.rows).toContainEqual(expect.objectContaining({
+      kind: 'dialogue', shotId: second.id, targetId: x, status: 'retained',
+    }));
+    expect(cross.update?.changed).toBe(false);
     const revision = scripts.plan({ ...revisionCapture, script: revisionScript, update });
     if (!revision.ok) throw new Error(revision.message);
     if (!revision.update?.changed) throw new Error(JSON.stringify(revision.update?.rows));
@@ -1407,6 +1425,15 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
     expect(onDisk.shots.find(row => row.id === second.id)).toEqual(second);
     expect(onDisk.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe('只换成收据。');
     await sync();
+    const v3 = { ...compare, version: 'v3', replacements: adaptation.excerpts };
+    expect(readMuseAdaptation(onDisk, { ...query, compare: v3 })?.impact).toMatchObject({
+      fromVersion: 'v2', changedExcerptKeys: ['ledger'], suggestedShotIds: [first.id],
+      rows: [{ shotId: first.id, sourceVersion: 'v2' }],
+    });
+    expect(readMuseAdaptation(onDisk, query)?.impact?.rows).toMatchObject([{ shotId: second.id, sourceVersion: 'v1' }]);
+    const restored = scripts.plan({ ...capture(), script: TWO_SHOTS, update: { ...update, sourceRevision: v3 } });
+    if (!restored.ok) throw new Error(restored.message);
+    expect(restored.update?.changedShotIds).toEqual([first.id]);
     const replay = scripts.plan({ ...capture(), script: revisionScript, update });
     expect(replay).toMatchObject({ ok: true, update: { changed: false, replayed: true, createdShotIds: [] } });
     const { withdrawScriptRework } = await import('../../src/domain/scene/scriptReworkWithdrawal');
@@ -1415,10 +1442,14 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
     expect(withdrawn.applied).toBeGreaterThan(0);
     expect(withdrawn.project.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe(first.dialogues[0]?.text);
     expect(withdrawn.project.shots.find(row => row.id === second.id)).toEqual(second);
+    expect(readMuseAdaptation(withdrawn.project, query)?.impact).toMatchObject({
+      fromVersion: 'v1', suggestedShotIds: [first.id],
+    });
     const changed = { ...onDisk, shots: onDisk.shots.map(shot => shot.id !== first.id ? shot
       : { ...shot, dialogues: shot.dialogues.map(line => ({ ...line, text: '独立手修。' })) }) };
     editorProjectStore.open(root, ProjectSchema.parse(changed));
-    expect(queryDesktopProject(sessionId, query, { ...guard, instanceId: editorProjectStore.getProjectInstanceId()!,
+    const v4 = { ...compare, version: 'v4', replacements: [{ key: 'ledger', at, text: '她翻出一本日记。' }] };
+    expect(queryDesktopProject(sessionId, { ...query, compare: v4 }, { ...guard, instanceId: editorProjectStore.getProjectInstanceId()!,
       revision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true, data: {
       impact: { suggestedShotIds: [], rows: [expect.objectContaining({ disposition: 'keep-manual' }), expect.any(Object)] },
     } });

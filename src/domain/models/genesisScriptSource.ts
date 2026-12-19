@@ -1,4 +1,4 @@
-import { MuseAdaptationSchema, MuseSavedBindingsSchema } from './museAdaptation';
+import { MuseAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -7,6 +7,7 @@ import { IdSchema } from './common';
 const TimeSchema = z.number().int().nonnegative();
 const ScriptDialogueBaselineSchema = z.object({
   dialogueId: IdSchema,
+  sourceRevision: MuseSourceRevisionSchema.optional(),
   text: z.string(),
   startMs: TimeSchema,
   endMs: TimeSchema,

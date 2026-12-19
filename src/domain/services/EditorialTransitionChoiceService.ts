@@ -58,7 +58,14 @@ function applyChoice(project: Project, choice: EditorialTransitionChoice, revers
   const clips = choice.clipId && (wanted.clip || oldClip) ? oldClip
     ? sequence.audioMix!.clips!.flatMap(row => row.id === oldClip.id ? wanted.clip ? [wanted.clip] : [] : [row])
     : [...(sequence.audioMix?.clips ?? []), wanted.clip!] : sequence.audioMix?.clips;
-  const next = saveEditorialSequence(project, { ...sequence, occurrences,
+  // Only placement changes here. Preserve the exact local offset even for retimed shots.
+  const offsets = new Map(placements.map((row, i) => [row.occurrence.id, row.startMs - original[i]!.startMs]));
+  const markers = sequence.markers?.map(marker => {
+    const offset = marker.occurrenceId && offsets.get(marker.occurrenceId);
+    return offset ? { ...marker, timeMs: marker.timeMs + offset } : marker;
+  });
+  const next = stableReceiptJson(expected) === stableReceiptJson(wanted) ? project
+    : saveEditorialSequence(project, { ...sequence, occurrences, markers,
     ...(choice.clipId ? { audioMix: { ...sequence.audioMix, clips } } : {}) });
   return { project: next, timing: { startMs: right.startMs, endMs: left.endMs, transitionMs: right.transitionMs,
     totalDurationMs: durationMs, outgoing: { startMs: left.startMs, endMs: left.endMs },

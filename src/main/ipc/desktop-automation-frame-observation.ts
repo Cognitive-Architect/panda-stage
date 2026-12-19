@@ -6,7 +6,7 @@ import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources,
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
-import { alignFootContacts, footContactObservation, type FootContactObservation } from '../../domain/services/FootContactAlignment';
+import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
@@ -320,7 +320,7 @@ type Batch = {
   intermediatePlayback?: Promise<number>;
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
-  continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
+  continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
     borrowedFrames?: Map<number, Job>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack;
     audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
@@ -773,10 +773,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     };
     const reusableFollowMethod = !batch.invalidated && batch.status === 'completed' && batch.followMethod &&
       batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path) &&
-      description.candidates.every(lane => {
+      hasSharedFollowAnchor(description.candidates.map(lane => ({
+        characterId: batch.continuousRows?.get(lane.id)?.characterId,
+        alignedFrames: 'alignment' in lane ? lane.alignment?.alignedFrames : undefined,
+      }))) && description.candidates.every(lane => {
         const regions = batch.continuousRows?.get(lane.id)?.regions;
-        return 'alignment' in lane && lane.alignment?.alignedFrames.some(Boolean) &&
-          lane.completedFrames === batch.continuousFrames?.length &&
+        return lane.completedFrames === batch.continuousFrames?.length &&
           regions?.length === batch.continuousFrames?.length && regions?.every(Boolean);
       }) ? batch.followMethod : undefined;
     const reviewGroups = batch.audit && batch.status !== 'running'
@@ -1420,7 +1422,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (sound) continuous.auditAudio = readAuditAudioClock(target, preview.fps, sound);
               }
               if (!priorityOnly && batch.alignment) {
-                continuous.contacts = footContactObservation(preview, target, batch.alignment.layerId, times[0]!, times.at(-1)!);
+                const { layerId } = batch.alignment;
+                const source = target.layers.find(layer => layer.id === layerId)?.source;
+                continuous.characterId = source?.kind === 'character' ? source.characterId : undefined;
+                continuous.contacts = footContactObservation(preview, target, layerId, times[0]!, times.at(-1)!);
               }
               const healthy = new Set([...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.shotTimeMs));
               // Preserve the caller's priority order without changing returned order.

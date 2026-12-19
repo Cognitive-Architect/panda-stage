@@ -1,4 +1,6 @@
 import { stableReceiptJson as snapshot } from './stable-receipt-json';
+import { museSourceDialogueScope } from './museAdaptation';
+import type { MuseAdaptationReportQuery } from '../models/museAdaptation';
 import { preserveShotTakes } from '../services/ShotTakeService';
 import { readShotTake, rehearsalChanges } from '../services/RehearsalChanges';
 import { ScriptReworkReceiptSchema, type ScriptReworkReceipt, type ScriptReworkScope } from '../models/scriptRework';
@@ -36,6 +38,7 @@ export interface GenesisScriptUpdateRequest {
   /** Explicit opt-in; never estimates over an authored duration or recording. */
   readonly reestimateDialogueTiming?: boolean;
   readonly scope?: ScriptReworkScope;
+  readonly sourceRevision?: MuseAdaptationReportQuery['compare'];
   /** Main supplies the digest of the exact input for replay-safe explicit adds. */
   readonly revisionKey?: string;
 }
@@ -493,13 +496,16 @@ export type MissingDialogueRecording = { shotId: string; dialogueId: string; cli
 export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerformancePlan,
   request: GenesisScriptUpdateRequest, missingRecording?: MissingDialogueRecording): GenesisScriptUpdatePlan {
   const source = project.genesisScriptSources?.find(item => item.id === request.sourceId);
-  const scope = request.scope;
+  const sourceEdit = request.sourceRevision
+    ? museSourceDialogueScope(project, request.sourceId, request.sourceRevision) : undefined;
+  const scope = sourceEdit?.scope ?? request.scope;
   const properties = new Set(scope?.properties ?? []);
   const inList = (list: readonly string[] | undefined, id: string | null | undefined) => !list || !!id && list.includes(id);
   const within = (start: number | null | undefined, end: number | null | undefined) =>
     !scope?.window || start != null && end != null && start >= scope.window.startMs && end <= scope.window.endMs;
   const includesProperty = (property: string) => !properties.size || properties.has(property);
-  const operationKey = scope ? scope.operationId ?? snapshot([request.revisionKey ?? fresh.rawInput, scope,
+  const operationKey = scope ? scope.operationId ?? snapshot([request.revisionKey ?? fresh.rawInput,
+    request.sourceRevision ? ['source', request.sourceRevision.version] : scope,
     request.blocks, request.dialogues, request.performances, request.selected]) : undefined;
   let receiptId: string | undefined;
   let replayed = false;
@@ -521,6 +527,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     const prior = source.reworkReceipts?.find(receipt => receipt.operationKey === operationKey);
     if (prior) { receiptId = prior.id; replayed = true; return result(project); }
   }
+  if (sourceEdit && !sourceEdit.targets.length)
+    throw Error('No affected retained Dialogue is available for an automatic scope; inspect the source impact first.');
   if (!fresh.blocks.length && fresh.parsed.sceneParseIssues.length) {
     rows.push({ key: 'script', kind: 'shot', status: 'conflict', label: '解析剧本', shotId: null, targetId: null,
       details: fresh.parsed.sceneParseIssues.map(issue => issue.message) });
@@ -774,7 +782,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         ? classify({ startMs: baseline.startMs, endMs: baseline.endMs }, timing(actual), incomingTime)
         : 'noop'];
       const issues: string[] = [];
-      const inDialogueScope = !scope || includesProperty('dialogue') &&
+      const targetEvidence = sourceEdit?.targets.find(row => row.shotId === found && row.dialogueId === lineId);
+      const inDialogueScope = !scope || includesProperty('dialogue') && (!sourceEdit || !!targetEvidence) &&
         inList(scope.layerIds, actual.speakerLayerId) && inList(scope.dialogueIds, lineId) &&
         within(actual.startMs, actual.endMs) && (!timingRequested || within(incomingTime.startMs, incomingTime.endMs));
       const lockedSpeaker = scope && currentShot.layers.some(layer => layer.id === actual.speakerLayerId && layer.locked);
@@ -812,7 +821,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
             const current = shotAt(next, found)!;
             next = patchShot(next, { ...current, dialogues: current.dialogues.map(line => line.id === lineId ? { ...line, speakerLayerId: null } : line) });
           }
-          if (statuses[0] === 'update') baseline.text = desired.text;
+          if (statuses[0] === 'update') {
+            baseline.text = desired.text;
+            if (targetEvidence) baseline.sourceRevision = targetEvidence.revision;
+          }
           if (mapped) Object.assign(baseline, mapped);
           applied = true;
         } catch (error) { issues.push(errorText(error)); }

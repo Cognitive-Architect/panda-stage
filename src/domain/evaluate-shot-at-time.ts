@@ -681,6 +681,9 @@ export function evaluateLayerPreTrackState(
   const graphicTimeMs = animation && isFlaGraphicDefinition(animation)
     ? graphicFrameTimeMs ?? timeMs
     : timeMs;
+  // A floor-rounded export sample can be 1 ms before its authored frame.
+  // Only discrete switches use that frame boundary. Motion keeps its original clock.
+  const switchTimeMs = graphicFrameTimeMs ?? graphicTimeMs;
   const resolvedTimeLink = animationSource
     ? resolveLayerAnimationTimeLink(shot, layer)
     : { status: 'none' as const };
@@ -747,7 +750,7 @@ export function evaluateLayerPreTrackState(
       continue;
     }
     if (event.type === 'visibility') {
-      if (graphicTimeMs >= event.startMs) visible = event.visible;
+      if (switchTimeMs >= event.startMs) visible = event.visible;
       continue;
     }
     // Future events (timeMs before the event starts) must not participate
@@ -755,7 +758,7 @@ export function evaluateLayerPreTrackState(
     // (or the state produced by earlier events) instead of overwriting it
     // with `from`. Events whose start has passed keep contributing — for
     // timeMs > endMs `rawProgress` resolves to 1, applying the final state.
-    if (graphicTimeMs < event.startMs) {
+    if ((event.type === 'expression' ? switchTimeMs : graphicTimeMs) < event.startMs) {
       continue;
     }
     const span = Math.max(1, event.endMs - event.startMs);
@@ -781,7 +784,7 @@ export function evaluateLayerPreTrackState(
         break;
       }
       case 'expression': {
-        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, graphicTimeMs)) {
+        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, switchTimeMs)) {
           const resolved = resolveExpressionState(
             project,
             layer,
@@ -1453,7 +1456,8 @@ function evaluatePreparedShot(
       ...(characterBonePose?.length ? { characterBonePose } : {}),
       assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
       currentExpressionId:
-        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs && activeExpressionBake(event, layer, timeMs))
+        layerEvents.some((event) => event.type === 'expression' && event.startMs <= (options?.graphicFrameTimeMs ?? timeMs) &&
+          activeExpressionBake(event, layer, options?.graphicFrameTimeMs ?? timeMs))
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),

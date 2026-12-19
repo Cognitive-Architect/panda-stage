@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rename, rm, symlink } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -16,7 +16,15 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const projects = new ProjectService();
     const root = path.join(folder, 'episode.pandastage');
     const created = await projects.create(root, { name: '话剧试镜' });
-    const project = graphicFaceProject();
+    const fixture = graphicFaceProject();
+    const image = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>';
+    const sha256 = createHash('sha256').update(image).digest('hex');
+    const project = ProjectSchema.parse({ ...fixture,
+      assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + path.basename(asset.relativePath),
+        ...(asset.sha256 ? { sha256 } : {}) })),
+      animations: fixture.animations.map(animation => 'kind' in animation && animation.kind === 'fla-graphic'
+        ? { ...animation, frames: animation.frames.map(frame => ({ ...frame, sha256 })) } : animation),
+    });
     const actor = project.characters[0]!;
     if (actor.mode !== 'single-image') throw new Error('Expected single-image fixture');
     const actionId = randomUUID();
@@ -223,7 +231,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const shotSelection = (index: number) => ({ ...selection, eventId: occasions[index]!.id,
       startMs: occasions[index]!.startMs + 100, endMs: occasions[index]!.startMs + 300 });
     const recordStyle = async (id: string, index: number, motive: 'intentional' | 'constraint',
-      usage: 'example' | 'counterexample' = 'example') => {
+      usage: 'example' | 'counterexample' = 'example', purpose = '慢慢揭晓') => {
       const selected = shotSelection(index);
       await data({ action: 'save-resource', resource: { ...resource, id, selection: selected } });
       const proof = await data({ action: 'review-performance', resourceRecordId: id });
@@ -231,13 +239,15 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
         expectedPerformanceHash: proof.performanceHash as string,
         approval: { ...styledApproval, note: '理由 ' + id, performance: {
           ...selected, conditions: '避免突然特写', reasonAuthor: motive === 'intentional' ? 'Director' : 'Assistant',
-          usage, styleChoice: { purpose: '慢慢揭晓', motive, ...(usage === 'counterexample' ? { exception: '对方已正面发现' } : {}) },
+          usage, styleChoice: { ...(purpose ? { purpose } : {}), motive, ...(usage === 'counterexample' ? { exception: '对方已正面发现' } : {}) },
         } } });
     };
     const wish = () => data({ action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle: '机器人戏' });
     await recordStyle('style-1', 0, 'intentional');
     await recordStyle('style-alias', 0, 'intentional');
     await recordStyle('style-forced', 2, 'constraint');
+    await recordStyle('forced-no-purpose', 2, 'constraint', 'example', '');
+    expect((await wish()).recommendations).not.toContainEqual(expect.objectContaining({ resourceRecordId: 'forced-no-purpose' }));
     expect(await wish()).toMatchObject({ styleSuggestions: [] });
     await recordStyle('style-2', 1, 'intentional');
     await recordStyle('style-counter', 3, 'intentional', 'counterexample');
@@ -267,12 +277,16 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await projects.save(otherRoot, receiver);
     await data({ action: 'bind', binding: { episodeId: 'e1', identityId: 'shared-actor', objectId: actor.id, label: '原演员', kind: 'character' } });
     const chosen = shotSelection(0);
-    await data({ action: 'save-resource', resource: { ...resource, id: 'handoff-picked', selection: chosen } });
-    const proof = await data({ action: 'review-performance', resourceRecordId: 'handoff-picked' });
-    await data({ action: 'approve-resource', resourceRecordId: 'handoff-picked',
-      expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
-      approval: { scope: { kind: 'series' }, director: 'Director', note: '私有理由，不应打包', performance: { ...performance, ...chosen } },
-    });
+    for (const id of ['handoff-picked', 'handoff-alias']) {
+      await data({ action: 'save-resource', resource: { ...resource, id, selection: chosen } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: id });
+      await data({ action: 'approve-resource', resourceRecordId: id,
+        expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
+        approval: { scope: { kind: 'series' }, director: 'Director', note: '私有理由，不应打包', performance: { ...performance, ...chosen } },
+      });
+    }
+    await mkdir(path.join(moved, 'assets'), { recursive: true });
+    for (const item of current.assets) if (item.id !== IDS.assetBg) await writeFile(path.join(moved, item.relativePath), image);
     const manifest = await data({ action: 'prepare-performance-handoff', episodeId: 'e1',
       resourceRecordIds: ['handoff-picked', 'style-1'], shareMetadata: true });
     expect(manifest).toMatchObject({ blocked: ['style-1'], includesMedia: false, wroteProject: false });
@@ -289,10 +303,24 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await series(check, receivingScope)).toMatchObject({ ok: true, data: {
       rows: [{ status: 'mapping-ready', resourceRecordId: 'handoff-picked', characterId: actor.id }], wroteProject: false,
     } });
+    const portrait = path.join(moved, current.assets.find(item => item.id === IDS.assetChar)!.relativePath);
+    await rm(portrait);
+    expect(await series(check, receivingScope)).toMatchObject({ ok: true, data: {
+      rows: [{ status: 'missing-media', mediaIssues: [{ assetId: IDS.assetChar, health: 'missing' }] }],
+    } });
+    await writeFile(portrait, image);
     const otherVersion = { ...packet, performances: packet.performances.map(row => ({ ...row, performanceHash: 'f'.repeat(64) })) };
     expect(await series({ ...check, packet: otherVersion }, receivingScope)).toMatchObject({ ok: true, data: {
       rows: [{ status: 'stale-or-not-approved' }],
     } });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'handoff-picked' });
+    expect(await series(check, receivingScope)).toMatchObject({ ok: true, data: {
+      rows: [{ status: 'stale-or-not-approved' }],
+    } });
+    const alias = await data({ action: 'prepare-performance-handoff', episodeId: 'e1',
+      resourceRecordIds: ['handoff-alias'], shareMetadata: true });
+    expect(await series({ ...check, packet: SeriesPerformanceHandoffPacketSchema.parse(alias.packet) }, receivingScope))
+      .toMatchObject({ ok: true, data: { rows: [{ status: 'mapping-ready', resourceRecordId: 'handoff-alias' }] } });
     expect(await readFile(path.join(otherRoot, 'project.json'), 'utf8')).toBe(receiverBefore);
   } finally {
     await rm(folder, { recursive: true, force: true });

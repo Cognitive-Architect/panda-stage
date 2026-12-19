@@ -1,6 +1,7 @@
 import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
+import type { FeedbackDraftState } from './ProductionFeedbackDraft';
 import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -45,10 +46,13 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
         const packet = SeriesPerformanceHandoffPacketSchema.parse(JSON.parse(incoming));
         const result = await send(editor, { ...base, action: 'preview-performance-handoff', packet });
         const labels: Record<string, string> = { 'mapping-ready': '身份及版本已核对，可走正式跨工程借入',
+          'missing-media': '缺少素材', 'damaged-media': '素材损坏或版本不符', 'unverified-media': '素材未能核对',
           'missing-source': '本机缺原工程', 'missing-target': '目标角色未绑定', 'ambiguous-source': '原工程或场记不唯一',
           'ambiguous-target': '目标身份不唯一', 'stale-or-not-approved': '版本不符或不再获准' };
-        const rows = result.rows as { status: string }[];
-        setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (labels[row.status] ?? row.status)).join('；'));
+        const rows = result.rows as { status: string; mediaIssues?: { assetId: string; health: string }[] }[];
+        const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
+        setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
+          (mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
       } else if (selectedId) {
         const result = await send(editor, { ...base, action: 'prepare-performance-handoff',
           resourceRecordIds: [selectedId], shareMetadata: true });
@@ -73,6 +77,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const [draftState, setDraftState] = useState<FeedbackDraftState>('clean');
   const [links, setLinks] = useState<Selection[]>();
   const [linkIndex, selectLink] = useState(0);
   const [eventId, selectEvent] = useState('');
@@ -213,7 +218,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           expectedPerformanceHash: reviewed.performanceHash, approval: { director: director.trim(), note: reason.trim(),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
             performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
-              ...(scope === 'style' && stylePurpose.trim() && styleMotive ? { styleChoice: { purpose: stylePurpose.trim(), motive: styleMotive,
+              ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
+                ...(stylePurpose.trim() ? { purpose: stylePurpose.trim() } : {}),
                 ...(styleException.trim() ? { exception: styleException.trim() } : {}) } } : {}) },
           } });
       }
@@ -239,14 +245,27 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       setIssue(error instanceof Error ? error.message : String(error));
     } finally { setBusy(false); }
   }
+  async function closeNotes() {
+    const notes = dialog.current;
+    if (busy || draftState === 'busy' || !notes?.open) return;
+    if (draftState === 'dirty') {
+      notes.close();
+      const discard = await requestConfirm({ title: '放弃未保存的回访私稿？', danger: true,
+        description: '关闭后会丢失这次改动，已保存的私稿不受影响。', confirmLabel: '放弃并关闭', cancelLabel: '继续编辑' });
+      if (!notes.isConnected || dialog.current !== notes) return;
+      if (!discard) { notes.showModal(); return; }
+    }
+    onClose();
+  }
   const ready = !!link && !!event && valid && !!records && records.selectionKey === selectionKey && !busy && !snapshot.dirty;
   const named = ready && !!director.trim();
   const current = currentRecord;
   return <><dialog ref={dialog} className="performance-notes-dialog" aria-labelledby="performance-notes-title"
-    onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
-    <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy} onClick={onClose}>关闭</Button></header>
+    onCancel={e => { e.preventDefault(); void closeNotes(); }}>
+    <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy || draftState === 'busy'} onClick={() => void closeNotes()}>关闭</Button></header>
     {issue && <p role="alert">{issue}</p>}
-    <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId} />
+    <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId}
+      draftState={draftState} onDraftState={setDraftState} />
     {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
