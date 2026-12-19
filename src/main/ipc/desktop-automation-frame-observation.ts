@@ -17,6 +17,7 @@ import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises'
 import { closeSync, fstatSync, lstatSync, openSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, layerAttachmentWorldMatrix, prepareShotCamera,
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
@@ -304,6 +305,16 @@ type Batch = {
   frozenRequest?: string;
   sharedKey?: string;
   consumers?: Set<string>;
+  progress?: {
+    admittedAt: number;
+    projectionBuilds: number;
+    projectionReuses: number;
+    firstReadableFrameMs?: number;
+    prioritiesReadableMs?: number;
+    firstPlayableMs?: number;
+    fullReadyMs?: number;
+    settledMs?: number;
+  };
   reusableRenderScope?: string;
   reusableVariants?: Map<string, string>;
   reusableNativeChanges?: Map<string, string>;
@@ -334,6 +345,8 @@ type Batch = {
 };
 
 const OBSERVATION_IMAGE_BUDGET = 8 * 1024 * 1024;
+// The round scheduler holds at most one validated changed Shot per lane.
+const OBSERVATION_PROJECTION_BUDGET = 1024 * 1024;
 /** An explicit batch is one observation snapshot. Approved source bytes are
  * frozen on first use and shared only until this batch settles. */
 class FrozenObservationMedia implements ExportPreparationMediaReader {
@@ -529,6 +542,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if ('assessment' in owner) invalidateStaleContinuous(owner);
     owner.status = 'cancelled';
     if ('assessment' in owner) {
+      if (owner.progress) owner.progress.settledMs = Math.round(performance.now() - owner.progress.admittedAt);
       owner.frozenMedia.clear();
       owner.expiry = setTimeout(() => retireBatch(owner), retentionMs);
     } else {
@@ -704,6 +718,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
     const pictureRows = retainedAuditPicture(batch, retained);
     const prefix = verifiedPrefix(batch, retained);
+    const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
+      void _;
+      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence };
+    })(batch.progress);
     let priorityFramesReady = true;
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
@@ -714,7 +732,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ? retained.get(row.id)?.size === batch.continuousFrames?.length
       : row.job?.status === 'completed').length,
     reusedFrozenImageReads: batch.frozenMedia.hits, temporary: true, retentionMs,
-    mode: batch.mode,
+    mode: batch.mode, ...(progress && { progress }),
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
       playbackAvailable: Boolean(!batch.invalidated && batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
       ...(!gui && !batch.invalidated && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }),
@@ -1344,6 +1362,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaced.id;
     }
+    if (frameIndexes) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
     batches.set(batch.id, batch);
     if (sharedKey) {
       batch.consumers = new Set([batch.id]);
@@ -1379,26 +1398,82 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         ...rows('remainder'),
       ];
       const admitted = new Set<string>();
+      const projected = new Map<string, ReturnType<typeof projectVariant>>();
+      let projectionBudget = OBSERVATION_PROJECTION_BUDGET;
+      const progress = batch.progress;
+      const elapsed = () => Math.round(performance.now() - progress!.admittedAt);
+      const { shots: baseShots, ...baseCatalog } = frozenBaseline.project;
       function prepareVariant(variant: RehearsalObservationVariant) {
-        const { preview, target, plan, times } = projectVariant(variant, frozenBaseline);
+        const prior = projected.get(variant.id);
+        if (prior) {
+          if (progress) progress.projectionReuses++;
+          return prior;
+        }
+        if (progress) progress.projectionBuilds++;
+        const prepared = projectVariant(variant, frozenBaseline);
+        const { preview, target, plan, times } = prepared;
         const cost = delivery.width * delivery.height * times.length;
         if (!admitted.has(variant.id)) {
           if (!geometryOnly && cost > remainingPixels) throw new Error('This candidate exceeds the observation pixel budget.');
           if (!geometryOnly) remainingPixels -= cost;
           admitted.add(variant.id);
         }
-        return { preview, target, plan, times };
+        if (frameIndexes && (priority.size || prefixTimes) && projectionBudget > 0 &&
+            variant.changes.every(({ path }) => path[0] && 'field' in path[0] && path[0].field === 'shots' &&
+              path[1] && 'id' in path[1] && path[1].id === action.shotId)) {
+          const { shots: verifiedShots, ...verifiedCatalog } = preview;
+          // The projection has already passed the formal Project schema.
+          // Share unchanged validated branches; otherwise preserve the
+          // ordinary per-stage path rather than retaining a full Project copy.
+          if (verifiedShots.length === baseShots.length && isDeepStrictEqual(verifiedCatalog, baseCatalog) &&
+              verifiedShots.every((row, i) => row.id === baseShots[i]?.id &&
+                (row.id === target.id || isDeepStrictEqual(row, baseShots[i])))) {
+            const original = baseShots.find(row => row.id === target.id)!;
+            const frozenTarget = isDeepStrictEqual(target, original) ? original : target;
+            const bytes = frozenTarget === original ? 0 : Buffer.byteLength(JSON.stringify(frozenTarget));
+            if (bytes <= projectionBudget) {
+              projectionBudget -= bytes;
+              const stable = { preview: frozenTarget === original ? frozenBaseline.project : { ...frozenBaseline.project,
+                shots: baseShots.map(row => row.id === target.id ? frozenTarget : row) }, target: frozenTarget, plan, times };
+              projected.set(variant.id, stable);
+              return stable;
+            }
+          }
+        }
+        return prepared;
       }
+
+      function markFirstReadable(candidateId: string) {
+        if (progress && progress.firstReadableFrameMs === undefined && !batch.cancelling && !invalidateStaleContinuous(batch) &&
+            retainedContinuousFrames(batch, candidateId).size) progress.firstReadableFrameMs = elapsed();
+      }
+
+      function markPrioritiesReadable() {
+        if (progress && batch.priorityFrames?.length && !batch.cancelling && !invalidateStaleContinuous(batch) &&
+            batch.assessment.every(row => {
+              const retained = retainedContinuousFrames(batch, row.id);
+              return batch.priorityFrames!.every(frame => retained.has(frame));
+            })) progress.prioritiesReadableMs = elapsed();
+      }
+
       let releaseRendererReuse: (() => void) | undefined;
       try {
         if (invalidateStaleContinuous(batch)) return;
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
+        if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
         for (const entry of schedule) {
           if (batch.cancelling || invalidateStaleContinuous(batch)) break;
           if (entry.stage === 'publish') {
             // Publish an immutable playable prefix while capture continues.
             if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
-              try { await writePlayablePrefix(batch); } catch { /* Full playback is unaffected. */ }
+              try {
+                await writePlayablePrefix(batch);
+                if (progress && !batch.cancelling && !invalidateStaleContinuous(batch) && batch.prefixPlayback &&
+                    verifiedPrefix(batch, new Map(batch.assessment.map(row =>
+                      [row.id, retainedContinuousFrames(batch, row.id)] as const)))?.file) {
+                  progress.firstPlayableMs = elapsed();
+                }
+              } catch { /* Full playback is unaffected. */ }
               useIntermediate = Boolean(batch.prefixPlayback) && silentLanes.size === variants.length;
               if (!useIntermediate) signalIntermediate?.(0);
             }
@@ -1471,6 +1546,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 active = job;
                 job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace);
                 await job.completion;
+                markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
               }
               if (priorityOnly || stage === 'intermediate') continue;
@@ -1534,6 +1610,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             await job.completion;
           } catch (error) {
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
+          } finally {
+            if (priorityOnly && index === variants.length - 1) markPrioritiesReadable();
           }
         }
         if (silhouette && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -1634,6 +1712,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ? retainedContinuousFrames(batch, row.id).size : Number(row.job?.status === 'completed'));
         const completed = counts.filter(count => count === (frameIndexes?.length ?? 1)).length;
         const hasResults = counts.some(count => count > 0);
+        if (progress) {
+          const playback = !batch.cancelling && !batch.invalidated && batch.playback &&
+            verifiedFrameReader(batch.playback.owner)(batch.playback.path);
+          // A partial comparison HTML may be useful to inspect missing lanes,
+          // but is not a verified playable opening. Only the explicitly
+          // verified prefix (above) or the complete matching lanes count.
+          if (playback && completed === variants.length && !batch.sheetError) {
+            progress.firstPlayableMs ??= elapsed();
+            progress.fullReadyMs = elapsed();
+          }
+          progress.settledMs = elapsed();
+        }
         batch.status = batch.cancelling ? 'cancelled'
           : silhouette ? silhouette.samples?.size === silhouette.times.length ? 'completed' : silhouette.samples?.size ? 'partial' : 'failed'
           : completed === variants.length && (!continuous || (batch.playback && !batch.sheetError)) ? 'completed' : hasResults ? 'partial' : 'failed';

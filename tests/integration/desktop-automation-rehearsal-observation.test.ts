@@ -58,7 +58,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') },
       { id: lateAudioId, kind: 'audio', name: 'Later SFX', relativePath: 'assets/late.wav',
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') }] : [])],
-    shots: [{ ...source.shots[0], backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
+    shots: [{ ...source.shots[0], durationMs: 6000, backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
       { id: audioClipId, name: 'SFX', assetId: audioId, role: 'sfx', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1 },
       { id: randomUUID(), name: 'Later SFX', assetId: lateAudioId, role: 'sfx',
         startMs: frameTimeMs(35, source.fps), endMs: 3000, offsetMs: 0, volume: 0.5 },
@@ -67,7 +67,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     layers: [{ ...source.shots[0]!.layers[2], depth: 0,
       shotMotion: { tracks: [{ target: { kind: 'layer', layerId: IDS.layerChar }, property: 'transform.offsetY',
         keys: [{ timeMs: 0, value: 0 }, { timeMs: frameTimeMs(31), value: 0 }, { timeMs: frameTimeMs(32), value: 4000 },
-          { timeMs: frameTimeMs(33), value: 0 }].map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
+          { timeMs: frameTimeMs(33), value: 0 }, { timeMs: frameTimeMs(110), value: 0 },
+          { timeMs: frameTimeMs(132), value: -220 }].map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
     }] }],
   });
   await mkdir(path.dirname(assetFile), { recursive: true });
@@ -518,6 +519,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(prioritized.jobId);
     onRenderedTime = undefined;
     expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
+      progress: { basis: 'main-admission-to-verified-artifacts', firstReadableFrameMs: expect.any(Number),
+        prioritiesReadableMs: expect.any(Number) },
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
         frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
     expect(firstDigest).toMatchObject({ ok: true, data: { status: 'running', imageReferences: 4,
@@ -525,6 +528,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ available: [{ startFrame: 27, endFrame: 27 }],
         missing: [{ startFrame: 20, endFrame: 26 }, { startFrame: 28, endFrame: 34 }] })) } });
     expect(prefix).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false,
+      progress: { firstPlayableMs: expect.any(Number) },
       prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i), prefixPlaybackPath: expect.any(String) } });
     expect(openedPrefix).toMatchObject({ ok: true, data: { playbackPath: expect.any(String) } });
     if (!openedPrefix?.ok) throw new Error('The playable prefix was not available during capture.');
@@ -570,7 +574,17 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     }
     const priorityResult = (await run('job.status', { jobId: prioritized.jobId })).data;
     expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,
-      priorityFrames: [27], priorityFramesReady: true });
+      priorityFrames: [27], priorityFramesReady: true,
+      progress: { projectionBuilds: 4, projectionReuses: testAudio ? 8 : 12,
+        firstReadableFrameMs: expect.any(Number), prioritiesReadableMs: expect.any(Number),
+        firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number), settledMs: expect.any(Number) },
+    });
+    const readiness = priorityResult.progress;
+    expect([readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+      readiness.fullReadyMs, readiness.settledMs]).toEqual([
+      readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+      readiness.fullReadyMs, readiness.settledMs,
+    ].sort((a, b) => a - b));
     const priorityWork = renderedTimes.slice(workBeforePriority);
     expect(priorityWork).toHaveLength(60);
     expect(priorityWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(27, project.fps)));
@@ -762,6 +776,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(damaged.jobId);
     const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
     expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
+    expect(damagedResult.progress).not.toHaveProperty('prioritiesReadableMs');
+    expect(damagedResult.progress).not.toHaveProperty('firstPlayableMs');
+    expect(damagedResult.progress).not.toHaveProperty('fullReadyMs');
     expect(damagedResult.candidates[0].missing).toEqual([{ startFrame: 27, endFrame: 27 }]);
     const damagedDigest = (await run('rehearsal.frame.summary', { ...summaryRequest, jobId: damaged.jobId, focusFrames: [27] })).data;
     expect(damagedDigest).toMatchObject({ status: 'partial', focusIncomplete: [27],
@@ -775,6 +792,36 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect((await run('job.status', { jobId: repairedPriority.jobId })).data)
       .toMatchObject({ status: 'completed', priorityFramesReady: true });
     expect(renderedTimes.slice(beforeRepair)).toEqual([frameTimeMs(27, project.fps)]);
+
+    // Flash F01.1 frame order: yield a readable four-version F121
+    // before any of the other 56 final window captures.
+    const flash = { ...prioritized, jobId: randomUUID(),
+      continuous: { startFrame: 114, endFrame: 128, priorityFrames: [121], previewInitialPlayback: true } };
+    const beforeFlash = renderedTimes.length;
+    let handoff: ReturnType<typeof observation.readPriorityFrame> | undefined;
+    onRenderedTime = () => {
+      if (renderedTimes.length === beforeFlash + 5) {
+        handoff = observation.readPriorityFrame(flash.jobId, root, session, revision, 121);
+        // Hold the fifth request until the four priority PNGs have actually
+        // traversed Main's public read path, not just been acknowledged.
+        return handoff.then(read => {
+          expect(read).toMatchObject({ ok: true, data: { frameIndex: 121,
+            rows: flash.candidateIds.map(id => ({ id, pngBase64: expect.any(String) })) } });
+        });
+      }
+    };
+    expect((await run('rehearsal', { session, action: flash })).ok).toBe(true);
+    await observation.whenSettled(flash.jobId);
+    onRenderedTime = undefined;
+    expect(handoff).toBeDefined();
+    const flashWork = renderedTimes.slice(beforeFlash);
+    expect(flashWork).toHaveLength(60);
+    expect(flashWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(121, project.fps)));
+    expect(flashWork.slice(4)).not.toContain(frameTimeMs(121, project.fps));
+    expect((await run('job.status', { jobId: flash.jobId })).data).toMatchObject({
+      status: 'completed', completedCandidates: 4, priorityFramesReady: true,
+      progress: { projectionBuilds: 4, projectionReuses: 12 },
+    });
 
     const afterId = randomUUID();
     const confirmAction = { kind: 'confirm' as const, setId: started.setId,
