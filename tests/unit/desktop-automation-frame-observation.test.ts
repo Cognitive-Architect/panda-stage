@@ -36,6 +36,7 @@ async function fixture(run: (setup: {
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
+  reopenProject(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
   waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>) {
@@ -58,6 +59,7 @@ async function fixture(run: (setup: {
     text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
   }] }).project;
   let revision = 8;
+  let instanceId = 1;
   const moveControl = (x: number) => {
     project = { ...project, shots: project.shots.map(shot => shot.id !== secondShotId ? shot : {
       ...shot, layers: shot.layers.map(layer => layer.id !== controlId ? layer : { ...layer, x }),
@@ -90,7 +92,7 @@ async function fixture(run: (setup: {
   };
   const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')));
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
-    : { project, revision, dirty: true, openInstanceId: 1 }, root, canLeaseRenderer, waitForRenderer);
+    : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer);
   const request: DesktopFrameObservationCommand = {
     name: 'observe.frames', jobId, shotId: secondShotId, expectedRevision: 8,
     session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
@@ -106,7 +108,7 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, renderer, loads, releaseJob, result, moveControl, readProject: () => project });
+    await run({ request, root, observation, renders, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -482,6 +484,80 @@ describe('formal desktop frame observation', () => {
         await observation.whenSettled(newId);
       }
     });
+  });
+
+  it.each(['all-borrowed', 'part-borrowed', 'reopened', 'current'] as const)(
+    'settles queued rehearsal reuse against its actual Project identity (%s)', async scenario => {
+      await fixture(async ({ observation, request, root, renderer, result, renders, moveControl, reopenProject, readProject }) => {
+        const setId = '10000000-0000-4000-8000-000000000134';
+        const attemptId = '10000000-0000-4000-8000-000000000135';
+        const variant = { id: setId, version: 1, label: '原版', changes: [] };
+        const base = { kind: 'observe' as const, setId, shotId: request.shotId, expectedRevision: request.expectedRevision,
+          jobId: secondJobId, candidateIds: [setId], output: request.output, continuous: { startFrame: 20, endFrame: 21 } };
+        expect(observation.requestRehearsal(base, request.session, root, [variant]).ok).toBe(true);
+        const original = await result(secondJobId);
+        expect(original).toMatchObject({ status: 'completed', playbackAvailable: true });
+        let release!: () => void;
+        const hold = new Promise<void>(resolve => { release = resolve; });
+        const render = renderer.renderFrame;
+        renderer.renderFrame = async incoming => { await hold; return render(incoming); };
+        try {
+          expect(observation.request(request, root).ok).toBe(true);
+          const attempt = { ...base, jobId: attemptId, continuous: { startFrame: 21,
+            endFrame: scenario === 'part-borrowed' ? 22 : 21, reuseOf: secondJobId } };
+          expect(data(observation.requestRehearsal(attempt, request.session, root, [variant])))
+            .toMatchObject({ status: 'running', queued: true });
+          if (scenario === 'reopened') reopenProject();
+          else if (scenario !== 'current') moveControl(410);
+          if (scenario !== 'current') {
+            expect(data(observation.inspect({ name: 'job.status', jobId: attemptId }))).toMatchObject({
+              queued: true, completedCandidates: 0, playbackAvailable: false, candidates: [{ completedFrames: 0 }],
+            });
+          }
+          release();
+          await result();
+          const settled = await result(attemptId);
+          if (scenario === 'current') {
+            expect(settled).toMatchObject({ status: 'completed', playbackAvailable: true, completedCandidates: 1 });
+          } else {
+            expect(settled).toMatchObject({ status: 'failed', playbackAvailable: false, completedCandidates: 0,
+              candidates: [{ status: 'failed', completedFrames: 0 }] });
+            expect(settled).not.toHaveProperty('playbackPath');
+            expect(observation.controls(attemptId, root, request.session, request.expectedRevision, 'open')).toMatchObject({ ok: false });
+          }
+          expect(renders.filter(frame => frame.shotLocalTimeMs === frameTimeMs(21, readProject().fps))).toHaveLength(1);
+          expect(renders.some(frame => frame.shotLocalTimeMs === frameTimeMs(22, readProject().fps))).toBe(false);
+          expect(await result(secondJobId)).toEqual(original);
+        } finally {
+          release();
+          await observation.whenSettled(attemptId);
+        }
+      });
+    });
+
+  it('does not start a stale continuous capture after an external renderer lease wait', async () => {
+    let available = false;
+    let unblock!: () => void;
+    let reached!: () => void;
+    const waiting = new Promise<void>(resolve => { reached = resolve; });
+    await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
+      const setId = '10000000-0000-4000-8000-000000000139';
+      try {
+        expect(observation.requestRehearsal({ kind: 'observe', setId, jobId, shotId: request.shotId,
+          expectedRevision: request.expectedRevision, candidateIds: [setId], output: request.output,
+          continuous: { startFrame: 20, endFrame: 21 },
+        }, request.session, root, [{ id: setId, label: '原版', version: 1, changes: [] }]).ok).toBe(true);
+        await waiting;
+        moveControl(412);
+        available = true;
+        unblock();
+        expect(await result()).toMatchObject({ status: 'failed', completedCandidates: 0, playbackAvailable: false });
+        expect(renders).toEqual([]);
+      } finally {
+        available = true;
+        unblock?.();
+      }
+    }, false, false, () => available, () => new Promise<void>(resolve => { unblock = resolve; reached(); }));
   });
 
   it('returns changing formal layer and camera trajectories without pixels while a PNG job owns the renderer', async () => {
