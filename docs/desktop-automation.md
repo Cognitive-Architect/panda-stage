@@ -276,10 +276,50 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 先用 `export.queue / provenance` 读取交付时刻，把需要返工的那条画面记录和返回的工程、序列、序列时刻、画面内容指纹一并组成 `locator`。不要仅按镜头 ID 定位：同一个镜头可在一条序列中出现多次，也可能取段、变速或倒放。不匹配当前工程的出镜、演法和剪辑时钟时，返工会拒绝，不会改到邻近出镜。指纹只覆盖解析后的原生镜头记录，不包含外部共用的角色定义、动作与画面素材；原成片以交付文件为准，预览和候选使用当前工程的关联资源。
 
-- `impact.rework.plan` 和 `impact.rework.apply` 都接收 `session`、`expectedRevision`、`locator`、`edit` 与可选的 `protectedRanges`。先试演；`plan` 可带 `preview:"original"` 或 `"candidate"` 打开当前工程附近出镜的正式预览，不保存工程。采纳时用同一版本和参数。回执含实际演法与更新后的定位；连续返工应从该定位继续。
+- `impact.rework.plan` 和 `impact.rework.apply` 都接收 `session`、`expectedRevision`、`locator`、`edit` 、必填的 `basis` 与可选的 `protected`。首次使用冻结交付定位时传 `basis:{kind:"frozen",jobId,timeMs}`（同一交付任务和时刻）；已重新观察当前保存版本后才用 `basis:{kind:"live-reviewed"}` 和本次现场定位。先试演；`plan` 可带 `preview:"original"` 或 `"candidate"` 打开当前工程附近出镜的正式预览，不保存工程。采纳时用同一版本和参数。回执含实际演法与更新后的定位；连续返工应从该定位继续。
 - `edit.kind:"sound"` 指定此出镜内直接混入的独立音效片段、原素材 ID（有冻结 SHA 时同时带上）和换入素材 ID。只换素材，不动片段位置、画面、桌与杯。组合嵌套、对白和已绑定驱动的声音不适合这样替换。交付的来源清单不是实际回听，请用原版和候选预览确认。
-- `edit.kind:"slap"` 指定真实的手部骨骼、桌面线、接触标记和关联撞击声、力度及可选偏移，只有明确允许才移动关联杯的反应。使用原生可编辑骨骼键和手部接触，不改未选演法。混合的私有动作、重叠的手部 IK 或无法验证接触的输入会拒绝。用 `protectedRanges` 提供须保留的开场或静默（序列时钟，可保护画面、声音或两者）。
+- `edit.kind:"slap"` 指定真实的手部骨骼、桌面线、接触标记和关联撞击声、力度及必填的 `delayFrames`（-3 到 3，保持不移填 0），只有明确允许才移动关联杯的反应。使用原生可编辑骨骼键和手部接触，不改未选演法。混合的私有动作、重叠的手部 IK 或无法验证接触的输入会拒绝。用 `protected` 提供须保留的开场或静默（序列时钟，可保护画面、声音或两者）。
 - GUI 可从交付队列的「查这一刻的来源」进入「返工这次出镜」。采纳生成新的原生镜头演法，仅固定到这一条出镜；原交付文件、原演法、其他出镜和邻镜不覆盖。支持正式编辑器撤销和重做。
+
+
+示例：替换为实际交付回执和工程中的对象编号。下例保护开门和随后的两秒静默，预览只改那次拍桌。确认采用时把 `name` 改为 `impact.rework.apply` 并移除 `preview`，沿用同一试演的版本与保护范围。进一步返工前，先查看采纳回执返回的新定位与当前画面，再更新 `locator`、`expectedRevision`，把 `basis` 改为 `{"kind":"live-reviewed"}`。
+
+```json
+{
+  "name": "impact.rework.plan",
+  "session": {
+    "sessionId": "20000000-0000-4000-8000-000000000001",
+    "projectId": "20000000-0000-4000-8000-000000000002",
+    "instanceId": 1
+  },
+  "expectedRevision": 3,
+  "basis": { "kind": "frozen", "jobId": "20000000-0000-4000-8000-000000000003", "timeMs": 43000 },
+  "locator": {
+    "projectId": "20000000-0000-4000-8000-000000000002",
+    "sequenceId": "20000000-0000-4000-8000-000000000004",
+    "occurrenceId": "20000000-0000-4000-8000-000000000005",
+    "shotId": "20000000-0000-4000-8000-000000000006",
+    "contentSha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "sequenceTimeMs": 43000, "sourceTimeMs": 5000, "startMs": 40500, "endMs": 44500,
+    "sourceInMs": 0, "sourceOutMs": 8000, "rate": 2, "reverse": false
+  },
+  "edit": {
+    "kind": "slap",
+    "actorLayerId": "20000000-0000-4000-8000-000000000007",
+    "handBoneId": "20000000-0000-4000-8000-000000000008",
+    "tableLayerId": "20000000-0000-4000-8000-000000000009",
+    "supportMarkId": "20000000-0000-4000-8000-000000000010",
+    "markerId": "20000000-0000-4000-8000-000000000011",
+    "cueId": "20000000-0000-4000-8000-000000000012",
+    "strength": "strong", "delayFrames": 1
+  },
+  "protected": [
+    { "label": "锁定开门", "kind": "both", "startMs": 0, "endMs": 2000 },
+    { "label": "两秒静默", "kind": "sound", "startMs": 2000, "endMs": 4000 }
+  ],
+  "preview": "candidate"
+}
+```
 
 ## 质检、画格、独立音轨与改动对照
 

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -18,7 +18,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DeliveryProvenanceResultSchema } from '../../src/shared/delivery-provenance';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { CLIP, CUP_EVENT, FIRST, impactReworkFixture, NEW_SOUND, PREVIOUS_SOUND, SECOND, SEQ } from '../helpers/impactReworkFixture';
@@ -150,3 +150,20 @@ it('traces a frozen 43 second output, auditions and applies an isolated take, th
     await rm(dir, { recursive: true, force: true });
   }
 }, 20_000);
+
+
+it('parses the documented frozen preview, adoption and reviewed continuation through the public command schema', async () => {
+  const doc = await readFile(new URL('../../docs/desktop-automation.md', import.meta.url), 'utf8');
+  const section = doc.split('## 从冻结交付只返工一次出镜')[1]?.split('## ')[0];
+  const raw = section?.match(/```json\r?\n([\s\S]*?)\r?\n```/u)?.[1];
+  if (!raw) throw new Error('Missing impact-rework example.');
+  const frozen = DesktopAutomationSocketCommandSchema.parse(JSON.parse(raw));
+  if (frozen.name !== 'impact.rework.plan') throw new Error('Expected documented preview.');
+  expect(frozen.basis.kind).toBe('frozen');
+  expect(frozen.protected).toHaveLength(2);
+  const { preview, ...accepted } = frozen;
+  expect(preview).toBe('candidate');
+  expect(DesktopAutomationSocketCommandSchema.parse({ ...accepted, name: 'impact.rework.apply' }).name).toBe('impact.rework.apply');
+  expect(DesktopAutomationSocketCommandSchema.parse({ ...accepted, name: 'impact.rework.apply', expectedRevision: 4,
+    basis: { kind: 'live-reviewed' } }).name).toBe('impact.rework.apply');
+});
