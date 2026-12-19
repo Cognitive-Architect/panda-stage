@@ -35,7 +35,7 @@ export const ObservationReachProbeSchema = z.strictObject({
 });
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
-export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid() })
+export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional() })
   .refine(({ tipLayerId, torsoLayerId }) => tipLayerId !== torsoLayerId, 'Choose distinct ordinary image layers.');
 export type ObservationSilhouetteProbe = z.infer<typeof ObservationSilhouetteProbeSchema>;
 

@@ -27,7 +27,10 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     await writeFile(asset, image);
     const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
       assets: [{ ...base.assets[0], relativePath: 'assets/picture.png', sha256: createHash('sha256').update(image).digest('hex'), width: 1, height: 1 }], shots: [{
-        ...base.shots[0], backgroundLayerId: null, layers: [tip, torso, front], timelineEvents: [], dialogues: [], audioClips: [],
+        ...base.shots[0], backgroundLayerId: null, layers: [tip, torso, front], timelineEvents: [tip, torso, front].map(layer => ({
+          id: randomUUID(), type: 'move', layerId: layer.id, startMs: 0, endMs: 42,
+          from: { x: layer.x, y: layer.y }, to: { x: layer.x + 1, y: layer.y }, easing: 'linear',
+        })), dialogues: [], audioClips: [],
       }] });
     const persisted = JSON.stringify(project);
     let snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
@@ -49,7 +52,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         observedLayers.push(layerIds);
         if (observedLayers.length === 1) await held;
         const data = new Uint8Array(captured.width * captured.height * 4);
-        data[3] = 255;
+        const x = layerIds.includes(torso.id) ? 0 : (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
+        data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
           pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
       },
@@ -57,8 +61,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     };
     const observations = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(temp)), args => args === root ? snapshot : null, temp);
     const cmd = DesktopFrameObservationCommandSchema.parse({ name: 'observe.frames', session: { sessionId: randomUUID(), projectId: project.id, instanceId: 1 },
-      jobId: randomUUID(), expectedRevision: 2, shotId: IDS.shot, samples: { kind: 'times', timesMs: [0] },
-      silhouetteProbe: { tipLayerId: tip.id, torsoLayerId: torso.id } });
+      jobId: randomUUID(), expectedRevision: 2, shotId: IDS.shot, samples: { kind: 'times', timesMs: [0, 42] },
+      silhouetteProbe: { tipLayerId: tip.id, torsoLayerId: torso.id, includeProtrusion: true } });
     expect(observations.request(cmd, root)).toMatchObject({ ok: true, data: { status: 'running', measuredSamples: 0 } });
     const nextId = randomUUID();
     expect(observations.request({ ...cmd, jobId: nextId }, root)).toMatchObject({
@@ -68,13 +72,21 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     expect(observations.inspect({ name: 'job.cancel', jobId: nextId })).toMatchObject({ ok: true, data: { accepted: true, status: 'cancelled' } });
     resume();
     await observations.whenSettled(cmd.jobId);
-    expect(observations.request(cmd, root)).toMatchObject({ ok: true, data: { status: 'completed', measuredSamples: 1,
-      frameSamples: [{ shotTimeMs: 0, status: 'measured', tipPixels: 1, torsoPixels: 1, outsideTorsoPixels: 0, visibleAlphaFraction: 0 }] } });
-    expect(observedLayers).toEqual([[tip.id], [torso.id], [front.id]]);
+    expect(observations.request(cmd, root)).toMatchObject({ ok: true, data: { status: 'completed', measuredSamples: 2,
+      protrusionBasis: 'native-pixel-centers',
+      peakAmongMeasuredSamples: { shotTimeMs: 42, protrusionPx: 2, farthestTipPixel: { x: 2, y: 0 } },
+      frameSamples: [0, 42].map((shotTimeMs, i) => ({ shotTimeMs, status: 'measured', tipPixels: 1, torsoPixels: 1,
+        outsideTorsoPixels: 1, visibleAlphaFraction: 0, protrusionPx: i + 1, farthestTipPixel: { x: i + 1, y: 0 } })) } });
+    expect(observedLayers).toEqual([[tip.id], [tip.id], [torso.id], [torso.id], [front.id], [front.id]]);
     const captured = (await readdir(temp)).find(name => name.startsWith('panda-observe-'))!;
+    await unlink(path.join(temp, captured, 'frames', 'frame_000001.png'));
+    expect(observations.inspect({ name: 'job.status', jobId: cmd.jobId })).toMatchObject({
+      ok: true, data: { status: 'partial', measuredSamples: 1, peakAmongMeasuredSamples: { shotTimeMs: 0, protrusionPx: 1 },
+        frameSamples: [{ shotTimeMs: 0, status: 'measured' }, { shotTimeMs: 42, status: 'unknown' }] },
+    });
     await unlink(path.join(temp, captured, 'frames', 'frame_000000.png'));
     expect(observations.inspect({ name: 'job.status', jobId: cmd.jobId })).toMatchObject({
-      ok: true, data: { status: 'failed', measuredSamples: 0, frameSamples: [{ shotTimeMs: 0, status: 'unknown' }] },
+      ok: true, data: { status: 'failed', measuredSamples: 0, peakAmongMeasuredSamples: null },
     });
     expect(JSON.stringify(project)).toBe(persisted);
     // Distinct sample requests cannot reuse an admitted task identity.
@@ -86,9 +98,10 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     });
     snapshot = { ...snapshot, revision: 3, project: base };
     expect(observations.request({ ...cmd, jobId: randomUUID(), expectedRevision: 3 }, root)).toMatchObject({
-      ok: true, data: { status: 'unknown', measuredSamples: 0, frameSamples: [{ shotTimeMs: 0, status: 'unknown' }] },
+      ok: true, data: { status: 'unknown', measuredSamples: 0, peakAmongMeasuredSamples: null,
+        frameSamples: [{ shotTimeMs: 0, status: 'unknown' }, { shotTimeMs: 42, status: 'unknown' }] },
     });
-    expect(observedLayers).toHaveLength(3);
+    expect(observedLayers).toHaveLength(6);
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });

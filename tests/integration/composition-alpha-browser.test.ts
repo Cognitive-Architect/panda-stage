@@ -158,7 +158,8 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('opaqueFront'))).toEqual({
       tipPixels: 480, torsoPixels: 480, outsideTorsoPixels: 240, visibleAlphaFraction: 0,
     });
-    const translucent = measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('halfFront'));
+    const translucent = measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('halfFront'), true);
+    expect(translucent.protrusionPx).toBe(12);
     expect(translucent.outsideTorsoPixels).toBe(240);
     expect(translucent.visibleAlphaFraction).toBeCloseTo(0.5, 2);
     const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];

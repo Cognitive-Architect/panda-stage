@@ -660,18 +660,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const { probe, times, samples } = silhouette;
     const frameSamples = times.map(shotTimeMs => {
       const read = samples?.get(shotTimeMs);
-      return { shotTimeMs, ...(read && batch.assessment.every(({ job }) => {
+      const valid = read && batch.assessment.every(({ job }) => {
         const frame = job?.frames?.find(row => row.shotTimeMs === shotTimeMs);
         return job && frame && verifiedFrameReader(job)(frame.path);
-      }) ? { status: 'measured', ...read } : { status: 'unknown' }) };
+      });
+      return valid ? { shotTimeMs, status: 'measured' as const, ...read } : { shotTimeMs, status: 'unknown' as const };
     });
     const measuredSamples = frameSamples.filter(frame => frame.status === 'measured').length;
     const status = batch.status === 'completed' || batch.status === 'partial'
       ? measuredSamples === frameSamples.length ? 'completed' : measuredSamples ? 'partial' : 'failed'
       : batch.status;
+    const peak = probe.includeProtrusion ? frameSamples.reduce<{ shotTimeMs: number; protrusionPx: number; farthestTipPixel: { x: number; y: number } | null } | null>(
+      (current, sample) => sample.status === 'measured' && typeof sample.protrusionPx === 'number' &&
+        (!current || sample.protrusionPx > current.protrusionPx || (sample.protrusionPx === current.protrusionPx && sample.shotTimeMs < current.shotTimeMs))
+        ? { shotTimeMs: sample.shotTimeMs, protrusionPx: sample.protrusionPx, farthestTipPixel: sample.farthestTipPixel ?? null } : current, null) : undefined;
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
       ...(waiting.has(batch) && { queued: true }), temporary: true, retentionMs, ...probe,
-      basis: 'native-transparent-source-over', measuredSamples, frameSamples };
+      basis: 'native-transparent-source-over', measuredSamples, frameSamples,
+      ...(probe.includeProtrusion ? { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: peak } : {}) };
   };
   const describeBatch = (batch: Batch, gui = false) => {
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
@@ -1004,6 +1010,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const layers = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe);
       if (!layers) return ok({ jobId: cmd.jobId, kind: 'silhouette-observation', status: 'unknown', revision: snapshot.revision,
         reason: '此镜头不能用独立普通图片的透明画面核对轮廓与遮挡。', measuredSamples: 0,
+        ...(cmd.silhouetteProbe.includeProtrusion ? { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: null } : {}),
         frameSamples: times.map(shotTimeMs => ({ shotTimeMs, status: 'unknown' })) });
       const lanes = ['指尖', '躯干', '前景'].map(label => ({ id: randomUUID(), version: 1, label, changes: [] }));
       return requestRehearsal({ kind: 'observe', setId: cmd.jobId, shotId: cmd.shotId, jobId: cmd.jobId,
@@ -1444,7 +1451,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               }));
               const [tip, torso, front] = bytes;
               if (tip && torso && front && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
-                samples.set(time, measureSilhouetteAlpha(renderSettings.width, renderSettings.height, tip, torso, front));
+                samples.set(time, measureSilhouetteAlpha(renderSettings.width, renderSettings.height, tip, torso, front, silhouette.probe.includeProtrusion));
               }
             } catch { /* No pixel receipt for a missing or invalid frame. */ }
           }
