@@ -187,3 +187,43 @@ it('reanchors at an audio loop only after playback restarts and loops silently w
     advance(50);
     expect(frame()).toBe('F21');
   }));
+
+it.each(['0', 'mute'])('keeps fractional frames across silent loops with selection %s', selection =>
+  withComparisonPlayer(({ view, loop, listen, play, frame, advance }) => {
+    loop.checked = true;
+    listen.value = selection;
+    listen.dispatchEvent(new view.Event('change'));
+    play();
+    for (let i = 1; i <= 590; i++) {
+      advance(17);
+      expect(frame()).toBe('F' + (20 + Math.floor(i * 17 * 24 / 1000) % 8));
+    }
+  }));
+
+it('holds on buffering, resumes with the track and ignores recovery after muting', () =>
+  withComparisonPlayer(async ({ view, listen, audio, play, frame, status, queuedCount, advance }) => {
+    vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    listen.value = '1';
+    play();
+    await Promise.resolve();
+    audio.currentTime = .05;
+    advance(50);
+    audio.dispatchEvent(new view.Event('waiting'));
+    advance(450);
+    expect(frame()).toBe('F21');
+    expect(audio.currentTime).toBe(.05);
+    expect(status()).toContain('同期声');
+    expect(queuedCount()).toBe(0);
+    audio.dispatchEvent(new view.Event('playing'));
+    audio.currentTime = .1;
+    advance(50);
+    expect(frame()).toBe('F22');
+    audio.dispatchEvent(new view.Event('waiting'));
+    listen.value = 'mute';
+    listen.dispatchEvent(new view.Event('change'));
+    audio.dispatchEvent(new view.Event('playing'));
+    expect(queuedCount()).toBe(1);
+    advance(50);
+    expect(frame()).toBe('F23');
+    expect(status()).toBe('已静音');
+  }));

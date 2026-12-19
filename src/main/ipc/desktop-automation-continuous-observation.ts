@@ -194,12 +194,13 @@ function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
+  audio.onwaiting=audio.onplaying=audio.onerror=null;
   audio.pause();
   return epoch;
 }
-function startClock(epoch){
+function startClock(epoch,position=index){
   if(!playing||epoch!==audioEpoch)return;
-  start=index;clock=performance.now();
+  start=position;clock=performance.now();
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
 function syncAudio(){
@@ -221,14 +222,30 @@ function syncAudio(){
   // The media promise settles when playback actually starts, not just
   // when metadata arrives. A superseded play must not start the picture.
   audioStatus.textContent=audioLoading;
-  audio.play().then(()=>{
-    if(epoch!==audioEpoch||!playing)return;
-    audioStatus.textContent='';
-    startClock(epoch);
-  },()=>{
+  const failed=()=>{
     if(epoch!==audioEpoch||!playing)return;
     stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
-  });
+  };
+  audio.onerror=failed;
+  audio.play().then(()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    let buffering=false;
+    audio.onwaiting=()=>{
+      if(epoch!==audioEpoch||!playing||buffering)return;
+      buffering=true;
+      if(scheduled!==null)cancelAnimationFrame(scheduled);
+      scheduled=null;
+      audioStatus.textContent=audioLoading;
+    };
+    audio.onplaying=()=>{
+      if(epoch!==audioEpoch||!playing||!buffering)return;
+      buffering=false;
+      audioStatus.textContent='';
+      startClock(epoch,audio.currentTime*fps);
+    };
+    audioStatus.textContent='';
+    startClock(epoch);
+  },failed);
 }
 function stop(){
   playing=false;invalidateClock();play.textContent='播放';
@@ -249,13 +266,21 @@ function queueSeek(){
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
-  const delta=Math.floor((now-clock)*fps/1000*Number(byId('speed').value));
-  const offset=start+delta;
+  const delta=(now-clock)*fps/1000*Number(byId('speed').value);
+  const audible=!alignedView()&&audio.hasAttribute('src');
+  // Follow the media clock when it drifts. Never seek over a slow audio buffer.
+  let offset=Math.floor(start+delta);
+  if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
+    start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
+  }
   if(offset>=length&&!byId('loop').checked){move(length-1);return;}
   const next=offset%length;
   if(next!==index){index=next;render();}
-  if(offset>=length){syncAudio();return;}
-  if(audio.getAttribute('src')&&!audio.paused&&Math.abs(audio.currentTime-index/fps)>.16)audio.currentTime=index/fps;
+  if(offset>=length){
+    if(audible){syncAudio();return;}
+    // Subtract whole laps without losing the fractional part of this refresh.
+    start-=offset-next;
+  }
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
