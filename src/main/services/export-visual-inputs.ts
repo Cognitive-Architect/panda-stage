@@ -72,26 +72,41 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   })), range: candidate.scope?.kind === 'sequence' && candidate.scope.selectedRange ? sequence.range : undefined } : undefined;
   Reflect.deleteProperty(catalog, 'updatedAt');
   Reflect.deleteProperty(catalog, 'name');
-  // Voice timing, silence analysis and the voice asset can affect lips,
-  // head motion and subtitles. BGM and independent SFX only affect the mix.
-  const voices = new Set<string>();
+  // The formal dialogue renderer consumes source timing and verified silence
+  // windows, not the waveform, filename or asset UUID. Keep that evidence
+  // on each clip so a changed voice cannot invalidate unrelated shot spans.
+  const audioAssets = new Map(assets.filter(asset => asset.kind === 'audio').map(asset => [asset.id, asset]));
+  const voicePictures = new Map<string, string>();
+  const voicePicture = (id: string) => {
+    const known = voicePictures.get(id);
+    if (known) return known;
+    const asset = audioAssets.get(id);
+    if (!asset) return id; // Keep unresolved legacy references conservative.
+    const analysis = candidate.dialogueSilence?.[id];
+    const intervals = analysis && analysis.sha256 === asset.sha256 ? analysis.intervals : [];
+    const key = digest([asset.durationMs, intervals]);
+    voicePictures.set(id, key);
+    return key;
+  };
+  let hasVoiceClips = false;
   const visualShots = shots.map(shot => {
     const referenced = new Set(shot.dialogues.map(line => line.audioClipId));
-    const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id));
-    for (const clip of audioClips) voices.add(clip.assetId);
-    // Volume is applied by the mixer. Mouth timing uses source silence, not gain.
+    const spliced = new Set(shot.dialogues.flatMap(line => line.voiceSplice?.clips.map(clip => clip.id) ?? []));
+    const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id) || spliced.has(clip.id));
+    hasVoiceClips ||= audioClips.length > 0;
     return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
-      audioClips: audioClips.map(clip => ({ ...clip, volume: 1 })) };
+      audioClips: audioClips.map(clip => ({ ...clip, assetId: voicePicture(clip.assetId),
+        // Mixer gain is invisible except zero volume disables a spliced voice's visual performance.
+        volume: spliced.has(clip.id) && clip.volume === 0 ? 0 : 1,
+      })) };
   });
   const hasDialogue = !!sequence?.subtitleCues?.length || shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
-    'visual-inputs-v6', catalog, visualSequence, candidate.cameraMode, candidate.dialogueSilence,
+    hasVoiceClips ? 'visual-inputs-v7' : 'visual-inputs-v6', catalog, visualSequence, candidate.cameraMode,
+    hasVoiceClips ? undefined : candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
-    assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
+    assets.filter(asset => asset.kind !== 'audio'),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
-    // The frozen mouth, head and caption evaluator consumes the authored
-    // voice metadata and dialogueSilence above, never mux input bytes. Those
-    // bytes are absent for muted editions. They remain part of the mix key.
   ]);
   return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };
