@@ -148,7 +148,7 @@ const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'par
 
 function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
   const transport = streamTransport(descriptor);
-  let paused, deadline, stopped = false, last;
+  let paused, deadline, stopped = false, last, sequence = 0;
   function stop() {
     if (stopped) return;
     stopped = true;
@@ -160,7 +160,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
   async function notify(state, result) {
     if (stopped) return;
     if (state !== 'progress') stop();
-    await emit({ id, event: 'receipt', state, result });
+    await emit({ id, event: 'receipt', state, sequence: ++sequence, result });
   }
   async function poll() {
     try {
@@ -193,7 +193,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       deadline = setTimeout(() => {
         // Stop observation even if a poll or stdout write is still in flight.
         stop();
-        void emit({ id, event: 'receipt', state: 'expired', result: { ok: false, code: 'TIMEOUT',
+        void emit({ id, event: 'receipt', state: 'expired', sequence: ++sequence, result: { ok: false, code: 'TIMEOUT',
           message: 'The local watch ended. The formal job was not stopped; read its current status.' } }).catch(() => undefined);
       }, timeoutMs);
       void poll();
@@ -477,7 +477,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
             watches.set(id, watch);
             startWatch = watch.start;
-            answer = { result: { ok: true, data: { watching: id } } };
+            answer = { result: { ok: true, data: { watching: id, kind: 'receipt', sequence: 0 } } };
           }
         } else if (request.name === 'unwatch') {
           if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.watchId !== 'string') {

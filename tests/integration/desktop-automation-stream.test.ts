@@ -792,13 +792,14 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
   try {
     expect((await client.send({ name: 'watch', status: { name: 'job.cancel', jobId } })).result)
       .toMatchObject({ ok: false, code: 'CLI_ERROR' });
-    const { id } = await watch(jobId);
-    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'progress',
+    const { id, result } = await watch(jobId);
+    expect(result).toMatchObject({ data: { watching: id, kind: 'receipt', sequence: 0 } });
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'progress', sequence: 1,
       result: { ok: true, data: { status: 'running', completedFrames: 4, totalFrames: 8 } } });
     const identity = await client.send({ name: 'session.info' });
     expect(identity.id).not.toBe(id);
     expect(identity.result).toMatchObject({ ok: true, data: { sessionId: wire.sessionId } });
-    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'settled',
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'settled', sequence: 2,
       result: { ok: true, data: { status: 'completed', completedFrames: 8 } } });
     expect(polls).toBe(3);
     expect((await client.send({ name: 'unwatch', watchId: id })).result.data).toEqual({ released: false });
@@ -813,8 +814,8 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
     expect(await client.event()).toMatchObject({ id: active.id, state: 'progress' });
     expect((await client.send({ name: 'unwatch', watchId: active.id })).result.data).toEqual({ released: true });
     const expired = await watch(ongoingId);
-    expect(await client.event()).toMatchObject({ id: expired.id, state: 'progress' });
-    expect(await client.event()).toMatchObject({ id: expired.id, state: 'expired', result: { ok: false, code: 'TIMEOUT' } });
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'progress', sequence: 1 });
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'expired', sequence: 2, result: { ok: false, code: 'TIMEOUT' } });
     expect(formalRequest).not.toHaveBeenCalled();
   } finally {
     client.stop();
