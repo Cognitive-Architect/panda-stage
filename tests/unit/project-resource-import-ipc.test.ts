@@ -16,7 +16,7 @@ vi.mock('electron', () => ({
 }));
 
 import * as libraryOperations from '../../src/main/ipc/resource-library-access';
-import { buildProject, IDS } from './domain/testProject';
+import { buildProject } from './domain/testProject';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { registerProjectResourceImportIpcHandlers } from '../../src/main/ipc/register-project-resource-import-ipc-handlers';
 import type { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
@@ -71,8 +71,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       const handler = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
       const old = await handler(event, { kind: 'choose' }) as { libraryToken: string };
       const preview = handler(event, { kind: 'muse-open-library-use', libraryToken: old.libraryToken,
-        entryId: randomUUID(), versionId: randomUUID(), shotId: IDS.shot, layerId: IDS.layerChar, eventId: randomUUID(),
-        startMs: 0, endMs: 42, scope: { project: buildProject(), projectRoot: '/project', openInstanceId: 2, baseRevision: 3 } });
+        searchId: randomUUID(), rowKey: 'row', useIndex: 0, scope: { project: buildProject(), projectRoot: '/project', openInstanceId: 2, baseRevision: 3 } });
       const current = await handler(event, { kind: 'choose' }) as { libraryToken: string };
       expect(current.libraryToken).not.toBe(old.libraryToken);
       finish({ museFrame: 'data:image/png;base64,AAAA' });

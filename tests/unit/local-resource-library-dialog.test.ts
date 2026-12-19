@@ -105,6 +105,8 @@ it('discards a delayed purge preview after deselection and requires a named conf
 it('opens exact first and last action uses, and resets the name draft when selecting through search', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const secondId = '10000000-0000-4000-8000-000000000053';
+  const onClose = vi.fn();
+  let failFrame = false;
   const firstEvent = '10000000-0000-4000-8000-000000000054';
   const lastEvent = '10000000-0000-4000-8000-000000000055';
   const firstEntry = { id: entryId, kind: 'whole-shot' as const, name: '镜头 A', category: '', tags: [],
@@ -118,13 +120,14 @@ it('opens exact first and last action uses, and resets the name draft when selec
     if (request.kind === 'muse-search') return { status: 'muse-search', museSearch: {
       searchId: version, revision: request.scope.baseRevision, historyChoices: [], historyUnavailable: 0,
       appearanceMode: 'not-requested', rhythmMode: 'not-measured', filters: request.search.filters, truncated: false,
-      rows: [{ key: 'actionB', name: '拍桌', kind: 'character-action', labels: [], matches: [],
+      rows: [{ key: 'actionB', name: '拍桌', kind: 'part', labels: [], matches: [],
         appearance: { mode: 'not-measured', reason: '' }, rhythm: { mode: 'not-measured', reason: '' },
         locator: { scope: 'library', entryId: secondId, versionId: version, definitionId: IDS.shot,
           subObjectId: firstEvent, uses: [{ shotId: IDS.shot, layerId: IDS.layerChar, eventId: firstEvent, shotName: '镜头 B', startMs: 0, endMs: 42 },
             { shotId: IDS.shot, layerId: IDS.layerChar, eventId: lastEvent, shotName: '镜头 B', startMs: 958, endMs: 1000 }] } }],
     } };
     if (request.kind === 'muse-open-library-use') {
+      if (failFrame) return { status: 'error', message: '库中原帧暂不可用，请恢复库版本后重试。' };
       if (delayFrame) return await new Promise<ResourceLibraryNativeResponse>(resolve => { finishFrame = resolve; });
       return { status: 'muse-frame', image: 'data:image/png;base64,AAAA' };
     }
@@ -138,18 +141,41 @@ it('opens exact first and last action uses, and resets the name draft when selec
   const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item => item.textContent?.trim() === label)!;
   const editName = () => Array.from(document.querySelectorAll('label')).find(label => label.textContent === '名称')!.querySelector('input')!;
   try {
-    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose: vi.fn(), onSelect: vi.fn() })));
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose, onSelect: vi.fn() })));
     await act(async () => button('镜头 A').click());
     expect(editName().value).toBe(firstEntry.name);
+    const include = document.querySelector<HTMLInputElement>('input[placeholder="如：老板，西装"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(include, '红领带');
+      include.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const scroller = document.querySelector<HTMLElement>('.project-resource-import-body')!;
     await act(async () => button('联查所选来源').click());
-    await act(async () => button('镜头 B · 0–42 ms · 查看库中片段原帧').click());
-    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'muse-open-library-use', entryId: secondId, versionId: version,
-      eventId: firstEvent, startMs: 0, endMs: 42 }));
+    const first = button('镜头 B · 0–42 ms · 查看库中片段原帧');
+    scroller.scrollTop = 420;
+    await act(async () => first.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'muse-open-library-use',
+      searchId: version, rowKey: 'actionB', useIndex: 0 }));
     expect(document.querySelector('figure img')?.getAttribute('alt')).toBe('镜头 B · 0 ms');
-    await act(async () => button('镜头 B · 958–1000 ms · 查看库中片段原帧').click());
-    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'muse-open-library-use', entryId: secondId, versionId: version,
-      eventId: lastEvent, startMs: 958, endMs: 1000 }));
+    expect(document.activeElement).toBe(button('关闭片段原帧'));
+    scroller.scrollTop = 12;
+    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(first);
+    expect(scroller.scrollTop).toBe(420);
+    expect(include.value).toBe('红领带');
+    const last = button('镜头 B · 958–1000 ms · 查看库中片段原帧');
+    await act(async () => last.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'muse-open-library-use',
+      searchId: version, rowKey: 'actionB', useIndex: 1 }));
     expect(document.querySelector('figure img')?.getAttribute('alt')).toBe('镜头 B · 958 ms');
+    await act(async () => button('关闭片段原帧').click());
+    expect(document.activeElement).toBe(last);
+    failFrame = true;
+    await act(async () => last.click());
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('库中原帧暂不可用');
+    expect(last.isConnected).toBe(true);
+    failFrame = false;
     await act(async () => button('查看该部件所属的库版本').click());
     expect(editName().value).toBe(secondEntry.name);
     expect(button('保存名称').disabled).toBe(true);

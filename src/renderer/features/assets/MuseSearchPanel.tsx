@@ -1,7 +1,7 @@
 import { matchesMuseSearchEditor, museSearchJump, type MuseSearchEditorBinding } from './museSearchNavigation';
 import { AssetImagePreview } from './AssetImagePreview';
 import type { ImageAsset } from '../../../domain';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -14,14 +14,17 @@ import { Button } from '../../ui';
 const words = (input: string) => input.split(/[,，\s]+/u).map(value => value.trim()).filter(Boolean).slice(0, 10);
 const scopeNames = { project: '工程', library: '本地库', history: '获准旧作', folder: '目录' } as const;
 
-export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectLibrary, librarySelection }: {
+export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectLibrary, librarySelection, dismissStillRef }: {
   snapshot: EditorProjectSnapshot; libraryToken: string;
-  scope(): ProjectResourceImportChooseRequest; close(): void; inspectLibrary(entryId: string, versionId: string): void; librarySelection?: string;
+  scope(): ProjectResourceImportChooseRequest; close(): void; inspectLibrary(entryId: string, versionId: string): void; librarySelection?: string; dismissStillRef?: RefObject<(() => void) | undefined>;
 }) {
   const panel = useRef<HTMLDetailsElement>(null);
   const navigation = useRef(0);
-  const [still, setStill] = useState<{ label: string; image: string; selection?: string }>();
-  useLayoutEffect(() => { navigation.current++; setStill(undefined); }, [librarySelection]);
+  type Origin = { button: HTMLButtonElement; scroller: HTMLElement | null; top: number; left: number };
+  const [still, setStill] = useState<{ label: string; image: string; selection?: string; origin: Origin }>();
+  const closeStillButton = useRef<HTMLButtonElement>(null);
+  const restore = useRef<Origin>(undefined);
+  useLayoutEffect(() => { navigation.current++; setStill(undefined); restore.current = undefined; }, [librarySelection]);
   const [include, setInclude] = useState('');
   const [exclude, setExclude] = useState('');
   const [order, setOrder] = useState<MuseSearchResult['filters']['order']>('text');
@@ -43,6 +46,23 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
   const scopeShot = snapshot.project.shots.find(shot => shot.id === clipShot);
   const current = !!(binding && matchesMuseSearchEditor(binding, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()));
   const markChanged = () => setStaleBasis(true);
+  const visibleStill = current && still?.selection === librarySelection ? still : undefined;
+  function closeStill() {
+    if (!visibleStill) return;
+    restore.current = visibleStill.origin;
+    setStill(undefined);
+  }
+  useLayoutEffect(() => {
+    if (dismissStillRef) dismissStillRef.current = visibleStill ? closeStill : undefined;
+    if (visibleStill) closeStillButton.current?.focus();
+    else if (restore.current) {
+      const { button, scroller, top, left } = restore.current;
+      restore.current = undefined;
+      if (button.isConnected) button.focus({ preventScroll: true });
+      if (scroller?.isConnected) { scroller.scrollTop = top; scroller.scrollLeft = left; }
+    }
+    return () => { if (dismissStillRef) dismissStillRef.current = undefined; };
+  }, [visibleStill, dismissStillRef]);
 
   async function search(resume: boolean) {
     if (working) return;
@@ -99,9 +119,10 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
     finally { setWorking(false); }
   }
 
-  async function openLibraryUse(locator: Extract<MuseSearchRow['locator'], { scope: 'library' }>,
-    use: typeof locator.uses[number]) {
-    if (!binding || !current || working || !use.layerId || !use.eventId) return;
+  async function openLibraryUse(rowKey: string, useIndex: number, label: string, button: HTMLButtonElement) {
+    if (!result || !binding || !current || working) return;
+    const scroller = button.closest<HTMLElement>('.project-resource-import-body');
+    const origin = { button, scroller, top: scroller?.scrollTop ?? 0, left: scroller?.scrollLeft ?? 0 };
     const generation = navigation.current;
     const bound = () => panel.current?.isConnected && navigation.current === generation && matchesMuseSearchEditor(binding,
       editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId());
@@ -110,11 +131,10 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
       const library = window.pandaStage.projectResourceImport.library;
       if (!library) throw new Error('当前环境没有本地素材库入口。');
       const reply = await library({ kind: 'muse-open-library-use', libraryToken, scope: scope(),
-        entryId: locator.entryId, versionId: locator.versionId, shotId: use.shotId, layerId: use.layerId,
-        eventId: use.eventId, startMs: use.startMs, endMs: use.endMs });
+        searchId: result.searchId, rowKey, useIndex });
       if (!bound()) return;
       if (reply.status !== 'muse-frame') throw new Error(reply.status === 'error' ? reply.message : '无法打开库中片段原帧。');
-      setStill({ label: `${use.shotName} · ${use.startMs} ms`, image: reply.image, selection: librarySelection });
+      setStill({ label, image: reply.image, selection: librarySelection, origin });
     } catch (cause) { if (bound()) setError(cause instanceof Error ? cause.message : '无法打开库中片段。'); }
     finally { if (panel.current?.isConnected) setWorking(false); }
   }
@@ -176,10 +196,13 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
     <Button disabled={working} onClick={() => void search(false)}>联查所选来源</Button>
     {result && <Button variant="secondary" disabled={working || !current || staleBasis} onClick={() => void search(true)}>沿用来源继续筛选</Button>}
     {error && <p role="alert">{error}</p>}
-    {current && still && still.selection === librarySelection && <figure>
-      <img src={still.image} alt={still.label} style={{ maxWidth: '100%', height: 'auto' }} />
-      <figcaption>{still.label}</figcaption>
-      <Button variant="secondary" onClick={() => setStill(undefined)}>关闭片段原帧</Button>
+    {visibleStill && <figure onKeyDown={event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault(); event.stopPropagation(); closeStill();
+    }}>
+      <img src={visibleStill.image} alt={visibleStill.label} style={{ maxWidth: '100%', height: 'auto' }} />
+      <figcaption>{visibleStill.label}</figcaption>
+      <Button ref={closeStillButton} variant="secondary" onClick={closeStill}>关闭片段原帧</Button>
     </figure>}
     {result && <>
       <p>{result.appearanceMode === 'color-layout' ? '只比较颜色布局，不识别画风或姿势。' : '没有可用图像比较，仍可按文字和正式记录筛选。'}
@@ -200,10 +223,12 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
         {row.locator.scope === 'library' && <Button variant="secondary" onClick={() => {
           if (row.locator.scope === 'library') inspectLibrary(row.locator.entryId, row.locator.versionId);
         }}>{row.locator.subObjectId ? '查看该部件所属的库版本' : '查看库中版本'}</Button>}
-        {row.locator.scope === 'library' && row.kind === 'character-action' && row.locator.uses.map(use =>
-          <Button key={use.eventId} variant="secondary" disabled={working || !current} onClick={() => {
-            if (row.locator.scope === 'library') void openLibraryUse(row.locator, use);
-          }}>{use.shotName} · {use.startMs}–{use.endMs} ms · 查看库中片段原帧</Button>)}
+        {row.locator.scope === 'library' && (row.kind === 'character-action' || row.kind === 'part' || row.kind === 'interaction') &&
+          row.locator.uses.map((use, index) =>
+            <Button key={index} variant="secondary" disabled={working || !current} onClick={event =>
+              void openLibraryUse(row.key, index, `${use.shotName} · ${use.frameMs ?? use.startMs} ms`, event.currentTarget)}>
+              {use.shotName} · {use.startMs}–{use.endMs} ms · 查看库中片段原帧
+            </Button>)}
         {row.locator.scope === 'history' && <Button variant="secondary" disabled={working || !current} onClick={() => {
           if (row.locator.scope === 'history') void openHistoric(row.locator);
         }}>{row.locator.use.shotName} · {row.locator.use.startMs}–{row.locator.use.endMs} ms · 查看片段原帧</Button>}

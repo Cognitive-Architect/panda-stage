@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, type Project, type Shot } from '../../domain/models';
 import { resolveLayerVisualParts } from '../../domain/selectors/visualParts';
+import { effectDriverTime } from '../../domain/models/effectCue';
 import type { ActionReferenceRegion } from '../../domain/models/actionReference';
 import type { MuseHistorySelection, MuseSearchBasis, MuseSearchRequest, MuseSearchResult, MuseSearchRow } from '../../shared/muse-search-api';
 import type { ResourceLibraryAccess } from './resource-library-access';
 import { searchDesktopLibrary } from './desktop-automation-library';
 
-type Use = Extract<MuseSearchRow['locator'], { scope: 'project' }>['uses'][number];
+export type MuseUse = Extract<MuseSearchRow['locator'], { scope: 'project' }>['uses'][number];
+type Use = MuseUse;
 type Hit = Pick<MuseSearchRow, 'key' | 'name' | 'kind' | 'labels' | 'locator'> & {
   media?: { project: Project; root: string; assetId: string };
   marks?: number[];
@@ -26,6 +31,39 @@ const MAX_VISUAL_CHECKS = 20;
 const MAX_LIBRARY_VERSIONS = 16;
 const MAX_LIBRARY_CHILDREN = 24;
 const MAX_SHOT_SAMPLES = 720;
+const partUseKey = (actorId: string, partId: string, source: { kind: string; id: string }) =>
+  JSON.stringify([actorId, partId, source.kind, source.id]);
+const isTimedVisual = (view: ReturnType<typeof evaluateShotAtTime>['layers'][number]) =>
+  view.visible && !!view.opacity && !view.parentSpaceUnavailable && view.coverageMask?.role !== 'mask-layer';
+type LibraryRow = MuseSearchRow & { locator: Extract<MuseSearchRow['locator'], { scope: 'library' }> };
+function libraryPreviewRow(row: MuseSearchRow): row is LibraryRow {
+  return row.locator.scope === 'library' && !!row.locator.subObjectId &&
+    (row.kind === 'character-action' || row.kind === 'part' || row.kind === 'interaction');
+}
+
+export function verifyMuseLibraryUse(project: Project, row: LibraryRow, use: Use): number | undefined {
+  const shot = project.shots.find(shot => shot.id === use.shotId);
+  const time = use.frameMs ?? use.startMs;
+  if (!shot || time >= shot.durationMs) return;
+  const layer = shot.layers.find(layer => layer.id === use.layerId);
+  if (row.kind === 'character-action') {
+    const event = shot.timelineEvents.find(event => event.id === use.eventId && event.type === 'character-action');
+    if (event && event.id === row.locator.subObjectId && layer?.source.kind === 'character' &&
+        event.layerId === layer.id && event.startMs === use.startMs && event.endMs === use.endMs &&
+        event.startMs < event.endMs && event.endMs <= shot.durationMs) return event.startMs;
+  } else if (row.kind === 'interaction') {
+    const cue = shot.effectCues?.find(cue => cue.id === row.locator.subObjectId);
+    if (cue && cue.anchorLayerId === use.layerId && cue.lastDriverMs === time && effectDriverTime(shot, cue.driver) === time) return time;
+  } else if (row.kind === 'part' && layer?.source.kind === 'character') {
+    const actorId = layer.source.characterId;
+    const view = evaluateShotAtTime(shot, time, project).layers.find(view => view.id === layer.id);
+    if (!view || !isTimedVisual(view)) return;
+    const { parts } = resolveLayerVisualParts(project, shot, view, time, undefined, { omitTemporalEffects: true });
+    if (parts.some(part => part.visible !== false && part.opacity !== 0 && 'characterPartId' in part.source &&
+        row.locator.subObjectId === partUseKey(actorId, part.source.characterPartId, part.source.kind === 'adaptive-part'
+          ? { kind: 'image', id: part.source.assetId } : { kind: 'fla-graphic', id: part.source.animationId }))) return time;
+  }
+}
 const matchesText = (labels: readonly string[], filters: MuseSearchRequest['filters']) => {
   const values = labels.map(fold);
   return filters.include.every(word => values.some(value => value.includes(fold(word)))) &&
@@ -98,7 +136,10 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
     const candidates = [...new Set([0, ...shot.timelineEvents.filter(row => row.type === 'character-action' ||
       row.type === 'character-skin' || row.type === 'character-part-attachment' || row.type === 'expression')
       .map(row => row.startMs)])].sort((a, b) => a - b);
-    const times = candidates.slice(0, Math.min(MAX_SHOT_SAMPLES - sampledFrames, focused ? MAX_SHOT_SAMPLES : 12));
+    const available = Math.min(MAX_SHOT_SAMPLES - sampledFrames, focused ? MAX_SHOT_SAMPLES : 12);
+    // Keep the last sampled use as well as the early ones under the existing budget.
+    const times = candidates.length > available && available > 1
+      ? [...candidates.slice(0, available - 1), candidates.at(-1)!] : candidates.slice(0, available);
     sampledFrames += times.length;
     if (times.length < candidates.length) truncated = true;
     const layers = new Map(shot.layers.map(row => [row.id, row]));
@@ -107,7 +148,7 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
       const frame = evaluateShotAtTime(shot, timeMs, project);
       for (const view of frame.layers) {
         const layer = layers.get(view.id);
-        if (!layer || !view.visible || !view.opacity || view.parentSpaceUnavailable || view.coverageMask?.role === 'mask-layer') continue;
+        if (!layer || !isTimedVisual(view)) continue;
         const usage = { startMs: timeMs, endMs: timeMs, frameMs: timeMs, shotId: shot.id, shotName: shot.name, layerId: layer.id, layerKind: layer.source.kind };
         if (layer.source.kind === 'character') memo(actors, layer.source.characterId, usage);
         const visual = resolveLayerVisualParts(project, shot, view, timeMs, undefined, { omitTemporalEffects: true });
@@ -126,7 +167,8 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
             source: { kind: 'image' | 'fla-graphic'; id: string }; uses: Use[];
           }>();
           const row = bySource.get(sourceKey) ?? { source, uses: [] };
-          if (row.uses.length < 10) row.uses.push(usage); else truncated = true;
+          if (row.uses.length < 10) row.uses.push(usage);
+          else { row.uses[9] = usage; truncated = true; }
           bySource.set(sourceKey, row);
           observedParts.set(partKey, bySource);
         }
@@ -174,7 +216,7 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
           const graphic = source.kind === 'fla-graphic' && project.animations.find(row => row.id === source.id);
           const labels = [actor.name, asset ? asset.name : graphic ? graphic.name : '',
             ...(asset && asset.kind === 'image' ? asset.keywords : [])];
-          add('part', JSON.stringify([actor.id, part.partId, source.kind, source.id]), part.displayName || '部件', labels, uses, image);
+          add('part', partUseKey(actor.id, part.partId, source), part.displayName || '部件', labels, uses, image);
         }
       }
     }
@@ -192,9 +234,13 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
 const matches = (hit: Hit, filters: MuseSearchRequest['filters']) => matchesText([hit.name, ...hit.labels], filters);
 
 export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
-  const sessions = new Map<string, { scope: string; basis: MuseSearchBasis }>();
-  return async function search(access: ResourceLibraryAccess, directory: string, current: Current, request: MuseSearchRequest): Promise<MuseSearchResult> {
-    const scope = JSON.stringify([directory, current.projectRoot, current.project.id, current.revision, current.openInstanceId]);
+  type PresentedUse = { row: LibraryRow; sourceVersion: string };
+  const sessions = new Map<string, { scope: string; basis: MuseSearchBasis; presented: Map<string, PresentedUse> }>();
+  const versionKey = (entryId: string, versionId: string) => JSON.stringify([entryId, versionId]);
+  const scopeKey = (directory: string, current: Current) =>
+    JSON.stringify([directory, current.projectRoot, current.project.id, current.revision, current.openInstanceId]);
+  async function search(access: ResourceLibraryAccess, directory: string, current: Current, request: MuseSearchRequest): Promise<MuseSearchResult> {
+    const scope = scopeKey(directory, current);
     const prior = request.kind === 'continue' ? sessions.get(request.searchId) : undefined;
     if (request.kind === 'continue' && prior?.scope !== scope) throw new Error('检索范围已变更，请重新选择来源。');
     const basis = request.kind === 'start' ? request.basis : prior!.basis;
@@ -202,6 +248,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const searchId = request.kind === 'start' ? randomUUID() : request.searchId;
     const projectPool = collectCurrent(current.project, current.projectRoot, filters);
     const libraryHits: Hit[] = [];
+    const librarySourceVersions = new Map<string, string>();
     const entries = await access.library.list(directory);
     const candidates = entries.filter(entry => entry.versions.length && !filters.exclude.some(term =>
       [entry.name, entry.category, ...entry.tags].some(label => fold(label).includes(fold(term)))));
@@ -220,7 +267,14 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       try {
         openedVersions++;
         const resolved = await access.library.resolveVersion(directory, entry.id, version.id);
+        const file = path.join(resolved.projectRoot, 'project.json');
+        const info = await lstat(file, { bigint: true });
+        if (!info.isFile()) throw new Error('Library project is unavailable');
+        const sourceVersion = selectedSourceVersion(info);
         const portable = await access.readLibraryProject(resolved.projectRoot);
+        if (portable.id !== version.id || !await matchesSelectedSource(file, sourceVersion))
+          throw new Error('Library project changed while loading');
+        librarySourceVersions.set(versionKey(entry.id, version.id), sourceVersion);
         const nested = collectCurrent(portable, resolved.projectRoot, filters, inheritedLabels);
         if (entry.kind === 'image' && portable.assets.some(row => row.kind === 'image' && row.id === entry.definitionId)) {
           parent.media = { project: portable, root: resolved.projectRoot, assetId: entry.definitionId };
@@ -332,11 +386,25 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     }
     rows.sort((a, b) => (filters.order === 'text' ? 0 : (b[filters.order].score ?? -1) - (a[filters.order].score ?? -1)) ||
       a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
-    sessions.set(searchId, { scope, basis });
+    const presented = rows.slice(0, limit);
+    const previewReceipts = new Map<string, PresentedUse>();
+    for (const row of presented.filter(libraryPreviewRow)) {
+      const sourceVersion = librarySourceVersions.get(versionKey(row.locator.entryId, row.locator.versionId));
+      if (sourceVersion) previewReceipts.set(row.key, { row, sourceVersion });
+    }
+    sessions.set(searchId, { scope, basis, presented: previewReceipts });
     while (sessions.size > 24) sessions.delete(sessions.keys().next().value!);
-    return { searchId, revision: current.revision, filters, rows: rows.slice(0, limit),
+    return { searchId, revision: current.revision, filters, rows: presented,
       appearanceMode: !activation ? 'not-requested' : visual?.feature?.length ? 'color-layout' : 'exact-version-only',
       rhythmMode: !basis.rhythm ? 'not-requested' : keys ? 'marked-gaps' : 'not-measured',
       historyUnavailable, libraryVersionsUnsearched, libraryVersionsUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || candidates.length > MAX_HITS };
-  };
+  }
+  return Object.assign(search, {
+    findLibraryUse(directory: string, current: Current, request: { searchId: string; rowKey: string; useIndex: number }) {
+      const session = sessions.get(request.searchId);
+      const receipt = session?.scope === scopeKey(directory, current) ? session.presented.get(request.rowKey) : undefined;
+      const use = receipt?.row.locator.uses[request.useIndex];
+      return receipt && use ? { ...receipt, use } : undefined;
+    },
+  });
 }

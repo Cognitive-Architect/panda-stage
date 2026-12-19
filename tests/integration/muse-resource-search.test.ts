@@ -11,6 +11,7 @@ import { runLibraryOperation, type ResourceLibraryAccess } from '../../src/main/
 import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaToPngBuffer, decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
+import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
 import { MuseSearchResultSchema, type MuseSearchRequest } from '../../src/shared/muse-search-api';
 import { ResourceLibraryNativeRequestSchema, ResourceLibraryNativeResponseSchema, ResourceLibraryOperationSchema } from '../../src/shared/resource-library-api';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
@@ -228,6 +229,7 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
     const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
     const partId = fixture.partIds[0]!;
     const actionId = randomUUID();
+    const marks = [0, Math.round(23 * 1000 / fixture.project.fps)].map(timeMs => ({ id: randomUUID(), name: '触发记号', timeMs }));
     const sceneId = fixture.shotId;
     const originalScene = fixture.project.shots.find(shot => shot.id === sceneId)!;
     const portableSource = ProjectSchema.parse({
@@ -239,7 +241,10 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
           { partId, property: 'transform.offsetX', keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 1, interpolationToNext: 'linear' }] },
         ] }],
       }),
-      shots: [{ ...originalScene, name: '旧镜条目', timelineEvents: Array.from({ length: 24 }, (_, index) => ({
+      shots: [{ ...originalScene, name: '旧镜条目', timelineMarkers: marks, effectCues: marks.map(mark => ({
+        id: randomUUID(), name: '拍桌联动', driver: { kind: 'marker', id: mark.id }, lastDriverMs: mark.timeMs,
+        anchorLayerId: fixture.layerId, layerIds: [fixture.layerId], eventIds: [], audioClipIds: [],
+      })), timelineEvents: Array.from({ length: 24 }, (_, index) => ({
         id: randomUUID(), type: 'character-action', layerId: fixture.layerId, actionId,
         startMs: Math.round(index * 1000 / fixture.project.fps), endMs: Math.round((index + 1) * 1000 / fixture.project.fps),
       })) }],
@@ -305,8 +310,10 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
 
       const actionResult = await search(access, directory, current, { kind: 'start', basis: {},
         filters: { ...filters, include: ['旧季授权', '普通拍桌'] } });
-      const timed = actionResult.rows.flatMap(row => row.locator.scope === 'library' ? row.locator.uses : [])
-        .sort((a, b) => a.startMs - b.startMs);
+      const timed = actionResult.rows
+        .filter(row => row.locator.scope === 'library' && row.locator.uses.length > 0)
+        .sort((a, b) => a.locator.scope === 'library' && b.locator.scope === 'library'
+          ? a.locator.uses[0]!.startMs - b.locator.uses[0]!.startMs : 0);
       expect(timed).toHaveLength(24);
       const observed: number[] = [];
       const inspectAccess: ResourceLibraryAccess = { ...access, readMuseLibraryUse: async (input, assertCurrent) => {
@@ -316,29 +323,69 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
         return `data:image/png;base64,${pixel.toString('base64')}`;
       } };
       const scope = { projectRoot: workRoot, project, baseRevision: current.revision, openInstanceId: current.openInstanceId };
-      const operation = (use: typeof timed[number]) => ({
-        kind: 'muse-open-library-use' as const, entryId: entry.id, versionId: entry.versions[0]!.id,
-        shotId: use.shotId, layerId: use.layerId!, eventId: use.eventId!, startMs: use.startMs, endMs: use.endMs,
+      const operation = (rowKey: string, searchId = actionResult.searchId, useIndex = 0) => ({
+        kind: 'muse-open-library-use' as const, searchId, rowKey, useIndex,
       });
-      for (const use of [timed[0]!, timed.at(-1)!]) {
-        ResourceLibraryNativeRequestSchema.parse({ ...operation(use), libraryToken: randomUUID(), scope });
-        expect(ResourceLibraryOperationSchema.safeParse(operation(use)).success).toBe(false);
-        await expect(runLibraryOperation(inspectAccess, directory, operation(use), scope)).resolves.toEqual({ museFrame: `data:image/png;base64,${pixel.toString('base64')}` });
+      const interaction = await search(access, directory, current, { kind: 'start', basis: {},
+        filters: { ...filters, include: ['旧季授权', '拍桌联动'] } });
+      const interactionRows = interaction.rows.sort((a, b) => a.locator.scope === 'library' && b.locator.scope === 'library'
+        ? a.locator.uses[0]!.startMs - b.locator.uses[0]!.startMs : 0);
+      expect(interactionRows).toHaveLength(2);
+      const partRow = restored.rows[0]!;
+      if (partRow.locator.scope !== 'library') throw new Error('expected library part');
+      for (const request of [
+        operation(timed[0]!.key), operation(timed.at(-1)!.key),
+        operation(partRow.key, restored.searchId), operation(partRow.key, restored.searchId, partRow.locator.uses.length - 1),
+        operation(interactionRows[0]!.key, interaction.searchId), operation(interactionRows[1]!.key, interaction.searchId),
+      ]) {
+        ResourceLibraryNativeRequestSchema.parse({ ...request, libraryToken: randomUUID(), scope });
+        const agent = ResourceLibraryOperationSchema.parse(request);
+        expect(DesktopAutomationCommandSchema.safeParse({
+          name: 'resource.library', expectedRevision: current.revision, libraryDirectory: directory,
+          session: { sessionId: randomUUID(), projectId: current.project.id, instanceId: current.openInstanceId }, operation: agent,
+        }).success).toBe(true);
+        await expect(runLibraryOperation(inspectAccess, directory, agent, scope)).resolves.toEqual({ museFrame: `data:image/png;base64,${pixel.toString('base64')}` });
       }
-      expect(observed).toEqual([0, Math.round(23 * 1000 / fixture.project.fps)]);
-      await expect(runLibraryOperation(inspectAccess, directory,
-        { ...operation(timed[0]!), eventId: timed.at(-1)!.eventId! }, scope)).rejects.toThrow('使用位置已变化');
+      expect(observed).toEqual([0, marks[1]!.timeMs, 0, marks[1]!.timeMs, 0, marks[1]!.timeMs]);
+      await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key, randomUUID()), scope))
+        .rejects.toThrow('使用位置已变化');
+      await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key, actionResult.searchId, 1), scope))
+        .rejects.toThrow('使用位置已变化');
+      await expect(runLibraryOperation(inspectAccess, folder, operation(timed[0]!.key), scope))
+        .rejects.toThrow('使用位置已变化');
+      const disappearing: ResourceLibraryAccess = { ...inspectAccess,
+        library: Object.assign(Object.create(library) as LocalResourceLibraryService, { resolveVersion: async () => {
+          const source = await library.resolveVersion(directory, entry.id, entry.versions[0]!.id);
+          await rename(source.projectRoot, offline);
+          return source;
+        } }),
+      };
+      try {
+        await expect(runLibraryOperation(disappearing, directory, operation(timed[0]!.key), scope))
+          .rejects.toThrow(/^库中原帧暂不可用，请恢复库版本后重试。$/u);
+      } finally { await rename(offline, resolved.projectRoot); }
       const staleAccess: ResourceLibraryAccess = { ...inspectAccess, readMuseLibraryUse: async (_input, assertCurrent) => {
         await rename(resolved.projectRoot, offline);
         try { await assertCurrent(); return `data:image/png;base64,${pixel.toString('base64')}`; } finally { await rename(offline, resolved.projectRoot); }
       } };
-      await expect(runLibraryOperation(staleAccess, directory, operation(timed[0]!), scope)).rejects.toThrow('库版本已变化');
+      await expect(runLibraryOperation(staleAccess, directory, operation(timed[0]!.key), scope)).rejects.toThrow('库中原帧暂不可用');
       const retiredAccess: ResourceLibraryAccess = { ...inspectAccess, readMuseLibraryUse: async (_input, assertCurrent) => {
         await library.editEntry(directory, entry.id, { retired: true });
         try { await assertCurrent(); return `data:image/png;base64,${pixel.toString('base64')}`; }
         finally { await library.editEntry(directory, entry.id, { retired: false }); }
       } };
-      await expect(runLibraryOperation(retiredAccess, directory, operation(timed[0]!), scope)).rejects.toThrow('库版本已变化');
+      await expect(runLibraryOperation(retiredAccess, directory, operation(timed[0]!.key), scope)).rejects.toThrow('库中原帧暂不可用');
+      const packageFile = path.join(resolved.projectRoot, 'project.json');
+      const before = JSON.parse(await readFile(packageFile, 'utf8')) as object;
+      await writeFile(packageFile, JSON.stringify({ ...before, name: '同版本号的另一份原画' }));
+      await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key), scope))
+        .rejects.toThrow('库中原帧暂不可用');
+      expect(observed).toHaveLength(6);
+      const refreshed = await search(access, directory, current, { kind: 'continue', searchId: actionResult.searchId,
+        filters: { ...filters, include: ['旧季授权', '普通拍桌'] } });
+      expect(refreshed.rows).toEqual(actionResult.rows);
+      await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key), scope))
+        .resolves.toMatchObject({ museFrame: expect.any(String) });
       expect((await projects.openReadOnly(workRoot)).project).toEqual(project);
     } finally {
       await rename(offline, resolved.projectRoot).catch(() => undefined);

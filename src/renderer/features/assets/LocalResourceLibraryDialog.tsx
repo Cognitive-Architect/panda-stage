@@ -71,6 +71,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const currentInstance = useRef(editorProjectStore.getProjectInstanceId()).current;
   const alive = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
+  const dismissMuseStill = useRef<(() => void) | undefined>(undefined);
   const titleId = useId();
   const entry = catalog?.entries.find(item => item.id === selected);
   const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
@@ -259,7 +260,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   return createPortal(<div className="project-resource-import-backdrop" role="presentation">
     <div ref={dialog} className="project-resource-import-dialog" data-testid="local-resource-library-dialog"
       role="dialog" aria-modal="true" aria-labelledby={titleId} onKeyDown={event => {
-        if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          if (dismissMuseStill.current) { event.preventDefault(); dismissMuseStill.current(); }
+          else if (!busy) onClose();
+        }
         else trapDialogTabKey(dialog.current, event);
       }}>
       <header className="project-resource-import-header">
@@ -362,7 +367,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           </details>}
         </>}
         {catalog && <MuseSearchPanel key={catalog.libraryToken} snapshot={snapshot} libraryToken={catalog.libraryToken} scope={scope}
-          close={onClose} librarySelection={`${selected}:${versionId}`} inspectLibrary={(entryId, version) => {
+          close={onClose} dismissStillRef={dismissMuseStill} librarySelection={`${selected}:${versionId}`} inspectLibrary={(entryId, version) => {
             const target = catalog.entries.find(item => item.id === entryId && item.versions.some(row => row.id === version));
             if (busy || !isCurrent() || !target) return;
             selectEntry(target, version);

@@ -21,8 +21,8 @@ export const ResourceLibraryPatchSchema = ResourceLibraryEntrySchema.pick({
 const MuseOpenHistory = z.strictObject({ kind: z.literal('muse-open-history'), range: MuseHistorySelectionSchema,
   frameMs: z.int().nonnegative() }).refine(row => row.frameMs >= row.range.startMs && row.frameMs < row.range.endMs);
 const MuseOpenLibraryUse = z.strictObject({
-  kind: z.literal('muse-open-library-use'), entryId: z.uuid(), versionId: z.uuid(),
-  shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().positive(),
+  kind: z.literal('muse-open-library-use'), searchId: z.uuid(), rowKey: z.string().min(1).max(4096),
+  useIndex: z.int().min(0).max(9),
 });
 const MuseSearch = z.strictObject({ kind: z.literal('muse-search'), search: MuseSearchRequestSchema });
 const Browse = z.strictObject({ kind: z.literal('browse'), filters: ResourceLibraryFiltersSchema.optional() });
@@ -59,7 +59,7 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
   registryAvailable: z.boolean(), activeSelection: z.boolean(), unavailableProjectCount: z.number().int().nonnegative(), canPurge: z.boolean(),
   references: z.array(z.strictObject({ projectName: z.string(), characterName: z.string(), mode: z.enum(['follow', 'frozen']) })),
 });
-export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, PublishResource, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory]);
+export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, PublishResource, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
 const NativeScope = { libraryToken: z.uuid() };
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
@@ -78,9 +78,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   Inspect.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Upgrade.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
 ]);
-// Native result navigation remains tied to the directory token from the
-// library dialog; do not add an app-launch command to the CLI operation schema.
-export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSchema> | z.infer<typeof MuseOpenLibraryUse>;
+export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSchema>;
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),

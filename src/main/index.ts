@@ -1269,9 +1269,14 @@ async function initialize(): Promise<void> {
         if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
             target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
         try {
-          return { ok: true, data: await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
+          const data = await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
             projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
-          }) };
+          });
+          // The installed automation bridge caps each reply at 512 KiB.
+          // Never stream a native-size frame or return an alternate path.
+          if ('museFrame' in data && data.museFrame && data.museFrame.length > 384 * 1024)
+            return { ok: false, code: 'UNAVAILABLE', message: '此原帧超过自动化回传上限，请在素材库面板查看。' };
+          return { ok: true, data };
         } catch (error) {
           return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
         }
