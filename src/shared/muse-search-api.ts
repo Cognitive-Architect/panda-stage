@@ -43,7 +43,7 @@ export const MuseSearchResultSchema = z.strictObject({
   searchId: z.uuid(), revision: time, filters: MuseSearchFiltersSchema, rows: z.array(MuseSearchRowSchema).max(48),
   appearanceMode: z.enum(['color-layout', 'exact-version-only', 'not-requested']),
   rhythmMode: z.enum(['marked-gaps', 'not-measured', 'not-requested']),
-  historyUnavailable: time, libraryVersionsUnsearched: time.optional(), historyChoices: z.array(z.strictObject({ label: z.string(), range: MuseHistorySelectionSchema })).max(24), truncated: z.boolean(),
+  historyUnavailable: time, libraryVersionsUnsearched: time.optional(), libraryVersionsUnavailable: time.optional(), historyChoices: z.array(z.strictObject({ label: z.string(), range: MuseHistorySelectionSchema })).max(24), truncated: z.boolean(),
 });
 export type MuseHistorySelection = z.infer<typeof MuseHistorySelectionSchema>;
 export type MuseSearchBasis = z.infer<typeof MuseSearchBasisSchema>;

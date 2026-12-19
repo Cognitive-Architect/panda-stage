@@ -1,7 +1,7 @@
 import { museSearchJump } from '../../src/renderer/features/assets/museSearchNavigation';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -277,6 +277,34 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
       filters: { ...filters, exclude: ['重复条目'] } });
     expect(narrowed.rows).toEqual(refined.rows);
     expect(narrowed.libraryVersionsUnsearched).toBe(0);
+
+    const audioRows = Array.from({ length: 480 }, () =>
+      ({ ...stored!, id: randomUUID(), kind: 'audio' as const, name: '排除这批音频', tags: [] }));
+    library.list = async () => [...audioRows, ...await originalList(directory)];
+    const crowded = await search(access, directory, current, { kind: 'start', basis: {}, filters });
+    expect(crowded).toMatchObject({ rows: [], truncated: true });
+    const filtered = await search(access, directory, current, { kind: 'continue', searchId: crowded.searchId,
+      filters: { ...filters, exclude: ['排除这批音频'] } });
+    expect(filtered.rows).toEqual(refined.rows);
+    expect(filtered).toMatchObject({ libraryVersionsUnavailable: 0, libraryVersionsUnsearched: 0 });
+
+    library.list = originalList;
+    const resolved = await library.resolveVersion(directory, entry.id, entry.versions[0]!.id);
+    const offline = resolved.projectRoot + '-offline';
+    await rename(resolved.projectRoot, offline);
+    try {
+      const unavailable = await search(access, directory, current, { kind: 'start', basis: {}, filters });
+      expect(unavailable).toMatchObject({ rows: [], libraryVersionsUnavailable: 1, libraryVersionsUnsearched: 0 });
+      const parent = await search(access, directory, current, { kind: 'start', basis: {},
+        filters: { ...filters, include: ['旧季授权'] } });
+      expect(parent.rows).toEqual([expect.objectContaining({ name: '旧镜条目' })]);
+      await rename(offline, resolved.projectRoot);
+      const restored = await search(access, directory, current, { kind: 'continue', searchId: unavailable.searchId, filters });
+      expect(restored.rows).toEqual(refined.rows);
+      expect(restored.libraryVersionsUnavailable).toBe(0);
+    } finally {
+      await rename(offline, resolved.projectRoot).catch(() => undefined);
+    }
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

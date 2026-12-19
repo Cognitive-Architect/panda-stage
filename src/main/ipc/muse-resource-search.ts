@@ -203,8 +203,10 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const projectPool = collectCurrent(current.project, current.projectRoot, filters);
     const libraryHits: Hit[] = [];
     const entries = await access.library.list(directory);
-    let openedVersions = 0, libraryVersionsUnsearched = 0, libraryTruncated = false;
-    for (const entry of entries.slice(0, MAX_HITS)) {
+    const candidates = entries.filter(entry => entry.versions.length && !filters.exclude.some(term =>
+      [entry.name, entry.category, ...entry.tags].some(label => fold(label).includes(fold(term)))));
+    let openedVersions = 0, libraryVersionsUnsearched = 0, libraryVersionsUnavailable = 0, libraryTruncated = false;
+    for (const entry of candidates.slice(0, MAX_HITS)) {
       const version = entry.versions.at(-1);
       if (!version) continue;
       const parent: Hit = { key: JSON.stringify(['library', entry.id, version.id]), name: entry.name, kind: entry.kind,
@@ -213,8 +215,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       // Open only a bounded number of visible versions, not arbitrary library
       // content paths. Metadata rows remain usable when a version is offline.
       const inheritedLabels = [...parent.labels, entry.name];
-      if (entry.kind === 'audio' || !access.readLibraryProject ||
-        filters.exclude.some(term => inheritedLabels.some(label => fold(label).includes(fold(term))))) continue;
+      if (entry.kind === 'audio' || !access.readLibraryProject) continue;
       if (openedVersions >= MAX_LIBRARY_VERSIONS) { libraryVersionsUnsearched++; continue; }
       try {
         openedVersions++;
@@ -230,7 +231,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
           libraryHits.push({ ...row, key: JSON.stringify([parent.key, row.key]), labels: [...inheritedLabels, ...row.labels],
             locator: { scope: 'library', entryId: entry.id, versionId: version.id, definitionId: entry.definitionId, subObjectId: row.locator.objectId, uses: row.locator.uses } });
         }
-      } catch { /* Offline catalog evidence is not a verified render. */ }
+      } catch { libraryVersionsUnavailable++; }
     }
     const historical: Hit[] = [];
     let historyUnavailable = 0;
@@ -336,6 +337,6 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     return { searchId, revision: current.revision, filters, rows: rows.slice(0, limit),
       appearanceMode: !activation ? 'not-requested' : visual?.feature?.length ? 'color-layout' : 'exact-version-only',
       rhythmMode: !basis.rhythm ? 'not-requested' : keys ? 'marked-gaps' : 'not-measured',
-      historyUnavailable, libraryVersionsUnsearched, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || entries.length > MAX_HITS };
+      historyUnavailable, libraryVersionsUnsearched, libraryVersionsUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || candidates.length > MAX_HITS };
   };
 }
