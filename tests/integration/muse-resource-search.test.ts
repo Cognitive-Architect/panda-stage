@@ -126,3 +126,35 @@ it('keeps artwork and footfall comparisons separate, retains exact uses and excl
       filters: { include: [], exclude: [], order: 'text' } })).rejects.toThrow(/变更/);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('finds a uniquely named native shot past the initial visual budget on start and refinement', async () => {
+  const fixture = buildBoneFixture(2);
+  const base = fixture.project.shots[0]!;
+  const project = ProjectSchema.parse({ ...fixture.project, shots: Array.from({ length: 62 }, (_, i) => ({
+    ...base, id: randomUUID(), name: i === 60 ? '晚镜独有标题' : '普通镜头 ' + i,
+    layers: [], timelineEvents: [], timelineMarkers: [], backgroundLayerId: null,
+  })) });
+  const wanted = project.shots[60]!;
+  const library = new LocalResourceLibraryService(new ProjectService());
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-muse-search-late-'));
+  try {
+    const current = { projectRoot: folder, project, revision: 7, openInstanceId: 1 };
+    const search = createMuseResourceSearch();
+    const access = { library, readSnapshot: () => current, museSearch: search,
+      resources: { selectSourceProject: async () => { throw Error('Search must not import'); } } } satisfies ResourceLibraryAccess;
+    const query = (text: string) => ({ include: [text], exclude: [], order: 'text' as const });
+    const start = await search(access, folder, current, { kind: 'start', basis: {}, filters: query('普通镜头') });
+    expect(start.truncated).toBe(true);
+    for (const result of [
+      await search(access, folder, current, { kind: 'start', basis: {}, filters: query(wanted.name) }),
+      await search(access, folder, current, { kind: 'continue', searchId: start.searchId, filters: query(wanted.name) }),
+    ]) {
+      expect(result.rows).toEqual([expect.objectContaining({ name: wanted.name, kind: 'whole-shot',
+        locator: expect.objectContaining({ objectId: wanted.id, uses: [expect.objectContaining({ shotId: wanted.id })] }),
+      })]);
+      expect(result.truncated).toBe(false);
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});

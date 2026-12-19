@@ -23,6 +23,12 @@ const fold = (text: string) => text.normalize('NFKC').trim().toLocaleLowerCase()
 const limit = 48;
 const MAX_HITS = 480;
 const MAX_VISUAL_CHECKS = 20;
+const MAX_SHOT_SAMPLES = 720;
+const matchesText = (labels: readonly string[], filters: MuseSearchRequest['filters']) => {
+  const values = labels.map(fold);
+  return filters.include.every(word => values.some(value => value.includes(fold(word)))) &&
+    !filters.exclude.some(word => values.some(value => value.includes(fold(word))));
+};
 
 function rhythmMarks(shot: Shot | undefined, range: { layerId: string; startMs: number; endMs: number }): number[] | undefined {
   if (!shot || range.endMs > shot.durationMs || !shot.layers.some(layer => layer.id === range.layerId)) return;
@@ -39,7 +45,10 @@ function rhythmGapDistance(a: readonly number[], b: readonly number[]) {
   return 1 - Math.min(1, gap + Math.abs(a.length - b.length) / Math.max(a.length, b.length) / 2);
 }
 
-function collectCurrent(project: Project, root: string): Hit[] {
+function collectCurrent(project: Project, root: string, filters?: MuseSearchRequest['filters']) {
+  const assets = new Map(project.assets.map(asset => [asset.id, asset]));
+  const characters = new Map(project.characters.map(actor => [actor.id, actor]));
+  let truncated = false, sampledFrames = 0;
   const hits: Hit[] = [];
   const visuals = new Map<string, Use[]>();
   const actors = new Map<string, Use[]>();
@@ -48,22 +57,46 @@ function collectCurrent(project: Project, root: string): Hit[] {
   const imageAtLayerFrame = new Map<string, string>();
   const memo = <T>(map: Map<string, T[]>, key: string, row: T) => {
     const rows = map.get(key) ?? [];
-    if (rows.length < 10) rows.push(row);
+    if (rows.length < 10) rows.push(row); else truncated = true;
     map.set(key, rows);
   };
   const add = (kind: Hit['kind'], id: string, name: string, labels: string[], uses: Use[], assetId?: string, marks?: number[]) => {
-    if (hits.length >= MAX_HITS) return;
+    if (filters && !matchesText([name, ...labels], filters)) return;
+    if (hits.length >= MAX_HITS) { truncated = true; return; }
     hits.push({ key: JSON.stringify(['project', project.id, kind, id]), kind, name, labels: labels.filter(Boolean),
       locator: { scope: 'project', projectId: project.id, objectId: id, uses },
       ...(assetId ? { media: { project, root, assetId } } : {}), marks });
   };
-  const shotPool = project.shots.slice(0, 60);
-  for (const shot of shotPool) {
+  const relevant = (shot: Shot) => {
+    if (!filters?.include.length) return false;
+    const labels = [shot.name, ...(shot.effectCues ?? []).map(cue => cue.name)];
+    for (const layer of shot.layers) {
+      labels.push(layer.name);
+      const source = layer.source;
+      if (source.kind === 'asset') {
+        const asset = assets.get(source.assetId);
+        if (asset) labels.push(asset.name, ...('keywords' in asset ? asset.keywords ?? [] : []));
+      } else if (source.kind === 'character') {
+        const actor = characters.get(source.characterId);
+        if (actor) labels.push(actor.name, ...(actor.actions ?? []).map(action => action.name));
+        if (actor?.mode === 'adaptive-parts') labels.push(...actor.parts.flatMap(part => part.displayName ? [part.displayName] : []));
+      }
+    }
+    return matchesText(labels, filters);
+  };
+  // Visit native IDs and labels through all shots; the budget is for visual
+  // evaluation, never a cutoff before the text/refinement filter.
+  const ranked = project.shots.map(shot => ({ shot, focused: relevant(shot) }))
+    .sort((a, b) => Number(b.focused) - Number(a.focused));
+  for (const { shot, focused } of ranked) {
     // A point receipt is a sampled actual instance, not a claim it was visible
     // for the entire Shot. Named actions below have their own formal ranges.
-    const times = [...new Set([0, ...shot.timelineEvents.filter(row => row.type === 'character-action' ||
+    const candidates = [...new Set([0, ...shot.timelineEvents.filter(row => row.type === 'character-action' ||
       row.type === 'character-skin' || row.type === 'character-part-attachment' || row.type === 'expression')
-      .map(row => row.startMs)])].sort((a, b) => a - b).slice(0, 12);
+      .map(row => row.startMs)])].sort((a, b) => a - b);
+    const times = candidates.slice(0, Math.min(MAX_SHOT_SAMPLES - sampledFrames, focused ? MAX_SHOT_SAMPLES : 12));
+    sampledFrames += times.length;
+    if (times.length < candidates.length) truncated = true;
     const layers = new Map(shot.layers.map(row => [row.id, row]));
     for (const timeMs of times) {
       const frame = evaluateShotAtTime(shot, timeMs, project);
@@ -88,7 +121,7 @@ function collectCurrent(project: Project, root: string): Hit[] {
             source: { kind: 'image' | 'fla-graphic'; id: string }; uses: Use[];
           }>();
           const row = bySource.get(sourceKey) ?? { source, uses: [] };
-          if (row.uses.length < 10) row.uses.push(usage);
+          if (row.uses.length < 10) row.uses.push(usage); else truncated = true;
           bySource.set(sourceKey, row);
           observedParts.set(partKey, bySource);
         }
@@ -110,7 +143,6 @@ function collectCurrent(project: Project, root: string): Hit[] {
     add('whole-shot', shot.id, shot.name, shot.layers.map(row => row.name).slice(0, 20),
       [{ shotId: shot.id, shotName: shot.name, startMs: 0, endMs: shot.durationMs }]);
   }
-  const assets = new Map(project.assets.map(asset => [asset.id, asset]));
   for (const actor of project.characters) {
     const use = actors.get(actor.id) ?? [];
     if (actor.mode === 'adaptive-parts') {
@@ -146,14 +178,10 @@ function collectCurrent(project: Project, root: string): Hit[] {
   }
   for (const asset of project.assets) if (asset.kind !== 'video') add(asset.kind, asset.id, asset.name,
     [...(asset.keywords ?? []), asset.usage ?? ''], visuals.get(asset.id) ?? [], asset.kind === 'image' ? asset.id : undefined);
-  return hits;
+  return { hits, truncated };
 }
 
-const matches = (hit: Hit, filters: MuseSearchRequest['filters']) => {
-  const values = [hit.name, ...hit.labels].map(fold);
-  return filters.include.every(word => values.some(value => value.includes(fold(word)))) &&
-    !filters.exclude.some(word => values.some(value => value.includes(fold(word))));
-};
+const matches = (hit: Hit, filters: MuseSearchRequest['filters']) => matchesText([hit.name, ...hit.labels], filters);
 
 export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
   const sessions = new Map<string, { scope: string; basis: MuseSearchBasis }>();
@@ -164,7 +192,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const basis = request.kind === 'start' ? request.basis : prior!.basis;
     const filters = request.filters;
     const searchId = request.kind === 'start' ? randomUUID() : request.searchId;
-    const projectHits = collectCurrent(current.project, current.projectRoot);
+    const projectPool = collectCurrent(current.project, current.projectRoot, filters);
     const libraryHits: Hit[] = [];
     const entries = await access.library.list(directory);
     let openedVersions = 0;
@@ -182,7 +210,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
         openedVersions++;
         const resolved = await access.library.resolveVersion(directory, entry.id, version.id);
         const portable = await access.readLibraryProject(resolved.projectRoot);
-        const nested = collectCurrent(portable, resolved.projectRoot);
+        const nested = collectCurrent(portable, resolved.projectRoot).hits;
         if (entry.kind === 'image') parent.media = nested.find(hit => hit.kind === 'image' && hit.locator.scope === 'project' &&
           hit.locator.objectId === entry.definitionId)?.media;
         for (const row of nested.filter(row => row.kind === 'part' || row.kind === 'character-action' || row.kind === 'interaction').slice(0, 24)) {
@@ -255,7 +283,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const visual = image && activation ? await readers.appearance?.(current.project, current.projectRoot, image.id, activation.region).catch(() => undefined) : undefined;
     const keys = basis.rhythm && rhythmMarks(current.project.shots.find(row => row.id === basis.rhythm!.shotId), basis.rhythm);
     // Let each authorized corpus contribute to the bounded visual shortlist.
-    const groups = [projectHits, libraryHits, historical, loose].map(group => group.filter(hit => matches(hit, filters)));
+    const groups = [projectPool.hits, libraryHits, historical, loose].map(group => group.filter(hit => matches(hit, filters)));
     const all: Hit[] = [];
     for (let i = 0; i < Math.max(...groups.map(group => group.length)); i++)
       for (const group of groups) if (group[i]) all.push(group[i]!);
@@ -292,6 +320,6 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     return { searchId, revision: current.revision, filters, rows: rows.slice(0, limit),
       appearanceMode: !activation ? 'not-requested' : visual?.feature?.length ? 'color-layout' : 'exact-version-only',
       rhythmMode: !basis.rhythm ? 'not-requested' : keys ? 'marked-gaps' : 'not-measured',
-      historyUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectHits.length >= MAX_HITS || entries.length > MAX_HITS };
+      historyUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || entries.length > MAX_HITS };
   };
 }
