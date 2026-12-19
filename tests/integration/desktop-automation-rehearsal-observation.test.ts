@@ -804,3 +804,136 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await rm(dir, { recursive: true, force: true });
   }
 }, process.env.PANDA_STAGE_REAL_MIX === '1' ? 30_000 : 15_000);
+
+it('shares one busy rehearsal capture between the workbench and socket while each handle cancels and reads independently', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-share-observation-'));
+  const root = path.join(dir, 'story.pandastage');
+  const assetFile = path.join(root, 'assets/prop.png');
+  const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  const source = buildProject();
+  const shot = source.shots[0]!;
+  const project = ProjectSchema.parse({ ...source, shots: [{ ...shot, layers: shot.layers.filter(layer => layer.source.kind === 'asset')
+    .map(layer => layer.id !== IDS.layerAsset ? layer : {
+      ...layer, shotMotion: { tracks: [{
+        target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: frameTimeMs(20, source.fps), value: 20 }]
+          .map(key => ({ ...key, interpolationToNext: 'linear' })),
+      }] },
+    }) }],
+    assets: source.assets.map(asset => asset.id === IDS.assetBg ? { ...asset, relativePath: 'assets/prop.png',
+      width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') } : asset),
+  });
+  await mkdir(path.dirname(assetFile), { recursive: true });
+  await writeFile(assetFile, png);
+  editorProjectStore.open(root, project);
+  const before = editorProjectStore.getSnapshot();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const captures: number[] = [];
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('The observation must use the formal renderer.'); },
+    loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+    renderFrame: async request => {
+      captures.push(request.shotLocalTimeMs!);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) };
+    },
+    cancelJob: () => true,
+  };
+  const service = new ExportService(renderer, new FileSystemService(dir));
+  let unblock!: () => void;
+  let onWait!: (signal: AbortSignal) => void;
+  let waiting = new Promise<AbortSignal>(resolve => { onWait = resolve; });
+  let held = true;
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, dir, () => true, signal => {
+    if (!held) return Promise.resolve();
+    onWait(signal);
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      unblock = () => { signal.removeEventListener('abort', abort); held = false; resolve(); };
+    });
+  });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir,
+    appVersion: 'test', frameObservation: observation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const firstId = randomUUID(), secondId = randomUUID();
+  try {
+    const sessionFile = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const submit = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+    const control = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1];
+    const event = { sender, senderFrame };
+    const started = (await run('rehearsal', { session, action: { kind: 'start', goal: '两端同看一组画面',
+      expectedRevision: revision, shotIds: [IDS.shot], variants: [{ label: 'Move', operations: [{
+        name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 20 } },
+      }] }] } })).data;
+    const candidateIds = [started.setId, started.candidates[0].id];
+    const action = { kind: 'observe', setId: started.setId, shotId: IDS.shot, candidateIds, expectedRevision: revision,
+      jobId: firstId, continuous: { startFrame: 10, endFrame: 11, priorityFrames: [10] },
+      output: { width: 2, height: 2 } };
+    expect(await submit(event, { name: 'rehearsal', session, action })).toEqual({ ok: true, data: { admitted: true } });
+    const busy = await waiting;
+    expect(captures).toEqual([]);
+    const attached = { ...action, jobId: secondId };
+    expect((await run('rehearsal', { session, action: attached })).data)
+      .toMatchObject({ jobId: secondId, status: 'running' });
+    expect((await run('rehearsal', { session, action: attached })).data.jobId).toBe(secondId);
+    await expect(run('rehearsal', { session, action: { ...attached, continuous: { ...attached.continuous, endFrame: 12 } } }))
+      .rejects.toThrow(/different rehearsal observation/);
+    await expect(run('rehearsal', { session: { ...session, instanceId: session.instanceId + 1 }, action: { ...attached, jobId: randomUUID() } }))
+      .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
+    const aside = { ...action, jobId: randomUUID(), continuous: { ...action.continuous, endFrame: 12 } };
+    expect((await run('rehearsal', { session, action: aside })).data).toMatchObject({ jobId: aside.jobId, queued: true });
+    expect((await run('job.cancel', { jobId: aside.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    const controls = { jobId: firstId, session, expectedRevision: revision };
+    expect(await control(event, { ...controls, operation: 'cancel' })).toMatchObject({ ok: true, data: { status: 'cancelled', candidates: [] } });
+    expect(await control(event, { ...controls, operation: 'open' })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(busy.aborted).toBe(false);
+    unblock();
+    await observation.whenSettled(secondId);
+    expect((await run('job.status', { jobId: secondId })).data).toMatchObject({
+      jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true,
+    });
+    expect(captures).toEqual([10, 10, 11, 11].map(frame => frameTimeMs(frame, project.fps)));
+    expect((await run('job.status', { jobId: firstId })).data).toMatchObject({ jobId: firstId, status: 'cancelled', candidates: [] });
+    const read = { session, expectedRevision: revision, shotId: IDS.shot, jobId: secondId, candidateId: candidateIds[0], frameIndex: 10 };
+    expect((await run('rehearsal.frame.read', read)).data).toMatchObject({ jobId: secondId, chunkBase64: Buffer.from(png).toString('base64') });
+    await expect(run('rehearsal.frame.read', { ...read, jobId: firstId })).rejects.toThrow(/不包含/);
+    expect(await observation.readPriorityFrame(secondId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 10))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // A second group loses the native lease only when its last subscriber cancels.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const newer = { ...action, jobId: randomUUID() }, lastId = randomUUID();
+    await run('rehearsal', { session, action: newer });
+    const nextLease = await waiting;
+    await run('rehearsal', { session, action: { ...newer, jobId: lastId } });
+    const end = observation.whenSettled(newer.jobId);
+    expect((await run('job.cancel', { jobId: lastId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    expect(nextLease.aborted).toBe(false);
+    expect((await run('job.cancel', { jobId: newer.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    await end;
+    expect(nextLease.aborted).toBe(true);
+    expect(captures).toHaveLength(4);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15000);
