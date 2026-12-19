@@ -23,7 +23,7 @@ import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } fr
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
 import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { captureRoughCutGaps, checkSavedRoughCutGaps } from './SeriesRoughCutEvidence';
+import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
 const MAX_RECORD = 4_000_000;
@@ -172,7 +172,9 @@ export class SeriesProductionService {
             project.updatedAt !== value.expectedProjectUpdatedAt || project.shotFinals?.some(final => final.shotId === shot.id) ||
             shot.sharedSceneLink || project.shotSplitReceipts?.some(record => record.leftId === shot.id || record.rightId === shot.id))
             throw new Error('已保存工程或镜头已变化，或关联定稿／共享布景，请重新检查原镜头。');
-          const gap = checkSavedRoughCutGaps(project, [original])[0];
+          const fills = source.roughCutPropFills?.filter(fill => fill.episodeId === value.episodeId) ?? [];
+          const binding = roughCutPropBinding(original, fills);
+          const gap = checkSavedRoughCutGaps(project, [original], undefined, fills)[0];
           const asset = project.assets.find(item => item.id === value.assetId);
           if (!gap || gap.status !== original.status || asset?.kind !== 'image' ||
             normalizeSceneResourceName(asset.name) !== normalizeSceneResourceName(gap.label))
@@ -180,11 +182,12 @@ export class SeriesProductionService {
           const assetPath = await resolveProjectAssetPath(root, asset.relativePath);
           const assetFile = assetPath && await lstat(assetPath).catch(() => null);
           if (!assetFile || !assetFile.isFile() || !assetFile.size) throw new Error('道具文件当前不可用。');
-          const layer = original.layerId && shot.layers.find(item => item.id === original.layerId);
+          const linkedLayer = original.layerId ?? binding?.layerId;
+          const layer = linkedLayer ? shot.layers.find(item => item.id === linkedLayer) : undefined;
           if (layer && (layer.source.kind !== 'asset' || layer.source.assetId !== original.substituteAssetId))
             throw new Error('道具来源已手动修改，不覆盖。');
           const preview = digest([project, value.batchId, value.episodeId, value.shotId, value.block, value.item, value.assetId, assetFile.size, assetFile.mtimeMs, assetFile.ctimeMs]);
-          return { shot, layer, preview, label: gap.label };
+          return { shot, source, layer, preview, label: gap.label };
         };
         const project = (await this.projects.openReadOnly(root)).project;
         const planned = await inspect(project);
@@ -199,19 +202,30 @@ export class SeriesProductionService {
           if (currentPlan.preview !== action.value.preview || this.editorOwns(root))
             throw new Error('预览已经过期；原手工修改保留，请重新预览后提交。');
           let next: Project;
+          let layerId: string;
           if (currentPlan.layer) {
             const updated = replaceLayerSourceInPlace(current, [{ shotId: value.shotId, layerId: currentPlan.layer.id }],
               { kind: 'asset', assetId: value.assetId });
             if (!updated.applied.length) throw new Error(updated.skipped[0]?.reason ?? '该道具不能原位替换。');
             next = updated.project;
+            layerId = currentPlan.layer.id;
           } else {
             const staging = original.position ?? { x: current.width / 2, y: current.height / 2 };
-            next = new LayerService().createFromAsset(current, value.shotId, { version: 2, type: 'asset-image',
-              assetId: value.assetId, position: staging }).project;
+            const created = new LayerService().createFromAsset(current, value.shotId, { version: 2, type: 'asset-image',
+              assetId: value.assetId, position: staging });
+            layerId = created.layer.id;
+            const link = { episodeId: value.episodeId, shotId: value.shotId, block: value.block, item: value.item,
+              layerId, assetId: value.assetId };
+            // Persist the slot and physical layer in the same native save.
+            next = { ...created.project, genesisScriptSources: created.project.genesisScriptSources?.map(source =>
+              source.id !== currentPlan.source.id ? source : { ...source,
+                roughCutPropFills: [...(source.roughCutPropFills ?? []).filter(fill => !(fill.episodeId === link.episodeId &&
+                  fill.shotId === link.shotId && fill.block === link.block && fill.item === link.item)), link] }) };
           }
-          return transaction.save(next, undefined, () => { if (this.editorOwns(root)) throw new Error('分集已在编辑器打开。'); });
+          const document = await transaction.save(next, undefined, () => { if (this.editorOwns(root)) throw new Error('分集已在编辑器打开。'); });
+          return { document, layerId };
         });
-        return { ...publicReceipt(journal), propFill: { ...receipt, savedAt: saved.project.updatedAt } };
+        return { ...publicReceipt(journal), propFill: { ...receipt, layerId: saved.layerId, savedAt: saved.document.project.updatedAt } };
       });
     }
     if (action.kind === 'preview-continue') {
@@ -313,7 +327,8 @@ export class SeriesProductionService {
         })));
         return { ...info, recovery, cut: { kind: 'editable-rough-cut', projectId: project.id, projectRoot: document!.projectRoot,
           savedAt: project.updatedAt, shotIds }, coverage: row.gaps ? 'tracked' : 'unverified',
-          gaps: row.gaps ? checkSavedRoughCutGaps(project, row.gaps, id => available.has(id)) : [],
+          gaps: row.gaps ? checkSavedRoughCutGaps(project, row.gaps, id => available.has(id),
+            source?.roughCutPropFills?.filter(fill => fill.episodeId === row.episode.episodeId)) : [],
           omittedGaps: row.omittedGaps ?? 0,
           localProps: project.assets.flatMap(asset => asset.kind === 'image' && row.gaps?.some(gap => gap.kind === 'prop' &&
             normalizeSceneResourceName(gap.label) === normalizeSceneResourceName(asset.name))

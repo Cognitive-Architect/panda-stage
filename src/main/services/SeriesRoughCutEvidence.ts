@@ -1,3 +1,4 @@
+import type { RoughCutPropFill } from '../../domain/models/genesisScriptSource';
 import type { Project } from '../../domain/models/project';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import type { ScriptPerformancePlan } from '../../domain/scene/scriptPerformancePlanner';
@@ -52,7 +53,13 @@ export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
   return { gaps: result, omitted };
 }
 
-export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: (id: string) => boolean = () => true) {
+export function roughCutPropBinding(gap: SeriesCutGap, fills: readonly RoughCutPropFill[]) {
+  return gap.kind === 'prop' && !gap.layerId ? fills.find(fill =>
+    fill.shotId === gap.shotId && fill.block === gap.block && fill.item === gap.item) : undefined;
+}
+
+export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: (id: string) => boolean = () => true,
+  fills: readonly RoughCutPropFill[] = []) {
   return gaps.flatMap((gap): SeriesCutGap[] => {
     const shot = gap.shotId && project.shots.find(item => item.id === gap.shotId);
     if (!shot) return [{ ...gap, status: 'unchecked', shotId: undefined, layerId: undefined, dialogueId: undefined }];
@@ -73,13 +80,20 @@ export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCu
     }
     if (gap.kind === 'prop' || gap.kind === 'background' || gap.kind === 'cast') {
       const target = normalizeSceneResourceName(gap.label);
-      const layers = gap.layerId ? shot.layers.filter(layer => layer.id === gap.layerId) : shot.layers;
+      const binding = roughCutPropBinding(gap, fills);
+      const layerId = gap.layerId ?? binding?.layerId;
+      // A nameless missing prop slot needs its own saved association. A
+      // manually placed same-name prop may belong to another slot in this shot.
+      const layers = layerId ? shot.layers.filter(layer => layer.id === layerId)
+        : gap.kind === 'prop' ? [] : shot.layers;
       const found = layers.some(layer => {
         const source = layer.source;
         if (gap.kind === 'prop' && layer.id === shot.backgroundLayerId || gap.kind === 'background' && layer.id !== shot.backgroundLayerId) return false;
         if (gap.kind === 'cast' && source.kind === 'character')
           return project.characters.some(actor => actor.id === source.characterId && actor.appearanceStatus !== 'placeholder' &&
             normalizeSceneResourceName(actor.name) === target);
+        if (binding) return source.kind === 'asset' && source.assetId === binding.assetId &&
+          project.assets.some(asset => asset.id === binding.assetId && asset.kind === 'image' && hasMedia(asset.id));
         if (gap.kind !== 'cast' && source.kind === 'asset')
           return project.assets.some(asset => asset.id === source.assetId && normalizeSceneResourceName(asset.name) === target && hasMedia(asset.id));
         if (gap.kind === 'prop' && source.kind === 'animation')

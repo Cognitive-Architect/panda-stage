@@ -38,7 +38,7 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const batch = { batchId: randomUUID(), parentDirectory: dir, templateRoot: template.projectRoot };
     const lines = ['开门以后', '工资条不见了'];
     const script = (index: number, line = lines[index]!) => `镜头：${index ? '工资条' : '门口'}\n时长：3s\n对白：\n旁白：${line}\n---\n镜头：手改对照\n时长：2s` +
-      (index ? '\n道具：工资条' : '');
+      (index ? '\n道具：工资条、工资条、工资条' : '');
     const journal = path.join(dir, 'series-production');
     let work = new SeriesProductionService(journal, projects, undefined, undefined, dir);
     await work.command({ kind: 'submit', value: { ...batch, episodes: ['谁敢管我', '谁动了我的工资条'].map((name, index) => ({
@@ -57,7 +57,7 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(ep2!.cut?.shotIds).toHaveLength(2);
     expect(ep1!.gaps).toContainEqual(expect.objectContaining({ kind: 'voice', status: 'silent-draft', shotId: ep1!.cut!.shotIds[0], dialogueId: expect.any(String) }));
     const gap = ep1!.gaps.find(item => item.kind === 'voice')!;
-    const propGap = ep2!.gaps.find(item => item.kind === 'prop')!;
+    const propGap = ep2!.gaps.find(item => item.kind === 'prop' && item.status === 'substitute')!;
     expect(propGap).toMatchObject({ status: 'substitute', shotId: ep2!.cut!.shotIds[1], label: '工资条', layerId: expect.any(String) });
     const operationId = randomUUID(), ep1Cut = ep1!.cut!, ep2Cut = ep2!.cut!;
     await createProductionRecoveryStore(dir).write({
@@ -125,6 +125,21 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     await work.command({ kind: 'fill-prop', value: { ...latest, preview: refreshed.propFill!.preview } });
     const filledProp = (await projects.openReadOnly(ep2Cut.projectRoot)).project.shots[1]!.layers.find(layer => layer.id === propGap.layerId);
     expect(filledProp).toMatchObject({ x: 336, y: 145, source: { kind: 'asset', assetId: prop.id } });
+    const missing = ep2!.gaps.filter(item => item.kind === 'prop' && !item.layerId);
+    expect(missing).toHaveLength(2);
+    for (const [index, missingSlot] of missing.entries()) {
+      const fromDisk = new SeriesProductionService(journal, projects);
+      const beforeFill = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+      const value = { ...latest, expectedProjectUpdatedAt: beforeFill.updatedAt, item: missingSlot.item! };
+      const option = await fromDisk.command({ kind: 'preview-prop', value });
+      expect(option.propFill?.placement).toBe('add-missing');
+      const written = await fromDisk.command({ kind: 'fill-prop', value: { ...value, preview: option.propFill!.preview } });
+      expect(written.propFill?.layerId).toEqual(expect.any(String));
+      const observed = SeriesBatchReceiptSchema.parse(await new SeriesProductionService(journal, projects)
+        .command({ kind: 'review-cuts', batchId: batch.batchId }));
+      expect(observed.review!.episodes[1]!.gaps.filter(item => item.kind === 'prop').map(item => item.item))
+        .toEqual(missing.slice(index + 1).map(item => item.item));
+    }
     const final = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId }));
     expect(final.review!.episodes[0]!.gaps.some(item => item.kind === 'voice')).toBe(false);
     expect(final.review!.episodes[1]!.gaps.some(item => item.kind === 'prop')).toBe(false);
