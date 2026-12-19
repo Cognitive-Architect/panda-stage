@@ -257,6 +257,8 @@ type Batch = {
   fps?: number;
   playback?: { owner: Job; path: string };
   frozenRequest?: string;
+  reusableRenderScope?: string;
+  reusableVariants?: Map<string, string>;
   borrowedJobs?: Set<Job>;
   continuousFrames?: number[];
   priorityFrames?: number[];
@@ -947,23 +949,39 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       batch.priorityFrames = action.continuous?.priorityFrames;
       batch.continuousRows = new Map(variants.map(variant => [variant.id, { jobs: [], regions: [] }]));
     }
-    let retryBatch: Batch | undefined;
+    let previousBatch: Batch | undefined;
     if (action.continuous) {
-      const frozenRequest = createHash('sha256').update(JSON.stringify([{ ...action, jobId: undefined, continuous: { ...action.continuous, retryOf: undefined } }, session, projectRoot, variants])).digest('hex');
-      retryBatch = action.continuous.retryOf ? batches.get(action.continuous.retryOf) : undefined;
-      if (action.continuous.retryOf && (!retryBatch || retryBatch.status === 'running' || retryBatch.frozenRequest !== frozenRequest)) {
+      const previousId = action.continuous.retryOf ?? action.continuous.reuseOf;
+      previousBatch = previousId ? batches.get(previousId) : undefined;
+      const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+      batch.reusableRenderScope = hash([{ ...action, jobId: undefined, candidateIds: undefined,
+        continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined, priorityFrames: undefined } },
+        session, projectRoot, baseline.dirty, baseline.project.fps]);
+      batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
+      batch.frozenRequest = hash([{ ...action, jobId: undefined,
+        continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined } }, session, projectRoot, variants]);
+      if (action.continuous.retryOf && (!previousBatch || previousBatch.status === 'running' ||
+          previousBatch.frozenRequest !== batch.frozenRequest)) {
         return fail('INVALID_REQUEST', '原观察已不可重取，或镜头、修订、候选及范围不一致。');
       }
-      batch.frozenRequest = frozenRequest;
+      if (action.continuous.reuseOf && (!previousBatch || previousBatch.status === 'running' ||
+          previousBatch.reusableRenderScope !== batch.reusableRenderScope ||
+          !variants.some(variant => previousBatch &&
+            previousBatch.reusableVariants?.get(variant.id) === batch.reusableVariants?.get(variant.id) &&
+            retainedContinuousFrames(previousBatch, variant.id).size > 0))) {
+        return fail('INVALID_REQUEST', '原观察已不可复用，或工程、镜头、成像条件及候选身份不匹配。');
+      }
     }
-    if (!makeRoom(variants.length, undefined, retryBatch)) {
+    if (!makeRoom(variants.length, undefined, previousBatch)) {
       return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     }
-    if (retryBatch) {
-      batch.frozenMedia.matchFrozenSource(retryBatch.frozenMedia);
+    if (previousBatch) {
+      batch.frozenMedia.matchFrozenSource(previousBatch.frozenMedia);
       batch.borrowedJobs = new Set();
       for (const [id, row] of batch.continuousRows!) {
-        const original = retryBatch.continuousRows?.get(id);
+        if (action.continuous?.reuseOf &&
+            previousBatch.reusableVariants?.get(id) !== batch.reusableVariants?.get(id)) continue;
+        const original = previousBatch.continuousRows?.get(id);
         if (!original) continue;
         for (const job of original.jobs) {
           if (!continuousCount([job])) continue;

@@ -46,7 +46,7 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 - `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，结果仍是 `ok: false`，但带有 `partial: {kind: "project.create", created: true, opened: false, createdRoot}`。先重新查询当前工程，再用 `project.open` 打开该路径，不要再建一次。
 - `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
 
-连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。
+连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程与成像范围替换候选时，可传 `continuous.reuseOf` 指向原观察任务；身份和内容均未变的候选沿用核验画格，不受兼容范围的结果不能复用。此参数与 `retryOf` 不同时使用。
 
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
 

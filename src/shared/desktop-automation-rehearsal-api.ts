@@ -145,7 +145,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
-    startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
+    startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
@@ -164,7 +164,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
         })).max(24),
       })).max(5).optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame, audit, priorityFrames }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+  }).refine(({ startFrame, endFrame, audit, priorityFrames, retryOf, reuseOf }) => !(retryOf && reuseOf) && endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
     [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&

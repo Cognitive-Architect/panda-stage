@@ -393,6 +393,22 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       .toMatchObject({ ok: false });
 
 
+    const replaced = { ...prioritized, jobId: randomUUID(),
+      candidateIds: [...prioritized.candidateIds.slice(0, 3), continuousCandidates[4]!],
+      continuous: { ...prioritized.continuous, reuseOf: prioritized.jobId } };
+    const startReplacement = renderedTimes.length;
+    await expect(run('rehearsal', { session, action: {
+      ...replaced, jobId: randomUUID(), output: { ...replaced.output, width: 640 },
+    } })).rejects.toThrow(/不匹配/);
+    expect((await run('rehearsal', { session, action: replaced })).ok).toBe(true);
+    await observation.whenSettled(replaced.jobId);
+    const reusedResult = (await run('job.status', { jobId: replaced.jobId })).data;
+    expect(reusedResult).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true });
+    expect(renderedTimes.slice(startReplacement)).toHaveLength(15);
+    for (let i = 0; i < 3; i++) expect(reusedResult.candidates[i].frames.map((f: { path: string }) => f.path))
+      .toEqual(priorityResult.candidates[i].frames.map((f: { path: string }) => f.path));
+    expect(reusedResult.candidates[3].id).toBe(continuousCandidates[4]);
+
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;
     dropPriorityFrame = true;
