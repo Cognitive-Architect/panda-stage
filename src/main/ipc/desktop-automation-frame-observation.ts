@@ -1,5 +1,5 @@
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
-import { measureSilhouetteAlpha } from './desktop-automation-silhouette';
+import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -257,7 +257,7 @@ type Job = {
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean;
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport'];
   geometry?: ReturnType<typeof readGeometry>;
-  unavailableSilhouette?: { times: number[]; includeProtrusion?: true };
+  unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true };
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
@@ -294,7 +294,8 @@ type FlatSilhouette = {
   requestSignature: string;
   probe: NonNullable<ObservationCommand['silhouetteProbe']>;
   times: number[];
-  layers: NonNullable<ReturnType<typeof planFlatSilhouette>>;
+  fps: number;
+  plan: NonNullable<ReturnType<typeof planFlatSilhouette>>;
   samples?: Map<number, ReturnType<typeof measureSilhouetteAlpha>>;
 };
 
@@ -595,12 +596,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // resident-image budget between shared source bytes and per-render staging.
   const preparation = makePreparation(OBSERVATION_IMAGE_BUDGET);
   const describe = (job: Job) => {
-    if (job.unavailableSilhouette) return {
-      jobId: job.id, kind: 'silhouette-observation', status: 'unknown', revision: job.revision, temporary: true, retentionMs,
-      reason: '此镜头不能用独立普通图片的透明画面核对轮廓与遮挡。', measuredSamples: 0,
-      ...(job.unavailableSilhouette.includeProtrusion && { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: null }),
-      frameSamples: job.unavailableSilhouette.times.map(shotTimeMs => ({ shotTimeMs, status: 'unknown' })),
-    };
+    if (job.unavailableSilhouette) {
+      const { times, fps, includeProtrusion } = job.unavailableSilhouette;
+      const frameSamples = times.map(shotTimeMs => ({ shotTimeMs, status: 'unknown' }));
+      return {
+        jobId: job.id, kind: 'silhouette-observation', status: 'unknown', revision: job.revision, temporary: true, retentionMs,
+        reason: '此镜头不能用独立普通图片与可核对的正式遮罩测量轮廓和遮挡。', measuredSamples: 0,
+        ...(includeProtrusion && { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: null }),
+        frameSamples, coverage: summarizeSilhouetteCoverage(frameSamples, fps),
+      };
+    }
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     const paths = job.frames ? checkedFramePaths(job) : undefined;
     const frames = paths && job.frames?.map(frame => ({ ...frame, path: paths.get(frame.path) ?? null }));
@@ -726,6 +731,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
       ...(waiting.has(batch) && { queued: true }), temporary: true, retentionMs, ...probe,
       basis: 'native-transparent-source-over', measuredSamples, frameSamples,
+      coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
+      ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
+      ...(!silhouette.plan.hasFront && { foregroundBasis: 'no-drawable-layer' }),
       ...(probe.includeProtrusion ? { protrusionBasis: 'native-pixel-centers', peakAmongMeasuredSamples: peak } : {}) };
   };
   const describeBatch = (batch: Batch, gui = false) => {
@@ -1084,13 +1092,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           cmd.delivery || cmd.output || cmd.region || cmd.compareToJobId || cmd.reachProbe || cmd.cameraMode || cmd.layerIds) {
         return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，每次最多四个不同的时刻。');
       }
-      const layers = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe);
-      if (layers) {
-        const lanes = ['指尖', '躯干', '前景'].map(label => ({ id: randomUUID(), version: 1, label, changes: [] }));
+      const plan = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe);
+      if (plan) {
+        const labels = { tip: '指尖', torso: '躯干', front: '前景', 'clipped-tip': '遮罩后的指尖' };
+        const lanes = plan.lanes.map(({ role }) => ({ id: randomUUID(), version: 1, label: labels[role], changes: [] }));
         return requestRehearsal({ kind: 'observe', setId: cmd.jobId, shotId: cmd.shotId, jobId: cmd.jobId,
           expectedRevision: cmd.expectedRevision, candidateIds: lanes.map(lane => lane.id), samples: { kind: 'times', timesMs: times },
           output: { width: snapshot.project.width, height: snapshot.project.height, transparent: true } }, cmd.session, projectRoot, lanes,
-          { requestSignature: signature, probe: cmd.silhouetteProbe, times, layers });
+          { requestSignature: signature, probe: cmd.silhouetteProbe, times, fps: snapshot.project.fps, plan });
       }
       // Keep an unsupported probe queryable under the regular receipt limit and TTL.
     }
@@ -1113,7 +1122,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion,
     };
     if (geometryOnly || cmd.silhouetteProbe) {
-      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
+      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
       else {
         try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
         catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
@@ -1313,7 +1322,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
       let preview: Project;
       if (silhouette) {
-        const included = silhouette.layers[action.candidateIds.indexOf(variant.id)];
+        const included = silhouette.plan.lanes[action.candidateIds.indexOf(variant.id)]?.layers;
         if (!included) throw new Error('The planned silhouette lane is unavailable.');
         preview = flatSilhouetteProjection(frozenBaseline.project, action.shotId, included);
       } else {
@@ -1638,9 +1647,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 const frame = job?.frames?.find(row => row.shotTimeMs === time);
                 return job && frame ? readCapturedFrame(job, frame.path, batch) : undefined;
               }));
-              const [tip, torso, front] = bytes;
-              if (tip && torso && front && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
-                samples.set(time, measureSilhouetteAlpha(renderSettings.width, renderSettings.height, tip, torso, front, silhouette.probe.includeProtrusion));
+              const byRole = new Map(silhouette.plan.lanes.map(({ role }, index) => [role, bytes[index]] as const));
+              const tip = byRole.get('tip'), torso = byRole.get('torso'), front = byRole.get('front'), clippedTip = byRole.get('clipped-tip');
+              if (tip && torso && (!silhouette.plan.hasFront || front) && (!silhouette.plan.hasTipMask || clippedTip) &&
+                  !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+                samples.set(time, measureSilhouetteAlpha(renderSettings.width, renderSettings.height,
+                  tip, torso, front, silhouette.probe.includeProtrusion, clippedTip));
               }
             } catch { /* No pixel receipt for a missing or invalid frame. */ }
           }

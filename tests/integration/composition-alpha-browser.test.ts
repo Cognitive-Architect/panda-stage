@@ -162,6 +162,9 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(translucent.protrusionPx).toBe(12);
     expect(translucent.outsideTorsoPixels).toBe(240);
     expect(translucent.visibleAlphaFraction).toBeCloseTo(0.5, 2);
+    const clipped = measureSilhouetteAlpha(1920, 1080, pixelsOf('unclippedTip'), torso, undefined, true, pixelsOf('clippedTip'));
+    expect(clipped).toMatchObject({ tipPixels: 480, outsideTorsoPixels: 240, protrusionPx: 12, visibleAlphaFraction: 0 });
+    expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('clippedForeground')).visibleAlphaFraction).toBe(1);
     const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
     expect(read(png, 16, 8)).toEqual(pixels.top);
     const packer = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });

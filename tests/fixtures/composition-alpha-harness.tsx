@@ -3,7 +3,7 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
-import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { evaluateExportShotAtTime, evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { buildStageNestedGroup } from '../../src/shared/stage/render-model';
@@ -422,17 +422,32 @@ async function verify() {
   const flat = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0], backgroundLayerId: background!.id,
     layers: [background, tip, torso, front], timelineEvents: [{ id: crypto.randomUUID(), type: 'opacity',
       layerId: front!.id, startMs: 0, endMs: 500, from: 1, to: 0.5, easing: 'linear' }] }] });
-  const masks = planFlatSilhouette(flat, flat.shots[0]!, { tipLayerId: tip!.id, torsoLayerId: torso!.id })!;
-  async function captureFlat(layerIds: Set<string>, time: number) {
-    const project = flatSilhouetteProjection(flat, shotId, layerIds);
-    const evaluatedShot = evaluateExportShotAtTime(project, project.shots[0]!, time);
+  const probe = { tipLayerId: tip!.id, torsoLayerId: torso!.id };
+  const lanes = planFlatSilhouette(flat, flat.shots[0]!, probe)!;
+  const plane = (plan: typeof lanes, role: typeof lanes.lanes[number]['role']) => plan.lanes.find(lane => lane.role === role)!.layers;
+  let captureIndex = 0;
+  async function captureFlat(model: typeof flat, layerIds: Set<string>, time: number) {
+    const project = flatSilhouetteProjection(model, shotId, layerIds);
+    const { evaluatedShot } = evaluateFormalExportFrame(project, project.shots[0]!, time, []);
     return new Promise<string>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
       project={project} evaluatedShot={evaluatedShot} caption={null} assetUrls={{ [mediaIds[0]!]: redPng }}
-      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={time + ':' + [...layerIds].join(',')}
+      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'silhouette-' + ++captureIndex}
       onReady={ready => resolve(captureExportStageCanvas(ready).canvas.toDataURL('image/png'))} />)));
   }
-  const silhouette = { tip: await captureFlat(masks[0], 0), torso: await captureFlat(masks[1], 0),
-    opaqueFront: await captureFlat(masks[2], 0), halfFront: await captureFlat(masks[2], 500) };
+  const masked = (target: string, showForeground = true) => ProjectSchema.parse({ ...flat,
+    shots: flat.shots.map(shot => ({ ...shot, timelineEvents: [], layers: [
+      ...shot.layers.map(layer => layer.id === front!.id ? { ...layer, visible: showForeground } : layer),
+      { ...tip!, id: crypto.randomUUID(), x: 20, zIndex: 4, maskTargets: [target] },
+    ] })),
+  });
+  const maskedTip = masked(tip!.id, false), maskedFront = masked(front!.id);
+  const tipLanes = planFlatSilhouette(maskedTip, maskedTip.shots[0]!, probe)!;
+  const frontLanes = planFlatSilhouette(maskedFront, maskedFront.shots[0]!, probe)!;
+  const silhouette = { tip: await captureFlat(flat, plane(lanes, 'tip'), 0), torso: await captureFlat(flat, plane(lanes, 'torso'), 0),
+    opaqueFront: await captureFlat(flat, plane(lanes, 'front'), 0), halfFront: await captureFlat(flat, plane(lanes, 'front'), 500),
+    clippedTip: await captureFlat(maskedTip, plane(tipLanes, 'clipped-tip'), 0),
+    unclippedTip: await captureFlat(maskedTip, plane(tipLanes, 'tip'), 0),
+    clippedForeground: await captureFlat(maskedFront, plane(frontLanes, 'front'), 0) };
   output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
