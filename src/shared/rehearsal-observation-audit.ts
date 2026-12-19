@@ -20,6 +20,11 @@ const Note = z.strictObject({ candidateId: z.uuid(), category: AuthoredReviewIss
   text: z.string().trim().min(1).max(180), layerId: z.uuid().optional(), region: ReviewPixelRegionSchema.optional(),
   source: AuthoredReviewSourceSchema.optional(), possibleCause: z.string().trim().min(1).max(180).optional() });
 
+export const RehearsalContactSoundSchema = z.strictObject({
+  cueId: z.uuid(), clipId: z.uuid(), expectedOffsetMs: z.int().min(-20_000).max(20_000),
+  toleranceMs: z.int().nonnegative().max(2000).optional(),
+});
+
 export const RehearsalObservationAuditSchema = z.strictObject({
   // Explicit fixed ground contract. A moving prop or intentional slide is
   // not automatically treated as stationary, even when a contact is inferred.
@@ -28,10 +33,7 @@ export const RehearsalObservationAuditSchema = z.strictObject({
     tolerance: z.number().finite().positive().max(100).optional(),
   }).optional(),
   intentionalSlide: z.strictObject({ layerId: z.uuid(), ...Range.shape }).optional(),
-  contactSound: z.strictObject({
-    cueId: z.uuid(), clipId: z.uuid(), expectedOffsetMs: z.int().min(-20_000).max(20_000),
-    toleranceMs: z.int().nonnegative().max(2000).optional(),
-  }).optional(),
+  contactSound: RehearsalContactSoundSchema.optional(),
   notes: z.array(Note).max(16).optional(),
   pictureComparison: z.strictObject({ referenceId: z.uuid(), candidateId: z.uuid(),
     region: ReviewPixelRegionSchema.optional(), locationLayerId: z.uuid().optional() })

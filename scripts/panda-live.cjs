@@ -168,6 +168,11 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       if (stopped) return;
       const status = result.data?.status;
       if (!result.ok) return await notify('unavailable', result);
+      // A verified restart envelope is actionable, but no work is running.
+      // Preserve the eligible/conditional units and release the watch without dispatching them.
+      if (command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) {
+        return await notify('interrupted', result);
+      }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result);
       if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
@@ -199,10 +204,11 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
 
 const projectionUnavailable = message => ({ ok: false, code: 'UNAVAILABLE', message });
 
-function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, delta = false) {
+function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, delta = false, resumeFrom) {
   const transport = streamTransport(descriptor);
   const { revision, ...identity } = command.snapshot;
-  let pending, deadline, stopped = false, lastRevision = -1, last, lastToken, lastHeader;
+  let pending, deadline, stopped = false, last, lastHeader;
+  let lastRevision = resumeFrom?.revision ?? -1, lastToken = resumeFrom?.contextToken;
   function stop() {
     if (stopped) return;
     stopped = true;
@@ -283,6 +289,19 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   };
 }
 
+const streamHelp = {
+  name: 'stream',
+  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?}. Read replies by id; EOF closes the client.',
+  commands: {
+    sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
+    'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
+    bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
+    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
+    unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
+  },
+};
+const streamHelpResult = () => ({ ok: true, data: streamHelp });
+
 async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
   const watches = new Map();
@@ -340,13 +359,23 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         const isBind = request.name === 'bind';
         let answer;
         if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
-        if (request.name === 'watch') {
-          const { status, projection, delivery, intervalMs = 500, timeoutMs = 300_000 } = request;
-          if (Object.keys(request).some(key => !['name', 'status', 'projection', 'delivery', 'intervalMs', 'timeoutMs'].includes(key)) ||
+        if (request.name === 'help' && request.command === 'stream') {
+          if (parsed.useBoundProject || Object.keys(request).length !== 2) throw new Error('Use help stream without a Project binding or additional parameters.');
+          answer = { result: streamHelpResult() };
+        } else if (request.name === 'watch') {
+          const { status, projection, delivery, resumeFrom, intervalMs = 500, timeoutMs = 300_000 } = request;
+          if (Object.keys(request).some(key => !['name', 'status', 'projection', 'delivery', 'resumeFrom', 'intervalMs', 'timeoutMs'].includes(key)) ||
               Boolean(status) === Boolean(projection) || (delivery !== undefined && (!projection || delivery !== 'delta')) ||
               !Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 10_000 ||
               !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 1_800_000) {
             throw new Error('watch requires exactly one receipt status or Project projection, intervalMs 250–10000, timeoutMs 1000–1800000.');
+          }
+          if (resumeFrom !== undefined && (delivery !== 'delta' || !resumeFrom || typeof resumeFrom !== 'object' ||
+              Array.isArray(resumeFrom) || Object.keys(resumeFrom).some(key => key !== 'contextToken' && key !== 'revision') ||
+              typeof resumeFrom.contextToken !== 'string' ||
+              !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(resumeFrom.contextToken) ||
+              !Number.isSafeInteger(resumeFrom.revision) || resumeFrom.revision < 0)) {
+            throw new Error('resumeFrom requires delta delivery and the same projection’s prior contextToken and revision.');
           }
           if (needsRebind) answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify then bind the intended session before watching.' } };
           else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four watches may be active.' } };
@@ -358,7 +387,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
               throw new Error('watch projection requires a full production-context query with a snapshot identity or useBoundProject.');
             }
             const watch = projectionWatcher(descriptor, query, id, intervalMs, timeoutMs,
-              frame => writeResult(output, frame), () => watches.delete(id), delivery === 'delta');
+              frame => writeResult(output, frame), () => watches.delete(id), delivery === 'delta', resumeFrom);
             const initial = await watch.prime();
             if (!initial.ok) answer = { result: initial };
             else {
@@ -784,6 +813,7 @@ async function main(args, output, input) {
       (options['--session-file'] && (options['--session-dir'] || options['--session']))) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
+  if (name === 'help' && rawParams === 'stream' && !options['--image-dir']) return streamHelpResult();
   const discoveryStarted = performance.now();
   let descriptor;
   if (options['--session-file'] && name !== 'sessions') {

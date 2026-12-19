@@ -420,6 +420,19 @@ export function DialogueInspector({
             }} />
         </label>
       ))}
+      <label className="dialogue-field" key={dialogue.subtitleRevealMs ?? 0}>
+        <span>逐字展开（毫秒，0 为关闭）</span>
+        <input type="number" step="1" min={0} max={10000} defaultValue={dialogue.subtitleRevealMs ?? 0}
+          onBlur={({ currentTarget }) => {
+            const saved = dialogue.subtitleRevealMs ?? 0;
+            const value = currentTarget.valueAsNumber;
+            if (value === saved) return;
+            if (!Number.isInteger(value) || value < 0 || value > 10000 ||
+              !report('style', () => dialogueStore.update(dialogue.id, { subtitleRevealMs: value || null }), '无法更新逐字展开。')) {
+              currentTarget.value = String(saved);
+            }
+          }} />
+      </label>
       {dialogue.subtitleWindow && <button type="button" className="dialogue-secondary-action"
         onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleWindow: null }), '无法恢复字幕时间。')}>
         跟随对白时间

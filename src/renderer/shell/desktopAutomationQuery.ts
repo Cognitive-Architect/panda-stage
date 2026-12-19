@@ -595,9 +595,9 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     if (target.kind === 'dialogues') {
       return ok({ ...scope, ...projectPage(shot.dialogues.filter(dialogue => intersects(dialogue, target)), target,
         dialogue => dialogue.text, ({ id, startMs, endMs, text, speakerType, characterId, speakerLayerId, audioClipId, preparedAudio, voiceSplice,
-          subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow }) =>
+          subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow, subtitleRevealMs }) =>
           ({ id, startMs, endMs, ...dialoguePreview(text), speakerType: speakerType ?? 'character',
-            subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow,
+            subtitleStyleId, subtitleStyleInherits, subtitleHidden, subtitleAnchorY, subtitleLocalStyle, subtitleWindow, subtitleRevealMs,
             anchorIds: shot.dialogueAnchors?.filter(link => link.dialogueId === id).map(link => link.id) ?? [],
             characterId: characterId ?? null, ...(speakerLayerId !== undefined ? { speakerLayerId } : {}),
             audioClipId: audioClipId ?? null, audioState: audioClipId ? 'attached' : preparedAudio ? 'prepared' : 'unbound',

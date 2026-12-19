@@ -310,8 +310,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -331,7 +331,7 @@ export async function startDesktopAutomation(options: {
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
     analyze: (input: Parameters<typeof analyzeReferenceFootContacts>[0]) => ReturnType<typeof analyzeReferenceFootContacts>;
   };
-  openRehearsalObservation?: (filePath: string) => Promise<string>;
+  openRehearsalObservation?: typeof import('../windows/rehearsal-player').openRehearsalPlayer;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
   readSavedCameraBorrowSource?: (projectRoot: string, sourceToken?: string, videoAssetId?: string) => Promise<import('../../domain').Project>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
@@ -789,9 +789,12 @@ export async function startDesktopAutomation(options: {
         message: 'The revision receipt did not match the original unit, Shot or revision. Do not replay it.' });
     }
     if (data.changed === false) return Promise.resolve({ ok: true as const, data });
-    const receipt = DirectorReceiptSchema.safeParse({ ...(directorReceipt as object), capture: {
-      sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: proof.revision, afterRevision: revision,
-    } });
+    const receipt = DirectorReceiptSchema.safeParse({ ...(directorReceipt as object),
+      // The original durable dispatch already owns this ID. It can recover
+      // the native review without a second ledger if its final stamp is lost.
+      ...(job.recovery ? { id: proof.requestId } : {}), capture: {
+        sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: proof.revision, afterRevision: revision,
+      } });
     if (!receipt.success || receipt.data.shotIds.length !== 1 || receipt.data.shotIds[0] !== proof.unit.directorShotId) {
       return Promise.resolve({ ok: true as const, data: { ...data, directorReviewStatus: 'unavailable' } });
     }
@@ -896,6 +899,9 @@ export async function startDesktopAutomation(options: {
         if (row?.state === 'pending' && job.recovery) {
           row.state = 'in-flight';
           row.original = 'script' in unit || 'revise' in unit ? { requestId: randomUUID() } : { jobId: randomUUID() };
+          if ('revise' in unit) row.directorDispatch = {
+            sessionId: job.session.sessionId, instanceId: job.session.instanceId, beforeRevision: revision,
+          };
           // Persist the original identity before any call that can write. If
           // no trusted result arrives, this row can never be resent on restart.
           void recoveryStore.write(job.recovery).then(() => {
@@ -1979,7 +1985,9 @@ export async function startDesktopAutomation(options: {
             instanceId: command.session.instanceId, revision: command.expectedRevision }, command.action) }));
         return;
       }
-      if (command.name === 'observe.frames' || command.name === 'export.prepare' || command.name === 'observe.clip') {
+      // Frame observation uses the renderer lease; admitting it isn't a
+      // blanket cancellation of frozen idle work (geometry needs no renderer).
+      if (command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
       }
       if (command.name === 'rehearsal.frame.summary') {
@@ -2816,7 +2824,8 @@ export async function startDesktopAutomation(options: {
     if (operation !== 'open' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
-    const error = await options.openRehearsalObservation(file).catch(() => 'unavailable');
+    const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);
+    const error = await options.openRehearsalObservation(file, tail, window).catch(() => 'unavailable');
     return error ? failure('UNAVAILABLE', '无法打开对照播放。') : { ok: true, data: { opened: true } };
   });
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);

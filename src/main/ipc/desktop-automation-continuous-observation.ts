@@ -38,7 +38,7 @@ type ReferenceFrame = { frameIndex: number; sourceTimeMs: number; deltaMs: numbe
 type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readonly (ReferenceFrame | null)[];
   region?: { x: number; y: number; width: number; height: number } };
 
-type ComparisonCandidates = readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
+type ComparisonCandidates = readonly { label: string; follow?: boolean; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
 
 export async function writeContinuousComparison(directory: string, fps: number,
   candidates: ComparisonCandidates,
@@ -58,12 +58,17 @@ export async function writeContinuousComparison(directory: string, fps: number,
   return file;
 }
 
+export function relativePlaybackSource(directory: string, file: string): string {
+  return path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/');
+}
+
 export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
   reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true },
 ): string {
   const relative = (file: string | null | undefined) =>
-    file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
+    file ? relativePlaybackSource(directory, file) : null;
   const data = JSON.stringify(candidates.map(candidate => ({
+    follow: candidate.follow ?? candidate.frames.some(frame => !!frame.region),
     label: candidate.label, alignment: candidate.alignment, audioSrc: relative(candidate.audioPath), audioError: candidate.audioError, audit: candidate.audit,
     frames: candidate.frames.map(frame => ({
       frameIndex: frame.frameIndex,
@@ -81,28 +86,37 @@ body{color:#eee;background:#171920;font:16px system-ui;margin:16px}header{displa
 #lanes{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}section{min-width:0}canvas{max-width:100%;height:auto;background:#101115;display:block;margin-block:8px}canvas[hidden]{display:none}
 button,select,input{font:inherit}h1,h2{font-size:1em}
 </style><h1>连续排练对照</h1>
-${prefix ? '<p role="status">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
+${prefix ? '<p role="status" id="opening-range">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
       candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
 ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
 <header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
 <label>速度 <select id="speed"><option value="1">原速</option><option value=".5">半速</option><option value=".25">四分之一</option></select></label>
-<label><input type="checkbox" id="loop">循环</label>
+<label><input type="checkbox" id="loop">循环</label><span id="loop-range" hidden>
+<button id="mark-loop-start" type="button">设起点</button><button id="mark-loop-end" type="button">设终点</button>
+<button id="clear-loop-range" type="button">全段</button> <output id="loop-frames" aria-label="循环范围"></output></span>
 <label>同期声 <select id="listen"></select></label><span id="audio-status" role="status"></span><audio id="audio" preload="metadata"></audio>
 <label>位置 <input id="seek" type="range" min="0" value="0"></label><output id="frame"></output>
-<label><input type="checkbox" id="full">只看原景</label></header><main id="lanes"></main>
+<label><input type="checkbox" id="full">只看原景</label>
+<label id="overlay-control" hidden>同帧叠加 <select id="overlay"><option value="">关闭</option></select></label></header>
+<section id="overlay-pane" hidden aria-label="同帧叠加"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
+<main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
 const byId=id=>document.getElementById(id);
 const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full');
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
+const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=byId('overlay-picture'), overlayStatus=byId('overlay-status');
+const loop=byId('loop'), loopRange=byId('loop-range'), loopFrames=byId('loop-frames');
+byId('overlay-control').hidden=candidates.length<2;
 byId('clock-mode').hidden=!candidates.some(candidate=>candidate.alignment?.alignedFrames.some(Boolean));
 const alignedView=()=>viewClock.value==='aligned';
 if(reference?.aligned.some(Boolean))byId('clock-mode').hidden=false;
 const create=tag=>document.createElement(tag);
 for(const [i,candidate] of candidates.entries()){
   const option=create('option');option.textContent=candidate.label;option.value=String(i);listen.append(option);
+  if(i>0){const pair=create('option');pair.textContent=candidates[0].label+' / '+candidate.label;pair.value=String(i);overlay.append(pair);}
 }
 const silentOption=create('option');silentOption.value='mute';silentOption.textContent='静音';listen.append(silentOption);
 const referenceSection=reference?create('section'):null, referenceCanvas=reference?create('canvas'):null;
@@ -113,7 +127,7 @@ if(referenceSection){
 }
 const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
-  title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','脚部');
+  title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','跟拍区域');
   section.append(title,overall,foot,status); lanes.append(section);
   if(candidate.audit){
     const audit=create('details'), heading=create('summary');
@@ -148,13 +162,22 @@ const columns=candidates.map(candidate=>{
     }
     section.append(audit);
   }
-  return {overall,foot,status,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
+  return {overall,foot,status,follow:candidate.follow,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
     const image=row.src ? new Image() : null;
     return {...row,image};
   })};
 });
-const length=columns[0]?.frames.length??0;
+let length=columns[0]?.frames.length??0;
+const opening=byId('opening-range'), openingLength=length;
+let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
+let heldAtFrontier=false, tailAudio;
 seek.max=String(Math.max(0,length-1));
+let loopStart=0, loopEnd=Math.max(0,length-1), explicitLoopEnd=false;
+const lastFrame=()=>loop.checked?loopEnd:length-1;
+function renderLoop(){
+  loopRange.hidden=!loop.checked||!length;
+  if(!loopRange.hidden)loopFrames.textContent='F'+columns[0].frames[loopStart].frameIndex+'–F'+columns[0].frames[loopEnd].frameIndex;
+}
 let index=0, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
@@ -179,35 +202,57 @@ function renderReference(){
   referenceStatus.textContent=(alignedView()&&!match?'未配对 · ':'')+(frame?'原 F'+frame.frameIndex+' · '+frame.sourceTimeMs.toFixed(1)+' ms'+
     (match?' · '+(match.deltaMs>=0?'+':'')+match.deltaMs+' ms':''):'参考原帧不可用');
 }
+function renderOverlay(){
+  overlayPane.hidden=!overlay.value;
+  if(overlayPane.hidden)return;
+  const a=columns[0]?.frames[index], b=columns[Number(overlay.value)]?.frames[index];
+  const first=a?.image, second=b?.image;
+  const unavailable=alignedView()?'切回真实时间可叠加同一帧。':
+    !a?.src||!b?.src||a.frameIndex!==b.frameIndex?'缺少同帧原景，不能叠加。':
+    !first?.complete||!second?.complete||!first.naturalWidth||!first.naturalHeight||!second.naturalWidth||!second.naturalHeight
+      ?'正在读取画格或画格不可用。':
+    first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight?'原景尺寸不同，不能叠加。':'';
+  overlayPicture.hidden=!!unavailable;overlayStatus.hidden=!unavailable;overlayStatus.textContent=unavailable;
+  if(unavailable)return;
+  const width=first.naturalWidth,height=first.naturalHeight;
+  if(overlayPicture.width!==width)overlayPicture.width=width;
+  if(overlayPicture.height!==height)overlayPicture.height=height;
+  const context=overlayPicture.getContext('2d');
+  context.clearRect(0,0,width,height);
+  context.drawImage(first,0,0);
+  context.globalAlpha=.5;
+  try{context.drawImage(second,0,0);}finally{context.globalAlpha=1;}
+}
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
-  for(const {overall,foot,status,frames,alignment} of columns){
+  for(const {overall,foot,status,frames,alignment,follow} of columns){
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if((wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&byId('loop').checked&&index>=length-2&&position<2)){
+      if(row.appended || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
     }
     const row=wanted, img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
     overall.hidden=!available; foot.hidden=!available||!row.region||full.checked;
-    status.textContent=available ? (row.region||full.checked?'':'未定位脚部，保留原景') : row?.src?'正在读取画格或画格不可用':'画格缺失';
+    status.textContent=available ? (!follow||row.region||full.checked?'':'未定位跟拍区域，保留原景') : row?.src?'正在读取画格或画格不可用':'画格缺失';
     if(alignedView()) status.textContent=mapped?
-      'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(available?'':' · '+status.textContent):
-      '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(available?'':' · '+status.textContent);
+      'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(status.textContent?' · '+status.textContent:''):
+      '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(status.textContent?' · '+status.textContent:'');
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
+  renderOverlay();
 }
 function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
-  audio.onwaiting=audio.onplaying=audio.onerror=null;
+  audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=null;
   audio.pause();
   return epoch;
 }
@@ -216,11 +261,16 @@ function startClock(epoch,position=index){
   start=position;clock=performance.now();
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
+function selectedSound(position){
+  const candidate=Number(listen.value);
+  return (tailAudio&&position>=openingLength?tailAudio:candidates)[candidate];
+}
 function syncAudio(){
-  const muted=listen.value==='mute', selected=candidates[Number(listen.value)];
+  const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
   if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
+  if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
     if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
     audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
@@ -240,6 +290,10 @@ function syncAudio(){
     stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
   };
   audio.onerror=failed;
+  if(opening&&index<openingLength)audio.onended=()=>{
+    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
+    startClock(epoch,audio.currentTime*fps);
+  };
   audio.play().then(()=>{
     if(epoch!==audioEpoch||!playing)return;
     let buffering=false;
@@ -261,8 +315,9 @@ function syncAudio(){
   },failed);
 }
 function stop(){
-  playing=false;invalidateClock();play.textContent='播放';
-  if(audioStatus.textContent===audioLoading)audioStatus.textContent='';
+  playing=false;
+  if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
+  heldAtFrontier=false;invalidateClock();play.textContent='播放';
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -276,6 +331,10 @@ function queueSeek(){
     if(pendingSeek!==null)move(pendingSeek);
   });
 }
+function holdFrontier(){
+  index=length-1;heldAtFrontier=true;invalidateClock();render();
+  audioStatus.textContent='正在补齐后续画格…';
+}
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
@@ -286,10 +345,34 @@ function tick(now,epoch){
   if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
     start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
   }
-  if(offset>=length&&!byId('loop').checked){move(length-1);return;}
-  const next=offset%length;
-  if(next!==index){index=next;render();}
-  if(offset>=length){
+  // A nearby RAF clock can be slightly ahead of the media. Do not replace a
+  // still-playing opening WAV before it has actually reached its boundary.
+  if(audible&&(awaitingTail||tailAudio)&&index<openingLength&&offset>=openingLength&&
+      !audio.ended&&audio.currentTime<openingLength/fps)offset=openingLength-1;
+  if(tailAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
+      selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
+  if(offset>=length&&!loop.checked){
+    if(!awaitingTail){move(length-1);return;}
+    // Audio is physically limited to the verified opening. Preserve intent to
+    // play, but keep the shared cursor inside the available frame intersection.
+    holdFrontier();return;
+  }
+  const wrapped=loop.checked&&offset>loopEnd;
+  // Restart audible playback at the marked entry, even after a late refresh.
+  // Only the silent clock can carry the remaining fraction into the next lap.
+  const next=loop.checked
+    ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
+    : offset;
+  if(next!==index){
+    // Keep the already playing WAV through the opening boundary. At the first
+    // new frame seek the full, same-origin soundtrack on its original clock.
+    const crossesTail=!!tailAudio&&((index<openingLength)!==(next<openingLength));
+    const changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
+    index=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
+    render();
+    if(changeSound){syncAudio();return;}
+  }
+  if(wrapped){
     if(audible){syncAudio();return;}
     // Subtract whole laps without losing the fractional part of this refresh.
     start-=offset-next;
@@ -298,15 +381,108 @@ function tick(now,epoch){
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
-  if(index===length-1)index=0;
+  if(awaitingTail&&!loop.checked&&index===lastFrame()){
+    playing=true;play.textContent='暂停';holdFrontier();return;
+  }
+  if(loop.checked ? index<loopStart||index>=lastFrame() : index===lastFrame())index=loop.checked?loopStart:0;
   playing=true;play.textContent='暂停';render();syncAudio();
 };
+function setLoopBoundary(edge){
+  if(!loop.checked||!length)return;
+  const position=pendingSeek??index;
+  if(edge==='start'){
+    loopStart=position;
+    if(loopStart>loopEnd){loopEnd=length-1;explicitLoopEnd=false;}
+  }else if(edge==='end'){
+    loopEnd=position;explicitLoopEnd=true;
+    if(loopEnd<loopStart)loopStart=0;
+  }else{loopStart=0;loopEnd=length-1;explicitLoopEnd=false;}
+  move(position);renderLoop();syncAudio();
+}
+loop.onchange=()=>{
+  renderLoop();
+  if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
+    heldAtFrontier=false;index=loopStart;render();syncAudio();
+  }else render();
+};
+byId('mark-loop-start').onclick=()=>setLoopBoundary('start');
+byId('mark-loop-end').onclick=()=>setLoopBoundary('end');
+byId('clear-loop-range').onclick=()=>setLoopBoundary('all');
 byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
 seek.oninput=queueSeek;
 seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
+full.onchange=render;overlay.onchange=renderOverlay;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();render();</script></html>`;
+syncAudio();renderLoop();render();
+if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
+let decodingTail=false, queuedTail;
+function receiveTail(update){
+  if(!awaitingTail)return;
+  if(decodingTail){queuedTail={update};return;}
+  const failTail=()=>{
+    awaitingTail=false;
+    if(heldAtFrontier)stop();
+    opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
+  };
+  const boundary=columns[0].frames.at(-1).frameIndex;
+  const additional=update?.lanes?.[0]?.frames?.length??0;
+  if(!additional||update.afterFrame!==boundary||update.lanes.length!==columns.length||
+      ((update.more||length>openingLength)&&(candidates.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc)))||
+      update.lanes.some(lane=>lane.frames.length!==additional||
+        lane.frames.some((row,i)=>row.frameIndex!==boundary+i+1||!row.src))){
+    failTail();return;
+  }
+  decodingTail=true;
+  const rows=update.lanes.map(lane=>lane.frames.map(row=>({...row,image:new Image(),appended:true})));
+  const remaining=Array(additional).fill(columns.length);
+  const wholeTail=candidates.some(lane=>lane.follow||lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc);
+  let published=0;
+  function publishReady(){
+    let end=published;
+    while(remaining[end]===0)end++;
+    // Audio and tracked crops switch as a full interval. Only plain silent
+    // comparisons may advance through a partially decoded packet.
+    if(end===published||(wholeTail&&end<additional))return;
+    decodingTail=end<additional;
+    awaitingTail=decodingTail||update.more===true;
+    for(const [i,column] of columns.entries()){
+      const ready=rows[i].slice(published,end);
+      for(const row of ready)row.image.onload=row.image.onerror=render;
+      column.frames.push(...ready);
+    }
+    if(!awaitingTail)tailAudio=update.lanes;
+    const oldLength=length;
+    length+=end-published;published=end;seek.max=String(length-1);
+    if(!explicitLoopEnd)loopEnd=length-1;
+    opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
+    if(heldAtFrontier){
+      heldAtFrontier=false;index=oldLength;render();syncAudio();
+    }else render();
+    renderLoop();
+    if(decodingTail)return;
+    const next=queuedTail;queuedTail=undefined;
+    if(next&&awaitingTail)receiveTail(next.update);
+  }
+  const invalidImage=()=>{
+    if(!awaitingTail)return;
+    queuedTail=undefined;
+    for(const lane of rows)for(const row of lane.slice(published)){
+      row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');
+    }
+    failTail();
+  };
+  for(const lane of rows)for(const [position,row] of lane.entries()){
+    row.image.onload=()=>{
+      if(!row.image.naturalWidth||!row.image.naturalHeight){invalidImage();return;}
+      row.image.onload=null;
+      if(--remaining[position]===0)publishReady();
+    };
+    row.image.onerror=invalidImage;
+    row.image.src=row.src;
+  }
+}
+if(awaitingTail)globalThis.rehearsalPlayback.onTail(receiveTail);
+</script></html>`;
 }

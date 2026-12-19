@@ -179,8 +179,15 @@ export function selectExportAudioGroups(project: Project,
 }
 
 /** Select after resolving the entire mix so the music stem keeps the same dialogue-driven ducking. */
-export function selectEditorialAudioBus(groups: ExportAudioGroup[], bus?: SeriesAudioBus): ExportAudioGroup[] {
-  if (bus === undefined || bus === 'mix') return groups;
-  return groups.map(group => ({ ...group, clips: group.clips.filter(clip => (clip.bus ?? (clip.role === 'dialogue' ? 'dialogue' :
-    clip.role === 'bgm' ? 'music' : 'effects')) === bus) }));
+export function selectEditorialAudioBus(groups: ExportAudioGroup[], bus?: SeriesAudioBus,
+  mutedRoles?: readonly EditorialMixClip['role'][]): ExportAudioGroup[] {
+  const fullMix = bus === undefined || bus === 'mix';
+  if (fullMix && !mutedRoles?.length) return groups;
+  const excluded = new Set(mutedRoles);
+  return groups.map(group => ({ ...group, clips: group.clips.filter(clip => {
+    const routedBus = clip.bus ?? (clip.role === 'dialogue' ? 'dialogue' : clip.role === 'bgm' ? 'music' : 'effects');
+    const deliveryRole = clip.bus === undefined ? clip.role
+      : routedBus === 'dialogue' ? 'dialogue' : routedBus === 'music' ? 'bgm' : 'sfx';
+    return !excluded.has(deliveryRole) && (fullMix || routedBus === bus);
+  }) }));
 }

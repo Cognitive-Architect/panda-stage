@@ -151,6 +151,17 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(pixels.overlap).toEqual(pixels.top);
     const { decodeRgbaPng, StreamingSpriteSheetPacker, trimRgbaImage } = await import('../../src/main/services/sprite-sheet-atlas');
     const png = decodeRgbaPng(Buffer.from(pixels.png.split(',')[1]!, 'base64'));
+    const { measureSilhouetteAlpha } = await import('../../src/main/ipc/desktop-automation-silhouette');
+    const { silhouette } = JSON.parse(report!) as { silhouette: Record<string, string> };
+    const pixelsOf = (id: string) => Buffer.from(silhouette[id]!.split(',')[1]!, 'base64');
+    const tip = pixelsOf('tip'), torso = pixelsOf('torso');
+    expect(measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('opaqueFront'))).toEqual({
+      tipPixels: 480, torsoPixels: 480, outsideTorsoPixels: 240, visibleAlphaFraction: 0,
+    });
+    const translucent = measureSilhouetteAlpha(1920, 1080, tip, torso, pixelsOf('halfFront'), true);
+    expect(translucent.protrusionPx).toBe(12);
+    expect(translucent.outsideTorsoPixels).toBe(240);
+    expect(translucent.visibleAlphaFraction).toBeCloseTo(0.5, 2);
     const read = (image: typeof png, x: number, y: number) => [...image.data.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
     expect(read(png, 16, 8)).toEqual(pixels.top);
     const packer = new StreamingSpriteSheetPacker({ trim: true, scale: 1, padding: 2, extrusion: 1, anchor: { x: 0.5, y: 0.5 } });

@@ -52,7 +52,7 @@ import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
@@ -94,7 +94,7 @@ import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
-import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
+import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { CharacterBoneMotionMappingRuleSchema, CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
   TalkingHeadMotionIntensityPercentSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -373,7 +373,7 @@ const GuardedDialogueEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('voice.unbind') }),
   z.strictObject({ kind: z.literal('subtitle'), hidden: z.boolean().optional(),
     style: z.union([z.uuid(), z.literal('inherit')]).optional(), localStyle: SubtitleStyleOverrideSchema.nullable().optional(),
-    anchorY: z.number().min(0).max(1).nullable().optional(),
+    anchorY: z.number().min(0).max(1).nullable().optional(), revealMs: SubtitleRevealMsSchema.nullable().optional(),
     window: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).nullable().optional() }),
   z.strictObject({ kind: z.literal('remove') }),
 ]);
@@ -405,9 +405,12 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
+  silhouetteProbe: ObservationSilhouetteProbeSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
-}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.');
+}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(command => !command.silhouetteProbe || !(command.output || command.region || command.compareToJobId ||
+    command.reachProbe || command.cameraMode || command.layerIds || command.delivery), 'Silhouette measurement uses the native transparent output grid.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
 export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.literal('rehearsal.frame.read'), ...GuardedScene, jobId: z.uuid(),
   candidateId: z.uuid(), frameIndex: TimeMsSchema, byteOffset: TimeMsSchema.optional(),
@@ -565,6 +568,13 @@ const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
+    z.strictObject({ kind: z.literal('author-pop-shake'), startFrame: z.int().min(0),
+      waitFrames: z.int().min(1).max(1000), entranceFrames: z.int().min(1).max(1000), settleFrames: z.int().min(1).max(1000),
+      shakeFrames: z.int().min(3).max(1000), betweenShakesFrames: z.int().min(1).max(1000),
+      holdFrames: z.int().min(1).max(1000), exitFrames: z.int().min(1).max(1000),
+      entryOffsetX: z.number().finite(), overshootOffsetX: z.number().finite(),
+      firstShake: z.number().finite().positive(), secondShake: z.number().finite().positive(), exitOffsetX: z.number().finite(),
+    }),
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, values: layerKeyframeValues,
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
@@ -820,6 +830,16 @@ const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shot
   edit: GuardedDialogueEditSchema.refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
     'Use the guarded dialogue.voice.splice.preview or dialogue.edit for local voice-splice material.') });
 const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
+const effectMarkerStep = z.strictObject({ name: z.literal('effects.marker.set'), shotId: z.uuid(),
+  markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema });
+const effectBindStep = z.strictObject({ name: z.literal('effects.bind'), shotId: z.uuid(), driver: EffectDriverSchema,
+  title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
+  eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]),
+  parentKeys: z.array(z.strictObject({ layerId: z.uuid(), timeMs: TimeMsSchema })).max(128).optional(),
+  cameraKeyTimes: z.array(TimeMsSchema).max(128).optional(),
+});
+const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
+  cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
@@ -839,7 +859,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
-  dialogueCreateStep, dialogueEditStep, footContactStep,
+  dialogueCreateStep, dialogueEditStep, footContactStep, effectMarkerStep.extend({ markerId: z.uuid() }), effectAudioTimingStep,
   z.strictObject({ name: z.literal('shot.artwork-return'), shotId: z.uuid(),
     input: ShotArtworkReturnInputSchema.extend({
       targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
@@ -970,13 +990,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     camera: z.enum(['external-background', 'native-shot']),
     input: FootContactObservationSchema }),
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
-  z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
-    markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
+  effectMarkerStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
-  z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
-    title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
-    eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
-  z.strictObject({ name: z.literal('effects.audio.timing'), ...GuardedScene, cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) }),
+  effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,

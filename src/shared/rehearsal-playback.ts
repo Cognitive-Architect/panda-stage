@@ -1,0 +1,27 @@
+import { z } from 'zod';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
+
+/** A one-way delivery for the one generated comparison page, never a file lookup. */
+const RehearsalPlaybackTailSchema = z.strictObject({
+  afterFrame: z.int().nonnegative(),
+  more: z.literal(true).optional(),
+  lanes: z.array(z.strictObject({
+    frames: z.array(z.strictObject({
+      frameIndex: z.int().nonnegative(),
+      src: z.string().min(1),
+      region: ExportObservationRegionSchema.nullable(),
+    })).min(1).max(MAX_OBSERVATION_SAMPLES),
+    audioSrc: z.string().min(1).nullable(),
+    audioError: z.string().optional(),
+  })).min(1).max(5),
+});
+
+export type RehearsalPlaybackTail = z.infer<typeof RehearsalPlaybackTailSchema>;
+
+export function parseRehearsalPlaybackTail(input: unknown): RehearsalPlaybackTail | null {
+  const parsed = RehearsalPlaybackTailSchema.safeParse(input);
+  return parsed.success ? parsed.data : null;
+}
+
+export type RehearsalPlaybackSource = (publishIntermediate?: (tail: RehearsalPlaybackTail) => void) =>
+  Promise<RehearsalPlaybackTail | null>;

@@ -405,3 +405,76 @@ it('revises only a second shake on a plain staged image, protecting a manually e
   expect(view.snapshot().project).toEqual(reopen);
   expect(view.snapshot().project.characters).toEqual(initial.project.characters);
 });
+
+it('authors a complete native two-shake performance on a picture and refuses to overwrite the director’s keys', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 7000 })) });
+  const view = workspace(project, { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const property = 'transform.offsetX';
+  const xKey = (frame: number, value: number) => ({ timeMs: frameTimeMs(frame), values: { [property]: value } });
+  const performance = { kind: 'author-pop-shake', startFrame: 110,
+    waitFrames: 4, entranceFrames: 6, settleFrames: 2,
+    shakeFrames: 3, betweenShakesFrames: 4, holdFrames: 5, exitFrames: 6,
+    entryOffsetX: -700, overshootOffsetX: 25, firstShake: 9, secondShake: 8, exitOffsetX: 800 };
+  expect(view.keyframe({ kind: 'upsert', ...xKey(90, -50) }).ok).toBe(true);
+  const before = view.snapshot();
+  expect(view.keyframe(performance)).toMatchObject({ ok: true, data: {
+    action: 'author-pop-shake', changed: true, timeDomain: 'shot-local',
+    phases: { wait: [110, 114], entrance: [114, 120], settle: [120, 122],
+      firstShake: [122, 125], secondShake: [129, 132], hold: [132, 137], exit: [137, 143] },
+  } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  const authored = view.snapshot();
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(authored.project)));
+  const shot = reopened.shots.find(item => item.id === IDS.shot)!;
+  const layer = shot.layers.find(item => item.id === IDS.layerAsset)!;
+  expect(layer.source.kind).toBe('asset');
+  expect(reopened.characters).toEqual(project.characters);
+  const preStartMidpoint = Math.floor((frameTimeMs(109) + frameTimeMs(110)) / 2);
+  const preStartPose = evaluateShotAtTime(shot, preStartMidpoint, reopened).layers.find(row => row.id === IDS.layerAsset);
+  expect(preStartPose?.x).toBeCloseTo(layer.x - 50, 5);
+  for (const [frame, value] of [[90, -50], [109, -50], [110, -750], [114, -750], [120, -25], [122, -50],
+    [123, -41], [124, -59], [129, -50], [130, -42], [131, -58], [132, -50], [137, -50], [143, 750]] as const) {
+    const editorPose = evaluateShotAtTime(shot, frameTimeMs(frame), reopened).layers.find(row => row.id === IDS.layerAsset);
+    const exportedPose = evaluateExportShotAtTime(reopened, shot, frameTimeMs(frame)).layers.find(row => row.id === IDS.layerAsset);
+    expect(editorPose?.x).toBeCloseTo(layer.x + value, 5);
+    expect(exportedPose?.x).toBeCloseTo(layer.x + value, 5);
+  }
+  expect(view.keyframe({ kind: 'upsert', ...xKey(131, -55) }).ok).toBe(true);
+  const handEdited = view.snapshot();
+  expect(view.keyframe({ ...performance, secondShake: 18 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(handEdited);
+  expect(view.keyframe({ kind: 'replace-authored', keys: [{ ...xKey(130, -32), expectedValues: { [property]: -42 } }] }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const revised = view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys;
+  const old = layer.shotMotion!.tracks.find(track => track.property === property)!.keys;
+  expect(revised.filter(key => key.timeMs < frameTimeMs(129) || key.timeMs > frameTimeMs(132)))
+    .toEqual(old.filter(key => key.timeMs < frameTimeMs(129) || key.timeMs > frameTimeMs(132)));
+  expect(revised.find(key => key.timeMs === frameTimeMs(131))?.value).toBe(-55);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(authored.project);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+});
+
+it('preserves a previous-frame authored horizontal key rather than silently changing its interpolation', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 7000 })) });
+  const view = workspace(project, { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const timeMs = frameTimeMs(109);
+  const property = 'transform.offsetX';
+  expect(view.keyframe({ kind: 'upsert', timeMs, values: { [property]: 12 } }).ok).toBe(true);
+  expect(view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys.at(-1))
+    .toMatchObject({ timeMs, value: 12, interpolationToNext: 'linear' });
+  const before = view.snapshot();
+  const performance = { kind: 'author-pop-shake', startFrame: 110,
+    waitFrames: 4, entranceFrames: 6, settleFrames: 2,
+    shakeFrames: 3, betweenShakesFrames: 4, holdFrames: 5, exitFrames: 6,
+    entryOffsetX: -700, overshootOffsetX: 25, firstShake: 9, secondShake: 8, exitOffsetX: 800 };
+  expect(view.keyframe(performance)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(before);
+  expect(view.keyframe({ ...performance, startFrame: 111 }).ok).toBe(true);
+  expect(view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys.find(key => key.timeMs === timeMs))
+    .toMatchObject({ timeMs, value: 12, interpolationToNext: 'linear' });
+});

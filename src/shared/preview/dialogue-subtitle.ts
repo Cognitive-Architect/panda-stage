@@ -1,5 +1,5 @@
 import type { Character, Dialogue, Shot, SubtitleStyle } from '../../domain';
-import { compareSubtitleCuePriority, type SubtitleCue } from './subtitle-engine';
+import { capSubtitleAtGrapheme, compareSubtitleCuePriority, subtitleTextAtTime, type SubtitleCue } from './subtitle-engine';
 
 export const DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH = 500;
 
@@ -17,10 +17,11 @@ export function buildDialogueSubtitleCues(
       id: dialogue.id,
       startMs: dialogue.subtitleWindow?.startMs ?? dialogue.startMs,
       endMs: dialogue.subtitleWindow?.endMs ?? dialogue.endMs,
-      text: dialogue.text
-        .trim()
-        .slice(0, DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH),
+      text: dialogue.subtitleRevealMs
+        ? capSubtitleAtGrapheme(dialogue.text.trim(), DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH)
+        : dialogue.text.trim().slice(0, DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH),
       styleId: dialogue.subtitleStyleId,
+      ...(dialogue.subtitleRevealMs && { revealMs: dialogue.subtitleRevealMs }),
     }))
     .filter((cue) => cue.text.length > 0)
     .sort(
@@ -62,7 +63,9 @@ export function resolveActiveSubtitleCaptions(
 ): ActiveSubtitleCaption[] {
   return cues.filter(({ startMs, endMs }) => startMs <= timeMs && timeMs < endMs)
     .sort(compareSubtitleCuePriority)
-    .map(({ id, text, styleId }) => {
+    .map(cue => {
+      const { id, styleId } = cue;
+      const text = subtitleTextAtTime(cue, timeMs);
       const line = shot?.dialogues.find((dialogue) => dialogue.id === id);
       const style = shot && line ? resolveDialogueSubtitleStyle(styles, shot, line, characters) :
         styles.find((style) => style.id === styleId);

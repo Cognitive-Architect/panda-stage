@@ -515,7 +515,7 @@ export class ExportPreparationService {
 
   async prepare(
     rawRequest: unknown,
-    { audioBus }: { audioBus?: SeriesAudioBus } = {},
+    { audioBus, mutedRoles }: { audioBus?: SeriesAudioBus; mutedRoles?: ExportPreparationCandidate['mutedRoles'] } = {},
   ): Promise<ExportPreparationResponse> {
     const audioOnly = audioBus !== undefined;
     const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
@@ -718,7 +718,7 @@ export class ExportPreparationService {
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
       const imagesOnly = !audioOnly && (Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false);
-      const audioGroups = imagesOnly ? [] : selectEditorialAudioBus(selectExportAudioGroups(project, scope || undefined), audioBus);
+      const audioGroups = imagesOnly ? [] : selectEditorialAudioBus(selectExportAudioGroups(project, scope || undefined), audioBus, mutedRoles);
       const visualProject = { ...project, shots: selectedShots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
@@ -987,6 +987,7 @@ export class ExportPreparationService {
           targetIdentity: selection.targetIdentity,
         },
         ...(audioBus !== undefined ? { mediaScope: 'audio-only', audioBus } : {}),
+        ...(mutedRoles?.length ? { mutedRoles } : {}),
         mediaManifest,
         totalMediaBytes: mediaManifest.reduce((total, entry) => total + entry.byteLength, 0),
       }) as ExportPreparationCandidate;

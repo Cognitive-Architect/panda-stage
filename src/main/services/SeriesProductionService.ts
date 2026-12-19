@@ -405,6 +405,8 @@ export class SeriesProductionService {
           return { episodeId, operationId, status: data.status, eligible: data.eligible, conditional: data.conditional,
             units: data.units.map(row => ({ id: row.id, state: row.state,
               ...('step' in row && { shotIds: row.step?.shotIds }),
+              ...(row.blockedBy && { blockedBy: row.blockedBy }),
+              ...('conflict' in row && { conflict: row.conflict }),
               jobId: ('original' in row ? row.original?.jobId : undefined) ?? ('output' in row ? row.output?.jobId : undefined),
             })) };
         } catch { return unknown; }

@@ -4,7 +4,7 @@ import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../../domain/selectors/editorialClock';
-import { gainEnvelopeAt, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
+import { gainEnvelopeAt, selectEditorialAudioBus, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialSourceTime } from '../../domain/selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
@@ -65,7 +65,7 @@ export function freezeDeliveryProvenance(jobId: string, candidate: ExportPrepara
     }
   }
   const sound: Sound[] = [];
-  if (active) for (const group of selectExportAudioGroups(project, range)) for (const clip of group.clips) {
+  if (active) for (const group of selectEditorialAudioBus(selectExportAudioGroups(project, range), undefined, candidate.mutedRoles)) for (const clip of group.clips) {
     if (clip.volume <= 0) continue;
     const assetSha256 = manifest.get(clip.assetId);
     if (!assetSha256) return undefined;

@@ -16,13 +16,14 @@ import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../.
 import type { ExportScope } from '../../src/shared/export-preparation-types';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { planImpactRework } from '../../src/domain/services/ImpactReworkService';
-import { buildProject } from '../unit/domain/testProject';
+import type { DialogueSilence } from '../../src/shared/dialogue-silence';
+import { buildProject, IDS } from '../unit/domain/testProject';
 
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after independent Foley changes in a formal %s', async kind => {
+it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-verified-foley-picture-'));
   try {
     const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
@@ -34,19 +35,30 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
     });
+    const generateTone = async (frequency: number) => {
+      const target = path.join(root, frequency + '.wav');
+      await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i', 'sine=frequency=' + frequency + ':duration=0.25', target]);
+      return Uint8Array.from(await readFile(target));
+    };
+    const [impact1, impact2, portraitImpact, adoptedImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710), generateTone(580)]);
     const [audioId, shotA, shotB, sequenceId, alternateSoundId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const isVoice = kind === 'voice';
     const inputAsset = { id: audioId, kind: 'audio' as const, name: '碰撞', relativePath: 'assets/impact.wav',
-      mimeType: 'audio/wav', durationMs: 250 };
+      mimeType: 'audio/wav', durationMs: 250, ...(isVoice && { sha256: sha(impact1) }) };
+    const alternateAsset = { ...inputAsset, id: alternateSoundId, relativePath: 'assets/alternate.wav', sha256: sha(adoptedImpact) };
+    const clipId = randomUUID();
     const base = buildProject();
     const original = base.shots[0]!;
     const shots = [shotA, shotB].map((id, i) => ({
-      ...original, id, name: 'Cut ' + i, durationMs: 1250, dialogues: [], timelineEvents: [],
+      ...original, id, name: 'Cut ' + i, durationMs: 1250, timelineEvents: [],
+      dialogues: i === 0 && isVoice ? [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+        text: '你好', startMs: 250, endMs: 500, subtitleStyleId: IDS.subtitle, audioClipId: clipId }] : [],
       layers: original.layers.filter(layer => layer.source.kind === 'asset'),
-      audioClips: i === 0 ? [{ id: randomUUID(), name: '碰撞', assetId: audioId, role: 'sfx' as const,
+      audioClips: i === 0 ? [{ id: clipId, name: '碰撞', assetId: audioId, role: isVoice ? 'dialogue' as const : 'sfx' as const,
         startMs: 250, endMs: 500, offsetMs: 0, volume: 1 }] : [],
     }));
-    const scope: ExportScope = kind === 'sequence' ? { kind, sequenceId } : { kind, shotId: shotA };
-    const project = ProjectSchema.parse({ ...base, shots, assets: [...base.assets, inputAsset, { ...inputAsset, id: alternateSoundId, relativePath: 'assets/alternate.wav', sha256: 'c'.repeat(64) }], activeEditorialSequenceId: kind === 'sequence' ? sequenceId : undefined,
+    const scope: ExportScope = kind === 'sequence' ? { kind, sequenceId } : { kind: 'shot', shotId: shotA };
+    const project = ProjectSchema.parse({ ...base, shots, assets: [...base.assets, inputAsset, alternateAsset], activeEditorialSequenceId: kind === 'sequence' ? sequenceId : undefined,
       editorialSequences: kind === 'sequence' ? [{ id: sequenceId, name: '全片', occurrences: shots.map(shot => ({
         id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
       })) }] : [] });
@@ -55,12 +67,6 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
       layer.source.kind === 'asset' ? [layer.source.assetId] : []))].map(assetId => ({
       assetId, kind: 'image', mimeType: 'image/png', bytes: Uint8Array.from(image),
     }));
-    const generateTone = async (frequency: number) => {
-      const target = path.join(root, frequency + '.wav');
-      await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i', 'sine=frequency=' + frequency + ':duration=0.25', target]);
-      return Uint8Array.from(await readFile(target));
-    };
-    const [impact1, impact2, portraitImpact, adoptedImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710), generateTone(580)]);
     const capture = vi.fn();
     const startRenderer = vi.fn(async () => {});
     let dimensions = { width: 24, height: 16 };
@@ -75,14 +81,14 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
       },
       cancelJob: () => false,
     };
-    const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false) => {
+    const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
       const result = await service.startFormalExport({ media, candidate: {
-        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope,
+        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
         mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
           width: vertical ? 16 : 24, height: vertical ? 24 : 16, fps: 24, audio: true }, 'mp4'),
@@ -97,6 +103,27 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     };
 
     const first = await deliver('first', project, impact1);
+    if (isVoice) {
+      const dubbed = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
+        audioClips: shot.audioClips.map(clip => ({ ...clip, assetId: alternateSoundId })),
+      })) });
+      const changed = await deliver('new-voice', dubbed, adoptedImpact);
+      expect(changed).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {
+        route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 30, soundtrack: 'mixed',
+      } } });
+      expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
+      expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+      const unvoiced = await deliver('unvoiced-edition', dubbed, undefined, false, undefined, ['dialogue']);
+      expect(unvoiced).toMatchObject({ captures: 0, launches: 0, result: {
+        probe: { hasAudio: false }, exportStats: { encodedReuseFrames: 30, avMux: 'not-needed' },
+      } });
+      expect(await checkTrack(unvoiced.outputPath, 'v:0')).toEqual(await checkTrack(changed.outputPath, 'v:0'));
+      const differentSilence = await deliver('voice-silence', dubbed, adoptedImpact, false, {
+        [alternateSoundId]: { sha256: alternateAsset.sha256, intervals: [[0, 125]] },
+      });
+      expect(differentSilence.captures).toBeGreaterThan(0);
+      return;
+    }
     const replacement = await deliver('changed-sfx', project, impact2);
     const total = kind === 'shot' ? 30 : 60;
     expect(first.result.probe).toMatchObject({ frameCount: total, hasAudio: true });

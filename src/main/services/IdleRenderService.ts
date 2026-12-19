@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { deliveryProject } from '../../shared/export-delivery';
+import { isDeepStrictEqual } from 'node:util';
+import type { Project } from '../../domain/models';
+import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
@@ -13,9 +15,14 @@ type Target = Identity & { revision: number };
 type Work = Target & { plan: IdleRenderPlan };
 type Render = (work: Work, signal: AbortSignal, progress: (completed: number, total: number) => void) => Promise<IdleRenderResult>;
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
+type ScopeEvidence = {
+  shot: Project['shots'][number];
+  clock: { id: string; durationMs: number }[];
+  catalog: Omit<Project, 'shots' | 'updatedAt'>;
+};
 type Task = Work & {
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
-  result?: IdleRenderResult; reason?: string;
+  result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence;
 };
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
 
@@ -29,7 +36,23 @@ export class IdleRenderService {
   private running?: AbortController;
 
   constructor(private readonly render: Render,
-    private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean) {}
+    private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
+    private readonly getSnapshot?: ExportPreparationServiceOptions['getCurrentProjectSnapshot']) {}
+
+  private scopeEvidence(work: Work, revision: number): ScopeEvidence | undefined {
+    const { scope, edition } = work.plan;
+    if (scope.kind !== 'shot' || edition) return undefined;
+    const snapshot = this.getSnapshot?.(work.root);
+    if (!snapshot || snapshot.openInstanceId !== work.instanceId || snapshot.revision !== revision ||
+        snapshot.project.id !== work.projectId || snapshot.project.activeEditorialSequenceId) return undefined;
+    const { shots, ...catalog } = snapshot.project;
+    Reflect.deleteProperty(catalog, 'updatedAt');
+    const shot = shots.find(row => row.id === scope.shotId);
+    if (!shot || shot.sharedSceneLink || shot.projectedCompositionId ||
+        shot.layers.some(({ source, contactPasses }) => contactPasses?.length ||
+          !['asset', 'character', 'control'].includes(source.kind))) return undefined;
+    return { shot, clock: shots.map(({ id, durationMs }) => ({ id, durationMs })), catalog };
+  }
 
   command(target: Target, action: IdleRenderAction) {
     if (action.kind === 'schedule') {
@@ -66,6 +89,11 @@ export class IdleRenderService {
     if (!task || root !== task.root) return;
     if (task.projectId !== projectId || task.instanceId !== instanceId) { this.stop(); return; }
     task.revision = revision;
+    // Preparation still requires the exact revision. After frozen rendering starts,
+    // retain work only if the scoped Shot, project clock and shared inputs are unchanged.
+    if (task.evidence && (task.phase === 'rendering' || task.phase === 'ready') &&
+        isDeepStrictEqual(task.evidence, this.scopeEvidence(task, revision))) return;
+    task.evidence = undefined;
     task.completedFrames = task.totalFrames = 0;
     task.result = task.reason = undefined;
     if (task.phase === 'paused') return;
@@ -122,7 +150,10 @@ export class IdleRenderService {
     task.reason = undefined;
     task.result = undefined;
     try {
-      const result = await this.render({ ...task }, signal, (completed, total) => {
+      const { root, projectId, instanceId, revision, plan } = task;
+      const work = { root, projectId, instanceId, revision, plan };
+      task.evidence = this.scopeEvidence(work, revision);
+      const result = await this.render(work, signal, (completed, total) => {
         if (signal.aborted || this.task !== task) return;
         task.phase = 'rendering';
         task.completedFrames = completed;
@@ -178,7 +209,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
       try {
         signal.throwIfAborted();
         const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
-          project: deliveryProject(input.candidate.project, plan.edition) } } : input;
+          project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
         return await service.renderIdle(cut, signal, progress, plan.hints);
       } finally { await preparation.finalizeCandidateExport(id); }
     } finally {

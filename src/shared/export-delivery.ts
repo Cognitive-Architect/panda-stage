@@ -1,22 +1,28 @@
 import { z } from 'zod';
-import type { Project } from '../domain/models';
+import type { Project, Shot } from '../domain/models';
+import { readShotTake, shotTakeOverrides } from '../domain/services/RehearsalChanges';
 import { AudioClipRoleSchema } from '../domain/models/audio';
+import { DialogueSchema } from '../domain/models/dialogue';
 
 export const CopyNames = { clean: '无字幕', unvoiced: '无配音', proof: '审片' } as const;
 export const DeliveryCopySchema = z.enum(['clean', 'unvoiced', 'proof']);
 export type DeliveryCopy = z.infer<typeof DeliveryCopySchema>;
 
+export const DeliveryMutedRolesSchema = z.array(AudioClipRoleSchema);
+
 export const DeliveryOptionsSchema = z.strictObject({
   hideSubtitles: z.boolean().optional(),
   subtitleAnchorY: z.number().min(0).max(1).optional(),
-  mutedRoles: z.array(AudioClipRoleSchema).optional(),
+  mutedRoles: DeliveryMutedRolesSchema.optional(),
   hideLayers: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).optional(),
 });
+const TakeDialoguesSchema = z.array(DialogueSchema);
+
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
 export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[] }
 
-/** Project a particular cut of the captured content. Keep the speech and clip
- * identities for lip sync even when that output is mixed without voices. */
+/** Project a live preview or a particular cut of the captured content.
+ * Formal deliveries apply muted roles separately in the mixer. */
 export function deliveryProject(project: Project, options?: DeliveryOptions): Project {
   if (!options) return project;
   const muted = new Set(options.mutedRoles);
@@ -29,20 +35,56 @@ export function deliveryProject(project: Project, options?: DeliveryOptions): Pr
     ids.add(layerId);
     hidden.set(shotId, ids);
   }
+  const changesCaptions = options.hideSubtitles || options.subtitleAnchorY !== undefined;
+  const projectCaptions = (shot: Shot) => ({
+    ...shot,
+    dialogues: shot.dialogues.map(line => options.hideSubtitles ? { ...line, subtitleHidden: true } :
+      { ...line, subtitleAnchorY: options.subtitleAnchorY }),
+  });
+  const byShotId = changesCaptions && project.shotTakes?.length ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
   return { ...project,
-    editorialSequences: options.hideSubtitles || options.subtitleAnchorY !== undefined ? project.editorialSequences?.map(sequence => ({
+    // Scope projection follows live composition definitions and alternate take
+    // overrides, so altering the ordinary Shot alone cannot suppress them.
+    compositions: changesCaptions ? project.compositions?.map(composition => ({
+      ...composition, content: projectCaptions(composition.content),
+    })) : project.compositions,
+    shotTakes: changesCaptions ? project.shotTakes?.map(set => {
+      const base = byShotId?.get(set.shotId);
+      if (!base) return set;
+      const projected = projectCaptions(base);
+      return { ...set, takes: set.takes.map(take => {
+        const isDialogue = ({ path: [root] }: typeof take.overrides[number]) => root && 'field' in root && root.field === 'dialogues';
+        const dialogues = take.overrides.filter(isDialogue);
+        if (!dialogues.length) return take;
+        // A loadable, dormant take can contain obsolete selectors or values.
+        // Keep the original delta: it must still fail if a scope selects it,
+        // but must not block a cut that never resolves the take.
+        let alternate: Shot;
+        try {
+          alternate = readShotTake(base, dialogues);
+        } catch {
+          return take;
+        }
+        if (!TakeDialoguesSchema.safeParse(alternate.dialogues).success) return take;
+        return { ...take, overrides: [...take.overrides.filter(override => !isDialogue(override)),
+          ...shotTakeOverrides(projected, projectCaptions(alternate))] };
+      }) };
+    }) : project.shotTakes,
+    editorialSequences: changesCaptions ? project.editorialSequences?.map(sequence => ({
       ...sequence, subtitleCues: options.hideSubtitles ? [] : sequence.subtitleCues?.map(cue => ({ ...cue, anchorY: options.subtitleAnchorY })),
     })) : project.editorialSequences,
-    shots: project.shots.map(shot => {
-    const ids = hidden.get(shot.id);
-    return { ...shot,
-      layers: ids ? shot.layers.map(layer => ids.has(layer.id) ? { ...layer, visible: false } : layer) : shot.layers,
-      dialogues: options.hideSubtitles || options.subtitleAnchorY !== undefined
-        ? shot.dialogues.map(line => options.hideSubtitles ? { ...line, subtitleHidden: true } :
-          { ...line, subtitleAnchorY: options.subtitleAnchorY })
-        : shot.dialogues,
-      audioClips: muted.size ? shot.audioClips.map(clip =>
-        muted.has(clip.role) ? { ...clip, volume: 0 } : clip) : shot.audioClips,
-    };
-  }) };
+    shots: project.shots.map(source => {
+      const shot = changesCaptions ? projectCaptions(source) : source;
+      const ids = hidden.get(shot.id);
+      return { ...shot,
+        layers: ids ? shot.layers.map(layer => ids.has(layer.id) ? { ...layer, visible: false } : layer) : shot.layers,
+        audioClips: muted.size ? shot.audioClips.map(clip =>
+          muted.has(clip.role) ? { ...clip, volume: 0 } : clip) : shot.audioClips,
+      };
+    }),
+  };
+}
+
+export function deliveryPicture(project: Project, options: DeliveryOptions): Project {
+  return deliveryProject(project, { ...options, mutedRoles: undefined });
 }

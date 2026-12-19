@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { IdleRenderService } from '../../src/main/services/IdleRenderService';
 import type { IdleRenderResult } from '../../src/main/services/ExportService';
 import { IdleRenderActionSchema } from '../../src/shared/export-idle';
+import { buildProject } from './domain/testProject';
 
 const target = { root: 'D:/a', projectId: 'id', instanceId: 5, revision: 1 };
 const schedule = { kind: 'schedule', scope: { kind: 'project' }, mode: 'full' } as const;
@@ -95,4 +96,83 @@ it('accepts only an output configuration, never a user delivery path or approval
   expect(IdleRenderActionSchema.safeParse(schedule).success).toBe(true);
   expect(IdleRenderActionSchema.safeParse({ ...schedule, outputPath: 'C:/original.mp4' }).success).toBe(false);
   expect(IdleRenderActionSchema.safeParse({ ...schedule, overwrite: true }).success).toBe(false);
+});
+
+it('keeps an already rendering shot across a later content edit, but invalidates on a scoped change', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const first = project.shots[0]!;
+  const later = { ...first, id: '30000000-0000-4000-8000-000000000099', name: 'Later',
+    layers: [], backgroundLayerId: null };
+  let snapshot = { project: { ...project, shots: [first, later] }, openInstanceId: target.instanceId,
+    revision: target.revision, dirty: false };
+  const workTarget = { ...target, projectId: project.id };
+  let finish!: () => void;
+  let running!: AbortSignal;
+  const render = vi.fn(async (_work: unknown, signal: AbortSignal, report: (completed: number, total: number) => void) => {
+    running = signal;
+    report(7, 90);
+    await new Promise<void>(resolve => { finish = resolve; });
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => true, () => snapshot);
+  const edit = (nextProject: typeof project) => {
+    snapshot = { ...snapshot, project: nextProject, revision: snapshot.revision + 1, dirty: true };
+    service.changed(workTarget.root, project.id, workTarget.instanceId, snapshot.revision);
+  };
+  const current = () => service.command(workTarget, { kind: 'status' });
+  service.command(workTarget, { ...schedule, scope: { kind: 'shot', shotId: first.id } });
+  await vi.advanceTimersByTimeAsync(400);
+
+  const editedLater = { ...later, layers: [{ ...first.layers[0]!, id: '40000000-0000-4000-8000-000000000099', x: 420 }] };
+  edit({ ...project, shots: [first, editedLater], updatedAt: '2026-01-02T00:00:00.000Z' });
+  expect(running.aborted).toBe(false);
+  expect(current()).toMatchObject({ phase: 'rendering', revision: 2, completedFrames: 7, interruptions: 0 });
+  finish();
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(current()).toMatchObject({ phase: 'ready', revision: 2, result: ready });
+
+  edit({ ...project, shots: [{ ...first, layers: first.layers.slice(1), backgroundLayerId: null }, editedLater] });
+  expect(current()).toMatchObject({ phase: 'waiting', revision: 3, completedFrames: 0 });
+  expect(current()).not.toHaveProperty('result');
+  service.stop();
+});
+
+it('starts over for the same cross-shot edit during preflight and for a changed project clock during rendering', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const first = project.shots[0]!;
+  const later = { ...first, id: '30000000-0000-4000-8000-000000000099',
+    name: 'Later', layers: [], backgroundLayerId: null };
+  const workTarget = { ...target, projectId: project.id };
+  let snapshot = { project: { ...project, shots: [first, later] }, openInstanceId: target.instanceId,
+    revision: target.revision, dirty: false };
+  let finish!: () => void;
+  let running!: AbortSignal;
+  const render = vi.fn(async (_work: unknown, signal: AbortSignal, report: (completed: number, total: number) => void) => {
+    running = signal;
+    if (snapshot.revision > 1) report(7, 90);
+    await new Promise<void>(resolve => { finish = resolve; });
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => true, () => snapshot);
+  const editLater = (edited: typeof later) => {
+    snapshot = { ...snapshot, project: { ...project, shots: [first, edited] },
+      revision: snapshot.revision + 1, dirty: true };
+    service.changed(workTarget.root, project.id, workTarget.instanceId, snapshot.revision);
+  };
+  service.command(workTarget, { ...schedule, scope: { kind: 'shot', shotId: first.id } });
+  await vi.advanceTimersByTimeAsync(400);
+  editLater({ ...later, name: 'Edited later' });
+  expect(running.aborted).toBe(true);
+  finish();
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+
+  editLater({ ...later, durationMs: later.durationMs + 100 });
+  expect(running.aborted).toBe(true);
+  expect(service.command(workTarget, { kind: 'status' })).toMatchObject({ phase: 'waiting', revision: 3 });
+  finish();
+  service.stop();
 });

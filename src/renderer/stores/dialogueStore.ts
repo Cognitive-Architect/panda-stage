@@ -215,6 +215,7 @@ export class DialogueStore {
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;
       subtitleAnchorY?: number | null;
+      subtitleRevealMs?: UpdateDialogueInput['subtitleRevealMs'];
       subtitleStyleInherits?: boolean;
       subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
       autoSpeechDisabled?: boolean;

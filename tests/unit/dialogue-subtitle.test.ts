@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Dialogue, Shot } from '../../src/domain';
 import { buildProductPreviewCues } from '../../src/renderer/shell/productPreviewModel';
-import { buildDialogueSubtitleCues } from '../../src/shared/preview/dialogue-subtitle';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../src/shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../../src/shared/preview/subtitle-engine';
 
 const CHARACTER_ID = '10000000-0000-4000-8000-000000000001';
@@ -108,4 +108,26 @@ describe('shared Dialogue subtitle projection/evaluator', () => {
     expect(editor[0]!.text).toHaveLength(500);
     expect(preview).toEqual(editor);
   });
+});
+
+it('reveals Chinese and whole emoji graphemes on the authored caption clock, including backward scrubbing', () => {
+  const family = '👩‍👩‍👧', line = { ...dialogue('40000000-0000-4000-8000-000000000030', 0, 1000, '看' + family + '戏'),
+    subtitleWindow: { startMs: 100, endMs: 800 }, subtitleRevealMs: 200 };
+  const cues = previewCues([line]);
+  for (const [time, expected] of [[99, null], [100, '看'], [199, '看'], [200, '看' + family],
+    [300, line.text], [200, '看' + family], [799, line.text], [800, null]] as const) {
+    expect(evaluateSubtitleAtTime(cues, time)?.text ?? null).toBe(expected);
+    expect(resolveActiveSubtitleCaptions([], cues, time)[0]?.text ?? null).toBe(expected);
+  }
+  expect(resolveActiveSubtitleCaptions([], previewCues([{ ...line, subtitleRevealMs: 1000 }]), 660)[0]?.text).toBe(line.text);
+  expect(evaluateSubtitleAtTime(previewCues([{ ...line, subtitleRevealMs: undefined }]), 100)?.text).toBe(line.text);
+  expect(cues[0]?.text).toBe(line.text);
+});
+
+it('does not cut a typewriter emoji at the native cue length boundary', () => {
+  const text = '字'.repeat(499);
+  const line = { ...dialogue('40000000-0000-4000-8000-000000000031', 0, 1000, text + '👩‍👩‍👧'), subtitleRevealMs: 300 };
+  const cues = previewCues([line]);
+  expect(cues[0]?.text).toBe(text);
+  expect(evaluateSubtitleAtTime(cues, 300)?.text).toBe(text);
 });

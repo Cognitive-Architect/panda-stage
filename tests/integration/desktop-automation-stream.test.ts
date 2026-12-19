@@ -146,6 +146,24 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
+it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
+  const require = createRequire(import.meta.url);
+  const { packagedProbeEnvironment } = require('../../scripts/verify-installed-automation-stream.cjs') as {
+    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile: string): Record<string, string>;
+  };
+  const launcher = 'C:/Panda Stage/resources/automation/panda-live.cmd';
+  const sessionFile = 'C:/Test Session/session.json';
+  const isolated = packagedProbeEnvironment({
+    SystemRoot: 'C:\\Windows', Path: 'C:\\Program Files\\nodejs', PATH: 'C:\\another-node',
+    NODE_OPTIONS: '--require=probe.cjs', Node_Path: 'C:\\external', ELECTRON_RUN_AS_NODE: '1',
+    TEMP: 'C:\\Windows\\Temp',
+  }, launcher, sessionFile);
+  expect(isolated).toEqual({
+    SystemRoot: 'C:\\Windows', TEMP: 'C:\\Windows\\Temp', PATH: 'C:\\Windows\\System32;C:\\Windows',
+    PANDA_STREAM_PROBE_LAUNCHER: launcher, PANDA_STREAM_PROBE_SESSION: sessionFile,
+  });
+});
+
 it('returns two correlated replies before EOF through the packaged bootstrap and waits for a clean exit', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda installed stream '));
   const require = createRequire(import.meta.url);
@@ -216,6 +234,33 @@ function startClient(file: string) {
     stop: () => child.kill(),
   };
 }
+
+it('discovers stream controls before opening a desktop and from the same live stream', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-help-'));
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const wire = await openWire(dir, () => {
+    throw new Error('Local stream discovery must not dispatch to the editor');
+  });
+  const client = startClient(wire.file);
+  try {
+    const help = await new Promise<string>((resolve, reject) => {
+      execFile(process.execPath, [cli, '--session-dir', path.join(dir, 'not-open'), 'help', 'stream'],
+        (error, stdout) => error ? reject(error) : resolve(stdout));
+    });
+    const offline = JSON.parse(help);
+    expect(offline).toMatchObject({ ok: true, data: { name: 'stream', commands: {
+      sessions: { name: 'sessions' }, 'inspect-session': { name: 'inspect-session' }, bind: { name: 'bind' },
+      watch: { name: 'watch' }, unwatch: { name: 'unwatch' },
+    } } });
+    expect((await client.send({ name: 'help', command: 'stream' })).result).toEqual(offline);
+    expect((await client.send({ name: 'help', command: 'stream', unexpected: true })).result.ok).toBe(false);
+    expect((await client.send({ name: 'session.info' })).result).toMatchObject({ ok: true, data: { sessionId: wire.sessionId } });
+  } finally {
+    client.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('binds native rehearsal start, derive, compare, confirm, and extract over the real dispatch contract', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-rehearsal-'));
@@ -635,5 +680,52 @@ it('streams opt-in scoped projection deltas and safely reseeds when the base was
     wire.stop();
     editorProjectStore.clear();
     await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('resumes a watched projection from its verified base after starting a fresh CLI', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-watch-resume-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'rehearsal.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const first = startClient(wire.file);
+  let second: ReturnType<typeof startClient> | undefined;
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const projection = { name: 'query', snapshot: identity,
+      target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const watch = { name: 'watch', projection, delivery: 'delta', intervalMs: 250 };
+    const prior = await first.send(watch);
+    expect(prior.result).toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot', contextToken: expect.any(String) } } });
+    const { contextToken, revision } = prior.result.data.initial;
+    first.stop();
+    editorProjectStore.editProject(value => ({ ...value, shots: value.shots.map(shot =>
+      shot.id === IDS.shot ? { ...shot, name: '第一次断线间修改' } : shot),
+    }), 'Director change');
+
+    second = startClient(wire.file);
+    const resume = { contextToken, revision };
+    const next = await second.send({ ...watch, resumeFrom: resume });
+    expect(next.result).toMatchObject({ ok: true, data: { initial: { session: identity, revision: revision + 1,
+      contextMode: 'delta', baseContextToken: contextToken, baseRevision: revision,
+      sections: { shots: { items: [expect.objectContaining({ name: '第一次断线间修改' })] } },
+    } } });
+    expect(Object.keys(next.result.data.initial.sections)).toEqual(['shots']);
+    expect((await second.send({ ...watch, resumeFrom: { ...resume, revision: revision + 1 } })).result)
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    const unknown = await second.send({ ...watch, resumeFrom: { ...resume, contextToken: randomUUID() } });
+    expect(unknown.result).toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot',
+      sections: { shots: expect.any(Object), characters: expect.any(Object) },
+    } } });
+    const otherPage = { ...projection, target: { ...projection.target, sections: { characters: { limit: 1 } } } };
+    expect((await second.send({ ...watch, projection: otherPage, resumeFrom: resume })).result)
+      .toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot', sections: { characters: expect.any(Object) } } } });
+    expect((await second.send({ ...watch, delivery: undefined, resumeFrom: resume })).result)
+      .toMatchObject({ ok: false, code: 'CLI_ERROR' });
+  } finally {
+    first.stop();
+    second?.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
   }
 });

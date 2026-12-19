@@ -78,6 +78,17 @@ function setupManualAdjacency(): Fixture & { dialogueId: string } {
 }
 
 describe('DialogueStore', () => {
+  it('writes the inspector subtitle reveal through the existing history owner', () => {
+    const { editor, store } = setup(500);
+    const id = store.createNarrator('接住！');
+    store.update(id, { subtitleRevealMs: 350 });
+    expect(editor.getSnapshot()!.project.shots[0]?.dialogues[0]?.subtitleRevealMs).toBe(350);
+    store.update(id, { subtitleRevealMs: null });
+    expect(editor.getSnapshot()!.project.shots[0]?.dialogues[0]?.subtitleRevealMs).toBeUndefined();
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]?.dialogues[0]?.subtitleRevealMs).toBe(350);
+  });
+
   it('keeps narrator creation and speaker conversion on the existing Undo/Redo history (#1109)', () => {
     const { editor, store, dialogueSelection } = setup(500);
     const id = store.createNarrator('Narration');

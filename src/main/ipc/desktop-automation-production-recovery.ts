@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionScriptUnit } from '../../shared/structured-script-input';
+import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionRecoveryBlocker, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
@@ -47,7 +47,9 @@ const journalSchema = z.strictObject({
   status: z.enum(['active', 'stopped', 'cancelled']),
   units: z.array(z.strictObject({ id: UnitId, state: UnitState,
     step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
-    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
+    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
+    directorDispatch: z.strictObject({ sessionId: z.uuid(), instanceId: z.int().nonnegative(),
+      beforeRevision: z.int().nonnegative() }).optional() })).min(1).max(32),
 }).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
   new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
     plan.units[index]?.id === row.id && (!row.step || row.step.id === row.id)), 'Production checkpoint does not match its original unit plan.');
@@ -265,6 +267,27 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       receipts.set(id, pending);
       return pending;
     };
+    // The Main-owned Director file is written before the journal can mark the
+    // unit settled. Recover that exact proof, never a matching saved value by
+    // itself, if interruption left the original dispatch without a final stamp.
+    const originalRows = await Promise.all(journal.units.map(async row => {
+      const revision = revisions.get(row.id);
+      const reviewId = row.original?.requestId;
+      const dispatch = row.directorDispatch;
+      if (!revision || !reviewId || !dispatch || (row.state !== 'in-flight' && row.state !== 'unknown')) return row;
+      const saved = await receipt(reviewId).catch(() => undefined);
+      const afterRevision = dispatch.beforeRevision + 1;
+      if (!saved?.capture || saved.id !== reviewId || saved.revisionOf || saved.shotIds.length !== 1 ||
+          saved.shotIds[0] !== revision.shotId || saved.capture.sessionId !== dispatch.sessionId ||
+          saved.capture.instanceId !== dispatch.instanceId || saved.capture.beforeRevision !== dispatch.beforeRevision ||
+          saved.capture.afterRevision !== afterRevision) return row;
+      const proof: ProductionRecoveryProof = { kind: 'director', reviewId, ...dispatch, afterRevision };
+      const step: ProductionRecoveryStep = { id: row.id, status: 'succeeded', revision: afterRevision,
+        shotIds: saved.shotIds, directorReviewId: reviewId };
+      // Keep the original dispatch metadata and let the same saved native target
+      // and take-owner verification below determine whether it counts as settled.
+      return { ...row, state: 'settled' as const, proof, step };
+    }));
     // The original plan is topological. Only explicitly declared ancestors
     // can supply a successor's expected write (never an unrelated sibling).
     const dependencies = new Map<string, ReadonlySet<string>>();
@@ -288,7 +311,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       let baseline = project;
       // Reverse authenticated writes in this baseline scope on an in-memory projection
       // only. The real current Project is never altered by restart inspection.
-      for (const row of [...journal.units].reverse()) {
+      for (const row of [...originalRows].reverse()) {
         if (!include(row.id)) continue;
         const write = revisions.get(row.id);
         if (!write || writeScope(write) !== wanted || row.state !== 'settled' ||
@@ -302,7 +325,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       }
       return baseline;
     }
-    const units = await Promise.all(journal.units.map(async row => {
+    const units = await Promise.all(originalRows.map(async row => {
       const revision = revisions.get(row.id);
       if (row.state === 'pending' && revision) {
         const original = row.baselineDigest
@@ -334,24 +357,38 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
     const planned = new Map(plan.map(unit => [unit.id, unit]));
     const canContinue = new Set<string>();
     const conditional: string[] = [];
-    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
+    const blocked = new Map<string, ProductionRecoveryBlocker>();
+    const candidates = plan.flatMap(unit => {
       if (units.find(row => row.id === unit.id)?.state !== 'pending') return [];
       const inputs = productionUnitInputs(unit, id => steps.get(id) ?? (canContinue.has(id) ? { status: 'succeeded' } : undefined));
       // A pending producer is not a receipt. Include only explicitly
       // declared matching products in the conditional dispatch envelope.
       // The live dispatcher still resolves every input against actual steps.
-      const missingSlots = inputs.requiredSlots.filter(({ slot }) => !slot);
-      if (inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot ||
-          missingSlots.some(({ ref }) => {
-            const producer = planned.get(ref.unitId);
-            return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
-              !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
-          })) return [];
+      const missingSlot = inputs.requiredSlots.find(({ ref, slot }) => {
+        if (slot) return false;
+        const producer = planned.get(ref.unitId);
+        return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
+          !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
+      });
+      const dependency = inputs.missingAudio?.id ??
+        ('observe' in unit && !inputs.observedShot ? unit.observe.unitId : inputs.dependency);
+      const reason: ProductionRecoveryBlocker | undefined = missingSlot
+        ? { kind: 'missing-slot', unitId: missingSlot.ref.unitId, alias: missingSlot.ref.alias }
+        : dependency ? { kind: 'dependency', unitId: dependency } : undefined;
+      if (reason) {
+        blocked.set(unit.id, reason);
+        return [];
+      }
       if (unit.dependsOn?.some(id => canContinue.has(id))) conditional.push(unit.id);
       canContinue.add(unit.id);
       return [unit.id];
     });
+    const eligible = journal.status === 'cancelled' ? [] : candidates;
     return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
       status: productionRestartState(journal.status, units, eligible.length),
-      units, eligible, conditional }, steps };
+      units: units.map(row => {
+        const blockedBy = blocked.get(row.id);
+        return { ...row, ...(blockedBy && { blockedBy }) };
+      }),
+      eligible, conditional: journal.status === 'cancelled' ? [] : conditional }, steps };
 }

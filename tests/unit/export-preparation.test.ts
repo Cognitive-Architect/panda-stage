@@ -3,6 +3,8 @@ import { addCompositionInstance, createBlankComposition, saveCompositionContent 
 import { inspectProduction } from '../../src/main/services/export-production-check';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { deliveryProject } from '../../src/shared/export-delivery';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { buildDialogueSubtitleCues } from '../../src/shared/preview/dialogue-subtitle';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
@@ -53,6 +55,7 @@ import {
   EXPORT_PREPARATION_WINDOWS_FORMAL_OUTPUT_MAX_PATH_CHARACTERS,
   EXPORT_PREPARATION_SUPPORT_PROFILE,
   type ExportPreparationRequest,
+  type ExportScope,
 } from '../../src/shared/export-preparation-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -521,6 +524,116 @@ it('prepares more than 512 workbench sources without materializing all audio at 
     fixture.service.releaseCandidateExport(prepared.candidate.snapshotId);
   } finally { await fixture.service.dispose(); }
 }, 15_000);
+
+it('freezes no-subtitle companions without leaking nested or alternate-take captions or muting sound', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const assetId = randomUUID(), audioClipId = randomUUID();
+  const audio = Buffer.from('recorded nested dialogue');
+  media.set(assetId, audio);
+  const source = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, kind: 'audio', name: '合成对白', relativePath: 'assets/nested.wav', durationMs: 400,
+    mimeType: 'audio/wav', sha256: hash(audio),
+  }] });
+  const inner = createBlankComposition(source, { name: '内层对白', durationMs: 1000 });
+  const authored = saveCompositionContent(inner.project, inner.definition.id, { ...inner.definition.content,
+    audioClips: [{ id: audioClipId, assetId, name: '嵌套对白', role: 'dialogue', startMs: 100, endMs: 500,
+      offsetMs: 0, volume: 1 }],
+    dialogues: [{ id: randomUUID(), speakerType: 'narrator', subtitleStyleId: IDS.subtitle, text: '合成里的对白',
+      startMs: 100, endMs: 500, audioClipId }],
+  });
+  const outer = createBlankComposition(authored, { name: '外层合成', durationMs: 1000 });
+  const nested = addCompositionInstance(outer.project, outer.definition.content.id, inner.definition.id);
+  const placed = addCompositionInstance(nested.project, IDS.shot, outer.definition.id).project;
+  const shot = placed.shots[0]!;
+  const activeId = randomUUID(), alternateId = randomUUID(), sequenceId = randomUUID(), staleSequenceId = randomUUID();
+  const staleTake = { id: randomUUID(), name: '对白已删除的旧演法', overrides: [
+    { path: [{ field: 'dialogues' }, { id: randomUUID() }, { field: 'text' }], value: '过期对白' },
+  ] };
+  const alternate = { ...shot, dialogues: [{ ...shot.dialogues[0]!, text: '备用演法的对白', subtitleHidden: false }] };
+  const project = ProjectSchema.parse({ ...placed,
+    shotTakes: [{ shotId: shot.id, activeId, takes: [
+      { id: activeId, name: '原版', overrides: [] },
+      { id: alternateId, name: '备用', overrides: shotTakeOverrides(shot, alternate) },
+      staleTake,
+    ] }],
+    editorialSequences: [
+      { id: sequenceId, name: '正片', occurrences: [
+        { id: randomUUID(), shotId: shot.id, takeId: alternateId, sourceInMs: 0, sourceOutMs: 1000 },
+      ] },
+      { id: staleSequenceId, name: '过期剪法', occurrences: [
+        { id: randomUUID(), shotId: shot.id, takeId: staleTake.id, sourceInMs: 0, sourceOutMs: 1000 },
+      ] },
+    ],
+  });
+  const original = structuredClone(project);
+  const fixture = await harness({ project, media });
+  const queueRoot = path.join(fixture.root, 'caption-editions');
+  const protection = {
+    encryptStringAsync: async (content: string) => Buffer.from(content),
+    decryptStringAsync: async (bytes: Buffer) => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  };
+  const makeStore = () => new ExportQueueStore(queueRoot, protection, { getCurrentProjectSnapshot: () => null, mediaReader: mediaReader(media) });
+  const queue = makeStore();
+  const freeze = async (name: string, clean: boolean, scope: ExportScope = { kind: 'sequence', sequenceId }) => {
+    const jobId = randomUUID();
+    const result = await queue.freeze(fixture.projectRoot, fixture.getCurrent(), {
+      jobId, outputPath: path.join(fixture.outputDirectory, name + '.mp4'),
+      target: { format: 'mp4', scope,
+        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: true } },
+      ...(clean && { edition: { hideSubtitles: true } }),
+    }, new AbortController().signal);
+    return makeStore().acquire(result.snapshotId, jobId);
+  };
+  const captions = ({ candidate }: Awaited<ReturnType<typeof freeze>>) => {
+    const scopedShot = resolveExportScope(candidate.project, candidate.scope!).shots[0]!;
+    return buildDialogueSubtitleCues(compositionPlayback.resolveCompositionDialogues(candidate.project, scopedShot)).map(row => row.text);
+  };
+  try {
+    // The valid direct Shot has neither an editorial caption mask nor a dependency on the stale take.
+    const cleanShot = await freeze('clean-shot', true, { kind: 'shot', shotId: shot.id });
+    expect(captions(cleanShot)).toEqual([]);
+    expect(cleanShot.candidate.project.shotTakes?.[0]?.takes.find(take => take.id === staleTake.id)).toEqual(staleTake);
+    const master = await freeze('master', false);
+    const clean = await freeze('clean', true);
+    expect(captions(master)).toEqual(['合成里的对白', '备用演法的对白']);
+    expect(captions(clean)).toEqual([]);
+    await expect(freeze('stale-cut', true, { kind: 'sequence', sequenceId: staleSequenceId })).rejects.toThrow('PREPARATION_FAILED');
+    expect(clean.candidate.renderSettings).toEqual(master.candidate.renderSettings);
+    expect(clean.candidate.mediaManifest.map(({ assetId, sha256 }) => [assetId, sha256]))
+      .toEqual(master.candidate.mediaManifest.map(({ assetId, sha256 }) => [assetId, sha256]));
+    const sound = clean.media.find(row => row.assetId === assetId)!;
+    expect(Buffer.from(await readFrozenMediaBytes(sound))).toEqual(audio);
+    expect(fixture.getCurrent().project).toEqual(original);
+  } finally { await fixture.service.dispose(); }
+});
+
+it('persists an unvoiced copy as mixer intent without changing its frozen speech performance', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const assetId = randomUUID(), clipId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, kind: 'audio', name: 'Line', relativePath: 'assets/line.wav',
+      mimeType: 'audio/wav', durationMs: 600 }],
+    shots: base.shots.map(shot => ({ ...shot,
+      audioClips: [{ id: clipId, assetId, name: 'Line', role: 'dialogue', startMs: 250, endMs: 850, offsetMs: 0, volume: 0.7 }],
+      dialogues: shot.dialogues.map(line => ({ ...line, audioClipId: clipId, endMs: 850 })),
+    })) });
+  // Deliberately provide no recording bytes: this edition does not mix them.
+  const fixture = await harness({ project, media });
+  const create = () => new ExportQueueStore(path.join(fixture.root, 'unvoiced-queue'), {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: mediaReader(media) });
+  const request = { jobId: randomUUID(), outputPath: path.join(fixture.outputDirectory, 'unvoiced.mp4'),
+    target: { format: 'mp4', scope: { kind: 'project' } }, edition: { mutedRoles: ['dialogue'] } } as const;
+  const frozen = await create().freeze(fixture.projectRoot, fixture.getCurrent(),
+    { ...request, edition: { mutedRoles: ['dialogue'] } }, new AbortController().signal);
+  const reopened = await create().acquire(frozen.snapshotId, request.jobId);
+  expect(reopened.candidate.mutedRoles).toEqual(['dialogue']);
+  expect(reopened.candidate.project.shots[0]!.audioClips[0]).toMatchObject({ id: clipId, volume: 0.7 });
+  expect(reopened.media.every(entry => entry.kind !== 'audio')).toBe(true);
+});
 
 it('F08: prepares and draws the selected character’s dialogue mouth at 100ms', async () => {
   const media = new Map<string, Uint8Array>();

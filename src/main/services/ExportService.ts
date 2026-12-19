@@ -447,8 +447,6 @@ export class ExportService {
    */
   async acquireForegroundRenderer(signal: AbortSignal): Promise<() => void> {
     signal.throwIfAborted();
-    if (this.activeJob?.idleProgress) await this.interruptIdle();
-    signal.throwIfAborted();
     if (this.foregroundRequest || this.foregroundOwnsRenderer) {
       throw new Error('A foreground renderer turn is already requested.');
     }
@@ -1715,9 +1713,11 @@ export class ExportService {
       // can fall through to the normal post-render handoff.
       let framesInTurn = 0;
       let lastTurnStarted = performance.now();
+      let idleHasYielded = false;
       const yieldToObservation = () => {
-        if (!this.foregroundRequest || !rendererPrepared || framesInTurn === 0 ||
-            (framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
+        const firstIdleTurn = idle && !idleHasYielded;
+        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0) ||
+            (!firstIdleTurn && framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -1729,6 +1729,7 @@ export class ExportService {
             rendererPrepared = false;
             active.frameRendererReleased = true;
             const turn = this.foregroundRequest?.();
+            if (idle && turn) idleHasYielded = true;
             if (turn) await this.waitOutForeground(turn, active.controller.signal);
             this.throwIfCancelled(active);
             delete active.frameRendererReleased;
@@ -2285,7 +2286,7 @@ export class ExportService {
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem);
+    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem, input.candidate.mutedRoles);
     if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
@@ -2498,6 +2499,10 @@ export class ExportService {
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
       for (const [frame, nextFrame] of activeVideoSupply ? pairNextFrame(frames) : plainExportFrames(frames)) {
         await waitForWriteSlot();
+        // Cached and skipped frames still consume time. An idle job must
+        // yield even if the rest of its range needs no more real captures.
+        const idleTurn = active.idleProgress ? schedule?.beforeCapture?.() : undefined;
+        if (idleTurn) { await idleTurn; rendererLoaded = false; }
         record.phase = 'rendering';
         frameUpdate();
         if (schedule?.skipFrame && await schedule.skipFrame(frame.frameIndex)) {
@@ -2576,7 +2581,7 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
-          const turn = activeVideoSupply ? undefined : schedule?.beforeCapture?.();
+          const turn = activeVideoSupply || active.idleProgress ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
           if (!rendererLoaded) {
             await ensureRendererLoaded();
