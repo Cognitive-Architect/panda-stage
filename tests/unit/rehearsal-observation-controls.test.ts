@@ -281,3 +281,43 @@ it('offers explicit reuse when candidates change or the ranges overlap', async (
     vi.unstubAllGlobals();
   }
 });
+
+it('keeps a failed second submission visible after the first task polls successfully', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = { revision: 4, status: 'running', playbackAvailable: false, candidates: [] };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '第二组未能受理' });
+  preload.invoke.mockClear()
+    .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '第一组状态暂时不可读' })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: 'completed', playbackAvailable: true } });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const start = [...host.querySelectorAll('button')].find(item => item.textContent === '连续对照')!;
+    await act(async () => start.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(host.textContent).toContain('第一组状态暂时不可读');
+    await act(async () => start.click());
+    expect(host.textContent).toContain('第二组未能受理');
+    expect(host.textContent).toContain('第一组状态暂时不可读');
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(host.textContent).toContain('播放对照');
+    expect(host.textContent).not.toContain('第一组状态暂时不可读');
+    expect(host.textContent).toContain('第二组未能受理');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

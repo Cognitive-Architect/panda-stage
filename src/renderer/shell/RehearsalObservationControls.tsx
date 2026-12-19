@@ -1,6 +1,6 @@
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -37,6 +37,7 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; statusError?: string; controlError?: string };
 const PriorityPreview = z.object({
   jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
     id: z.uuid(), label: z.string(), pngBase64: z.string(),
@@ -123,12 +124,12 @@ export function RehearsalObservationControls({
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
-  const [history, setHistory] = useState<{ scope: string; entries: { action: ObserveRehearsalAction; receipt: Receipt }[] }>();
+  const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
   const [busy, setBusy] = useState(false);
   const [readingPriority, setReadingPriority] = useState(false);
   const [priorityError, setPriorityError] = useState<{ scope: string; jobId: string; message: string }>();
   const [preview, setPreview] = useState<{ scope: string; value: z.infer<typeof PriorityPreview> }>();
-  const [error, setError] = useState<string>();
+  const [submissionError, setSubmissionError] = useState<{ scope: string; message: string }>();
   const [supportKey, setSupportKey] = useState('');
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
@@ -163,19 +164,21 @@ export function RehearsalObservationControls({
   const firstValid = Number.isInteger(first) && first >= 0 && first < frameCount;
   const invalid = !firstValid || !Number.isInteger(last) || last >= frameCount || last < first || last - first >= 24;
 
+  const updateEntry = useCallback((id: string, change: (entry: ObservationEntry) => ObservationEntry) =>
+    setHistory(previous => previous?.scope !== scope ? previous : ({
+      ...previous, entries: previous.entries.map(entry => entry.action.jobId === id ? change(entry) : entry),
+    })), [scope]);
+
   useEffect(() => {
     if (!jobId || !running) return;
-    const id = jobId;
-    const update = (next: Receipt | null) => setHistory(previous => previous?.scope !== scope ? previous : ({
-      ...previous, entries: previous.entries.map(entry => entry.action.jobId !== id || entry.receipt.status !== 'running'
-        ? entry : { ...entry, receipt: next ?? { ...entry.receipt, status: 'failed', queued: false, playbackAvailable: false } }),
-    }));
+    const update = (change: (entry: ObservationEntry) => ObservationEntry) =>
+      updateEntry(jobId, entry => entry.receipt.status === 'running' ? change(entry) : entry);
     let disposed = false;
     let timer: number;
     let transportDelay = 300;
     const retry = (message: string) => {
       if (disposed) return;
-      setError(message);
+      update(entry => ({ ...entry, statusError: message }));
       transportDelay = Math.min(2000, transportDelay * 2);
       timer = window.setTimeout(poll, transportDelay);
     };
@@ -186,14 +189,14 @@ export function RehearsalObservationControls({
         });
         if (disposed) return;
         if (!result.ok) {
-          if (result.code === 'NOT_FOUND') { setError(result.message); update(null); }
+          if (result.code === 'NOT_FOUND') update(entry => ({ ...entry, statusError: result.message,
+            receipt: { ...entry.receipt, status: 'failed', queued: false, playbackAvailable: false } }));
           else retry(result.message);
           return;
         }
         const next = ObservationReceipt.parse(result.data);
         transportDelay = 300;
-        setError(undefined);
-        update(next);
+        update(entry => ({ ...entry, statusError: undefined, receipt: next }));
         if (next.status === 'running') timer = window.setTimeout(poll, 300);
       } catch {
         retry('暂时无法读取观察状态，正在重试。');
@@ -201,21 +204,21 @@ export function RehearsalObservationControls({
     };
     timer = window.setTimeout(poll, 300);
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [jobId, running, sessionId, projectId, instanceId, revision, scope]);
+  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry]);
 
   async function perform(action: ObserveRehearsalAction) {
     if (busy) return;
     setBusy(true);
-    setError(undefined);
+    setSubmissionError(undefined);
     try {
       const response = await submit(action);
-      if (!response.ok) { setError(response.message); return; }
+      if (!response.ok) { setSubmissionError({ scope, message: response.message }); return; }
       const receipt = ObservationReceipt.parse(response.data);
       setHistory(previous => ({ scope, entries: [
         ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt },
       ] }));
       setJobId(action.jobId);
-    } catch { setError('无法开始观察，请重新选择画格。'); }
+    } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
     finally { setBusy(false); }
   }
 
@@ -299,14 +302,13 @@ export function RehearsalObservationControls({
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation, jobId, session, expectedRevision: revision,
       });
-      if (!result.ok) setError(result.message);
-      else if (operation === 'cancel') {
-        const receipt = ObservationReceipt.parse(result.data);
-        setHistory(previous => previous?.scope !== scope ? previous : ({ ...previous,
-          entries: previous.entries.map(entry => entry.action.jobId === jobId ? { ...entry, receipt } : entry),
-        }));
+      if (!result.ok) updateEntry(jobId, entry => ({ ...entry, controlError: result.message }));
+      else {
+        const next = operation === 'cancel' ? ObservationReceipt.parse(result.data) : undefined;
+        updateEntry(jobId, entry => ({ ...entry, controlError: undefined,
+          ...(next && { receipt: next, statusError: undefined }) }));
       }
-    } catch { setError('无法操作这次观察。'); }
+    } catch { updateEntry(jobId, entry => ({ ...entry, controlError: '无法操作这次观察。' })); }
   }
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
@@ -325,7 +327,7 @@ export function RehearsalObservationControls({
         复用原组画格
       </Button>}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
-        onChange={event => { setJobId(event.target.value); setError(undefined); }}>
+        onChange={event => setJobId(event.target.value)}>
         {entries.map(({ action }, index) => <option key={action.jobId} value={action.jobId}>
           第 {index + 1} 组 · F{action.continuous?.startFrame}–{action.continuous?.endFrame}
         </option>)}
@@ -451,6 +453,8 @@ export function RehearsalObservationControls({
         </details>}
       </li>)}
     </ul>}
-    {(error ?? receipt?.sheetError) && <p role="alert">{error ?? receipt?.sheetError}</p>}
+    {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
+    {selected?.statusError && <p role="alert">{selected.statusError}</p>}
+    {(selected?.controlError ?? receipt?.sheetError) && <p role="alert">{selected?.controlError ?? receipt?.sheetError}</p>}
   </section>;
 }
