@@ -2,6 +2,7 @@ import { useContext, useState } from 'react';
 import type { EditorialSequence } from '../../../domain/models/editorialSequence';
 import type { SceneAngle, SceneCutRequest } from '../../../domain/models/editorialCameraCut';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
+import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../../../domain/selectors/editorialCameraSoundReferences';
 import { editSceneCut, loadSceneCutComparison, planSceneCuts, SCENE_ANGLE_LABELS } from '../../../domain/services/EditorialCameraCutService';
 import { resolveTimelineFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -16,6 +17,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
   const [reaction, setReaction] = useState('');
   const [hand, setHand] = useState('');
   const [sound, setSound] = useState<'hold' | 'sound-first' | 'picture-first'>('hold');
+  const [soundReference, setSoundReference] = useState('');
   const [notice, setNotice] = useState('');
   const [plan, setPlan] = useState<{ source: EditorProjectSnapshot; candidate: ReturnType<typeof planSceneCuts> }>();
   const project = snapshot.project;
@@ -25,21 +27,27 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
     if (disabled || editorProjectStore.getSnapshot() !== snapshot) { setNotice('工程已变更，请重新检查试剪。'); return; }
     try { setNotice(''); action(); } catch (cause) { setNotice(cause instanceof Error ? cause.message : String(cause)); }
   };
-  const preview = (model: typeof project, id: string) => {
+  const preview = (model: typeof project, id: string, fromMs?: number) => {
     const item = loadSceneCutComparison(model, id);
     if (!actions?.preview(editorialView(model, id), item.shotId, 'project',
-      { width: model.width, height: model.height, fit: 'contain', startTimeMs: item.startMs })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
+      { width: model.width, height: model.height, fit: 'contain', startTimeMs: fromMs === undefined ? item.startMs : Math.max(item.startMs, Math.round(fromMs - 550)) })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
   };
+  const soundReferences = chosen ? editorialCameraSoundReferences(project, sequence.id, occurrenceId) : [];
+  const selectedSound = (reaction || hand) ? soundReferences.find(row => String(row.atMs) === soundReference) : undefined;
   const start = () => guard(() => {
     if (!chosen?.occurrence) return;
     const angles: SceneCutRequest['angles'] = [{ angle: 'wide', takeId: chosen.occurrence.takeId },
       ...(reaction ? [{ angle: 'reaction' as const, takeId: reaction }] : []), ...(hand ? [{ angle: 'hand' as const, takeId: hand }] : [])];
     const cut = (fraction: number, angle: SceneAngle) => {
-      const sourceTimeMs = resolveTimelineFrameTime(chosen.sourceInMs + fraction * (chosen.sourceOutMs - chosen.sourceInMs),
-        chosen.shot.durationMs, project.fps);
+      const sourceTimeMs = selectedSound
+        ? cameraCutRelativeToSound(selectedSound.sourceTimeMs, project.fps, chosen.shot.durationMs, chosen.sourceInMs, chosen.sourceOutMs, sound)
+        : resolveTimelineFrameTime(chosen.sourceInMs + fraction * (chosen.sourceOutMs - chosen.sourceInMs),
+          chosen.shot.durationMs, project.fps);
+      if (sourceTimeMs === undefined) throw new Error('这个声画先后会把画面切点推出本次出镜，请另选声音参照。');
       return sourceTimeMs > chosen.sourceInMs && sourceTimeMs < chosen.sourceOutMs ? [{ angle, sourceTimeMs }] : [];
     };
-    const note = cut(.5, 'wide')[0]?.sourceTimeMs;
+    const note = selectedSound ? Math.max(chosen.sourceInMs, Math.min(chosen.sourceOutMs - 1, Math.round(selectedSound.sourceTimeMs)))
+      : cut(.5, 'wide')[0]?.sourceTimeMs;
     const soundNotes = note === undefined ? undefined : [{ kind: sound, sourceTimeMs: note,
       note: sound === 'sound-first' ? '只延后画面，声音按原版先入' : sound === 'picture-first' ? '先给画面，录音时钟照旧' : '原录音与对白时钟不动' }];
     const candidate = planSceneCuts(project, { sourceSequenceId: sequence.id, occurrenceId, name: sequence.name.slice(0, 90), angles,
@@ -47,7 +55,8 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
         { mood: 'suspense', firstAngle: 'wide', cuts: hand ? cut(.75, 'hand') : [], soundNotes },
         { mood: 'action', firstAngle: hand ? 'hand' : 'wide', cuts: hand ? cut(.35, 'wide') : reaction ? cut(.42, 'reaction') : [], soundNotes }],
     });
-    preview(candidate.project, candidate.sequenceIds[0]);
+    const auditionId = selectedSound && !reaction && hand ? candidate.sequenceIds[1] : candidate.sequenceIds[0];
+    preview(candidate.project, auditionId, selectedSound?.atMs);
     setPlan({ source: snapshot, candidate });
   });
   const comparison = sequence.cameraCut && (() => {
@@ -81,7 +90,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
         </> : <p>源演法、时长或引用变化，不能在同一个播放头跳版。</p>}
       </> : <>
         <label>锁定原出镜<select value={occurrenceId} onChange={event => {
-          setOccurrence(event.target.value); setReaction(''); setHand(''); setPlan(undefined);
+          setOccurrence(event.target.value); setReaction(''); setHand(''); setSoundReference(''); setPlan(undefined);
         }}><option value="">选择同一次出镜</option>{sequence.occurrences.map(row => <option key={row.id} value={row.id}>
           {project.shots.find(shot => shot.id === row.shotId)?.name} · {row.sourceInMs}–{row.sourceOutMs} ms
         </option>)}</select></label>
@@ -92,11 +101,19 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
           <label>手部机位<select value={hand} onChange={event => { setHand(event.target.value); setPlan(undefined); }}>
             <option value="">未有，保留全景或补拍</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
           </select></label>
-          <label>声画意图（仅记录）<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setPlan(undefined); }}>
-            <option value="hold">保持原声时钟</option><option value="sound-first">备注：先声后画</option>
-            <option value="picture-first">备注：先画后声</option>
+          <label>声音参照<select value={soundReference} disabled={!reaction && !hand} onChange={event => {
+            setSoundReference(event.target.value); setPlan(undefined);
+          }}>
+            <option value="">不绑定（默认画面切点）</option>
+            {soundReferences.map(item => <option key={item.atMs} value={item.atMs}>{item.label} · {item.atMs} ms</option>)}
           </select></label>
-          <Button variant="secondary" disabled={!actions} onClick={start}>按原钟试播三版</Button>
+          <label>{selectedSound ? '围绕原音频入点调整画面' : '声画意图（仅记录）'}<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setPlan(undefined); }}>
+            <option value="hold">{selectedSound ? '就近对齐画格' : '保持原声时钟'}</option><option value="sound-first">{selectedSound ? '先声后画（画面晚两帧）' : '备注：先声后画'}</option>
+            <option value="picture-first">{selectedSound ? '先画后声（画面早两帧）' : '备注：先画后声'}</option>
+          </select></label>
+          <Button variant="secondary" disabled={!actions} onClick={start}>
+            {selectedSound ? '从声音参照前试听原声与切镜' : '按原钟试播三版'}
+          </Button>
         </>}
         {candidate && <Button onClick={() => guard(() => {
           editorProjectStore.updateProject(candidate.project, '保留三版摄影试剪');
