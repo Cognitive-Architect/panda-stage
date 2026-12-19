@@ -881,8 +881,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let releaseRenderer: (() => void) | void = undefined;
       let completed: Awaited<ReturnType<RendererOwner['startPngSequenceExport']>['completion']>;
       try {
-        if (!canLeaseRenderer()) {
-          if (!waitForRenderer) throw new Error('The formal renderer is busy.');
+        // Claim even a free Main turn. Testing for availability alone would
+        // let an idle preflight finish and claim the same hidden renderer.
+        if (waitForRenderer) {
           const waiting = new AbortController();
           job.waitingForRenderer = waiting;
           const timeout = AbortSignal.timeout(30_000);

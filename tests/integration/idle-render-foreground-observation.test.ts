@@ -1,0 +1,141 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { idleRenderer, IdleRenderService } from '../../src/main/services/IdleRenderService';
+import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+it.each([1, 2])('observes a later edit without restarting idle work at pending capture %i', async heldCapture => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-idle-observe-'));
+  const root = path.join(dir, 'story.pandastage');
+  const asset = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  const base = buildProject();
+  const layer = base.shots[0]!.layers[0]!;
+  const laterId = randomUUID();
+  const output = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false };
+  const first = { ...base.shots[0]!, durationMs: 500, backgroundLayerId: null, dialogues: [], timelineEvents: [], audioClips: [],
+    layers: [{ ...layer, x: 22, source: { kind: 'asset', assetId: IDS.assetBg }, shotMotion: {
+      tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+        keys: [0, 458].map(timeMs => ({ timeMs, value: timeMs / 42, interpolationToNext: 'linear' })) }],
+    } }] };
+  const later = { ...first, id: laterId, layers: [{ ...first.layers[0]!, id: randomUUID(), x: 77, shotMotion: undefined }] };
+  const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
+    assets: [{ ...base.assets[0], relativePath: 'assets/prop.png', width: 2, height: 2,
+      sha256: createHash('sha256').update(asset).digest('hex') }], shots: [first, later] });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, 'assets', 'prop.png'), asset);
+  editorProjectStore.open(root, project);
+  const getSnapshot = (candidateRoot: string) => {
+    const snapshot = editorProjectStore.getSnapshot();
+    return candidateRoot === root && snapshot ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  };
+  let loaded: ExportLoadFormalRequest;
+  const loads: ExportLoadFormalRequest[] = [];
+  const captured: { jobId: string; frame: number }[] = [];
+  const cancelled: string[] = [];
+  let entered!: () => void;
+  let openGate!: () => void;
+  const frameInFlight = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { openGate = resolve; });
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal renderer'); },
+    loadFormal: async request => { loaded = request; loads.push(request); return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      captured.push({ jobId: request.jobId, frame: request.frameIndex });
+      if (captured.length === heldCapture) { entered(); await gate; }
+      expect(loaded.jobId).toBe(request.jobId);
+      const x = loaded.project.shots.find(shot => shot.id === request.shotId)?.layers[0]?.x;
+      if (x === undefined) throw Error('missing frozen layer position');
+      return { ...request, width: 2, height: 2, pngBytes: encodeRgbaPng({ width: 2, height: 2,
+        data: Uint8Array.from({ length: 16 }, (_, i) => [x, request.frameIndex, 0, 255][i % 4]!) }) };
+    },
+    cancelJob: id => { cancelled.push(id); return true; },
+  };
+  const fs = new FileSystemService(dir, { inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }) });
+  const background = new ExportService(renderer, fs, {
+    encodePngSequence: async () => undefined,
+    probeVideo: async () => { throw Error('idle must not publish'); },
+  }, new ExportVisualIntermediate(path.join(dir, 'cache'), 'test-renderer'));
+  const observer = new ExportService(renderer, fs);
+  let requestingTurn!: () => void;
+  const turnRequested = new Promise<void>(resolve => { requestingTurn = resolve; });
+  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), signal => {
+    requestingTurn();
+    return background.acquireForegroundRenderer(signal);
+  });
+  const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
+    frameObservation: observation, idleRenderer: idle, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const jobId = randomUUID();
+  try {
+    const file = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, file));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const dispatchIdle = (action: object, expectedRevision: number) => run('export.idle', { session, expectedRevision, action });
+    expect((await dispatchIdle({ kind: 'schedule', scope: { kind: 'shot', shotId: first.id }, mode: 'full', output }, revision)).data)
+      .toMatchObject({ phase: 'waiting' });
+    await frameInFlight;
+    const bgId = loads[0]!.jobId;
+    // Drive the same provider and snapshot-change callback used by Main's autosave.
+    editorProjectStore.updateProject({ ...project, shots: [project.shots[0]!, { ...project.shots[1]!,
+      layers: [{ ...project.shots[1]!.layers[0]!, x: 143 }] }] });
+    const edited = editorProjectStore.getSnapshot()!;
+    idle.changed(root, project.id, editorProjectStore.getProjectInstanceId(), edited.revision);
+    const accepted = await run('observe.frames', { session, expectedRevision: edited.revision, jobId, shotId: laterId,
+      samples: { kind: 'times', timesMs: [0, 42] }, output: { width: 2, height: 2 } });
+    expect(accepted.data).toMatchObject({ status: 'running' });
+    await turnRequested;
+    openGate();
+    await observation.whenSettled(jobId);
+    const observed = (await run('job.status', { jobId })).data;
+    expect(observed).toMatchObject({ status: 'completed' });
+    expect(decodeRgbaPng(await readFile(observed.frames[0].path)).data[0]).toBe(143);
+    expect((await dispatchIdle({ kind: 'status' }, edited.revision)).data).toMatchObject({ revision: edited.revision, interruptions: 0 });
+    const leaseOrder = loads.map(load => load.jobId);
+    expect(leaseOrder[0]).toBe(bgId);
+    expect(leaseOrder[1]).not.toBe(bgId);
+    await vi.waitFor(() => expect(captured.filter(frame => frame.jobId === bgId)).toHaveLength(12));
+    expect(loads.map(load => load.jobId)).toEqual([bgId, leaseOrder[1], bgId]);
+    expect(loads[2]!.project.shots[1]!.layers[0]!.x).toBe(77);
+    expect(captured.filter(frame => frame.jobId === bgId).map(row => row.frame)).toEqual(Array.from({ length: 12 }, (_, i) => i));
+    expect(captured.findIndex(frame => frame.jobId === leaseOrder[1])).toBeLessThan(12);
+    expect(cancelled).toEqual([]);
+    await vi.waitFor(async () => expect((await dispatchIdle({ kind: 'status' }, edited.revision)).data.phase).toMatch(/^(ready|partial)$/u));
+  } finally {
+    openGate();
+    idle.stop();
+    observation.cancelActiveCapture();
+    await background.interruptIdle();
+    await observation.whenSettled(jobId);
+    close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

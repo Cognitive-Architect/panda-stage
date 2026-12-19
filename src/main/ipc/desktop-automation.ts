@@ -1985,7 +1985,9 @@ export async function startDesktopAutomation(options: {
             instanceId: command.session.instanceId, revision: command.expectedRevision }, command.action) }));
         return;
       }
-      if (command.name === 'observe.frames' || command.name === 'export.prepare' || command.name === 'observe.clip') {
+      // Frame observation uses the renderer lease; admitting it isn't a
+      // blanket cancellation of frozen idle work (geometry needs no renderer).
+      if (command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
       }
       if (command.name === 'rehearsal.frame.summary') {

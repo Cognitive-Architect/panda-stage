@@ -774,6 +774,7 @@ it('cancels a queued rehearsal batch without capturing its remaining candidates'
 
 it('keeps the first capture when cancelling a second candidate before it acquires the renderer', async () => {
   let available = () => true;
+  let released = 0;
   let second!: () => void;
   const ready = new Promise<void>(resolve => { second = resolve; });
   await fixture(async ({ request, root, observation, result, loads }) => {
@@ -784,6 +785,7 @@ it('keeps the first capture when cancelling a second candidate before it acquire
     expect(observation.requestRehearsal(action, request.session, root,
       ids.map(id => ({ id, label: id, version: 1, changes: [] }))).ok).toBe(true);
     await ready;
+    expect(released).toBe(1);
     available = () => true;
     expect(data(observation.inspect({ name: 'job.cancel', jobId })).accepted).toBe(true);
     const settled = await result();
@@ -794,7 +796,9 @@ it('keeps the first capture when cancelling a second candidate before it acquire
     expect(loads).toHaveLength(1);
     expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
     expect((await result(secondJobId)).status).toBe('completed');
+    expect(released).toBe(2);
   }, false, false, () => available(), async signal => {
+    if (available()) return () => { released++; };
     second();
     await new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
   });
