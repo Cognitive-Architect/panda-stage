@@ -1275,7 +1275,10 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'session.info') {
-        reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
+        const editor = options.getWindow();
+        reply({ ok: true, data: { ...identity, processId: process.pid,
+          editorReady: Boolean(editor && !editor.isDestroyed() &&
+            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}) } });
         return;
       }
       if (command.name === 'export.queue' || command.name === 'export.derive') {

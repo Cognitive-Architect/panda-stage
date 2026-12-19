@@ -291,6 +291,7 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
 
 const streamHelp = {
   name: 'stream',
+  startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
   framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?}. Read replies by id; EOF closes the client.',
   commands: {
     sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
@@ -567,7 +568,8 @@ async function discover(dir) {
         const data = result.ok && result.data;
         if (data && data.protocol === descriptor.protocol &&
             data.sessionId === SESSION_FILENAME.exec(entry.name)[1] && typeof data.appVersion === 'string') {
-          return { descriptor, info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
+          return { descriptor, processId: data.processId, editorReady: data.editorReady,
+            info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
         }
       } catch { /* Disconnected or stale local session. */ }
       return null;
@@ -800,7 +802,53 @@ async function runFlaBatch(descriptor, input, folder) {
     step.status === 'completed' && step.result?.data?.allSucceeded !== false) && !writesPaused } };
 }
 
-async function main(args, output, input) {
+// No data flows over this local startup gate. The OS releases it when a
+// launcher exits, so stale lock files cannot prevent a future cold start.
+function tryDesktopStartupGate() {
+  const directory = path.resolve(defaultSessionDirs()[0]);
+  const key = createHash('sha256').update(directory.toLowerCase()).digest('hex').slice(0, 32);
+  const address = '\\\\.\\pipe\\panda-stage-start-' + key;
+  return new Promise((resolve, reject) => {
+    const gate = net.createServer(socket => socket.destroy());
+    gate.once('error', error => error.code === 'EADDRINUSE' ? resolve(undefined) : reject(error));
+    gate.listen(address, () => resolve(gate));
+  });
+}
+
+async function awaitPackagedStreamSession(initial, discoverSessions, startEditor, acquireStartupGate) {
+  const expiry = performance.now() + 15_000;
+  let live = initial, gate, pid, selectedId;
+  try {
+    do {
+      if (live.length > 1) return { ok: false, code: 'SESSION_REQUIRED',
+        message: 'More than one desktop session is live. Select one with --session; no command was sent.' };
+      const session = live[0];
+      if (session && pid === undefined) {
+        selectedId ??= session.info.sessionId;
+        if (session.info.sessionId !== selectedId) return { ok: false, code: 'STALE_SESSION',
+          message: 'The desktop session changed while starting. Select the intended editor explicitly; no command was sent.' };
+        if (session.editorReady !== false) return { ok: true, session };
+      } else if (session?.processId === pid && session?.editorReady === true) {
+        return { ok: true, session };
+      }
+      if (!session && !gate && !selectedId) {
+        gate = await acquireStartupGate();
+        if (gate) {
+          // A concurrent launcher may have created the session before we got the gate.
+          live = await discoverSessions();
+          if (!live.length) pid = await startEditor();
+          else continue;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 125));
+      live = await discoverSessions();
+    } while (performance.now() < expiry);
+    return { ok: false, code: 'UNAVAILABLE',
+      message: 'The desktop did not become ready. Check sessions and select the intended editor; no command was sent.' };
+  } finally { if (gate) gate.close(); }
+}
+
+async function main(args, output, input, startEditor, acquireStartupGate) {
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
@@ -814,23 +862,31 @@ async function main(args, output, input) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
   if (name === 'help' && rawParams === 'stream' && !options['--image-dir']) return streamHelpResult();
+  if (name === 'stream' && (rawParams || options['--image-dir'])) {
+    throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
+  }
   const discoveryStarted = performance.now();
   let descriptor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
   } else {
     const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
-    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+    const discoverSessions = async () => (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+    const sessions = await discoverSessions();
     if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
-    const chosen = options['--session']
+    let chosen = options['--session']
       ? sessions.find(session => session.info.sessionId === options['--session'])
       : sessions.length === 1 ? sessions[0] : undefined;
+    if (name === 'stream' && startEditor && !folder && !options['--session'] && sessions.length <= 1) {
+      const ready = await awaitPackagedStreamSession(sessions, discoverSessions, startEditor, acquireStartupGate);
+      if (!ready.ok) return ready;
+      chosen = ready.session;
+    }
     if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
       ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
     descriptor = chosen.descriptor;
   }
   if (name === 'stream') {
-    if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
     return runStream(descriptor, () => findLiveSessions(options), input, output, {
       discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
     });
@@ -875,10 +931,10 @@ async function main(args, output, input) {
   return result;
 }
 
-async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin) {
+async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin, startEditor, acquireStartupGate = tryDesktopStartupGate) {
   let result;
   try {
-    result = await main(args, output, input);
+    result = await main(args, output, input, startEditor, acquireStartupGate);
     if (typeof result === 'number') return result;
   } catch (error) {
     result = { ok: false, code: 'CLI_ERROR', message: error.message };

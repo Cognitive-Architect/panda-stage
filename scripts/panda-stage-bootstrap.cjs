@@ -1,12 +1,19 @@
 const { app } = require('electron');
 const path = require('node:path');
 
-// A packaged command must never initialize a second editor or take ownership
-// of the existing project. Only the fixed shipped CLI can run in this mode.
+// The fixed packaged CLI can request a cold desktop launch in a separate process.
+// The CLI process itself never joins or opens a Project.
 if (app.isPackaged && process.argv[1] === '--panda-stage-cli') {
   const { runDesktopAutomationCli } = require(path.join(process.resourcesPath, 'automation', 'panda-live.cjs'));
   const args = process.argv.slice(process.argv[2] === '--' ? 3 : 2);
-  void runDesktopAutomationCli(args).then(code => app.exit(code), error => {
+  const startEditor = process.platform !== 'win32' ? undefined : () => new Promise((resolve, reject) => {
+    // Do not forward user arguments or shell text to the editor.
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, [], { detached: true, stdio: 'ignore' });
+    child.on('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(child.pid); });
+  });
+  void runDesktopAutomationCli(args, process.stdout, process.stdin, startEditor).then(code => app.exit(code), error => {
     console.error('Could not write the Panda Stage CLI result:', error.message);
     app.exit(1);
   });

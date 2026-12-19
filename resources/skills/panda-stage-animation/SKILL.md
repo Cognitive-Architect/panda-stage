@@ -40,3 +40,5 @@ These are named request objects. Pass the command name as the CLI argument and t
 ```json
 {"name":"query","target":{"kind":"production-check","severity":"pending","limit":10}}
 ```
+
+Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用编辑器；无会话时启动同包编辑器并等待就绪，不自动打开工程。若有多个会话，先用 `sessions` 列出，再用 `--session <ID>` 明确选择；显式指定的会话找不到时不会启动或改绑。

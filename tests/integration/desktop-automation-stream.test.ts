@@ -2,11 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -129,7 +130,7 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
 });
 
 async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
-  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>) {
+  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -141,7 +142,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
     userData: dir, appVersion: 'stream-test', exportJobs,
-    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
@@ -207,6 +208,105 @@ it('returns two correlated replies before EOF through the packaged bootstrap and
   } finally {
     wire.stop();
     await rm(dir, { force: true, recursive: true });
+  }
+}, 20_000);
+
+it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundled stream and reuses the live editor on the next invocation', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-start-'));
+  const dir = path.join(home, 'Panda Stage');
+  await mkdir(dir);
+  vi.stubEnv('APPDATA', home);
+  vi.stubEnv('XDG_CONFIG_HOME', home);
+  const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs') as {
+    runDesktopAutomationCli(args: string[], output: Writable, input: PassThrough, start: () => Promise<number>,
+      acquireStartupGate?: () => Promise<{ close(): void } | undefined>): Promise<number>;
+  };
+  let stopper: (() => void) | undefined, ready = false, onProbe: (() => void) | undefined;
+  const signal = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const exposed = signal();
+  const start = vi.fn(async () => {
+    // Leave both a no-descriptor window and an advertised-but-not-ready window.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const wire = await openWire(dir, ({ sessionId }) => ({ ok: true, data: { session: { sessionId } } }), undefined, () => { onProbe?.(); return ready; });
+    stopper = wire.stop;
+    exposed.resolve();
+    return process.pid;
+  });
+  // Windows uses the real named pipe; Linux shell sandbox denies Unix-domain listens.
+  let held = false;
+  const mockGate = async () => {
+    if (held) return undefined;
+    held = true;
+    return { close: () => { held = false; } };
+  };
+  const readRun = async (args: string[], streaming = false) => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const lines = reader[Symbol.asyncIterator]();
+    const run = runDesktopAutomationCli(args, output, input, start, process.platform === 'win32' ? undefined : mockGate);
+    try {
+      if (!streaming) {
+        const response = await lines.next();
+        expect(await run).toBe(1);
+        return JSON.parse(response.value);
+      }
+      const responses = [];
+      for (const [id, command] of [['one', { name: 'session.info' }], ['two', { name: 'query', target: { kind: 'project' } }]]) {
+        input.write(JSON.stringify({ id, command, timings: true }) + '\n');
+        const line = await lines.next();
+        expect(line.done).toBe(false);
+        expect(input.writableEnded).toBe(false);
+        const response = JSON.parse(line.value);
+        expect(response, JSON.stringify(response)).toMatchObject({ id, result: { ok: true }, timing: { reusedConnection: id === 'two' } });
+        responses.push(response);
+      }
+      expect(responses[1].result.data.session.sessionId).toBe(responses[0].result.data.sessionId);
+      input.end();
+      expect(await run).toBe(0);
+      return responses;
+    } finally { input.end(); reader.close(); output.destroy(); }
+  };
+  try {
+    expect(await readRun(['--session', randomUUID(), 'stream'])).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+    expect(await readRun(['stream', '{}'])).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    expect(start).not.toHaveBeenCalled();
+    const parallel = Promise.all([readRun(['stream'], true), readRun(['stream'], true)]);
+    await Promise.race([exposed.promise, parallel.then(() => { throw new Error('Streams returned before editor launch'); })]);
+    const whileStarting = readRun(['stream'], true);
+    const observed = await Promise.race([whileStarting.then(() => 'premature'), new Promise(resolve => setTimeout(() => resolve('waiting'), 300))]);
+    ready = true;
+    expect(observed).toBe('waiting');
+    await Promise.all([parallel, whileStarting]);
+    await readRun(['stream'], true);
+    expect(start).toHaveBeenCalledTimes(1);
+    const other = await openWire(dir, () => { throw new Error('ambiguous selection must not dispatch'); });
+    try {
+      expect(await readRun(['stream'])).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally { other.stop(); }
+
+    ready = false;
+    const waitingProbe = signal();
+    onProbe = waitingProbe.resolve;
+    const pendingWarm = readRun(['stream']);
+    await waitingProbe.promise;
+    // Let the authenticated starting-session response arrive before replacing it.
+    await new Promise(resolve => setTimeout(resolve, 35));
+    stopper?.();
+    stopper = undefined;
+    const replacement = await openWire(dir, () => { throw new Error('do not adopt a replacement'); });
+    try {
+      expect(await pendingWarm).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally { replacement.stop(); }
+  } finally {
+    stopper?.();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
   }
 }, 20_000);
 
