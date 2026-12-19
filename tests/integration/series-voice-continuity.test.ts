@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { DialogueService, ProjectSchema } from '../../src/domain';
+import { DialogueService, LayerService, ProjectSchema } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { applyDialogueVoiceSplice, revertDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
@@ -256,3 +256,92 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
     expect(await data(agent({ action: 'voice-locate', episodeId: 'ep2', recordId: 'original', sampleIndex: 1 }))).toMatchObject({ withdrawn: true });
   } finally { await rm(parent, { recursive: true, force: true }); }
 }, 30_000);
+
+it('does not suggest the assembly voice for deleted or identity-ambiguous appearances, without FFmpeg', async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'panda-series-speaker-'));
+  try {
+    const projects = new ProjectService();
+    const voices = new DialogueService();
+    const episodeId = 'twins';
+    const root = path.join(parent, 'twins.pandastage');
+    const { project: created } = await projects.create(root, { name: episodeId });
+    const twinId = randomUUID();
+    const baseProject = buildProject();
+    let project = ProjectSchema.parse({ ...baseProject, id: created.id,
+      shots: baseProject.shots.map(shot => ({ ...shot, layers: [...shot.layers, {
+        ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: twinId, name: '乙出场', zIndex: 100,
+      }] })) });
+    const recording = { id: randomUUID(), kind: 'audio' as const, name: '共享声音样本',
+      relativePath: 'assets/sample.wav', durationMs: 1000, mimeType: 'audio/wav', sha256: sha(wave(13)) };
+    await writeFile(path.join(root, recording.relativePath), wave(13));
+    project = ProjectSchema.parse({ ...project, assets: [...project.assets, recording] });
+    const refs = ['指定乙', '没有指定'].map((text, index) => {
+      const shotId = IDS.shot, startMs = 250 + index * 500;
+      project = voices.create(project, { shotId, characterId: IDS.character, text, pointTimeMs: startMs });
+      const dialogueId = project.shots[0]!.dialogues.at(-1)!.id;
+      if (index === 0) project = voices.update(project, { shotId, dialogueId, speakerLayerId: twinId });
+      project = voices.setTiming(project, { shotId, dialogueId, startMs, endMs: startMs + 250 });
+      project = voices.bindAudio(project, { shotId, dialogueId, assetId: recording.id, sourceStartMs: 0, sourceEndMs: 250 });
+      return { shotId, dialogueId, label: text };
+    });
+    const [specified, automatic] = refs as [typeof refs[number], typeof refs[number]];
+    await projects.save(root, project);
+    const userData = path.join(parent, 'app');
+    let run = createDesktopAutomationSeries({ userData, projectService: projects });
+    const call = (raw: Record<string, unknown>) => run(DesktopSeriesCommandSchema.parse({
+      name: 'series.continuity', seriesId: 'muse', ...(!['link-episode', 'bind'].includes(String(raw.action)) ? { episodeId } : {}), ...raw,
+    }));
+    const data = async (raw: Record<string, unknown>) => {
+      const result = await call(raw);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { projectId: project.id, projectRoot: root, episodeId,
+      label: '双胞胎', productionOrder: 1, story: { start: 100, end: 200 } } });
+    await data({ action: 'bind', binding: { kind: 'character', episodeId, identityId: 'a', label: '甲', objectId: IDS.character } });
+    await data({ action: 'bind-appearance', objectId: twinId, identityId: 'a', label: '甲' });
+    expect(await data({ action: 'voice-list' })).toMatchObject({ targets: [
+      { dialogueId: specified.dialogueId, identityId: 'a' }, { dialogueId: automatic.dialogueId, identityId: 'a' },
+    ] });
+    const split = { objectId: twinId, fromIdentityId: 'a', toIdentityId: 'b', toLabel: '乙' };
+    const preview = await data({ ...split, action: 'preview-identity-split' });
+    await data({ ...split, action: 'apply-identity-split', expectedImpact: preview.expectedImpact });
+    expect(await data({ action: 'voice-list' })).toMatchObject({ targets: [
+      { dialogueId: specified.dialogueId, identityId: 'b' },
+    ] });
+    expect(await call({ action: 'voice-review', identityId: 'a', samples: [automatic] })).toMatchObject({ ok: false });
+    expect(await call({ action: 'voice-review', identityId: 'b', samples: [automatic] })).toMatchObject({ ok: false });
+
+    const approved = await data({ action: 'voice-review', identityId: 'b', samples: [specified] });
+    await data({ action: 'voice-approve', identityId: 'b', recordId: 'before-removed', version: 'v1', kind: 'original',
+      conditions: { kind: 'series', story: { start: 100, end: 200 } },
+      pronunciation: '原声', speechHabits: '停顿', director: '导演', reason: '原片已通过',
+      samples: [specified], expectedVersion: approved.versionHash });
+
+    const layers = new LayerService();
+    project = layers.deleteLayer(project, IDS.shot, twinId);
+    expect(project.shots[0]!.dialogues.find(line => line.id === specified.dialogueId)?.speakerLayerId).toBeNull();
+    await projects.save(root, project);
+    run = createDesktopAutomationSeries({ userData, projectService: projects });
+    expect(await data({ action: 'voice-list' })).toMatchObject({ targets: [
+      { dialogueId: automatic.dialogueId, identityId: 'a' },
+    ] });
+    expect(await call({ action: 'voice-review', identityId: 'a', samples: [specified] })).toMatchObject({ ok: false });
+    expect(await call({ action: 'voice-review', identityId: 'b', samples: [specified] })).toMatchObject({ ok: false });
+    expect(await data({ action: 'voice-locate', recordId: 'before-removed', sampleIndex: 0 })).toMatchObject({
+      source: { dialogueId: specified.dialogueId, assetHash: recording.sha256 },
+    });
+
+    // An intentionally off-screen Character line still belongs to its
+    // unambiguously bound assembly; deleting B did not assign B's former line.
+    project = layers.deleteLayer(project, IDS.shot, IDS.layerChar);
+    await projects.save(root, project);
+    expect(await data({ action: 'voice-list' })).toMatchObject({ targets: [
+      { dialogueId: automatic.dialogueId, identityId: 'a' },
+    ] });
+    expect(await call({ action: 'voice-review', identityId: 'a', samples: [automatic] })).toMatchObject({ ok: true });
+    expect(await call({ action: 'voice-review', identityId: 'a', samples: [specified] })).toMatchObject({ ok: false });
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
