@@ -1559,7 +1559,7 @@ export async function startDesktopAutomation(options: {
                     : 'Nothing is proven eligible to continue. Check the original operation; no write was repeated.'));
                   return;
                 }
-                let recoveredSteps = evidence?.steps;
+                let recoveredSteps: Map<string, ProductionStepReceipt> | undefined = evidence?.steps;
                 if (!journal && command.name === 'production.submit') {
                   if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
                     reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
