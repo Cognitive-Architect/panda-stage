@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createServer } from 'node:net';
 import { z } from 'zod';
-import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
+import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
@@ -181,8 +181,9 @@ export class ExportQueue {
   }
 
   async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[]) {
+    const mutedRoles = [...new Set([...source.candidate.mutedRoles ?? [], ...edition?.mutedRoles ?? []])];
     const input = edition ? { ...source, candidate: { ...source.candidate,
-      project: deliveryProject(source.candidate.project, edition) } } : source;
+      project: deliveryPicture(source.candidate.project, edition), ...(mutedRoles.length ? { mutedRoles } : {}) } } : source;
     if (this.stopped) throw new QueueCommandError('QUEUE_STOPPED');
     const { snapshotId, attemptId: jobId, outputIntent, renderSettings, pngSequence, revision, capturedAt,
       project, dirtyAtCapture: dirty } = input.candidate;
@@ -200,8 +201,10 @@ export class ExportQueue {
           target: { format: 'mp4', scope: input.candidate.scope ?? { kind: 'project' },
             output: { width: resize(width), height: resize(height), fit, fps, audio, transparent, background, cropPosition,
               quality: cut === 'proof' ? 'compact' : quality, videoBitrateKbps: cut === 'proof' ? undefined : videoBitrateKbps } },
-          cameraMode: input.candidate.cameraMode, edition: cut === 'clean' ? { hideSubtitles: true } :
-            cut === 'unvoiced' ? { mutedRoles: ['dialogue'] } : undefined });
+          cameraMode: input.candidate.cameraMode, edition: {
+            ...(cut === 'clean' ? { hideSubtitles: true } : {}),
+            mutedRoles: cut === 'unvoiced' ? [...new Set([...mutedRoles, 'dialogue' as const])] : mutedRoles,
+          } });
       }
     }
     await this.store.retain(input);

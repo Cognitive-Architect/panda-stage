@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, ShotService } from '../../src/domain';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
-import { editorialMixClips, gainEnvelopeAt } from '../../src/domain/selectors/editorialMix';
+import { editorialMixClips, gainEnvelopeAt, selectEditorialAudioBus, selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { buildProject, IDS } from './domain/testProject';
@@ -48,6 +48,26 @@ describe('editorial sound buses', () => {
     const solo = saveEditorialSequence(opened, { ...sequence, audioMix: { ...sequence.audioMix,
       buses: { dialogue: { gain: 1, solo: true } } } });
     expect(editorialMixClips(solo)?.map(clip => clip.role)).toEqual(['dialogue', 'dialogue']);
+  });
+
+  it('mutes native dialogue and keeps the authored music, effects and ambience buses', () => {
+    const project = editorialView(arrange(), sequenceId);
+    const sequence = project.editorialSequences![0]!;
+    const extra = (id: string, bus: 'effects' | 'ambience') => ({
+      id, name: bus, bus, assetId: tone, startMs: 4500, endMs: 5100, offsetMs: 0, gain: 1,
+    });
+    const effects = id('12'), ambient = id('13');
+    const mixed = saveEditorialSequence(project, { ...sequence, audioMix: { ...sequence.audioMix,
+      clips: [...sequence.audioMix!.clips, extra(effects, 'effects'), extra(ambient, 'ambience')],
+    } });
+    const groups = selectExportAudioGroups(mixed);
+    const all = groups.flatMap(group => group.clips);
+    expect(all.some(clip => clip.role === 'dialogue')).toBe(true);
+    const unvoiced = selectEditorialAudioBus(groups, undefined, ['dialogue']).flatMap(group => group.clips);
+    expect(unvoiced).toEqual(all.filter(clip => [bed, effects, ambient].includes(clip.id)));
+    const noEffects = selectEditorialAudioBus(groups, undefined, ['sfx']).flatMap(group => group.clips);
+    expect(noEffects).toEqual(all.filter(clip => clip.id !== effects && clip.id !== ambient));
+    expect(groups.flatMap(group => group.clips)).toEqual(all);
   });
 
   it('preserves a zero-gain key surrounded by hundreds of redundant keys', () => {

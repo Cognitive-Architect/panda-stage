@@ -81,14 +81,14 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       },
       cancelJob: () => false,
     };
-    const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence) => {
+    const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
       const result = await service.startFormalExport({ media, candidate: {
-        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence,
+        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
         mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
           width: vertical ? 16 : 24, height: vertical ? 24 : 16, fps: 24, audio: true }, 'mp4'),
@@ -113,6 +113,11 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       } } });
       expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
       expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+      const unvoiced = await deliver('unvoiced-edition', dubbed, undefined, false, undefined, ['dialogue']);
+      expect(unvoiced).toMatchObject({ captures: 0, launches: 0, result: {
+        probe: { hasAudio: false }, exportStats: { encodedReuseFrames: 30, avMux: 'not-needed' },
+      } });
+      expect(await checkTrack(unvoiced.outputPath, 'v:0')).toEqual(await checkTrack(changed.outputPath, 'v:0'));
       const differentSilence = await deliver('voice-silence', dubbed, adoptedImpact, false, {
         [alternateSoundId]: { sha256: alternateAsset.sha256, intervals: [[0, 125]] },
       });

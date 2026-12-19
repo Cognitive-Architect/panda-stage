@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { deliveryProject } from '../../shared/export-delivery';
+import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
@@ -178,7 +178,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
       try {
         signal.throwIfAborted();
         const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
-          project: deliveryProject(input.candidate.project, plan.edition) } } : input;
+          project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
         return await service.renderIdle(cut, signal, progress, plan.hints);
       } finally { await preparation.finalizeCandidateExport(id); }
     } finally {

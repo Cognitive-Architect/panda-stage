@@ -6,17 +6,19 @@ export const CopyNames = { clean: '无字幕', unvoiced: '无配音', proof: '�
 export const DeliveryCopySchema = z.enum(['clean', 'unvoiced', 'proof']);
 export type DeliveryCopy = z.infer<typeof DeliveryCopySchema>;
 
+export const DeliveryMutedRolesSchema = z.array(AudioClipRoleSchema);
+
 export const DeliveryOptionsSchema = z.strictObject({
   hideSubtitles: z.boolean().optional(),
   subtitleAnchorY: z.number().min(0).max(1).optional(),
-  mutedRoles: z.array(AudioClipRoleSchema).optional(),
+  mutedRoles: DeliveryMutedRolesSchema.optional(),
   hideLayers: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).optional(),
 });
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
 export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[] }
 
-/** Project a particular cut of the captured content. Keep the speech and clip
- * identities for lip sync even when that output is mixed without voices. */
+/** Project a live preview or a particular cut of the captured content.
+ * Formal deliveries apply muted roles separately in the mixer. */
 export function deliveryProject(project: Project, options?: DeliveryOptions): Project {
   if (!options) return project;
   const muted = new Set(options.mutedRoles);
@@ -45,4 +47,8 @@ export function deliveryProject(project: Project, options?: DeliveryOptions): Pr
         muted.has(clip.role) ? { ...clip, volume: 0 } : clip) : shot.audioClips,
     };
   }) };
+}
+
+export function deliveryPicture(project: Project, options: DeliveryOptions): Project {
+  return deliveryProject(project, { ...options, mutedRoles: undefined });
 }

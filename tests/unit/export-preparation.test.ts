@@ -522,6 +522,33 @@ it('prepares more than 512 workbench sources without materializing all audio at 
   } finally { await fixture.service.dispose(); }
 }, 15_000);
 
+it('persists an unvoiced copy as mixer intent without changing its frozen speech performance', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const assetId = randomUUID(), clipId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets, { id: assetId, kind: 'audio', name: 'Line', relativePath: 'assets/line.wav',
+      mimeType: 'audio/wav', durationMs: 600 }],
+    shots: base.shots.map(shot => ({ ...shot,
+      audioClips: [{ id: clipId, assetId, name: 'Line', role: 'dialogue', startMs: 250, endMs: 850, offsetMs: 0, volume: 0.7 }],
+      dialogues: shot.dialogues.map(line => ({ ...line, audioClipId: clipId, endMs: 850 })),
+    })) });
+  // Deliberately provide no recording bytes: this edition does not mix them.
+  const fixture = await harness({ project, media });
+  const create = () => new ExportQueueStore(path.join(fixture.root, 'unvoiced-queue'), {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: mediaReader(media) });
+  const request = { jobId: randomUUID(), outputPath: path.join(fixture.outputDirectory, 'unvoiced.mp4'),
+    target: { format: 'mp4', scope: { kind: 'project' } }, edition: { mutedRoles: ['dialogue'] } } as const;
+  const frozen = await create().freeze(fixture.projectRoot, fixture.getCurrent(),
+    { ...request, edition: { mutedRoles: ['dialogue'] } }, new AbortController().signal);
+  const reopened = await create().acquire(frozen.snapshotId, request.jobId);
+  expect(reopened.candidate.mutedRoles).toEqual(['dialogue']);
+  expect(reopened.candidate.project.shots[0]!.audioClips[0]).toMatchObject({ id: clipId, volume: 0.7 });
+  expect(reopened.media.every(entry => entry.kind !== 'audio')).toBe(true);
+});
+
 it('F08: prepares and draws the selected character’s dialogue mouth at 100ms', async () => {
   const media = new Map<string, Uint8Array>();
   const base = projectWithMedia(media);

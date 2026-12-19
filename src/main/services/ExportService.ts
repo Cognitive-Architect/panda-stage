@@ -2285,7 +2285,7 @@ export class ExportService {
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem);
+    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem, input.candidate.mutedRoles);
     if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');
