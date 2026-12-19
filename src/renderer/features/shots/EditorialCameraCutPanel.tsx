@@ -41,7 +41,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
       ...(reaction ? [{ angle: 'reaction' as const, takeId: reaction }] : []), ...(hand ? [{ angle: 'hand' as const, takeId: hand }] : [])];
     const cut = (fraction: number, angle: SceneAngle) => {
       const sourceTimeMs = selectedSound
-        ? cameraCutRelativeToSound(selectedSound.sourceTimeMs, project.fps, chosen.shot.durationMs, chosen.sourceInMs, chosen.sourceOutMs, sound)
+        ? cameraCutRelativeToSound(selectedSound.atMs, project.fps, chosen, sound)
         : resolveTimelineFrameTime(chosen.sourceInMs + fraction * (chosen.sourceOutMs - chosen.sourceInMs),
           chosen.shot.durationMs, project.fps);
       if (sourceTimeMs === undefined) throw new Error('这个声画先后会把画面切点推出本次出镜，请另选声音参照。');
@@ -137,8 +137,8 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
             {soundReferences.map(item => <option key={item.atMs} value={item.atMs}>{item.label} · {item.atMs} ms</option>)}
           </select></label>
           <label>{selectedSound ? '围绕原音频入点调整画面' : '声画意图（仅记录）'}<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setPlan(undefined); }}>
-            <option value="hold">{selectedSound ? '就近对齐画格' : '保持原声时钟'}</option><option value="sound-first">{selectedSound ? '先声后画（画面晚两帧）' : '备注：先声后画'}</option>
-            <option value="picture-first">{selectedSound ? '先画后声（画面早两帧）' : '备注：先画后声'}</option>
+            <option value="hold">{selectedSound ? '就近对齐画格' : '保持原声时钟'}</option><option value="sound-first">{selectedSound ? '先声后画（画面约晚两输出帧）' : '备注：先声后画'}</option>
+            <option value="picture-first">{selectedSound ? '先画后声（画面约早两输出帧）' : '备注：先画后声'}</option>
           </select></label>
           <Button variant="secondary" disabled={!actions} onClick={start}>
             {selectedSound ? '从声音参照前试听原声与切镜' : '按原钟试播三版'}

@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../../src/domain';
 import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../../../src/domain/selectors/editorialCameraSoundReferences';
-import { editorialView } from '../../../src/domain/selectors/editorialClock';
+import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { prepareShotCamera } from '../../../src/domain/shot-camera';
+import { resolveExportFrameAuthoringTime } from '../../../src/domain/timeline/frame-grid';
 import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
 import { loadSceneCutComparison, planSceneCuts, reanchorSceneCutToSound } from '../../../src/domain/services/EditorialCameraCutService';
 import { saveAndReopenProject } from '../../helpers/saveAndReopenProject';
@@ -23,11 +26,12 @@ it('uses a real scheduled clip in the chosen occurrence to move picture before/a
   expect(refs.some(ref => ref.label === '外段提示' || ref.label === '静音提示')).toBe(false);
   const sound = refs.find(ref => ref.label === '本段敲击')!;
   expect(sound).toMatchObject({ atMs: 1800, sourceTimeMs: 1200 });
-  const before = cameraCutRelativeToSound(sound.sourceTimeMs, 24, 3600, 500, 3000, 'picture-first')!;
-  const after = cameraCutRelativeToSound(sound.sourceTimeMs, 24, 3600, 500, 3000, 'sound-first')!;
+  const span = editorialClock(editorialView(mixed, sequence.id)).spans[1]!;
+  const before = cameraCutRelativeToSound(sound.atMs, 24, span, 'picture-first')!;
+  const after = cameraCutRelativeToSound(sound.atMs, 24, span, 'sound-first')!;
   expect(before).toBeLessThan(sound.sourceTimeMs);
   expect(after).toBeGreaterThan(sound.sourceTimeMs);
-  expect(cameraCutRelativeToSound(520, 24, 3600, 500, 3000, 'picture-first')).toBeUndefined();
+  expect(cameraCutRelativeToSound(span.startMs + 20, 24, span, 'picture-first')).toBeUndefined();
   const recipes = structuredClone(input);
   recipes.variants[0].cuts = [{ sourceTimeMs: before, angle: 'reaction' }];
   recipes.variants[1].cuts = [{ sourceTimeMs: after, angle: 'reaction' }];
@@ -63,4 +67,58 @@ it('reanchors only the chosen saved picture cut and preserves actual scheduled s
   expect(schedule(after, sequenceId)).toEqual(schedule(original, input.sourceSequenceId));
   expect(() => reanchorSceneCutToSound(original, { ...request, soundAtMs: 1799 })).toThrow('原声参照已变化');
   expect(() => reanchorSceneCutToSound(original, { ...request, occurrenceId: previousId })).toThrow('原声参照已变化');
+});
+
+it.each([1, 4])('shows the intended picture before or after the sound on the native output grid at %sx', rate => {
+  const { base, input } = sceneCameraCutFixture();
+  const sequence = base.editorialSequences![0]!;
+  const asset = base.assets.find(item => item.kind === 'audio')!;
+  const cue = 116;
+  const project = ProjectSchema.parse({ ...base, editorialSequences: [{ ...sequence,
+    occurrences: [{ ...sequence.occurrences[1], sourceInMs: 0, transitionIn: undefined, rate }], subtitleCues: [],
+    audioMix: { clips: [{ id: randomUUID(), assetId: asset.id, name: '敲击', bus: 'effects',
+      startMs: cue, endMs: 320, offsetMs: 0, gain: 1 }] },
+  }] });
+  const span = editorialClock(editorialView(project, sequence.id)).spans[0]!;
+  const before = cameraCutRelativeToSound(cue, 24, span, 'picture-first')!;
+  const after = cameraCutRelativeToSound(cue, 24, span, 'sound-first')!;
+  const recipes = structuredClone(input);
+  recipes.variants[0].cuts = [{ sourceTimeMs: before, angle: 'reaction' }];
+  recipes.variants[1].cuts = [{ sourceTimeMs: after, angle: 'reaction' }];
+  const planned = planSceneCuts(project, recipes);
+  const centerX = (id: string, atMs: number) => {
+    const view = editorialView(planned.project, id);
+    const position = mapProjectTime(view, atMs);
+    const shot = position.shot!;
+    return prepareShotCamera(view, shot, 'static')(
+      resolveExportFrameAuthoringTime(position.shotLocalTimeMs, shot.durationMs)
+    ).centerX;
+  };
+  expect(centerX(planned.sequenceIds[0], 0)).toBe(960);
+  expect(centerX(planned.sequenceIds[0], 41)).toBe(940);
+  expect(centerX(planned.sequenceIds[1], 166)).toBe(960);
+  expect(centerX(planned.sequenceIds[1], 250)).toBe(940);
+  expect(selectExportAudioGroups(editorialView(planned.project, planned.sequenceIds[1])))
+    .toEqual(selectExportAudioGroups(editorialView(project, sequence.id)));
+});
+
+it('reports only the real clip entrance when the mixer internally splits a combined gain envelope', () => {
+  const { base, input } = sceneCameraCutFixture();
+  const sequence = base.editorialSequences![0]!;
+  const asset = base.assets.find(item => item.kind === 'audio')!;
+  const shot = { ...base.shots[0]!, durationMs: 90_000 };
+  const id = randomUUID();
+  const project = ProjectSchema.parse({ ...base, shots: [shot, ...base.shots.slice(1)],
+    assets: base.assets.map(row => row.id === asset.id ? { ...row, durationMs: 90_000 } : row),
+    editorialSequences: [{ ...sequence, occurrences: [{ ...sequence.occurrences[1], sourceInMs: 0,
+      sourceOutMs: 90_000, transitionIn: undefined }],
+    audioMix: { clips: [{ id, assetId: asset.id, name: '配乐入点', bus: 'music',
+      startMs: 1000, endMs: 89_000, offsetMs: 0, gain: 1 }],
+    buses: { master: { gain: 1, keys: Array.from({ length: 800 }, (_, i) => ({ timeMs: 1010 + i * 100, gain: i % 2 ? .5 : 1 })) },
+      music: { gain: 1, keys: Array.from({ length: 800 }, (_, i) => ({ timeMs: 1050 + i * 100, gain: i % 2 ? .7 : 1 })) } } },
+  }] });
+  expect(selectExportAudioGroups(editorialView(project, sequence.id))[0]!.clips.filter(clip => clip.mixSourceClipId === id).length)
+    .toBeGreaterThan(1);
+  expect(editorialCameraSoundReferences(project, sequence.id, input.occurrenceId)
+    .filter(ref => ref.label === '配乐入点')).toEqual([{ id, label: '配乐入点', atMs: 1000, sourceTimeMs: 1000 }]);
 });

@@ -284,8 +284,7 @@ export function reanchorSceneCutToSound(project: Project, input: {
     .find(row => row.atMs === input.soundAtMs);
   if (comparison.occurrenceId !== input.occurrenceId || !cut || !sound) throw new Error('所选切点或原声参照已变化，请重新选择。');
   const { span } = original;
-  const sourceTimeMs = cameraCutRelativeToSound(sound.sourceTimeMs, project.fps, span.shot.durationMs,
-    span.sourceInMs, span.sourceOutMs, input.intent);
+  const sourceTimeMs = cameraCutRelativeToSound(sound.atMs, project.fps, span, input.intent);
   if (sourceTimeMs === undefined) throw new Error('这个声画先后会把画面切点推出本次出镜，请另选声音参照。');
   const result = editSceneCut(project, {
     sequenceId: input.sequenceId, occurrenceId: input.occurrenceId,
