@@ -105,7 +105,7 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     await run('rehearsal', { ...source, action: { ...source.action, jobId: heldId,
       candidateIds: [originalCandidate], continuous: { ...motionWindow, flatMotionReuse: { candidateId: originalCandidate } } } });
     const held = await completed(heldId);
-    expect(held).toMatchObject({ status: 'completed', candidates: [{ completedFrames: 24 }] });
+    expect(held).toMatchObject({ status: 'completed', candidates: [{ completedFrames: 24, verifiedMotionFrames: 24 }] });
     const derived = (await run('rehearsal', { ...source, action: {
       kind: 'derive', setId: source.action.setId, candidateId: originalCandidate,
       variant: { label: '仅编辑后部运动', operations: [{
@@ -148,6 +148,7 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
     expect(changedMotionRoute).toMatchObject({ status: 'completed',
       flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' } });
     expect(changedMotionRoute.candidates[0]).not.toHaveProperty('reusedFrames');
+    expect((await completed(heldId)).candidates[0]).not.toHaveProperty('verifiedMotionFrames');
     expect(renders - beforeChangedMotionRoute).toBe(24);
 
     await run('rehearsal', source);

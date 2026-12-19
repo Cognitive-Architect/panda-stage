@@ -1,6 +1,6 @@
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -21,6 +21,7 @@ export type ObservedContactTarget = z.infer<typeof ObservedContact>;
 export type ContactJump = { kind: 'contact' } | { kind: 'action'; eventId: string } |
   { kind: 'audio'; id: string } | { kind: 'camera'; timeMs: number };
 const ObservationReceipt = z.object({
+  jobId: z.uuid().optional(),
   revision: z.int().nonnegative(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
@@ -29,15 +30,19 @@ const ObservationReceipt = z.object({
   queued: z.boolean().optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
+  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']) }).optional(),
   sheetError: z.string().optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
+    verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
     error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
     version: z.int().positive().optional(), audit: RehearsalAuditReportSchema.optional(),
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+const verifiedMotionCandidate = (receipt: Receipt, candidateId: string) =>
+  receipt.status === 'completed' && receipt.candidates.some(row => row.id === candidateId && row.verifiedMotionFrames && !row.missing.length);
 type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true };
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
@@ -255,11 +260,12 @@ export function RehearsalObservationControls({
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
-  async function perform(action: ObserveRehearsalAction) {
+  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>) {
     if (busy) return;
     setBusy(true);
     setSubmissionError(undefined);
     try {
+      if (verifySource && !await verifySource()) return;
       const response = await submit(action);
       if (!response.ok) {
         setSubmissionError({ scope, message: response.message });
@@ -283,7 +289,7 @@ export function RehearsalObservationControls({
   const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
   const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
   const canReuseGroup = Boolean(receipt && !running && !invalid && !followInvalid && chosen.length && acceptedAction?.shotId === shotId &&
-    priorRange && !priorRange.audit && overlapStart <= overlapEnd &&
+    priorRange && !priorRange.audit && !priorRange.flatMotionReuse && overlapStart <= overlapEnd &&
     acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
     priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
     receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id) &&
@@ -292,6 +298,75 @@ export function RehearsalObservationControls({
     (priorRange.startFrame !== first || priorRange.endFrame !== last ||
       acceptedAction.candidateIds.length !== selectedCandidates.length ||
       selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
+
+  const motionTarget = !invalid && !followTargets?.length && !alignFootContactLayerId && chosen.length === 1
+    ? chosen[0] : undefined;
+  const motionEvidence = priorRange?.flatMotionReuse;
+  const motionSource = acceptedAction && motionTarget && motionEvidence && receipt?.status === 'completed' &&
+    receipt.revision === revision && acceptedAction.expectedRevision === revision && acceptedAction.setId === setId &&
+    acceptedAction.shotId === shotId && acceptedAction.candidateIds.length === 1 &&
+    acceptedAction.candidateIds[0] === motionEvidence.candidateId && motionEvidence.candidateId !== motionTarget.id &&
+    !priorRange.audit && !priorRange.follow && !priorRange.alignFootContactLayerId &&
+    priorRange.startFrame === first && priorRange.endFrame === last &&
+    acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
+    verifiedMotionCandidate(receipt, motionEvidence.candidateId)
+    ? { jobId: acceptedAction.jobId, candidateId: motionEvidence.candidateId } : undefined;
+  const motionBinding = motionSource && motionTarget && JSON.stringify([scope, shotId, motionSource.jobId, motionSource.candidateId,
+    motionTarget.id, first, last, output.width, output.height, currentFrame]);
+  const latestMotionBinding = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    latestMotionBinding.current = motionBinding;
+    return () => { latestMotionBinding.current = undefined; };
+  }, [motionBinding]);
+
+  async function verifyFlatMotionSource(source: NonNullable<typeof motionSource>, binding: string) {
+    // A settled history entry is not live proof. Recheck Main ownership and
+    // renderer epoch before sending a command that might otherwise render anew.
+    const order = ++requestOrder.current;
+    const gone = () => setSubmissionError({ scope, message: '旧版画格依据已失效，没有开始取帧。请重新留存依据。' });
+    const unavailable = () => setSubmissionError({ scope, message: '暂时无法核验旧版画格，没有开始取帧。' });
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'status', jobId: source.jobId, session, expectedRevision: revision,
+      });
+      if (latestMotionBinding.current !== binding) return false;
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND' || result.code === 'REVISION_CONFLICT' || result.code === 'STALE_SESSION') {
+          markExpired(source.jobId);
+          gone();
+        } else unavailable();
+        return false;
+      }
+      const next = ObservationReceipt.parse(result.data);
+      if (next.jobId !== source.jobId || next.revision !== revision) {
+        markExpired(source.jobId);
+        gone();
+        return false;
+      }
+      updateEntry(source.jobId, entry => applyReceipt(entry, next, order));
+      if (verifiedMotionCandidate(next, source.candidateId)) return true;
+      gone();
+      return false;
+    } catch {
+      if (latestMotionBinding.current === binding) unavailable();
+      return false;
+    }
+  }
+
+  function startFlatMotion(borrow: boolean) {
+    if (!motionTarget || (borrow && (!motionSource || !motionBinding))) return;
+    const source = borrow ? motionSource : undefined;
+    return perform({
+      kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+      candidateIds: [motionTarget.id], output,
+      continuous: { startFrame: first, endFrame: last, previewInitialPlayback: true,
+        ...(Number.isInteger(currentFrame) && currentFrame >= first && currentFrame <= last
+          ? { priorityFrames: [currentFrame] } : {}),
+        ...(source && { reuseOf: source.jobId }),
+        flatMotionReuse: { candidateId: motionTarget.id, ...(source && { sourceCandidateId: source.candidateId }) },
+      },
+    }, source && motionBinding ? () => verifyFlatMotionSource(source, motionBinding) : undefined);
+  }
 
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
@@ -325,7 +400,8 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (expired || !acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
+    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.flatMotionReuse ||
+        acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
@@ -388,6 +464,9 @@ export function RehearsalObservationControls({
       {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
         复用原组画格
       </Button>}
+      {motionTarget && (motionSource
+        ? <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(true)}>沿用相同画格</Button>
+        : <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(false)}>留存此版画格依据</Button>)}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
         onChange={event => setJobId(event.target.value)}>
         {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
@@ -405,7 +484,8 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
+      {receipt && !running && !priorRange?.flatMotionReuse &&
+        (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
@@ -520,8 +600,19 @@ export function RehearsalObservationControls({
         </p>)}
       </details>)}
     </details> : null}
+    {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'invalidated' &&
+      <p role="status">渲染环境已变化，旧画格不再作为依据。</p>}
+    {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'fresh' &&
+      <p role="status">未能核验可沿用的画格，按当前版本重新取帧。</p>}
+    {!running && receipt?.status === 'completed' && motionEvidence && !motionEvidence.sourceCandidateId &&
+      !receipt.candidates.some(row => row.id === motionEvidence.candidateId && row.verifiedMotionFrames) &&
+      <p role="status">画格已取，但当前镜头或渲染环境不能留存动作复用依据。</p>}
     {receipt && <ul aria-live="polite">
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
+        {!running && motionEvidence?.candidateId === row.id && row.verifiedMotionFrames
+          ? ' · 可核验画格依据 ' + row.verifiedMotionFrames + ' 帧' : ''}
+        {!running && motionEvidence?.candidateId === row.id && receipt.flatMotionReuse?.status === 'verified' &&
+          row.reusedFrames !== undefined && ' · 已沿用 ' + row.reusedFrames + ' 帧'}
         {row.error ? ' · ' + row.error : ''}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}

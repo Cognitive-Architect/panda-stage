@@ -793,6 +793,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       void _;
       return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence };
     })(batch.progress);
+    const motionEpoch = batch.motionCandidateId && batch.status === 'completed' ? readVisualEpoch?.() : undefined;
     let priorityFramesReady = true;
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
@@ -842,7 +843,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             batch.continuousFrames!.map(frame => frameTimeMs(frame, batch.fps!)), [...available.keys()].filter(frame => frame !== null), batch.fps!) };
         })();
         const audit = auditContinuousLane(batch, id, available, !!audioPath);
-        return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
+        const verifiedMotionFrames = id === batch.motionCandidateId && motionEpoch
+          ? [...available.values()].filter(({ frame, job }) =>
+            job.flatRendererEpoch === motionEpoch && job.motionFrameKeys?.has(frame.shotTimeMs)).length : 0;
+        return { id, version, label, ...(verifiedMotionFrames > 0 && { verifiedMotionFrames }), ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
           ...(!gui && { frames }), missing, totalFrames: frames.length, completedFrames: available.size,
           ...(continuous.borrowedFrames && { reusedFrames: [...available].filter(([index, { job }]) =>
             continuous.borrowedFrames?.get(index) === job).length }),
