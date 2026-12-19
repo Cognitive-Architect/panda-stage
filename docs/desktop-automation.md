@@ -34,7 +34,7 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 ### 安装版常驻入口验收
 
-在 Windows 上先打开要核对的工程，从工具抽屉复制当前会话文件的路径。在仓库运行 `node scripts/verify-installed-automation-stream.cjs "<实际安装目录>" "<当前会话文件>"`。脚本只读取会话和工程，不修改工程；它调用安装目录中的 `panda-live.cmd`，收到第一条对应回执才发送第二条，两条都不靠关闭 stdin。成功时记录两个请求号、是否复用连接及退出码，不打印会话文件或项目内容。验证脚本用 Node.js，安装客户端本身不需要另装 Node.js。开发态测试和模拟打包入口的测试不能代替这一步。
+在 Windows 上先打开要核对的工程，从工具抽屉复制当前会话文件的路径。在仓库运行 `node scripts/verify-installed-automation-stream.cjs "<实际安装目录>" "<当前会话文件>"`。脚本只读取会话和工程，不修改工程；它调用安装目录中的 `panda-live.cmd`，收到第一条对应回执才发送第二条，两条都不靠关闭 stdin。成功时记录两个请求号、是否复用连接及退出码，不打印会话文件或项目内容。验证脚本本身用 Node.js；启动被测客户端时只给 Windows 系统目录的 PATH，并清掉继承的 Node/Electron 调试环境，不让本机 Node 替代随包入口。开发态测试和模拟打包入口的测试不能代替这一步。
 
 ## 工程、查询和人工接管
 

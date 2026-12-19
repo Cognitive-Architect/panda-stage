@@ -146,6 +146,24 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
+it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
+  const require = createRequire(import.meta.url);
+  const { packagedProbeEnvironment } = require('../../scripts/verify-installed-automation-stream.cjs') as {
+    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile: string): Record<string, string>;
+  };
+  const launcher = 'C:/Panda Stage/resources/automation/panda-live.cmd';
+  const sessionFile = 'C:/Test Session/session.json';
+  const isolated = packagedProbeEnvironment({
+    SystemRoot: 'C:\\Windows', Path: 'C:\\Program Files\\nodejs', PATH: 'C:\\another-node',
+    NODE_OPTIONS: '--require=probe.cjs', Node_Path: 'C:\\external', ELECTRON_RUN_AS_NODE: '1',
+    TEMP: 'C:\\Windows\\Temp',
+  }, launcher, sessionFile);
+  expect(isolated).toEqual({
+    SystemRoot: 'C:\\Windows', TEMP: 'C:\\Windows\\Temp', PATH: 'C:\\Windows\\System32;C:\\Windows',
+    PANDA_STREAM_PROBE_LAUNCHER: launcher, PANDA_STREAM_PROBE_SESSION: sessionFile,
+  });
+});
+
 it('returns two correlated replies before EOF through the packaged bootstrap and waits for a clean exit', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda installed stream '));
   const require = createRequire(import.meta.url);
