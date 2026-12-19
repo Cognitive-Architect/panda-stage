@@ -832,6 +832,45 @@ it('ACKs only an actually captured projection, reports versioned updates and sto
   }
 }, 10_000);
 
+it('watches verified shot and object snapshots without replaying unrelated revisions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-scoped-watch-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  let reconnected: ReturnType<typeof startClient> | undefined;
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const shot = { name: 'watch', projection: { name: 'query', snapshot: identity, target: { kind: 'shot', shotId: IDS.shot } },
+      intervalMs: 250, timeoutMs: 4000 };
+    const object = { ...shot, projection: { ...shot.projection, target: { kind: 'object', shotId: IDS.shot, layerId: IDS.layerAsset } } };
+    expect((await client.send({ ...object, delivery: 'delta' })).result.ok).toBe(false);
+    const watchShot = await client.send(shot), watchObject = await client.send(object);
+    expect(watchShot.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, shot: { id: IDS.shot } } } });
+    expect(watchObject.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, object: { id: IDS.layerAsset } } } });
+    editorProjectStore.editProject(before => ({ ...before, shots: before.shots.map(row => row.id === IDS.shot
+      ? { ...row, name: '新镜头' } : row) }), 'rename Shot');
+    expect(await client.event()).toMatchObject({ id: watchShot.id, event: 'projection', sequence: 1, state: 'updated',
+      result: { data: { revision: revision + 1, shot: { name: '新镜头' } } } });
+    editorProjectStore.editProject(before => ({ ...before, shots: before.shots.map(row => row.id === IDS.shot
+      ? { ...row, layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, name: '新对象名' } : layer) } : row) }), 'rename object');
+    // If an unchanged-object emission had been queued on shot rename, this is not the expected revision/value.
+    expect(await client.event()).toMatchObject({ id: watchObject.id, event: 'projection', sequence: 1, state: 'updated',
+      result: { data: { revision: revision + 2, object: { name: '新对象名' } } } });
+    client.stop();
+    reconnected = startClient(wire.file);
+    expect((await reconnected.send(object)).result).toMatchObject({ ok: true, data: { sequence: 0,
+      initial: { revision: revision + 2, object: { id: IDS.layerAsset, name: '新对象名' } } } });
+    editorProjectStore.open(path.join(dir, 'another.pandastage'), project);
+    expect(await reconnected.event()).toMatchObject({ event: 'projection', sequence: 1, state: 'unavailable',
+      result: { ok: false, code: 'STALE_SESSION' } });
+  } finally {
+    reconnected?.stop(); client.stop(); wire.stop(); editorProjectStore.clear();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 10_000);
+
 it('streams opt-in scoped projection deltas and safely reseeds when the base was evicted', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-delta-'));
   const project = buildProject();

@@ -202,12 +202,14 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
   };
 }
 
+const scopedProjectionKinds = new Set(['shot', 'object']);
 const projectionUnavailable = message => ({ ok: false, code: 'UNAVAILABLE', message });
 
 function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, delta = false, resumeFrom) {
   const transport = streamTransport(descriptor);
   const { revision, ...identity } = command.snapshot;
-  let pending, deadline, stopped = false, last, lastHeader;
+  const scoped = scopedProjectionKinds.has(command.target.kind);
+  let pending, deadline, stopped = false, last, lastHeader, sequence = 0;
   let lastRevision = resumeFrom?.revision ?? -1, lastToken = resumeFrom?.contextToken;
   function stop() {
     if (stopped) return;
@@ -223,19 +225,30 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
     if (!result.ok) return result;
     const actual = result.data;
     const scope = actual?.session;
-    const modeMatches = actual?.contextMode === 'snapshot' || (delta && actual?.contextMode === 'delta' &&
-      lastToken && actual.baseContextToken === lastToken && actual.baseRevision === lastRevision);
+    const projectionMatches = scoped
+      ? command.target.kind === 'shot' ? actual?.shot?.id === command.target.shotId
+        : actual?.shotId === command.target.shotId && actual?.object?.id === command.target.layerId
+      : (actual?.contextMode === 'snapshot' || (delta && actual?.contextMode === 'delta' &&
+          lastToken && actual.baseContextToken === lastToken && actual.baseRevision === lastRevision)) &&
+        actual.sections && typeof actual.sections === 'object' && !Array.isArray(actual.sections) &&
+        (!delta || actual.contextToken === null || typeof actual.contextToken === 'string');
     if (!scope || scope.sessionId !== identity.sessionId || scope.projectId !== identity.projectId ||
         scope.instanceId !== identity.instanceId || !Number.isSafeInteger(actual.revision) ||
         actual.revision < lastRevision || (guard.revision !== undefined && actual.revision !== guard.revision) ||
-        !modeMatches || !actual.sections || typeof actual.sections !== 'object' ||
-        (delta && actual.contextToken !== null && typeof actual.contextToken !== 'string') ||
-        Array.isArray(actual.sections)) {
+        !projectionMatches) {
       return { ok: false, code: 'STALE_SESSION', message: 'The projection no longer matches the selected Project snapshot.' };
     }
     return result;
   }
   function accept(result) {
+    if (scoped) {
+      const { shot, object, camera, revision } = result.data;
+      const encoded = JSON.stringify({ shot, object, camera });
+      const changed = encoded !== last;
+      last = encoded;
+      lastRevision = revision;
+      return changed;
+    }
     const { contextMode, contextToken, sections, ...header } = result.data;
     delete header.baseRevision;
     delete header.baseContextToken;
@@ -252,14 +265,14 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   }
   async function terminal(state, result) {
     stop();
-    await emit({ id, event: 'projection', state, result });
+    await emit({ id, event: 'projection', state, result, ...(scoped && { sequence: ++sequence }) });
   }
   async function poll() {
     try {
       const result = await read(identity);
       if (stopped) return;
       if (!result.ok) return await terminal('unavailable', result);
-      if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result });
+      if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result, ...(scoped && { sequence: ++sequence }) });
       if (!stopped) pending = setTimeout(() => void poll(), intervalMs);
     } catch {
       if (!stopped) await terminal('unavailable', projectionUnavailable(
@@ -301,7 +314,7 @@ const streamHelp = {
     sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
     bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
-    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
+    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context, shot or object query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
     unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
   },
 };
@@ -441,10 +454,11 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four watches may be active.' } };
           else if (projection) {
             const query = parsed.useBoundProject ? withBoundProject(projection, bound) : projection;
-            if (query.name !== 'query' || query.target?.kind !== 'production-context' ||
-                query.target.incremental !== undefined || !query.snapshot ||
+            const scoped = scopedProjectionKinds.has(query.target?.kind);
+            if (query.name !== 'query' || (!scoped && query.target?.kind !== 'production-context') ||
+                query.target.incremental !== undefined || !query.snapshot || (scoped && delivery !== undefined) ||
                 Object.keys(query).some(key => !['name', 'snapshot', 'target'].includes(key))) {
-              throw new Error('watch projection requires a full production-context query with a snapshot identity or useBoundProject.');
+              throw new Error('watch projection requires a production-context, shot or object query with a snapshot identity or useBoundProject. Only production-context supports delta.');
             }
             const watch = projectionWatcher(descriptor, query, id, intervalMs, timeoutMs,
               frame => writeResult(output, frame), () => watches.delete(id), delivery === 'delta', resumeFrom);
@@ -453,7 +467,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             else {
               watches.set(id, watch);
               startWatch = watch.start;
-              answer = { result: { ok: true, data: { watching: id, kind: 'projection', initial: initial.data } } };
+              answer = { result: { ok: true, data: { watching: id, kind: 'projection', initial: initial.data, ...(scoped && { sequence: 0 }) } } };
             }
           } else {
             if (parsed.useBoundProject || !watchedReceiptCommands.has(status.name) ||
