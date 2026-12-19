@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { HashService } from '../../src/main/services/HashService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createProductionRecoveryStore, productionRoot } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
@@ -143,10 +144,14 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(overviewRestored.review!.episodes[1]!.gaps.find(item => item.dialogueId === ep2Dialogue.id)).toBeUndefined();
     await writeFile(path.join(ep2Cut.projectRoot, prop.relativePath), png);
     const position = { x: 321, y: 145 };
+    const unrelatedClip = { ...ep2Saved.shots[0]!.audioClips.find(clip => clip.id === ep2Dialogue.audioClipId)!, id: randomUUID() };
+    const unrelatedLine = { ...ep2Dialogue, id: randomUUID(), audioClipId: unrelatedClip.id };
     const editProp = async (offset: number) => (await projects.save(ep2Cut.projectRoot, {
-      ...ep2Saved, updatedAt: new Date().toISOString(), assets: [...ep2Saved.assets, prop],
+      ...ep2Saved, updatedAt: new Date().toISOString(), assets: [...ep2Saved.assets.map(asset => asset.id === voice.id
+        ? { ...asset, sha256: createHash('sha256').update(wav).digest('hex') } : asset), prop],
       shots: ep2Saved.shots.map(shot => shot.id !== propGap.shotId ? shot :
-        { ...shot, layers: shot.layers.map(layer => layer.id !== propGap.layerId ? layer : { ...layer, ...position, x: position.x + offset }) }),
+        { ...shot, dialogues: [...shot.dialogues, unrelatedLine], audioClips: [...shot.audioClips, unrelatedClip],
+          layers: shot.layers.map(layer => layer.id !== propGap.layerId ? layer : { ...layer, ...position, x: position.x + offset }) }),
     })).project;
     const manuallyPositioned = await editProp(0);
     const propValue = { batchId: batch.batchId, episodeId: ep2!.episodeId, shotId: propGap.shotId!,
@@ -156,8 +161,12 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const later = await editProp(15);
     await expect(work.command({ kind: 'fill-prop', value: { ...propValue, preview: propPreview.propFill!.preview } })).rejects.toThrow();
     const latest = { ...propValue, expectedProjectUpdatedAt: later.updatedAt };
-    const refreshed = await work.command({ kind: 'preview-prop', value: latest });
-    await work.command({ kind: 'fill-prop', value: { ...latest, preview: refreshed.propFill!.preview } });
+    const hashes = vi.spyOn(HashService.prototype, 'hashFile');
+    try {
+      const refreshed = await work.command({ kind: 'preview-prop', value: latest });
+      await work.command({ kind: 'fill-prop', value: { ...latest, preview: refreshed.propFill!.preview } });
+      expect(hashes.mock.calls.some(([filename]) => path.basename(filename) === path.basename(ep2VoicePath))).toBe(false);
+    } finally { hashes.mockRestore(); }
     const filledProp = (await projects.openReadOnly(ep2Cut.projectRoot)).project.shots[1]!.layers.find(layer => layer.id === propGap.layerId);
     expect(filledProp).toMatchObject({ x: 336, y: 145, source: { kind: 'asset', assetId: prop.id } });
     const missing = ep2!.gaps.filter(item => item.kind === 'prop' && !item.layerId);

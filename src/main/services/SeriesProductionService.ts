@@ -223,8 +223,12 @@ export class SeriesProductionService {
             throw new Error('已保存工程或镜头已变化，或关联定稿／共享布景，请重新检查原镜头。');
           const fills = source.roughCutPropFills?.filter(fill => fill.episodeId === value.episodeId) ?? [];
           const binding = roughCutPropBinding(project, original, fills);
-          const hasMedia = await roughCutMedia(root, project, new Set([shot.id]));
-          const gap = checkSavedRoughCutGaps(project, [original], hasMedia, fills)[0];
+          const linkedLayer = original.layerId ?? binding?.layerId;
+          const layer = linkedLayer ? shot.layers.find(item => item.id === linkedLayer) : undefined;
+          const linkedAssetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+          const linkedImage = project.assets.find(asset => asset.id === linkedAssetId && asset.kind === 'image');
+          const readableImageId = linkedImage && await roughCutMediaReadable(root, linkedImage.relativePath) ? linkedImage.id : undefined;
+          const gap = checkSavedRoughCutGaps(project, [original], id => id === readableImageId, fills)[0];
           const asset = project.assets.find(item => item.id === value.assetId);
           if (!gap || gap.status !== original.status || asset?.kind !== 'image' ||
             normalizeSceneResourceName(asset.name) !== normalizeSceneResourceName(gap.label))
@@ -232,8 +236,6 @@ export class SeriesProductionService {
           const assetPath = await resolveProjectAssetPath(root, asset.relativePath);
           const assetFile = assetPath && await lstat(assetPath).catch(() => null);
           if (!assetFile || !assetFile.isFile() || !assetFile.size) throw new Error('道具文件当前不可用。');
-          const linkedLayer = original.layerId ?? binding?.layerId;
-          const layer = linkedLayer ? shot.layers.find(item => item.id === linkedLayer) : undefined;
           const ownedAssetId = binding?.assetId ?? original.substituteAssetId;
           if (linkedLayer && (!layer || layer.source.kind !== 'asset' || layer.source.assetId !== ownedAssetId))
             throw new Error('道具图层或来源已手动修改，不覆盖。');
