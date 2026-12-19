@@ -565,6 +565,13 @@ const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
+    z.strictObject({ kind: z.literal('author-pop-shake'), startFrame: z.int().min(0),
+      waitFrames: z.int().min(1).max(1000), entranceFrames: z.int().min(1).max(1000), settleFrames: z.int().min(1).max(1000),
+      shakeFrames: z.int().min(3).max(1000), betweenShakesFrames: z.int().min(1).max(1000),
+      holdFrames: z.int().min(1).max(1000), exitFrames: z.int().min(1).max(1000),
+      entryOffsetX: z.number().finite(), overshootOffsetX: z.number().finite(),
+      firstShake: z.number().finite().positive(), secondShake: z.number().finite().positive(), exitOffsetX: z.number().finite(),
+    }),
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, values: layerKeyframeValues,
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
