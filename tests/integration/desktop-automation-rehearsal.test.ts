@@ -91,7 +91,8 @@ it('extracts an unused candidate into a native preset and recipe without applyin
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
 
-it.each(['start', 'start-batch'] as const)('rehearses camera and audio across two Shots before confirmation (%s)', kind => {
+it.each(['start', 'start-batch', 'auto-batch'] as const)('rehearses camera and audio across two Shots before confirmation (%s)', async mode => {
+  const kind = mode === 'start' ? 'start' : 'start-batch';
   const authored = new ShotService().create(buildProject(), { name: '第二镜', durationMs: 3000 });
   const shotId = authored.shots.at(-1)!.id;
   const assetId = randomUUID(), clipId = randomUUID();
@@ -119,7 +120,7 @@ it.each(['start', 'start-batch'] as const)('rehearses camera and audio across tw
       { name: 'audio.place', shotId, assetId, role: 'sfx', startMs: 500, endMs: 900 },
     ] }] };
   let candidateId: string;
-  const planned = kind === 'start-batch' ? run({ ...plan, planId }) : run(plan);
+  const planned = kind === 'start-batch' ? run({ ...plan, planId, ...(mode === 'auto-batch' && { autoAdvance: true }) }) : run(plan);
   if (!planned.ok) throw new Error(planned.message);
   const setId = planned.data.setId;
   if (kind === 'start-batch') {
@@ -127,8 +128,15 @@ it.each(['start', 'start-batch'] as const)('rehearses camera and audio across tw
     const page = run({ kind: 'batch-status', setId });
     if (!page.ok) throw new Error(page.message);
     candidateId = (page.data.rows as Array<{ id: string }>)[0]!.id;
-    expect(run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [candidateId] }))
-      .toMatchObject({ ok: true, data: { ready: 1, failed: 0, rows: [{ id: candidateId, status: 'ready', attempts: 1 }] } });
+    if (mode === 'auto-batch') {
+      expect(page.data).toMatchObject({ pending: 1, autoStatus: 'running' });
+      await vi.waitFor(() => expect(run({ kind: 'batch-status', setId })).toMatchObject({
+        ok: true, data: { ready: 1, failed: 0, autoStatus: 'completed', rows: [{ id: candidateId, status: 'ready', attempts: 1 }] },
+      }));
+    } else {
+      expect(run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [candidateId] }))
+        .toMatchObject({ ok: true, data: { ready: 1, failed: 0, rows: [{ id: candidateId, status: 'ready', attempts: 1 }] } });
+    }
   } else candidateId = (planned.data.candidates as Array<{ id: string }>)[0]!.id;
   expect(run({ kind: 'preview', setId, candidateId, shotId }).ok).toBe(true);
   expect(draft?.shots[0]!.camera).toMatchObject({ mode: 'manual', keys: expect.arrayContaining([expect.objectContaining({ zoom: 1.35 })]) });

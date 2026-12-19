@@ -12,7 +12,6 @@ import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSplice
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
-import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -47,7 +46,7 @@ type BatchRow = { id: string; label: string; operations?: Variant['operations'];
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
-type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']> };
+type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']>; edit: Editor['edit'] };
 
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
@@ -115,10 +114,7 @@ function scheduleRehearsalBatchTurn() {
             action: { kind: 'batch-advance', setId: set.id, expectedRevision: set.revision, candidateIds },
           }, {
             current: live,
-            edit: (project, operation) => {
-              if (operation.name !== 'layer.keyframe') throw new Error('Only registered native keyframes may advance.');
-              return applyDesktopLayerKeyframe(project, operation).project;
-            },
+            edit: runner.edit,
             preview: () => false,
             commit: () => { throw new Error('Background rehearsal must never edit the formal Project.'); },
           });
@@ -610,7 +606,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
       if (action.autoAdvance && editor.readLive) {
         set.batch!.autoStatus = 'running';
-        set.batch!.runner = { session, readLive: editor.readLive };
+        set.batch!.runner = { session, readLive: editor.readLive, edit: editor.edit };
       }
       sets.set(set.id, set);
       scheduleRehearsalBatchTurn();
