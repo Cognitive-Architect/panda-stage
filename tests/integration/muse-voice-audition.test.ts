@@ -109,7 +109,7 @@ const pick = (row: { shotId: string; dialogueId: string }) => ({ shotId: row.sho
 
 it('reads the bounded source copy for matching, attenuates the louder crop, and rejects missing or stale sources', async () => {
   const { project: original, lead, first, firstMate, second } = fixture();
-  const trial = new Set([first.dialogueId, second.dialogueId]);
+  const trial = new Set<string>([first.dialogueId, second.dialogueId]);
   const project = ProjectSchema.parse({ ...original, shots: original.shots.map(shot => ({
     ...shot, dialogues: shot.dialogues.map(line => trial.has(line.id) ? { ...line, endMs: line.startMs + 900 } : line),
     audioClips: shot.audioClips.map(clip => clip.id === first.clipId || clip.id === second.clipId ? { ...clip, endMs: clip.startMs + 900 } : clip),
