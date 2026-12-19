@@ -91,13 +91,16 @@ it('extracts an unused candidate into a native preset and recipe without applyin
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
 
-it('rehearses a formal camera and an existing audio clip across two Shots without editing the formal Project before confirmation', () => {
+it.each(['start', 'start-batch'] as const)('rehearses camera and audio across two Shots before confirmation (%s)', kind => {
   const authored = new ShotService().create(buildProject(), { name: '第二镜', durationMs: 3000 });
   const shotId = authored.shots.at(-1)!.id;
-  const assetId = randomUUID();
+  const assetId = randomUUID(), clipId = randomUUID();
   const project = ProjectSchema.parse({ ...authored, assets: [...authored.assets,
     { id: assetId, name: '脚步', kind: 'audio', relativePath: 'assets/step.wav', mimeType: 'audio/wav', durationMs: 1000,
-      metadata: { status: 'ready', warnings: [] } }] });
+      metadata: { status: 'ready', warnings: [] } }],
+    shots: authored.shots.map(shot => shot.id === IDS.shot ? { ...shot,
+      audioClips: [{ id: clipId, name: '原音效', role: 'sfx', assetId, offsetMs: 0, startMs: 0, endMs: 250, volume: 0.7 }],
+    } : shot) });
   editorProjectStore.open('camera-audio-rehearsal.pandastage', project);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const initial = editorProjectStore.getSnapshot()!;
@@ -107,17 +110,30 @@ it('rehearses a formal camera and an existing audio clip across two Shots withou
       deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
     return executeDesktopAutomation(request, candidate => { draft = candidate; return true; });
   };
-  const planned = run({ kind: 'start', expectedRevision: initial.revision, goal: '推镜后加脚步', shotIds: [IDS.shot, shotId],
+  const planId = randomUUID();
+  const plan = { kind, expectedRevision: initial.revision, goal: '推镜后加脚步', shotIds: [IDS.shot, shotId],
     variants: [{ label: '先紧后松', operations: [
       { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } },
       { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.35 } } },
+      { name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'volume', volume: 0.3 } },
       { name: 'audio.place', shotId, assetId, role: 'sfx', startMs: 500, endMs: 900 },
-    ] }] });
+    ] }] };
+  let candidateId: string;
+  const planned = kind === 'start-batch' ? run({ ...plan, planId }) : run(plan);
   if (!planned.ok) throw new Error(planned.message);
   const setId = planned.data.setId;
-  const candidateId = (planned.data.candidates as Array<{ id: string }>)[0]!.id;
+  if (kind === 'start-batch') {
+    expect(run({ ...plan, planId: randomUUID(), shotIds: [IDS.shot] })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw new Error(page.message);
+    candidateId = (page.data.rows as Array<{ id: string }>)[0]!.id;
+    expect(run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [candidateId] }))
+      .toMatchObject({ ok: true, data: { ready: 1, failed: 0, rows: [{ id: candidateId, status: 'ready', attempts: 1 }] } });
+  } else candidateId = (planned.data.candidates as Array<{ id: string }>)[0]!.id;
   expect(run({ kind: 'preview', setId, candidateId, shotId }).ok).toBe(true);
   expect(draft?.shots[0]!.camera).toMatchObject({ mode: 'manual', keys: expect.arrayContaining([expect.objectContaining({ zoom: 1.35 })]) });
+  expect(draft?.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.3 });
+  expect(initial.project.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.7 });
   const cue = draft?.shots.at(-1)?.audioClips[0];
   if (!cue) throw new Error('Expected the candidate-only audio clip.');
   expect(cue).toMatchObject({ assetId, startMs: 500, endMs: 900 });
@@ -128,6 +144,7 @@ it('rehearses a formal camera and an existing audio clip across two Shots withou
   const derivedId = (derived.data.candidate as { id: string }).id;
   expect(run({ kind: 'confirm', setId, candidateId: derivedId, expectedRevision: initial.revision }).ok).toBe(true);
   const saved = editorProjectStore.getSnapshot()!.project;
+  expect(saved.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.3 });
   expect(saved.shots[0]!.camera).toEqual(draft?.shots[0]!.camera);
   expect(saved.shots.at(-1)!.audioClips[0]).toMatchObject({ assetId, startMs: 750, endMs: 1150 });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);

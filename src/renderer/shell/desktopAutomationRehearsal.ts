@@ -595,8 +595,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length ||
           action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
           action.variants.some(variant => variant.operations.some(operation =>
-            operation.name !== 'layer.keyframe' || !action.shotIds.includes(operation.shotId)))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的图层关键帧。' };
+            (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
+              operation.name !== 'audio.place' && operation.name !== 'audio.edit') || !action.shotIds.includes(operation.shotId)))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的普通图片关键帧、摄影机及音频编辑。' };
       }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
@@ -704,7 +705,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         row.attempts++;
         try {
           for (const operation of operations) {
-            if (operation.name !== 'layer.keyframe' || !set.base.shots.find(shot => shot.id === operation.shotId)
+            if (operation.name === 'layer.keyframe' && !set.base.shots.find(shot => shot.id === operation.shotId)
               ?.layers.some(layer => layer.id === operation.layerId && layer.source.kind === 'asset')) {
               throw new Error('此候选需要冻结镜头中的普通图片。');
             }
