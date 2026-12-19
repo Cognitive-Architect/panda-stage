@@ -323,15 +323,27 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         ...(row.original ? { original: row.original } : {}) };
 
     }));
+    const planned = new Map(plan.map(unit => [unit.id, unit]));
     const canContinue = new Set<string>();
+    const conditional: string[] = [];
     const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
       if (units.find(row => row.id === unit.id)?.state !== 'pending') return [];
       const inputs = productionUnitInputs(unit, id => steps.get(id) ?? (canContinue.has(id) ? { status: 'succeeded' } : undefined));
-      if (inputs.missingSlot || inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot) return [];
+      // A pending producer is not a receipt. Include only explicitly
+      // declared matching products in the conditional dispatch envelope.
+      // The live dispatcher still resolves every input against actual steps.
+      const missingSlots = inputs.requiredSlots.filter(({ slot }) => !slot);
+      if (inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot ||
+          missingSlots.some(({ ref }) => {
+            const producer = planned.get(ref.unitId);
+            return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
+              !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
+          })) return [];
+      if (unit.dependsOn?.some(id => canContinue.has(id))) conditional.push(unit.id);
       canContinue.add(unit.id);
       return [unit.id];
     });
     return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
       status: productionRestartState(journal.status, units, eligible.length),
-      units, eligible }, steps };
+      units, eligible, conditional }, steps };
 }

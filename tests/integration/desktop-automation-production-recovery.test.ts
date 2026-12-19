@@ -11,6 +11,7 @@ import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScript
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { createProductionRecoveryStore, productionCopyProof, productionRevisionBaseline, productionRoot, productionRestartState, recoveryAliasesExist,
   verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -28,6 +29,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   staleSnapshot?: () => boolean;
   executeScript?: (command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>) => DesktopAutomationResult;
   afterScript?: () => Promise<void>;
+  exportJobs?: ReturnType<typeof createDesktopExportJobs>;
 } = {}) {
   const ipc = new EventEmitter() as EventEmitter & Pick<IpcMain, 'handle' | 'removeHandler'>;
   ipc.handle = () => undefined;
@@ -57,7 +59,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
     userData: dir, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    readLiveProjectSnapshot: projectRoot => tracked.projectRoot === projectRoot ? tracked : null });
+    exportJobs: hooks.exportJobs, readLiveProjectSnapshot: projectRoot => tracked.projectRoot === projectRoot ? tracked : null });
   const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;
   const run = await desktopAutomationSocket(path.join(dir, descriptor));
   const { data } = await run('session.info');
@@ -537,6 +539,88 @@ it.each([false, true])('resumes only the listed consumers of an exact verified p
     expect(dispatched).toEqual(independent ? ['镜头：proven\n道具：同一杯', 'independent'] : ['镜头：proven\n道具：同一杯']);
     expect((await projects.openReadOnly(doc.projectRoot)).project.shots.find(shot => shot.name === 'proven')?.layers)
       .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.each(['success', 'partial', 'missing'] as const)('reconciles a pending producer and conditionally continues its actual matching consumers (%s)', async variant => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-pending-slots-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '续作' });
+    const fixture = buildProject();
+    const original = { ...fixture, id: doc.project.id, assets: fixture.assets.map(asset => ({ ...asset, relativePath: `assets/${asset.relativePath}` })) };
+    await projects.save(doc.projectRoot, original);
+    await Promise.all(original.assets.map(asset => writeFile(path.join(doc.projectRoot, asset.relativePath), 'copy fixture')));
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const image = original.assets.find(asset => asset.kind === 'image')!;
+    const binding = { kind: 'image' as const, assetId: image.id };
+    const prop = { kind: 'prop' as const, blockIndex: 1, index: 0 };
+    const prior = { id: 'prior', script: '镜头：前置\n道具：原杯', slotAliases: { cup: prop } };
+    const follow = { id: 'follow', dependsOn: ['prior'], script: '镜头：续镜\n道具：复用杯',
+      slotReferences: [{ target: prop, unitId: 'prior', alias: 'cup' }] };
+    const deliver = { id: 'deliver', dependsOn: ['follow'], saveCopy: { parentDirectory: dir, projectName: '交付' } };
+    const independent = { id: 'independent', script: '镜头：独立' };
+    const units = [prior, follow, deliver, independent];
+    const operationId = randomUUID(), journal = createProductionRecoveryStore(dir);
+    await journal.write({ version: 1, operationId, signature: 'pending fixture', root: await productionRoot(doc.projectRoot),
+      projectId: original.id, baseRevision: 0, status: 'stopped', plan: { units },
+      units: units.map(({ id }) => ({ id, state: 'pending' })),
+    });
+    const unused = () => { throw Error('No media/export preparation expected for a native copy.'); };
+    const exportJobs = createDesktopExportJobs(
+      { selectOutput: unused, prepare: unused, cancel: unused, discard: unused, peekSnapshotRetryStatus: unused },
+      { getActiveJobId: () => null, getJob: () => null, cancelJob: unused, getCompletedOutputPath: unused },
+      unused, root => root === doc.projectRoot ? { ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() } : null,
+      projects,
+    );
+    const dispatched: string[] = [];
+    wire = await openRecoveryWire(dir, original.id, {
+      exportJobs,
+      executeScript: command => {
+        if (typeof command.script !== 'string') throw Error('Expected a fixture script.');
+        dispatched.push(command.script);
+        const producer = command.script === prior.script;
+        const nextPlan = planScriptPerformance(editorProjectStore.getSnapshot()!.project, command.script, {
+          overrides: { scene: producer && variant !== 'missing' ? { '1': { props: { '0': binding } } } : command.scene },
+        });
+        const next = captureGenesisScriptSource(nextPlan);
+        if (!next) throw Error('Expected native saved scene.');
+        editorProjectStore.updateProject(next, '续作');
+        const shotId = nextPlan.createdShotIds[0]!;
+        const layer = next.shots.find(shot => shot.id === shotId)?.layers.find(row =>
+          row.source.kind === 'asset' && row.source.assetId === image.id);
+        return { ok: true, data: { revision: editorProjectStore.getSnapshot()!.revision, changed: true, createdShotIds: [shotId],
+          hasIssues: producer && variant !== 'success',
+          ...(producer && variant !== 'missing' && layer ? { slotAliases: { cup: { shotId, layerId: layer.id, binding } } } : {}),
+        } };
+      },
+      afterScript: async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); },
+    });
+    const identity = { operationId, session: wire.session() };
+    expect((await wire.run('production.reconcile', identity)).data).toMatchObject({
+      eligible: ['prior', 'follow', 'deliver', 'independent'], conditional: ['follow', 'deliver'],
+    });
+    await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status)
+      .toBe(variant === 'success' ? 'completed' : 'partial');
+    expect(dispatched).toEqual(variant === 'missing' ? [prior.script, independent.script] : [prior.script, follow.script, independent.script]);
+    const durable = (await journal.read(operationId))!;
+    expect(durable.units.map(row => [row.id, row.state])).toEqual([
+      ['prior', 'settled'], ['follow', variant === 'missing' ? 'pending' : 'settled'],
+      ['deliver', variant === 'missing' ? 'pending' : 'settled'], ['independent', 'settled'],
+    ]);
+    if (variant === 'missing') {
+      expect(await readdir(dir)).not.toContain('交付.pandastage');
+    } else {
+      const delivered = (await projects.openReadOnly(path.join(dir, '交付.pandastage'))).project;
+      expect(delivered.shots.find(shot => shot.name === '续镜')?.layers)
+        .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
+    }
   } finally {
     wire?.close();
     editorProjectStore.clear();

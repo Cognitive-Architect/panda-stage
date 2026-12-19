@@ -1526,7 +1526,7 @@ export async function startDesktopAutomation(options: {
                 if (command.name === 'production.cancel') {
                   journal!.status = 'cancelled';
                   await recoveryStore.write(journal!);
-                  reply({ ok: true, data: { ...evidence!.data, status: 'cancelled', eligible: [] } });
+                  reply({ ok: true, data: { ...evidence!.data, status: 'cancelled', eligible: [], conditional: [] } });
                   return;
                 }
                 if (journal && command.name !== 'production.resume') {

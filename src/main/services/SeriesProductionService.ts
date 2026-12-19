@@ -400,7 +400,7 @@ export class SeriesProductionService {
           const director = createDirectorReviewStore(this.recoveryProfile);
           const { data } = await inspectProductionRestart(checkpoint, project,
             reviewId => director.get(cut.projectId, cut.projectRoot, reviewId));
-          return { episodeId, operationId, status: data.status, eligible: data.eligible,
+          return { episodeId, operationId, status: data.status, eligible: data.eligible, conditional: data.conditional,
             units: data.units.map(row => ({ id: row.id, state: row.state,
               ...('step' in row && { shotIds: row.step?.shotIds }),
               jobId: ('original' in row ? row.original?.jobId : undefined) ?? ('output' in row ? row.output?.jobId : undefined),
