@@ -6,6 +6,7 @@ import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { animationTargetIdentity, ShotMotionSchema } from '../../domain/models/animationCore';
 import { observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
@@ -166,6 +167,25 @@ export function productionRestartState(status: ProductionRecoveryJournal['status
   return units.every(row => row.state === 'verified' && row.step?.status === 'succeeded') ? 'completed' : 'partial';
 }
 
+/** Older native receipts record first motion creation as a whole object. A
+ * proved root-key write that creates only its declared track can be checked
+ * (and projected back) at that track without removing later sibling tracks. */
+function directorRecoveryChanges(receipt: DirectorReceipt, revision?: DirectorUnitRevision): DirectorReceipt['changes'] {
+  if (revision?.target.kind !== 'root-key') return receipt.changes;
+  const { layerId, property } = revision.target;
+  const root = [{ field: 'shots' }, { id: revision.shotId }, { field: 'layers' },
+    { id: layerId }, { field: 'shotMotion' }];
+  return receipt.changes.map(change => {
+    if (change.before !== undefined || JSON.stringify(change.path) !== JSON.stringify(root)) return change;
+    const motion = ShotMotionSchema.safeParse(change.after);
+    if (!motion.success || Object.keys(motion.data).some(key => key !== 'tracks') || motion.data.tracks.length !== 1) return change;
+    const track = motion.data.tracks[0]!;
+    if (track.target.kind !== 'layer' || track.target.layerId !== layerId || track.property !== property) return change;
+    return { ...change, path: [...change.path, { field: 'tracks' },
+      { track: animationTargetIdentity(track.target) + '/' + property }], after: track };
+  });
+}
+
 export async function verifyProductionRecoveryProof(proof: ProductionRecoveryProof, project: Project,
   readDirector: (reviewId: string) => Promise<DirectorReceipt>, revision?: DirectorUnitRevision): Promise<boolean> {
   try {
@@ -177,7 +197,7 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
         const capture = receipt.capture;
         return receipt.changes.length > 0 && capture?.sessionId === proof.sessionId && capture.instanceId === proof.instanceId &&
           capture.beforeRevision === proof.beforeRevision && capture.afterRevision === proof.afterRevision &&
-          receipt.changes.every(change => {
+          directorRecoveryChanges(receipt, revision).every(change => {
             const current = readRehearsalValue(project, change.path);
             return change.after === undefined ? current.value === undefined : current.found && digest(current.value) === digest(change.after);
           });
@@ -239,9 +259,9 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         if (!write || writeScope(write) !== wanted || row.state !== 'settled' ||
             row.step?.status !== 'succeeded' || row.proof?.kind !== 'director' ||
             row.takeOwner !== productionRevisionTakeOwner(project, write) ||
-            !await verifyProductionRecoveryProof(row.proof, baseline, receipt)) continue;
+            !await verifyProductionRecoveryProof(row.proof, baseline, receipt, write)) continue;
         const proof = await receipt(row.proof.reviewId);
-        const reversed = applyRehearsalChanges(baseline, invertRehearsalChanges(proof.changes));
+        const reversed = applyRehearsalChanges(baseline, invertRehearsalChanges(directorRecoveryChanges(proof, write)));
         if (reversed.conflicts.length) return undefined;
         baseline = reversed.project;
       }

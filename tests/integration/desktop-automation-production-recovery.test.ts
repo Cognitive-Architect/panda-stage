@@ -338,8 +338,9 @@ it('continues a pending same-track revision after a verified different-frame edi
       afterApply: persist,
     });
     const operationId = randomUUID();
-    const units = [revisionUnit('early', rootXAt(250), 55), revisionUnit('barrier', { kind: 'shot-title' }, '尚未执行'),
-      revisionUnit('late', rootXAt(500), 80, ['early']), revisionUnit('unrelated', rootXAt(750), 95)];
+    const units = [revisionUnit('early', rootXAt(250), 55), revisionUnit('vertical', { ...rootXAt(250), property: 'transform.offsetY' }, 78, ['early']),
+      revisionUnit('barrier', { kind: 'shot-title' }, '尚未执行'),
+      revisionUnit('late', rootXAt(500), 80, ['vertical']), revisionUnit('unrelated', rootXAt(750), 95)];
     await wire.run('production.submit', { operationId, session: wire.session(), expectedRevision: 0, durable: true, script: { units } });
     await barrierReached;
     wire.close();
@@ -349,6 +350,7 @@ it('continues a pending same-track revision after a verified different-frame edi
     const reconcile = () => wire!.run('production.reconcile', { operationId, session: wire!.session() });
     expect((await reconcile()).data).toMatchObject({ eligible: ['late'], units: expect.arrayContaining([
       expect.objectContaining({ id: 'early', state: 'verified' }),
+      expect.objectContaining({ id: 'vertical', state: 'verified' }),
       { id: 'unrelated', state: 'unknown', conflict: 'target-changed' },
     ]) });
     const shot = afterEarly.shots[0]!;
@@ -368,6 +370,8 @@ it('continues a pending same-track revision after a verified different-frame edi
     await wire.run('production.resume', { operationId, session: wire.session(), expectedRevision: 0 });
     await expect.poll(async () => (await wire!.run('production.status', { operationId, session: wire!.session() })).data.status).toBe('partial');
     const final = (await projects.openReadOnly(root)).project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+    expect(final.shotMotion?.tracks.find(track => track.property === 'transform.offsetY')?.keys)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 78 })]));
     expect(final.shotMotion?.tracks.find(track => track.property === 'transform.offsetX')?.keys).toEqual(expect.arrayContaining([
       expect.objectContaining({ timeMs: 250, value: 55 }), expect.objectContaining({ timeMs: 500, value: 80 }),
     ]));
