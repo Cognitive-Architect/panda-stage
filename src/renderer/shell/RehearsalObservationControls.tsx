@@ -24,6 +24,7 @@ const ObservationReceipt = z.object({
   revision: z.int().nonnegative(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
+  prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   queued: z.boolean().optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
@@ -257,6 +258,7 @@ export function RehearsalObservationControls({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: context ? [setId] : selectedCandidates,
       continuous: { startFrame: from, endFrame: to, ...(rules && { audit: rules }),
+        ...(!context && !audit && !alignFootContactLayerId && { previewInitialPlayback: true }),
         ...(!context && Number.isInteger(currentFrame) && currentFrame >= from && currentFrame <= to
           ? { priorityFrames: [currentFrame] } : {}),
         ...(!context && alignFootContactLayerId && { alignFootContactLayerId }),
@@ -334,7 +336,8 @@ export function RehearsalObservationControls({
       {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
       </Button>}
-      {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放对照</Button>}
+      {(receipt?.playbackAvailable || receipt?.prefixPlaybackFrames?.length) ?
+        <Button onClick={() => void control('open')}>{receipt.playbackAvailable ? '播放对照' : '先看开头'}</Button> : null}
       {receipt && !running && receipt.status !== 'completed' && <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}

@@ -45,7 +45,7 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
     expect(button).toBeDefined();
     await act(async () => button!.click());
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      continuous: { startFrame: 20, endFrame: 38, priorityFrames: [20] },
+      continuous: { startFrame: 20, endFrame: 38, priorityFrames: [20], previewInitialPlayback: true },
     }));
     expect(host.textContent).toContain('缺 F23');
 
@@ -180,7 +180,7 @@ it('takes another observation while the first is running and cancels only the se
 });
 
 
-it('opens scoped priority stills before playback is available', async () => {
+it('opens the playable prefix and scoped priority stills without advertising complete playback', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', preload.api);
   const host = document.createElement('div');
@@ -190,7 +190,8 @@ it('opens scoped priority stills before playback is available', async () => {
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
     ok: true, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [20],
-      priorityFramesReady: true, candidates: [{ id: candidateId, label: '候选 A', completedFrames: 1, totalFrames: 19, missing: [] }] },
+      priorityFramesReady: true, prefixPlaybackFrames: [20, 21],
+      candidates: [{ id: candidateId, label: '候选 A', completedFrames: 2, totalFrames: 19, missing: [] }] },
   });
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
@@ -205,6 +206,11 @@ it('opens scoped priority stills before playback is available', async () => {
       { id: candidateId, label: '候选 A', pngBase64: 'aGVsbG8=' },
     ] } });
     expect(button('播放对照')).toBeUndefined();
+    expect(action.continuous?.previewInitialPlayback).toBe(true);
+    await act(async () => button('先看开头').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
+      operation: 'open', jobId: action.jobId, session, expectedRevision: 4,
+    });
     await act(async () => button('查看 F20 对照').click());
     expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
       operation: 'read-priority', jobId: action.jobId, session, expectedRevision: 4, frameIndex: 20,

@@ -369,11 +369,17 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     }
     const workBeforePriority = renderedTimes.length;
     const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
-      continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27] } };
+      continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27], previewInitialPlayback: true } };
     let firstRound: ReturnType<typeof observation.inspect> | undefined;
+    let prefix: ReturnType<typeof observation.inspect> | undefined;
+    let openedPrefix: ReturnType<typeof observation.controls> | undefined;
     onRenderedTime = () => {
       if (renderedTimes.length === workBeforePriority + 5) {
         firstRound = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+      }
+      if (renderedTimes.length === workBeforePriority + 49) {
+        prefix = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
+        openedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
       }
     };
     expect((await run('rehearsal', { session, action: prioritized })).ok).toBe(true);
@@ -382,6 +388,18 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
         frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
+    expect(prefix).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false,
+      prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i), prefixPlaybackPath: expect.any(String) } });
+    expect(openedPrefix).toMatchObject({ ok: true, data: { playbackPath: expect.any(String) } });
+    if (!openedPrefix?.ok) throw new Error('The playable prefix was not available during capture.');
+    const initialPlayer = await readFile(openedPrefix.data.playbackPath as string, 'utf8');
+    expect(initialPlayer).toContain('可先看 F20–F31；完整范围至 F34');
+    if (testAudio) {
+      const startAudio = initialPlayer.match(/"audioSrc":"([^"]+\.wav)"/u)?.[1];
+      expect(startAudio).toBeDefined();
+      const bounded = path.resolve(path.dirname(openedPrefix.data.playbackPath as string), decodeURIComponent(startAudio!));
+      expect((await sound.probeAudioFile(bounded)).durationSeconds).toBeCloseTo(12 / project.fps, 2);
+    }
     const priorityResult = (await run('job.status', { jobId: prioritized.jobId })).data;
     expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,
       priorityFrames: [27], priorityFramesReady: true });

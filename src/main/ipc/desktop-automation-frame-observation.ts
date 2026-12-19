@@ -267,10 +267,12 @@ type Batch = {
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
   alignment?: { referenceId: string; layerId: string };
+  prefixPlayback?: { owner: Job; path: string; frames: number[] };
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
-    borrowedFrames?: Map<number, Job>; soundtrack?: Soundtrack; audioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
+    borrowedFrames?: Map<number, Job>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack;
+    audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
@@ -531,6 +533,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         ? [[frame.frameIndex, { frame, job }] as const] : []) ?? [];
     }) ?? []);
   };
+  const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
+    const prefix = batch.prefixPlayback;
+    if (!prefix || batch.cancelling || batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
+    const file = verifiedFrameReader(prefix.owner)(prefix.path);
+    return file ? { file, frames: prefix.frames } : undefined;
+  };
   const describeBatch = (batch: Batch, gui = false) => {
     const pictureRule = batch.audit?.rules.pictureComparison;
     const pictureRows = pictureRule && batch.picturePairs && batch.continuousFrames && (() => {
@@ -541,6 +549,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     })();
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
+    const prefix = verifiedPrefix(batch, retained);
     let priorityFramesReady = true;
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
@@ -552,7 +561,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     mode: batch.mode,
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
       playbackAvailable: Boolean(batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
-      ...(!gui && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }) }),
+      ...(!gui && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }),
+      ...(prefix && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }) }),
     ...(batch.sheet && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
       manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
     ...(batch.sheetError && { sheetError: gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
@@ -643,6 +653,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const retireBatch = (batch: Batch) => {
     if (batch.expiry) clearTimeout(batch.expiry);
     batches.delete(batch.id);
+    if (batch.prefixPlayback) {
+      void clearObservation(batch.prefixPlayback.owner, new Set([batch.prefixPlayback.path]));
+    }
     if (batch.referenceFiles) {
       if (batch.playback?.owner === batch.referenceFiles.owner) batch.referenceFiles.files.add(batch.playback.path);
       void clearObservation(batch.referenceFiles.owner, batch.referenceFiles.files);
@@ -652,6 +665,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     for (const row of batch.assessment) {
       if (batch.continuousRows) {
         const continuous = batch.continuousRows.get(row.id);
+        const preview = continuous?.prefixSoundtrack;
+        if (preview) void clearObservation(preview.owner, new Set([preview.path]));
         const sound = continuous?.soundtrack;
         if (sound) {
           const count = retainedSoundtracks.get(sound) ?? 1;
@@ -969,7 +984,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
       batch.reusableRenderScope = hash([{ ...action, jobId: undefined, candidateIds: undefined,
         continuous: { ...action.continuous, startFrame: undefined, endFrame: undefined,
-          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined } },
+          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined, previewInitialPlayback: undefined } },
         session, projectRoot, baseline.dirty, baseline.project.fps]);
       batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
       batch.frozenRequest = hash([{ ...action, jobId: undefined,
@@ -1033,9 +1048,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const workspace = makePreparation(budget, batch.frozenMedia);
       batch.cancelPreparation = id => { workspace.cancel(id); };
       const priority = new Set(batch.priorityFrames?.map(frame => frameTimeMs(frame, frozenBaseline.project.fps)));
+      const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
+        common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(0, MAX_OBSERVATION_SAMPLES)) : undefined;
+      const rows = (stage: 'priority' | 'prefix' | 'remainder') =>
+        variants.map((variant, index) => ({ variant, index, stage }));
       const schedule = [
-        ...(priority.size ? variants.map((variant, index) => ({ variant, index, priorityOnly: true })) : []),
-        ...variants.map((variant, index) => ({ variant, index, priorityOnly: false })),
+        ...(priority.size ? rows('priority') : []),
+        ...(prefixTimes ? [...rows('prefix'), { stage: 'publish' } as const] : []),
+        ...rows('remainder'),
       ];
       const admitted = new Set<string>();
       function prepareVariant(variant: RehearsalObservationVariant) {
@@ -1063,8 +1083,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let releaseRendererReuse: (() => void) | undefined;
       try {
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
-        for (const { variant, index, priorityOnly } of schedule) {
+        for (const entry of schedule) {
           if (batch.cancelling) break;
+          if (entry.stage === 'publish') {
+            // Publish an immutable playable prefix while capture continues.
+            if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+              try { await writePlayablePrefix(batch); } catch { /* Full playback is unaffected. */ }
+            }
+            continue;
+          }
+          const { variant, index, stage } = entry;
+          const priorityOnly = stage === 'priority';
           const row = batch.assessment[index]!;
           try {
             if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -1095,7 +1124,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               // A failed priority sample remains missing for explicit retry.
               // Do not silently spend the capture budget twice on the same sample.
               const desired = priorityOnly ? [...priority].filter(time => times.includes(time))
-                : times.filter(time => !priority.has(time));
+                : times.filter(time => !priority.has(time) &&
+                  (!prefixTimes || prefixTimes.has(time) === (stage === 'prefix')));
               const missing = desired.filter(time => !healthy.has(time));
               for (let index = 0; index < missing.length && !batch.cancelling; index += MAX_OBSERVATION_SAMPLES) {
                 if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
@@ -1129,12 +1159,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               }
               const audioOwners = continuous.jobs.filter(job => job.owned && job.status === 'completed');
               const owner = audioOwners.find(job => !batch.borrowedJobs?.has(job)) ?? audioOwners[0];
-              if (owner && !continuous.soundtrack && !batch.cancelling) {
+              const initial = stage === 'prefix';
+              const previewFrames = initial ? frameIndexes!.slice(0, MAX_OBSERVATION_SAMPLES) : undefined;
+              const prefixCaptures = previewFrames && retainedContinuousFrames(batch, variant.id);
+              const hasPrefix = !previewFrames || previewFrames.every(frame => prefixCaptures?.has(frame));
+              if (owner && hasPrefix && (initial || !continuous.soundtrack) && !batch.cancelling) {
                 try {
-                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, target, times, batch);
-                  if (soundtrack) continuous.soundtrack = { owner, path: soundtrack };
+                  // Bound audio on disk, not just with the player's RAF. A
+                  // backgrounded window must not play into unrendered frames.
+                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, target,
+                    times[0]!, (previewFrames ?? frameIndexes!).at(-1)!, batch, initial);
+                  if (soundtrack) {
+                    if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
+                    else continuous.soundtrack = { owner, path: soundtrack };
+                  }
                 } catch {
-                  if (!batch.cancelling) continuous.audioError = '这个候选的同期声暂不可用。画格仍可对照。';
+                  if (!batch.cancelling) {
+                    const message = '这个候选的同期声暂不可用。画格仍可对照。';
+                    if (initial) continuous.prefixAudioError = message;
+                    else continuous.audioError = message;
+                  }
                 }
               }
               continue;
@@ -1255,11 +1299,32 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
 
+    async function writePlayablePrefix(currentBatch: Batch) {
+      const requested = currentBatch.continuousFrames!;
+      const lanes = currentBatch.assessment.map(row => ({
+        label: row.label, captures: retainedContinuousFrames(currentBatch, row.id), row: currentBatch.continuousRows!.get(row.id)!,
+      }));
+      const frames = requested.slice(0, MAX_OBSERVATION_SAMPLES);
+      if (lanes.some(lane => frames.some(frame => !lane.captures.has(frame)))) return;
+      const owner = lanes[0]?.captures.get(frames[0]!)?.job;
+      if (!owner?.owned) return;
+      const owned = owner.owned;
+      const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, lanes.map(lane => ({
+        label: lane.label, audioPath: lane.row.prefixSoundtrack &&
+          verifiedFrameReader(lane.row.prefixSoundtrack.owner)(lane.row.prefixSoundtrack.path),
+        audioError: lane.row.prefixAudioError, frames: frames.map((frameIndex, i) => ({
+          frameIndex, path: lane.captures.get(frameIndex)!.frame.path, region: lane.row.regions[i] ?? null,
+        })),
+      })), (file, identity) => { owned.files.set(file, identity); }, currentBatch.id + '-start', undefined,
+      { endFrame: requested.at(-1)! });
+      currentBatch.prefixPlayback = { owner, path: playbackPath, frames };
+    }
+
     async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project, target: Shot,
-      times: readonly number[], currentBatch: Batch): Promise<string | undefined> {
+      startTimeMs: number, endFrame: number, currentBatch: Batch, initial: boolean): Promise<string | undefined> {
       const shotScope = resolveExportScope(project, { kind: 'shot', shotId: target.id });
-      const startMs = shotScope.startMs + times[0]!;
-      const endMs = shotScope.startMs + Math.min(target.durationMs, frameTimeMs(action.continuous!.endFrame + 1, project.fps));
+      const startMs = shotScope.startMs + startTimeMs;
+      const endMs = shotScope.startMs + Math.min(target.durationMs, frameTimeMs(endFrame + 1, project.fps));
       if (endMs <= startMs) return;
       const scope = { kind: 'range' as const, startMs, endMs };
       const audition = editorialView(project);
@@ -1288,7 +1353,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         controller.signal.throwIfAborted();
         const input = await store.acquireCandidateForExport(snapshotId);
         if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
-        const file = path.join(directory, currentBatch.borrowedJobs?.has(owner) ? 'soundtrack-' + currentBatch.id + '.wav' : 'soundtrack.wav');
+        const file = path.join(directory, initial ? 'soundtrack-start-' + currentBatch.id + '.wav'
+          : currentBatch.borrowedJobs?.has(owner) ? 'soundtrack-' + currentBatch.id + '.wav' : 'soundtrack.wav');
         const available = await exporter.renderObservationSoundtrack(input, file, controller.signal);
         if (!available) return;
         const stat = await lstat(file, { bigint: true });
@@ -1507,7 +1573,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (action === 'open') {
         const playbackPath = batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path);
-        return playbackPath ? ok({ playbackPath }) : fail('NOT_FOUND', '对照播放已不可用，请重新观察。');
+        if (playbackPath) return ok({ playbackPath });
+        const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
+        const prefix = verifiedPrefix(batch, retained);
+        return prefix ? ok({ playbackPath: prefix.file }) : fail('NOT_FOUND', '对照播放已不可用，请重新观察。');
       }
       if (action === 'cancel' && batch.status === 'running' && !batch.cancelling && !cancelWaiting(batch)) {
         batch.cancelling = true;
