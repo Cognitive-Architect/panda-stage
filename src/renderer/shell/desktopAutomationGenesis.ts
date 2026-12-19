@@ -73,6 +73,8 @@ async function executeGenesisScript(
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
+    if (existing && (command.adaptation || command.update?.sourceRevision)) return fail('INVALID_REQUEST',
+      '原著证据和来源修订范围须随计划提交；确认已有令牌时不可另传。');
     const alternatePreview = command.directorPreview?.variant === 'alternate';
     const chooseAlternate = alternatePreview && command.directorPreview?.choose === true;
     const wantsAlternate = alternatePreview && (chooseAlternate || command.name === 'script.plan');
@@ -91,6 +93,7 @@ async function executeGenesisScript(
       speechPace: command.speechPace, direction, ...(baselineChosen ? { directorBaseline: true } : {}), extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
+      adaptation: command.adaptation,
     });
     if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
     if (editorProjectStore.getProjectInstanceId() !== instanceId) {
@@ -114,6 +117,9 @@ async function executeGenesisScript(
       return { ok: true, data: { command: command.name, planToken: planned.token, previewed,
         ...(director ? { director } : {}), selectedCandidate: alternateChosen ? 'alternate' : 'primary',
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
+        ...(planned.plan.adaptationPreview ? { adaptationPreview: {
+          version: planned.plan.adaptationPreview.adaptation.version, provisionalBindings: planned.plan.adaptationPreview.bindings,
+        } } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
@@ -144,6 +150,8 @@ async function executeGenesisScript(
         created.has(shot.id) && shot.sharedSceneLink ? [shot.sharedSceneLink.sharedSceneId] : []))];
       return { ok: true, data: { command: command.name, ...(request.productionSlotAliases ? { slotAliases } : {}), ...(sharedSceneIds.length ? { sharedSceneIds } : {}),
         ...(planned?.ok ? planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined) : {}),
+        ...(result.project.genesisScriptSources?.some(row => row.id === result.operationId && row.adaptation)
+          ? { adaptationSourceId: result.operationId } : {}),
         firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
         ...(result.receiptId ? { receiptId: result.receiptId } : {}), ...(result.replayed ? { replayed: true } : {}),
         ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };

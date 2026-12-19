@@ -1,6 +1,7 @@
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema } from '../domain/models/museAdaptation';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -71,7 +72,7 @@ import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
-import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
+import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ShotTakeActionSchema } from '../domain/models/shotTake';
@@ -161,6 +162,7 @@ const ShotCreateSchema = z.strictObject({ name: z.literal('shot.create'), title:
   durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) });
 const ShotRenameSchema = z.strictObject({ name: z.literal('shot.rename'), title: ShotTitleSchema, shotId: z.uuid() });
 const ScriptCommandShape = {
+  adaptation: MuseAdaptationSchema.optional(),
   script: DesktopScriptInputSchema,
   includeBindings: z.boolean().optional(),
   direction: ScriptDirectionSchema.optional(),
@@ -175,7 +177,7 @@ const ScriptCommandShape = {
   audioByOrdinal: ScriptAudioByOrdinalSchema.optional(),
   defaultDurationMs: z.number().int().positive().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
-  update: GenesisScriptUpdateRequestSchema.optional(),
+  update: GenesisAdaptationUpdateRequestSchema.optional(),
   sharedBackground: GenesisSharedBackgroundSchema.optional(),
 };
 const GraphicNodePathSchema = z.array(z.string().trim().min(1).max(1_000)).min(1).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH);
@@ -240,6 +242,7 @@ const ProductionContextSections = z.strictObject({
   events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
 });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
+  MuseAdaptationReportQuerySchema,
   z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
     severity: z.enum(['error', 'review', 'pending']).optional(),
     expectedVisible: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()).min(1).max(24) }).optional(),

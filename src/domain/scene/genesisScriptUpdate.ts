@@ -268,6 +268,9 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
   if (!captured.length) return project;
   const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
     ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : plan.direction ? { direction: plan.direction } : {}),
+    ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation,
+      adaptationBindings: plan.adaptationPreview.bindings.filter(binding => captured.some(shot =>
+        shot.shotId === binding.shotId && (!binding.dialogueId || shot.dialogues.some(line => line.dialogueId === binding.dialogueId)))) } : {}),
     shots: captured };
   return { ...project, genesisScriptSources: [...project.genesisScriptSources ?? [], source] };
 }
@@ -1195,7 +1198,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         const a = source.shots.find(shot => shot.shotId === row.shotId), b = nextSource.shots.find(shot => shot.shotId === row.shotId);
         const old = row.kind === 'dialogue' ? a?.dialogues.find(entry => entry.dialogueId === row.targetId) : a?.performances.find(entry => entry.id === row.targetId);
         const updated = row.kind === 'dialogue' ? b?.dialogues.find(entry => entry.dialogueId === row.targetId) : b?.performances.find(entry => entry.id === row.targetId);
-        return [{ shotId: row.shotId, kind: row.kind, id: row.targetId, before: old, after: updated }];
+        // Baseline builders may explicitly carry undefined optional fields.
+        // Receipts store their canonical persisted shape, not in-memory placeholders.
+        return [{ shotId: row.shotId, kind: row.kind, id: row.targetId,
+          ...(old ? { before: JSON.parse(snapshot(old)) } : {}),
+          ...(updated ? { after: JSON.parse(snapshot(updated)) } : {}) }];
       });
       const receipt = ScriptReworkReceiptSchema.parse({ id: scope.operationId ?? crypto.randomUUID(), operationKey, scope,
         changedShotIds: shotIds, changes, previousRows });

@@ -1,3 +1,4 @@
+import { MuseAdaptationSchema, MuseSavedBindingsSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -66,7 +67,12 @@ export const GenesisScriptSourceSchema = z.object({
   roughCutPropFills: z.array(RoughCutPropFillSchema).max(120).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
-}).strict();
+  adaptation: MuseAdaptationSchema.optional(),
+  adaptationBindings: MuseSavedBindingsSchema.optional(),
+}).strict().refine(row => !row.adaptationBindings || row.adaptation &&
+  row.adaptationBindings.every(link => row.adaptation!.links[link.index] !== undefined) &&
+  new Set(row.adaptationBindings.map(link => link.index)).size === row.adaptationBindings.length,
+'Adaptation bindings must address unique saved evidence links.');
 
 export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
 export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;

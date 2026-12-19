@@ -1,3 +1,4 @@
+import { readMuseAdaptation } from '../../../domain/scene/museAdaptation';
 import { propertyOfType } from '../../../domain/actions/createPresetEvents';
 import { ScriptReworkScopeSchema } from '../../../domain/models/scriptRework';
 import { scriptReworkDialogueOptions } from '../../../domain/scene/scriptReworkDialogueOptions';
@@ -23,6 +24,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   snapshot: EditorProjectSnapshot; actions: GenesisScriptActions; disabled: boolean;
   initialScript: string; back: () => void; done: () => void;
 }) {
+  const [sourceText, setSourceText] = useState('');
   const [script, setScript] = useState(initialScript);
   const [request, setRequest] = useState<GenesisScriptUpdateSelection>({ sourceId: '' });
   const [preview, setPreview] = useState<{ result: Preview; snapshot: EditorProjectSnapshot; script: string; author: string }>();
@@ -39,6 +41,8 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   const instanceId = editorProjectStore.getProjectInstanceId();
   const sources = snapshot.project.genesisScriptSources ?? [];
   const source = sources.find(row => row.id === request.sourceId);
+  const evidence = source?.adaptation && readMuseAdaptation(snapshot.project,
+    { kind: 'script-source', sourceId: source.id, text: sourceText });
   const signature = JSON.stringify(request);
   const scope = request.scope;
   const scopedShot = snapshot.project.shots.find(shot => shot.id === scope?.shotIds?.[0]);
@@ -154,11 +158,37 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     <div className="auto-scene-toolbar">
       <button className="auto-scene-secondary-btn" type="button" onClick={back} disabled={busy}>返回生成新内容</button>
       <label>作品<select aria-label="选择已有剧本来源" value={request.sourceId} disabled={busy}
-        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); setWindowStart(''); setWindowEnd(''); setWithdrawal(undefined); setNotice(''); }}>
+        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); setWindowStart(''); setWindowEnd(''); setWithdrawal(undefined); setNotice(''); setSourceText(''); }}>
         <option value="">选择此前生成的作品</option>
         {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.shots.length} 镜头</option>)}
       </select></label>
     </div>
+    {evidence && <details>
+      <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
+      <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}，后文未知。</p>
+      <label>查原句或证词<input value={sourceText} maxLength={120}
+        onChange={event => setSourceText(event.target.value)} /></label>
+      <ul className="auto-scene-issues">
+        {evidence.excerpts.map(row => <li key={row.key}>
+          <strong>{[row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' / ')}</strong>
+          <blockquote>{row.text}</blockquote>
+          <ul>{evidence.claims.filter(claim => claim.sourceKeys.includes(row.key)).map(claim => <li key={claim.key}>
+            {({ fact: '原著事实', testimony: '人物说法', inference: '推断', adaptation: '改编新增', alias: '别名' })[claim.kind]}
+            {claim.speaker && ' · ' + claim.speaker}：{claim.text}
+          </li>)}</ul>
+          {evidence.bindings.filter(binding => binding.sourceKeys.includes(row.key)).map((binding, index) => {
+            const shot = snapshot.project.shots.find(item => item.id === binding.shotId);
+            return <div key={index}>{binding.action === 'omit' ? '删减' : binding.action === 'adapt' ? '改编' : '保留'}：{binding.reason}
+              {binding.status === 'live' && shot && <button className="auto-scene-secondary-btn" type="button"
+                disabled={busy || disabled} onClick={() => { scenePreviewStore.clear(); shotStore.select(shot.id); }}>定位 {shot.name}</button>}
+            </div>;
+          })}
+        </li>)}
+      </ul>
+      {evidence.clues.map(clue => <p key={clue.key}>{clue.text}：待检查提前揭晓 {
+        clue.channels.reduce((sum, channel) => sum + channel.early.length, 0)} 处，未标注通道 {
+        clue.channels.filter(channel => channel.coverage === 'unknown').length} 个。</p>)}
+    </details>}
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
       onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope }); setScript(event.target.value); } }}
       readOnly={busy || disabled} />

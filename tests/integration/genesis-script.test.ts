@@ -1312,3 +1312,115 @@ it.each([['restrained', '克制'], [undefined, '无风格基准']] as const)(
     editor.clear();
   }
 });
+
+it('retains bounded Muse evidence through formal Genesis save and reopens version impact without editing', async () => {
+  const { root, projects, scripts, sync, capture } = await harness(undefined, false, editorProjectStore);
+  try {
+    const before = capture();
+    const workId = randomUUID();
+    const at = { volume: '卷一', chapter: '第80章', scene: '修表铺', start: 80, end: 81 };
+    const adaptation = {
+      workId, version: 'v1', title: '歪燕子', mode: 'compressed', readThrough: at,
+      excerpts: [{ key: 'ledger', at, text: '她翻出账本，认出旧怀表的刻痕。' }],
+      claims: [
+        { key: 'fact', kind: 'fact', text: '表壳有刻痕。', sourceKeys: ['ledger'] },
+        { key: 'claim', kind: 'testimony', text: '刻痕不是父亲留下的。', speaker: '李四', sourceKeys: ['ledger'] },
+      ],
+      clues: [{ key: 'clue', text: '刻痕', claimKeys: ['fact', 'claim'], occurred: 1, sourceReveal: 80,
+        adaptationRevealMs: 800, knowledge: [{ actor: '李四', atMs: 500, opportunity: '见到表壳' }], cues: [
+          { channel: 'sound', atMs: 500, reference: '提前出现的表声', disposition: 'check' },
+          { channel: 'picture', atMs: 700, reference: '刻意提前给的特写', disposition: 'intentional-early' },
+        ] }],
+      links: [
+        { block: 1, dialogueOrdinal: 1, sourceKeys: ['ledger'], clueKeys: ['clue'], action: 'keep', reason: '保留对白' },
+        { block: 2, sourceKeys: ['ledger'], action: 'omit', reason: '有意不交代旁白' },
+      ],
+    };
+    const broken = GenesisScriptPlanRequestSchema.safeParse({ ...before, script: TWO_SHOTS,
+      adaptation: { ...adaptation, readThrough: { ...at, end: 80 } } });
+    expect(broken.success).toBe(false);
+    const request = GenesisScriptPlanRequestSchema.parse({ ...before, script: TWO_SHOTS, adaptation });
+    const plan = scripts.plan(request);
+    if (!plan.ok) throw new Error(plan.message);
+    expect(plan.plan.adaptationPreview?.bindings).toHaveLength(2);
+    expect(capture().project.genesisScriptSources).toBeUndefined();
+    const controller = new GenesisActorCreationController(editorProjectStore);
+    const saved = await controller.startScript({ ...before, token: plan.token, allowPartialConfirm: true },
+      sync, command => scripts.commit(command), '保存原著改编依据', () => true);
+    if (!saved.ok) throw new Error(saved.message);
+    const reopened = (await projects.openReadOnly(root)).project;
+    const source = reopened.genesisScriptSources![0]!;
+    const first = reopened.shots[0]!;
+    const second = reopened.shots[1]!;
+    const compare = { workId, version: 'v2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] };
+    expect(source.adaptationBindings).toEqual([
+      { index: 0, shotId: first.id, dialogueId: first.dialogues[0]!.id },
+      { index: 1, shotId: second.id },
+    ]);
+    const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+    const sessionId = randomUUID(), current = editorProjectStore.getSnapshot()!;
+    const guard = { sessionId, projectId: reopened.id, instanceId: editorProjectStore.getProjectInstanceId()!, revision: current.revision };
+    const query = { kind: 'script-source' as const, sourceId: source.id, text: '怀表',
+      compare };
+    expect(queryDesktopProject(sessionId, query)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(queryDesktopProject(sessionId, query, guard)).toMatchObject({ ok: true, data: {
+      version: 'v1', beyondReadThrough: 'unknown',
+      claims: [{ kind: 'fact' }, { kind: 'testimony', speaker: '李四' }],
+      clues: [{ basis: 'authored-evidence-only', channels: expect.arrayContaining([
+        { channel: 'sound', coverage: 'authored', early: [expect.objectContaining({ atMs: 500 })], intentional: [] },
+        { channel: 'narration', coverage: 'unknown', early: [], intentional: [] },
+      ]) }],
+      impact: { changedExcerptKeys: ['ledger'], applied: false, suggestedShotIds: [first.id], rows: [
+        expect.objectContaining({ shotId: first.id, disposition: 'review-existing' }),
+        expect.objectContaining({ shotId: second.id, disposition: 'keep-intentional' }),
+      ] },
+    } });
+    expect(editorProjectStore.getSnapshot()).toBe(current);
+    await sync();
+    const { readMuseAdaptation } = await import('../../src/domain/scene/museAdaptation');
+    const extraIntent = { ...source, adaptation: { ...source.adaptation!, links: [...source.adaptation!.links, {
+      block: 1, sourceKeys: ['ledger'], action: 'omit' as const, reason: '有意不让这一镜沿用原著揭晓。',
+    }] }, adaptationBindings: [...source.adaptationBindings!, { index: source.adaptation!.links.length, shotId: first.id }] };
+    expect(readMuseAdaptation({ ...reopened, genesisScriptSources: [extraIntent] }, {
+      ...query, shotId: first.id, dialogueId: first.dialogues[0]!.id,
+    })?.impact).toMatchObject({ suggestedShotIds: [], rows: [{ disposition: 'keep-intentional' }] });
+    const revisionCapture = capture();
+    const revisionScript = TWO_SHOTS.replace('来练习。', '只换成收据。').replace('再见。', '别改这句。');
+    const update = { sourceId: source.id, sourceRevision: compare, blocks: { '1': first.id, '2': second.id },
+      dialogues: { '1': first.dialogues[0]!.id } };
+    const revision = scripts.plan({ ...revisionCapture, script: revisionScript, update });
+    if (!revision.ok) throw new Error(revision.message);
+    if (!revision.update?.changed) throw new Error(JSON.stringify(revision.update?.rows));
+    expect(revision.update).toMatchObject({ changedShotIds: [first.id], createdShotIds: [] });
+    expect(revision.plan.candidateProject?.shots.find(row => row.id === second.id)).toEqual(second);
+    expect(revision.plan.candidateProject?.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe('只换成收据。');
+    const blockedActions = { plan: vi.fn(), commit: vi.fn(), preview: () => false };
+    expect(await executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000,
+      command: { name: 'script.apply', session: { sessionId, projectId: guard.projectId, instanceId: guard.instanceId }, script: revisionScript, planToken: revision.token, update },
+    }), blockedActions)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(blockedActions.commit).not.toHaveBeenCalled();
+    const revised = await controller.startScript({ ...revisionCapture, token: revision.token, allowPartialConfirm: true,
+      updateSourceId: source.id }, sync, command => scripts.commit(command), '按来源修订已绑定对白', () => true);
+    if (!revised.ok) throw new Error(revised.message);
+    const onDisk = (await projects.openReadOnly(root)).project;
+    expect(onDisk.shots.find(row => row.id === second.id)).toEqual(second);
+    expect(onDisk.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe('只换成收据。');
+    await sync();
+    const replay = scripts.plan({ ...capture(), script: revisionScript, update });
+    expect(replay).toMatchObject({ ok: true, update: { changed: false, replayed: true, createdShotIds: [] } });
+    const { withdrawScriptRework } = await import('../../src/domain/scene/scriptReworkWithdrawal');
+    expect(revised.receiptId).toBeDefined();
+    const withdrawn = withdrawScriptRework(onDisk, source.id, revised.receiptId!);
+    expect(withdrawn.applied).toBeGreaterThan(0);
+    expect(withdrawn.project.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe(first.dialogues[0]?.text);
+    expect(withdrawn.project.shots.find(row => row.id === second.id)).toEqual(second);
+    const changed = { ...onDisk, shots: onDisk.shots.map(shot => shot.id !== first.id ? shot
+      : { ...shot, dialogues: shot.dialogues.map(line => ({ ...line, text: '独立手修。' })) }) };
+    editorProjectStore.open(root, ProjectSchema.parse(changed));
+    expect(queryDesktopProject(sessionId, query, { ...guard, instanceId: editorProjectStore.getProjectInstanceId()!,
+      revision: editorProjectStore.getSnapshot()!.revision })).toMatchObject({ ok: true, data: {
+      impact: { suggestedShotIds: [], rows: [expect.objectContaining({ disposition: 'keep-manual' }), expect.any(Object)] },
+    } });
+  } finally { editorProjectStore.clear(); }
+});

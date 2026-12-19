@@ -1380,6 +1380,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
         ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
     }
+    if ((command.name === 'script.plan' || command.name === 'script.apply') && (command.adaptation || command.update?.sourceRevision)) {
+      return fail('UNAVAILABLE', 'Adaptation evidence requires the formal desktop Genesis transaction.');
+    }
     if ((command.name === 'script.plan' || command.name === 'script.apply') && command.sharedBackground) {
       return fail('UNAVAILABLE', 'Shared background production requires the formal desktop Genesis transaction.');
     }
