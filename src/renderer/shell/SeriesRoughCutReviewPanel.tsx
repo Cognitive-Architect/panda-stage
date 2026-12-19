@@ -47,7 +47,7 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
           })}>在镜头中查看</button>}
           {gap.kind === 'prop' && (gap.status === 'substitute' || gap.status === 'missing') &&
             <SeriesPropRepair batchId={batchId} episode={row} gap={gap} busy={busy} invoke={invoke} refresh={refresh} />}
-          {gap.kind === 'voice' && gap.shotId && gap.dialogueId && <button type="button" disabled={busy}
+          {gap.kind === 'voice' && (gap.status === 'missing' || gap.status === 'silent-draft') && gap.shotId && gap.dialogueId && <button type="button" disabled={busy}
             onClick={() => onContinue(row.episodeId, gap)}>回填本句</button>}
         </li>)}</ul>
       </li>)}</ul>

@@ -1,3 +1,5 @@
+import { inspectGenesisAsset } from './genesis-asset-health';
+import { roughCutVoiceFileMissing } from './SeriesRoughCutEvidence';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +10,7 @@ import { resolveProjectAssetPath } from './project-asset-path';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import { captureGenesisScriptSource, genesisUsesDirectorBaseline, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
-  type GenesisScriptUpdatePlan } from '../../domain/scene/genesisScriptUpdate';
+  type GenesisScriptUpdatePlan, type MissingDialogueRecording } from '../../domain/scene/genesisScriptUpdate';
 import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../../domain/services/SharedSceneService';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
 import { createGenesisActor } from '../../domain/services/GenesisActorService';
@@ -25,6 +27,7 @@ type Prepared = {
   plan: ScriptPerformancePlan;
   arts: ReadonlyMap<string, Art>;
   update?: GenesisScriptUpdatePlan;
+  missingRecording?: MissingDialogueRecording;
   sharedBackgroundShotIds?: readonly string[];
 };
 type Options = {
@@ -84,7 +87,7 @@ export class GenesisScriptService {
 
   constructor(private readonly options: Options) {}
 
-  plan(request: GenesisScriptPlanRequest): GenesisScriptPlanResponse {
+  plan(request: GenesisScriptPlanRequest, missingRecording?: MissingDialogueRecording): GenesisScriptPlanResponse {
     const active = this.options.getSnapshot(request.projectRoot);
     if (!active || active.openInstanceId !== request.openInstanceId || active.project.id !== request.project.id) {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
@@ -204,8 +207,8 @@ export class GenesisScriptService {
         ...request.update, revisionKey: createHash('sha256').update(request.recipeByName
           ? JSON.stringify([request.script, request.direction, request.recipeByName])
           : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
-      }) : undefined;
-      this.plans.set(token, { request, plan, arts, update, sharedBackgroundShotIds });
+      }, missingRecording) : undefined;
+      this.plans.set(token, { request, plan, arts, update, missingRecording, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
       // reconciled. Each plan is valid only for the original formal revision.
       for (const old of this.plans.keys()) {
@@ -300,7 +303,7 @@ export class GenesisScriptService {
 
   private async save(prepared: Prepared, candidate: Project, token: string,
     settle: (project: Project) => boolean): Promise<Project | { ok: false; message: string }> {
-    const { request, plan, update } = prepared;
+    const { request, plan, update, missingRecording } = prepared;
     const shotIds = new Set(update ? [...update.createdShotIds, ...update.changedShotIds] : plan.createdShotIds);
     const authored = candidate;
     const createdShots = authored.shots.filter(shot => shotIds.has(shot.id));
@@ -331,6 +334,14 @@ export class GenesisScriptService {
           : createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
         imageHashes: new Set(art.map(item => item.asset.sha256!)), settleRecoveredSave: settle,
         async apply(project, imports) {
+          if (missingRecording) {
+            const original = project.assets.find(asset => asset.id === missingRecording.assetId);
+            if (!original || !await roughCutVoiceFileMissing(request.projectRoot, original.relativePath))
+              throw new Error('原录音状态已经变化，未覆盖，请重新核对。');
+            const replacement = project.assets.find(asset => asset.id === missingRecording.replacementAssetId);
+            if (!replacement || await inspectGenesisAsset(request.projectRoot, replacement) !== 'ready')
+              throw new Error('所选补录文件不可用，未更改原对白。');
+          }
           const assetIds = new Map<string, string>();
           const newAssets = new Map<string, ImageAsset>();
           art.forEach(({ asset }, index) => {

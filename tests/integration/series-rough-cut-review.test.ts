@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createProductionRecoveryStore, productionRoot } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
@@ -231,6 +232,72 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(again.review!.episodes[0]!.gaps).toContainEqual(expect.objectContaining({
       dialogueId: gap.dialogueId, status: 'decision', detail: expect.stringContaining('静音'),
     }));
+
+    const audioHash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    const spliceBytes = Buffer.from(wav);
+    spliceBytes[48] = 32;
+    const spliceAsset = { ...voice, id: randomUUID(), name: '局部换录', relativePath: 'assets/mid.wav', sha256: audioHash(spliceBytes) };
+    const repairBytes = Buffer.from(wav);
+    repairBytes[48] = 48;
+    const repair = { ...voice, id: randomUUID(), name: '恢复原录音', relativePath: 'assets/repair.wav', sha256: audioHash(repairBytes) };
+    const voiceAssetPath = path.join(ep1Cut.projectRoot, voice.relativePath);
+    const splicePath = path.join(ep1Cut.projectRoot, spliceAsset.relativePath);
+    await writeFile(splicePath, spliceBytes);
+    const repairPath = path.join(ep1Cut.projectRoot, repair.relativePath);
+    await writeFile(repairPath, repairBytes);
+    const beforeSplice = { ...revised, assets: [...revised.assets.map(asset => asset.id === voice.id ? { ...voice, sha256: audioHash(wav) } : asset),
+      spliceAsset, repair], shots: revised.shots.map((shot, index) => index ? shot : { ...shot,
+      audioClips: shot.audioClips.map(clip => ({ ...clip, name: '保留手调名和音量', volume: .65 })),
+    }) };
+    const originalRecording = beforeSplice.shots[0]!.audioClips[0]!;
+    const spliced = applyDialogueVoiceSplice(beforeSplice, { shotId: gap.shotId!, dialogueId: gap.dialogueId!, label: '中间一段',
+      selected: { startMs: originalRecording.startMs + 200, endMs: originalRecording.startMs + 500 },
+      replacement: { assetId: spliceAsset.id, startMs: 0, endMs: 300 } }, 'fixed');
+    await projects.save(ep1Cut.projectRoot, spliced);
+    const reviewVoice = () => work.command({ kind: 'review-cuts', batchId: batch.batchId });
+    const inspectVoice = () => work.command({ kind: 'inspect-episode', batchId: batch.batchId, episodeId: ep1!.episodeId });
+    const voiceGap = async () => (await reviewVoice()).review!.episodes[0]!.gaps.find(item => item.dialogueId === gap.dialogueId);
+    expect(await voiceGap()).toBeUndefined();
+    await rm(splicePath);
+    expect(await voiceGap()).toMatchObject({ status: 'decision', detail: expect.stringContaining('保留其他录音') });
+    expect((await inspectVoice()).editing!.shots[0]!.dialogues[0]).toMatchObject({ recordingIssue: expect.stringContaining('保留其他录音') });
+    const requestRepair = (expectedProjectUpdatedAt: string) => {
+      const value = rework('手调过的原句');
+      return { ...value, expectedProjectUpdatedAt, input: { ...value.input, audioByOrdinal: { '1': { audioAssetId: repair.id } } } };
+    };
+    const spliceSaved = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    const spliceFile = await readFile(file);
+    expect((await work.command({ kind: 'preview-continue', value: requestRepair(spliceSaved.updatedAt) })).continuation?.hasConflicts).toBe(true);
+    expect(await readFile(file)).toEqual(spliceFile);
+
+    const loneSaved = (await projects.save(ep1Cut.projectRoot, { ...beforeSplice, updatedAt: new Date().toISOString() })).project;
+    expect((await work.command({ kind: 'preview-continue', value: requestRepair(loneSaved.updatedAt) })).continuation?.hasConflicts).toBe(true);
+    await rm(voiceAssetPath);
+    expect(await voiceGap()).toMatchObject({ status: 'missing', detail: expect.stringContaining('可补录') });
+    expect((await inspectVoice()).editing!.shots[0]!.dialogues[0]).toMatchObject({ hasRecording: false });
+    const repairValue = requestRepair(loneSaved.updatedAt);
+    const lostAudioBytes = await readFile(file);
+    const repairPlan = await work.command({ kind: 'preview-continue', value: repairValue });
+    expect(repairPlan.continuation).toMatchObject({ hasConflicts: false, changed: true });
+    expect(await readFile(file)).toEqual(lostAudioBytes);
+    await writeFile(repairPath, spliceBytes); // Existing path alone is not authoritative.
+    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    expect(await readFile(file)).toEqual(lostAudioBytes);
+    await rm(repairPath);
+    const unlinked = await inspectVoice();
+    expect(unlinked.editing!.recordings).not.toContainEqual(expect.objectContaining({ id: repair.id }));
+    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    await work.command({ kind: 'continue', value: repairValue });
+    await work.settled(batch.batchId);
+    expect(await readFile(file)).toEqual(lostAudioBytes);
+    await writeFile(repairPath, repairBytes);
+    await work.command({ kind: 'continue', value: requestRepair(loneSaved.updatedAt) });
+    await work.settled(batch.batchId);
+    const relinked = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    expect(relinked.shots[0]!.audioClips).toEqual([{ ...originalRecording, assetId: repair.id }]);
+    expect(relinked.shots[0]!.dialogues).toEqual(loneSaved.shots[0]!.dialogues);
+    expect(relinked.shots[1]).toEqual(loneSaved.shots[1]);
+    expect(await voiceGap()).toBeUndefined();
 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

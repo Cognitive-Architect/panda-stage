@@ -1,7 +1,9 @@
+import { inspectGenesisAsset } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
+import type { MissingDialogueRecording } from '../../domain/scene/genesisScriptUpdate';
 import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
@@ -24,7 +26,7 @@ import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } fr
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
 import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding } from './SeriesRoughCutEvidence';
+import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
 const MAX_RECORD = 4_000_000;
@@ -64,16 +66,17 @@ async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySe
     ...shot.audioClips.map(clip => clip.assetId),
     ...shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : []),
   ]));
+  const missing = new Set<string>();
   const readable = await Promise.all(project.assets.filter(asset => tracked.has(asset.id)).map(async asset => {
-    const resolved = await resolveProjectAssetPath(root, asset.relativePath);
-    const file = resolved && await lstat(resolved).catch(() => null);
-    return file && file.isFile() && file.size > 0 ? asset.id : null;
+    if (await roughCutMediaReadable(root, asset.relativePath)) return asset.id;
+    if (asset.kind === 'audio' && await roughCutVoiceFileMissing(root, asset.relativePath)) missing.add(asset.id);
+    return null;
   }));
   const ids = new Set(readable);
-  return (id: string) => ids.has(id);
+  return Object.assign((id: string) => ids.has(id), { missing: (id: string) => missing.has(id) });
 }
 
-function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
+async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
   'project' | 'projectRoot' | 'baseRevision' | 'openInstanceId'>,
   input: Receipt['input']) {
   const { project } = capture;
@@ -92,9 +95,26 @@ function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Paramete
   if (!input.update) for (const { ordinal } of unboundSlots) audioByOrdinal[String(ordinal)] = { audioAssetId: null };
   for (const [ordinal, override] of Object.entries(input.audioByOrdinal ?? {}))
     audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], ...override };
+  let missingRecording: MissingDialogueRecording | undefined;
+  const scope = input.update?.scope;
+  const selectedRecordings = Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
+  if (source && scope?.shotIds?.length === 1 && scope.dialogueIds?.length === 1 && selectedRecordings.length === 1) {
+    const shot = project.shots.find(row => row.id === scope.shotIds![0]);
+    const line = shot?.dialogues.find(row => row.id === scope.dialogueIds![0]);
+    if (shot && line && source.shots.find(row => row.shotId === shot.id)?.dialogues.some(row => row.dialogueId === line.id)) {
+      const hasMedia = await roughCutMedia(capture.projectRoot, project, new Set([shot.id]));
+      const { state, clip } = roughCutVoiceEvidence(project, shot, line, hasMedia);
+      if (state === 'repairable' && clip) {
+        const replacement = project.assets.find(asset => asset.id === selectedRecordings[0] && asset.kind === 'audio');
+        if (!replacement || await inspectGenesisAsset(capture.projectRoot, replacement) !== 'ready')
+          throw new Error('所选补录文件不可用，未更改原对白。');
+        missingRecording = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, assetId: clip.assetId, replacementAssetId: replacement.id };
+      }
+    }
+  }
   const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
     direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
-    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update: input.update });
+    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update: input.update }, missingRecording);
   if (!planned.ok) throw new Error(planned.message);
   return { planned, slotInputs, unboundSlots };
 }
@@ -262,7 +282,7 @@ export class SeriesProductionService {
       const importer = new AssetImportService({ projectService: this.projects, getCurrentProjectSnapshot: snapshot });
       const scripts = new GenesisScriptService({ projects: this.projects, importer, getSnapshot: snapshot, getSavedProject: () => project,
         settleRecoveredSave: () => false });
-      const { planned } = planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 }, value.input);
+      const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 }, value.input);
       const update = planned.update;
       if (!update) throw new Error('没有可预览的局部返工。');
       return { ...publicReceipt(journal), continuation: { episodeId: value.episodeId, savedAt: project.updatedAt,
@@ -376,16 +396,23 @@ export class SeriesProductionService {
       if (project.id !== row.projectId) throw new Error('分集路径已指向其他工程，未读取内容。');
       const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
       if (row.sourceId && !source) throw new Error('分集原剧本来源已经不存在。');
+      const media = await roughCutMedia(row.projectRoot, project, new Set(source?.shots.map(shot => shot.shotId)));
       const shots = (source?.shots ?? []).flatMap(owned => {
         const shot = project.shots.find(item => item.id === owned.shotId);
         if (!shot) return [];
         const ids = new Set(owned.dialogues.map(line => line.dialogueId));
         return [{ id: shot.id, name: shot.name, dialogues: shot.dialogues.filter(line => ids.has(line.id))
-          .map(line => ({ id: line.id, text: line.text, hasRecording: !!line.audioClipId || !!line.preparedAudio })) }];
+          .map(line => {
+            const evidence = roughCutVoiceEvidence(project, shot, line, media);
+            return { id: line.id, text: line.text, hasRecording: evidence.state === 'playable' || evidence.state === 'conflict',
+              recordingIssue: evidence.detail };
+          }) }];
       });
+      const recordings = await Promise.all(project.assets.filter(asset => asset.kind === 'audio' && asset.durationMs &&
+        asset.metadata?.status !== 'error').map(async asset => await roughCutMediaReadable(row.projectRoot!, asset.relativePath)
+        ? { id: asset.id, name: asset.name } : null));
       return { ...publicReceipt(journal), editing: { episodeId: action.episodeId, savedAt: project.updatedAt, sourceId: source?.id,
-        shots, recordings: project.assets.flatMap(asset => asset.kind === 'audio' && asset.durationMs
-          ? [{ id: asset.id, name: asset.name }] : []) } };
+        shots, recordings: recordings.filter(row => row !== null) } };
     }
     return publicReceipt(journal);
   }
@@ -515,7 +542,7 @@ export class SeriesProductionService {
       });
       const input = row.attempt.input;
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
-      const { planned, slotInputs, unboundSlots } = planEpisodeScript(scripts, capture, input);
+      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, input);
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);

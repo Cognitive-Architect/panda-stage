@@ -1,4 +1,5 @@
 import { stableReceiptJson as snapshot } from './stable-receipt-json';
+import { preserveShotTakes } from '../services/ShotTakeService';
 import { readShotTake, rehearsalChanges } from '../services/RehearsalChanges';
 import { ScriptReworkReceiptSchema, type ScriptReworkReceipt, type ScriptReworkScope } from '../models/scriptRework';
 import { applyActionRecipe } from '../actions/action-recipe';
@@ -481,9 +482,13 @@ function applyScriptCamera(project: Project, shot: Shot, original: Shot,
   return { project: ProjectSchema.parse(linked), row: { ...written, anchorCoverage } };
 }
 
+// Main supplies this only for an explicitly selected replacement of a missing
+// single original file. This is not part of the renderer or automation request.
+export type MissingDialogueRecording = { shotId: string; dialogueId: string; clipId: string; assetId: string; replacementAssetId: string };
+
 /** The candidate can carry in-memory materials; only selected legal generated content may enter the Project. */
 export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerformancePlan,
-  request: GenesisScriptUpdateRequest): GenesisScriptUpdatePlan {
+  request: GenesisScriptUpdateRequest, missingRecording?: MissingDialogueRecording): GenesisScriptUpdatePlan {
   const source = project.genesisScriptSources?.find(item => item.id === request.sourceId);
   const scope = request.scope;
   const properties = new Set(scope?.properties ?? []);
@@ -817,7 +822,21 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           const line = latestShot.dialogues.find(item => item.id === lineId)!;
           const bound = latestShot.audioClips.find(item => item.id === line.audioClipId);
           const recordedLength = scheduledAudio.endMs - scheduledAudio.startMs;
-          if (bound) {
+          if (bound && missingRecording?.shotId === found && missingRecording.dialogueId === line.id &&
+              missingRecording.clipId === bound.id && missingRecording.assetId === bound.assetId) {
+            if (issues.length || !scope || requestedLine !== line.id || requestedAudio !== missingRecording.replacementAssetId ||
+                line.voiceSplice || line.preparedAudio || requestedAudio === bound.assetId || bound.role !== 'dialogue' ||
+                bound.muted || bound.volume === 0 || recordedLength !== bound.endMs - bound.startMs ||
+                scheduledAudio.offsetMs !== bound.offsetMs || !within(bound.startMs, bound.endMs))
+              throw new Error('补录必须保留原对白时段，且不能覆盖手修或局部换录。');
+            const repaired = dialogues.bindAudio(next, { shotId: found, dialogueId: line.id, assetId: requestedAudio,
+              preserveClipSettings: true, sourceStartMs: scheduledAudio.offsetMs, sourceEndMs: scheduledAudio.offsetMs + recordedLength });
+            const checked = shotAt(repaired, found)?.dialogues.find(item => item.id === lineId);
+            if (checked?.audioClipId !== bound.id || checked.startMs !== line.startMs || checked.endMs !== line.endMs)
+              throw new Error('补录会改变现有轨道或字幕时段，请在对白工具核对。');
+            next = repaired;
+            applied = true;
+          } else if (bound) {
             if (bound.assetId !== requestedAudio || bound.offsetMs !== scheduledAudio.offsetMs ||
                 bound.endMs - bound.startMs !== recordedLength)
               throw new Error('本句已有正式录音，未覆盖；请用对白工具明确替换。');
@@ -1191,7 +1210,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     next = ProjectSchema.parse({ ...next, updatedAt: new Date().toISOString(),
       genesisScriptSources: project.genesisScriptSources!.map(item => item.id === source.id ? nextSource : item) });
   }
-  return result(next);
+  return result(missingRecording ? preserveShotTakes(project, next) : next);
 }
 
 export function applyGenesisScriptUpdate(current: Project, plan: GenesisScriptUpdatePlan): Project {

@@ -1,8 +1,11 @@
+import { lstat } from 'node:fs/promises';
 import type { RoughCutPropFill } from '../../domain/models/genesisScriptSource';
+import type { AudioClip, Dialogue, Shot } from '../../domain/models';
 import type { Project } from '../../domain/models/project';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import type { ScriptPerformancePlan } from '../../domain/scene/scriptPerformancePlanner';
 import type { SeriesCutGap } from '../../shared/series-production-api';
+import { resolveProjectAssetPath } from './project-asset-path';
 
 export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
   const result: SeriesCutGap[] = [];
@@ -70,25 +73,62 @@ export function roughCutPropBinding(project: Project, gap: SeriesCutGap, fills: 
     layer.source.kind === 'asset' && layer.source.assetId === fill.assetId)) ?? inherited[0];
 }
 
-export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: (id: string) => boolean = () => true,
+export async function roughCutMediaReadable(root: string, relativePath: string): Promise<boolean> {
+  const resolved = await resolveProjectAssetPath(root, relativePath);
+  const file = resolved && await lstat(resolved).catch(() => null);
+  return !!file && file.isFile() && file.size > 0;
+}
+
+export async function roughCutVoiceFileMissing(root: string, relativePath: string): Promise<boolean> {
+  try { await resolveProjectAssetPath(root, relativePath, { preserveMissingErrors: true }); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+  return false;
+}
+
+export type RoughCutMediaEvidence = ((id: string) => boolean) & { missing?: (id: string) => boolean };
+
+type VoiceEvidence = { state: 'playable' | 'silent' | 'repairable' | 'conflict'; detail?: string; clip?: AudioClip };
+
+export function roughCutVoiceEvidence(project: Project, shot: Shot, line: Dialogue, hasMedia: RoughCutMediaEvidence): VoiceEvidence {
+  const expected = line.voiceSplice?.clips ?? (line.audioClipId ? [{ id: line.audioClipId }] : []);
+  if (!expected.length) return line.preparedAudio
+    ? { state: 'conflict', detail: '已有待用录音，请在对白工具核对。' } : { state: 'silent' };
+  for (const segment of expected) {
+    const clip = shot.audioClips.find(item => item.id === segment.id);
+    if (!clip) return { state: 'conflict', detail: '录音片段已改变，请在对白工具核对。' };
+    if (clip.muted || clip.volume === 0) return { state: 'conflict', detail: '对白音轨已静音或音量为零。' };
+    const media = project.assets.find(asset => asset.id === clip.assetId);
+    if (media?.kind !== 'audio' || typeof media.durationMs !== 'number' || media.metadata?.status === 'error' ||
+      clip.role !== 'dialogue' || clip.endMs <= clip.startMs || clip.endMs > shot.durationMs || clip.offsetMs < 0 ||
+      (!line.voiceSplice && (clip.startMs >= line.endMs || clip.endMs <= line.startMs)) ||
+      clip.offsetMs + clip.endMs - clip.startMs > media.durationMs + 1)
+      return { state: 'conflict', detail: '录音未按有效对白音轨落位。' };
+    if (!hasMedia(media.id)) {
+      const shared = shot.dialogues.some(other => other.id !== line.id &&
+        (other.audioClipId === clip.id || other.voiceSplice?.clips.some(item => item.id === clip.id)));
+      const locked = shot.effectCues?.some(cue => cue.lockedAudioClipIds?.includes(clip.id));
+      if (line.voiceSplice || line.preparedAudio || shared || locked || !hasMedia.missing?.(media.id))
+        return { state: 'conflict', detail: line.voiceSplice || shared
+          ? '部分录音不可用，请在对白工具核对，保留其他录音。' : '录音当前不可用，请在对白工具核对。' };
+      return { state: 'repairable', detail: '原录音文件不可用，可补录本句。', clip };
+    }
+  }
+  return { state: 'playable' };
+}
+
+export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: RoughCutMediaEvidence = () => true,
   fills: readonly RoughCutPropFill[] = []) {
   return gaps.flatMap((gap): SeriesCutGap[] => {
     const shot = gap.shotId && project.shots.find(item => item.id === gap.shotId);
     if (!shot) return [{ ...gap, status: 'unchecked', shotId: undefined, layerId: undefined, dialogueId: undefined }];
     if (gap.kind === 'voice' && gap.dialogueId) {
       const line = shot.dialogues.find(item => item.id === gap.dialogueId);
-      const clip = line?.audioClipId && shot.audioClips.find(item => item.id === line.audioClipId);
       if (!line) return [{ ...gap, status: 'unchecked', dialogueId: undefined }];
-      const media = clip ? project.assets.find(asset => asset.id === clip.assetId && asset.kind === 'audio' && hasMedia(asset.id)) : undefined;
-      const valid = clip && media?.kind === 'audio' && typeof media.durationMs === 'number' &&
-        clip.role === 'dialogue' && clip.endMs > clip.startMs && clip.startMs < line.endMs &&
-        clip.endMs > line.startMs && clip.endMs <= shot.durationMs && clip.offsetMs >= 0 &&
-        clip.offsetMs + clip.endMs - clip.startMs <= media.durationMs + 1;
-      if (clip && valid && !clip.muted && clip.volume > 0) return [];
-      // Attached media, but muted or not valid in the native dialogue clock, is not a playable line.
-      const detail = clip && (clip.muted || clip.volume === 0) ? '对白音轨已静音或音量为零。' :
-        clip && !valid ? '录音未按有效对白音轨落位。' : undefined;
-      return [{ ...gap, label: line.text.slice(0, 500), status: detail || line.preparedAudio ? 'decision' : 'silent-draft', detail }];
+      const evidence = roughCutVoiceEvidence(project, shot, line, hasMedia);
+      if (evidence.state === 'playable') return [];
+      return [{ ...gap, label: line.text.slice(0, 500),
+        status: evidence.state === 'silent' ? 'silent-draft' : evidence.state === 'repairable' ? 'missing' : 'decision',
+        detail: evidence.detail }];
     }
     if (gap.kind === 'prop' || gap.kind === 'background' || gap.kind === 'cast') {
       const target = normalizeSceneResourceName(gap.label);

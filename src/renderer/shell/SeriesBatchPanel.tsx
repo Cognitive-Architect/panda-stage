@@ -186,6 +186,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             <option value="">选择本次修改的一句对白</option>
             {selectedShot.dialogues.map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
           </select></label>}
+          {selectedDialogue?.recordingIssue && <p>{selectedDialogue.recordingIssue}</p>}
           {selectedDialogue && !selectedDialogue.hasRecording && <label>补录音频<select value={recording}
             onChange={event => setRecording(event.target.value)}>
             <option value="">不附录音</option>

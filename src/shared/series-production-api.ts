@@ -102,7 +102,7 @@ const EpisodeResult = z.strictObject({
 export const SeriesEpisodeEditingSchema = z.strictObject({
   episodeId: z.uuid(), savedAt: z.string(), sourceId: z.uuid().optional(),
   shots: z.array(z.strictObject({ id: z.uuid(), name: z.string(), dialogues: z.array(z.strictObject({
-    id: z.uuid(), text: z.string(), hasRecording: z.boolean(),
+    id: z.uuid(), text: z.string(), hasRecording: z.boolean(), recordingIssue: z.string().max(500).optional(),
   })) })),
   recordings: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
 });
