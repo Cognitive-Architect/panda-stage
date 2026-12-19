@@ -89,7 +89,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
       {finding.actualOffsetMs !== undefined && ' · 排程偏移 ' + finding.actualOffsetMs + ' ms，预期 ' + finding.expectedOffsetMs + ' ms'}
       {jump && <Button variant="secondary" onClick={() => jump({
         timeMs: finding.timeMs, layerIds: finding.layerIds, clipId: finding.clipId,
-      })}>回跳</Button>}
+        ...(finding.boneId && { boneId: finding.boneId }),
+      })}>{finding.boneId ? '定位支撑帧' : '回跳'}</Button>}
     </li>)}</ul>
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
@@ -514,7 +515,8 @@ export function RehearsalObservationControls({
           {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length > 0 && ' · 含未查范围（见留档）'}
           {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
-              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source }, receipt.revision, entry.candidateId)}>回跳</Button>}
+              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
+                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
         </p>)}
       </details>)}
     </details> : null}

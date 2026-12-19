@@ -51,11 +51,11 @@ export const RehearsalAuditFindingSchema = z.strictObject({
   code: z.enum(['off-canvas', 'invisible-layer', 'missing-asset', 'parent-fallback', 'layer-overlap', 'support-drift', 'contact-sound-clock']),
   evidence: z.enum(['geometry', 'world-support', 'authored-clock']),
   frame: Frame, timeMs: z.int().nonnegative(), layerIds: z.array(z.uuid()).max(2),
-  clipId: z.uuid().optional(), message: z.string(), firstCertainInRange: z.boolean(),
+  clipId: z.uuid().optional(), boneId: z.uuid().optional(), message: z.string(), firstCertainInRange: z.boolean(),
   distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
 });
 export type RehearsalAuditFinding = z.infer<typeof RehearsalAuditFindingSchema>;
-export const RehearsalAuditLocatorSchema = RehearsalAuditFindingSchema.pick({ timeMs: true, layerIds: true, clipId: true })
+export const RehearsalAuditLocatorSchema = RehearsalAuditFindingSchema.pick({ timeMs: true, layerIds: true, clipId: true, boneId: true })
   .extend({ source: AuthoredReviewSourceSchema.optional() });
 export type RehearsalAuditLocator = z.infer<typeof RehearsalAuditLocatorSchema>;
 const PixelChange = z.strictObject({

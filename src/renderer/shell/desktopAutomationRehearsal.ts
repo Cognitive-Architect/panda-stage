@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
+import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
@@ -1588,7 +1588,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             return { ok: false, code: 'REVISION_CONFLICT', message: '观察版本已变化，请重新观察该候选。' };
           }
           const shot = preview.shots.find(row => row.id === action.shotId);
-          if (!shot || location.timeMs >= shot.durationMs || location.layerIds.some(id => !shot.layers.some(row => row.id === id)) ||
+          if (!shot || auditBoneLocation(preview, shot, location) === 'unavailable' || location.timeMs >= shot.durationMs || location.layerIds.some(id => !shot.layers.some(row => row.id === id)) ||
               (location.clipId && !shot.audioClips.some(row => row.id === location.clipId)) ||
               (location.source && !matchesAuditNoteSource(shot, location.timeMs, location.source, location.layerIds[0]))) {
             return { ok: false, code: 'COMMAND_FAILED', message: '该候选中没有相同的帧或对象，请重新观察。' };

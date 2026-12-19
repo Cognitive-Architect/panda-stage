@@ -3,8 +3,8 @@ import { expect, it } from 'vitest';
 import { CharacterBoneService, CharacterEndEffectorLockService, evaluatedLayerWorldMatrix } from '../../../src/domain';
 import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { multiplyAffineMatrices } from '../../../src/shared/affine-matrix';
-import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
-import { groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
+import { adaptiveCharacterOf, buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
+import { auditBoneLocation, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
 import { RehearsalAuditReportSchema } from '../../../src/shared/rehearsal-observation-audit';
 import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { buildProject, IDS } from './testProject';
@@ -31,7 +31,7 @@ it('reports the first exact retained hint across chunks without converting camer
     outsideSelection: [{ startFrame: 0, endFrame: 19 }, { startFrame: 39, endFrame: 99 }],
     findings: [
       { code: 'off-canvas', frame: 32, evidence: 'geometry', firstCertainInRange: true },
-      { code: 'support-drift', frame: 32, evidence: 'world-support', distance: 250, firstCertainInRange: true },
+      { code: 'support-drift', frame: 32, evidence: 'world-support', boneId, distance: 250, firstCertainInRange: true },
     ],
   });
   expect(audit(samples.map(row => ({ ...row, support: { x: 100, y: 900 } })))).toMatchObject({
@@ -70,6 +70,19 @@ it('does not report a genuinely planted adaptive foot as drifting when the actor
   expect(Math.hypot(rig.clipCenter.x, rig.clipCenter.y)).toBeGreaterThan(1);
   const { leftFoot, leftThigh, leftShin } = LEG_PAIR_BONE_IDS;
   const address = { shotId: rig.shotId, layerId: rig.layerId, timeMs: 0 };
+  const shot = rig.project.shots.find(row => row.id === rig.shotId)!;
+  const locator = { timeMs: 0, layerIds: [rig.layerId], boneId: leftFoot };
+  expect(auditBoneLocation(rig.project, shot, locator)).toBe('native');
+  expect(auditBoneLocation(rig.project, shot, { ...locator, boneId: randomUUID() })).toBe('unavailable');
+  expect(auditBoneLocation(rig.project, shot, { ...locator, clipId: randomUUID() })).toBe('unavailable');
+  const character = adaptiveCharacterOf(rig.project, rig.characterId);
+  const donorId = randomUUID();
+  const borrowed = { ...shot, layers: shot.layers.map(layer => layer.id === rig.layerId ? {
+    ...layer, characterAppearance: { rig: { parts: character.parts, sourceRootTransform: character.sourceRootTransform,
+      bones: character.bones!.map(bone => bone.id === leftFoot ? { ...bone, id: donorId } : bone) } },
+  } : layer) };
+  expect(auditBoneLocation(rig.project, borrowed, { ...locator, boneId: donorId })).toBe('borrowed');
+  expect(auditBoneLocation(rig.project, borrowed, locator)).toBe('unavailable');
   const bones = new CharacterBoneService();
   const bent = bones.applyBonePose(
     bones.applyBonePose(rig.project, { ...address, boneId: leftThigh, autoKey: false }, { 'transform.rotationDeg': 25 }),

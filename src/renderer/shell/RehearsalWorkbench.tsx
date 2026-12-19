@@ -2,7 +2,7 @@ import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
-import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
+import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -200,7 +200,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       return;
     }
     const target = current.project.shots.find(item => item.id === shotId);
-    if (!target || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
+    const bone = target && auditBoneLocation(current.project, target, finding);
+    if (!target || bone === 'unavailable' || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
         (finding.clipId && !target.audioClips.some(clip => clip.id === finding.clipId)) ||
         (finding.source && !matchesAuditNoteSource(target, finding.timeMs, finding.source, finding.layerIds[0]))) {
       setError('当前时间轴没有同一位置或对象。'); return;
@@ -218,8 +219,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       }
     }
     else if (finding.clipId) audioClipSelectionStore.select(finding.clipId);
-    else if (finding.layerIds[0]) selectionStore.select(finding.layerIds[0]);
+    else if (finding.layerIds[0]) {
+      selectionStore.select(finding.layerIds[0]);
+      if (finding.boneId && bone === 'native') selectionStore.selectBone(finding.boneId);
+    }
     timelineUiStore.seek(finding.timeMs, target.durationMs);
+    if (bone === 'borrowed') {
+      setError('已定位到图层和画格。该骨点来自借用骨架，当前检查器不能直接编辑这根骨骼。');
+      return;
+    }
     onClose();
   }
 
