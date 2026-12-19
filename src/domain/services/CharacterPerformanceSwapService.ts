@@ -379,7 +379,7 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
       if ((toWhole || geometryChanges) && !originalArt) {
           const relevant = events.filter((event): event is RigEvent => event.layerId === layer.id && isRigEvent(event));
           const paused = new Set(relevant.map(({ id }) => id));
-          const suspended = suspendRig(originalRig, layer, relevant, summary);
+          const suspended = suspendRig(originalRig, next, relevant, summary);
           events = events.filter(event => !paused.has(event.id));
           relevant.forEach(event => { if (event.type === 'character-action') pausedActionIds.add(event.id); });
           swapped.add(layer.id);

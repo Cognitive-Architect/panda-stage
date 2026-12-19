@@ -1,3 +1,4 @@
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1337,4 +1338,20 @@ it('R03-B counts only built-in faces drawn on actual short-range export frames',
   expect(genesisExportSummary(twoShots, new Set([secondId]), { layerId: r2 }).faces).toBe(1);
   expect(genesisExportSummary(twoShots, undefined, { layerId: r2 }).faces).toBe(0);
   expect(genesisExportSummary(twoShots, undefined, { layerId: r2, fps: 60 }).faces).toBe(1);
+});
+
+it('plans a whole-image replacement without mutating a fresh unanimated rig occurrence', () => {
+  const fixture = buildBoneFixture();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    assets: fixture.project.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) });
+  const input = { characterId: fixture.characterId, rigAppearance: 'whole' as const,
+    scope: { kind: 'instance' as const, shotId: fixture.shotId, layerId: fixture.layerId },
+    choices: [{ slot: { kind: 'whole' as const }, assetId: project.assets.find(asset => asset.kind === 'image')!.id }] };
+  const before = JSON.stringify(project);
+  const result = planCharacterAppearance(project, input);
+  expect(JSON.stringify(project)).toBe(before);
+  expect(result.affectedLayers).toBe(1);
+  expect(result.project.shots.find(shot => shot.id === fixture.shotId)?.layers.find(layer => layer.id === fixture.layerId)
+    ?.characterAppearance?.rigless).toMatchObject({ assetId: input.choices[0]!.assetId });
+  expect(planCharacterAppearance(project, input).affectedLayers).toBe(1);
 });
