@@ -39,7 +39,8 @@ export function planKneeAudition(project: Project, shotId: string, raw: KneeAudi
   if ((project.editorialSequences ?? []).flatMap(row => row.occurrences.filter(ref => ref.shotId === shot.id)).length > 1 ||
     project.shotTakes?.some(row => row.shotId === shot.id)) throw new Error('镜头被不同出镜或演法共用；先另留一个镜头，再只改这次出镜。');
   const at = frameTimeMs(input.frame), before = frameTimeMs(input.frame - 1), after = frameTimeMs(input.frame + 1);
-  if (after > lastValidFrameTime(shot.durationMs)) throw new Error('试演需要屈膝点前后各一帧。');
+  const lastFrame = lastValidFrameTime(shot.durationMs);
+  if (at > lastFrame) throw new Error('所选帧超出镜头范围。');
   const rig = resolveEffectiveRig(original, layer);
   const knee = activeRiglessAppearance(original, layer) ? undefined : rigKnee(rig, input.side);
   const candidates = project.characters.flatMap(other => {
@@ -79,6 +80,7 @@ export function planKneeAudition(project: Project, shotId: string, raw: KneeAudi
   const rest = probe(project, at);
   if (rest?.screening) return approximate('前层长裙或披风的范围覆盖膝部，不能把遮挡处当成已确认的关节补图。');
   if (!rest) return approximate('选定帧的小腿或大腿不可见、缺图或依赖降级，无法做可信屈膝比较。');
+  if (input.frame === 0 || after > lastFrame) return approximate('这一帧没有完整的前后帧，不能验证屈膝；仍可选替代姿势或独立占位。');
   const audition = (state: Project) => {
     const address = (timeMs: number) => ({ shotId, layerId: layer.id, boneId: knee.joint.id, timeMs, autoKey: true as const });
     const initial = characterBonePoseValues(state, address(at))['transform.rotationDeg'];
@@ -153,10 +155,12 @@ export function planKneePlaceholder(project: Project, shotId: string, input: Kne
   if (audition.status !== 'approximate') throw new Error('此试演已有可检查的关节，不用占位替代。');
   if (x < 0 || y < 0 || x > project.width || y > project.height) throw new Error('占位坐标必须在舞台范围内。');
   const shot = project.shots.find(row => row.id === shotId)!;
+  const startMs = frameTimeMs(input.frame);
+  if (startMs >= shot.durationMs) throw new Error('播放头在镜头结束点，不能放置可见占位。请移到前一帧。');
+  const endMs = Math.min(frameTimeMs(input.frame + 1), shot.durationMs);
   const { project: withImage, layer } = new LayerService().createFromAsset(project, shotId, {
     version: 2, type: 'asset-image', assetId, position: { x, y },
   });
-  const startMs = frameTimeMs(input.frame), endMs = frameTimeMs(input.frame + 1);
   const visibility = (time: number, visible: boolean) => ({
     id: crypto.randomUUID(), type: 'visibility' as const, layerId: layer.id, visible, startMs: time, endMs: time,
   });

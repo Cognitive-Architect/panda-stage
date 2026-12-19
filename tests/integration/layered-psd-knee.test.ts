@@ -1,3 +1,4 @@
+import { planKneeAudition, planKneePlaceholder } from '../../src/domain/services/KneeAuditionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { randomUUID } from 'node:crypto';
@@ -166,6 +167,29 @@ it('reads a real layered PSD, imports native original-position parts and safely 
     const onFrame = (frame: number) => evaluateShotAtTime(reopenedShot, frameTimeMs(frame), reopenedPlacement).layers
       .find(row => row.id === placeholderLayerId)?.visible ?? false;
     expect([onFrame(7), onFrame(8), onFrame(9)]).toEqual([false, true, false]);
+    const offGrid = new ShotService().setDuration(reopened, shotId, 3001);
+    for (const frame of [0, 72]) {
+      const input = { layerId: absent.layerId, side: 'L' as const, bendDegrees: 32, frame };
+      expect(planKneeAudition(reopened, shotId, input)).toMatchObject({ status: 'approximate', frame, preservesTiming: true });
+      expect(planKneeAudition(reopened, shotId, { ...input, layerId: source.layerId }))
+        .toMatchObject({ status: 'approximate', frame, reason: expect.stringContaining('前后帧') });
+      const boundary = planKneePlaceholder(offGrid, shotId, input, { assetId: a.id, x: 420, y: 300 });
+      const boundaryShot = boundary.project.shots.find(row => row.id === shotId)!;
+      const visible = (timeMs: number) => evaluateShotAtTime(boundaryShot, timeMs, boundary.project).layers
+        .find(row => row.id === boundary.layerId)?.visible;
+      expect(visible(frameTimeMs(frame))).toBe(true);
+      expect(visible(frameTimeMs(frame === 0 ? 1 : frame - 1))).toBe(false);
+      expect(boundaryShot.layers.filter(row => row.id !== boundary.layerId)).toEqual(originalShot.layers);
+      const extended = new ShotService().setDuration(boundary.project, shotId, 3200);
+      const extendedShot = extended.shots.find(row => row.id === shotId)!;
+      expect(evaluateShotAtTime(extendedShot, frameTimeMs(frame + 1), extended).layers
+        .find(row => row.id === boundary.layerId)?.visible).toBe(false);
+    }
+    expect(() => planKneePlaceholder(reopened, shotId, { layerId: absent.layerId, side: 'L', bendDegrees: 32, frame: 72 },
+      { assetId: a.id, x: 420, y: 300 })).toThrow('镜头结束点');
+    expect(() => planKneeAudition(reopened, shotId, { layerId: absent.layerId, side: 'L', bendDegrees: 32, frame: 73 }))
+      .toThrow('超出镜头');
+
 
   } finally {
     editor.clear();
