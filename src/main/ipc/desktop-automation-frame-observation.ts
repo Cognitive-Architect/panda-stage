@@ -311,7 +311,8 @@ type Batch = {
   soundtrackCancellation?: AbortController;
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
-  id: string; signature: string; revision: number; scope: { root: string; session: ObservationCommand['session'] }; status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  id: string; signature: string; revision: number; scope: { root: string; session: ObservationCommand['session']; setId: string; shotId: string };
+  replacesJobId?: string; replacedByJobId?: string; status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   assessment: { id: string; version: number; label: string; job?: Job; error?: string; diffFromFirst?: Difference }[];
   cancelling: boolean; completion?: Promise<void>; expiry?: ReturnType<typeof setTimeout>;
   frozenMedia: FrozenObservationMedia; cancelPreparation?: (id: string) => void;
@@ -589,6 +590,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     ...(waiting.has(batch) && { queued: true }),
+    ...(batch.replacesJobId && { replacesJobId: batch.replacesJobId }),
+    ...(batch.replacedByJobId && { replacedByJobId: batch.replacedByJobId }),
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
       ? retained.get(row.id)?.size === batch.continuousFrames?.length
       : row.job?.status === 'completed').length,
@@ -992,7 +995,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('INVALID_REQUEST', 'The batch exceeds the observation pixel budget; reduce output size or samples.');
     }
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
-    const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, scope: { root: projectRoot, session }, status: 'running', cancelling: false,
+    const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes)),
     };
@@ -1019,12 +1022,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
       batch.reusableRenderScope = hash([{ ...action, jobId: undefined, candidateIds: undefined,
         continuous: { ...action.continuous, startFrame: undefined, endFrame: undefined,
-          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined, previewInitialPlayback: undefined } },
+          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined,
+          previewInitialPlayback: undefined, replaceQueuedJobId: undefined } },
         session, projectRoot, baseline.dirty, baseline.project.fps]);
       batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
       batch.frozenRequest = hash([{ ...action, jobId: undefined,
-        continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined } }, session, projectRoot, variants]);
-      if (action.continuous.retryOf && (!previousBatch || previousBatch.status === 'running' ||
+        continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined, replaceQueuedJobId: undefined } }, session, projectRoot, variants]);
+      if (action.continuous.retryOf && (!previousBatch || previousBatch.status === 'running' || previousBatch.replacedByJobId ||
           previousBatch.frozenRequest !== batch.frozenRequest)) {
         return fail('INVALID_REQUEST', '原观察已不可重取，或镜头、修订、候选及范围不一致。');
       }
@@ -1052,6 +1056,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '原观察没有可复用的重叠画格，或候选身份不匹配。');
       }
     }
+    const replaceQueuedId = action.continuous?.replaceQueuedJobId;
+    const replaced = replaceQueuedId ? batches.get(replaceQueuedId) : undefined;
+    if (replaceQueuedId && (!replaced || !waiting.has(replaced) ||
+        !matchesObservationScope(replaced, projectRoot, session, action.expectedRevision) ||
+        replaced.scope.setId !== action.setId || replaced.scope.shotId !== action.shotId ||
+        replaced.audit || replaced.alignment || batch.audit || batch.alignment || previousBatch)) {
+      return fail('INVALID_REQUEST', '只能替代同一镜头、版本和排练组中仍在等待的普通观察；原任务未更改。');
+    }
+    // Count both receipts before touching either. A rejected admission must
+    // never discard the existing task, and its old ID remains queryable.
     if (!makeRoom(variants.length, undefined, previousBatch)) {
       return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     }
@@ -1072,6 +1086,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           row.soundtrack = sound;
         }
       }
+    }
+    if (replaced && cancelWaiting(replaced)) {
+      replaced.replacedByJobId = batch.id;
+      batch.replacesJobId = replaced.id;
     }
     batches.set(batch.id, batch);
     batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {

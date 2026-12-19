@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeF
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
+import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../../src/domain';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
@@ -426,6 +426,58 @@ describe('formal desktop frame observation', () => {
     const geometry = reply.geometry as { reach: { observations: { protrusionPx: number }[] } };
     for (const row of geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
     expect(render).not.toHaveBeenCalled();
+  });
+
+  it('explicitly replaces only a queued observation in the same rehearsal scope', async () => {
+    await fixture(async ({ request, root, observation, result, renderer, renders, readProject }) => {
+      const setId = '10000000-0000-4000-8000-000000000125';
+      const newId = '10000000-0000-4000-8000-000000000126';
+      const otherSet = '10000000-0000-4000-8000-000000000127';
+      const variants = (id: string) => [{ id, version: 1, label: '原版', changes: [] }];
+      const action = {
+        kind: 'observe' as const, setId, shotId: request.shotId, expectedRevision: request.expectedRevision,
+        jobId: secondJobId, candidateIds: [setId], output: request.output,
+        continuous: { startFrame: 20, endFrame: 20 },
+      };
+      let unblock!: () => void;
+      let markActive!: () => void;
+      const active = new Promise<void>(resolve => { markActive = resolve; });
+      const gate = new Promise<void>(resolve => { unblock = resolve; });
+      const renderOriginal = renderer.renderFrame;
+      renderer.renderFrame = async incoming => {
+        markActive();
+        await gate;
+        return renderOriginal(incoming);
+      };
+      try {
+        expect(observation.request(request, root).ok).toBe(true);
+        await active;
+        expect(data(observation.requestRehearsal(action, request.session, root, variants(setId))))
+          .toMatchObject({ status: 'running', queued: true });
+        const replacement = { ...action, jobId: newId,
+          continuous: { startFrame: 21, endFrame: 21, replaceQueuedJobId: secondJobId } };
+        const envelope = { name: 'rehearsal', session: request.session, action: replacement };
+        expect(DesktopAutomationSocketCommandSchema.safeParse(envelope).success).toBe(true);
+        expect(DesktopAutomationSocketCommandSchema.safeParse({ ...envelope, action: {
+          ...replacement, continuous: { ...replacement.continuous, reuseOf: secondJobId },
+        } }).success).toBe(false);
+        expect(observation.requestRehearsal({ ...replacement, setId: otherSet, candidateIds: [otherSet] },
+          request.session, root, variants(otherSet))).toMatchObject({ ok: false });
+        expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId })))
+          .toMatchObject({ status: 'running', queued: true });
+        const accepted = data(observation.requestRehearsal(replacement, request.session, root, variants(setId)));
+        expect(accepted).toMatchObject({ jobId: newId, queued: true, replacesJobId: secondJobId });
+        expect(data(observation.requestRehearsal(replacement, request.session, root, variants(setId)))).toEqual(accepted);
+        expect(await result(secondJobId)).toMatchObject({ status: 'cancelled', replacedByJobId: newId });
+        expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running' });
+        unblock();
+        expect(await result(newId)).toMatchObject({ status: 'completed', completedCandidates: 1 });
+        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251, frameTimeMs(21, readProject().fps)]);
+      } finally {
+        unblock();
+        await observation.whenSettled(newId);
+      }
+    });
   });
 
   it('returns changing formal layer and camera trajectories without pixels while a PNG job owns the renderer', async () => {

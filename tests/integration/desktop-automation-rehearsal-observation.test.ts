@@ -79,6 +79,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   const before = editorProjectStore.getSnapshot()!;
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 4 };
+  let reserveExportOnObserve: string | undefined;
+  let reservedExportId: string | undefined;
   const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     const result = executeDesktopAutomation(request, () => false);
@@ -86,6 +88,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       hasProject: true, dirty: false, paused: false, busy: false,
       navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
     };
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'observe' &&
+        request.command.action.jobId === reserveExportOnObserve) reservedExportId = reserveExportOnObserve;
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
   } };
   let loaded: ExportLoadFormalRequest;
@@ -156,7 +160,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       byteLength: png.length, bytes: Uint8Array.from(png) };
   });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
-    frameObservation: observation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    frameObservation: observation, exportJobs: { has: id => id === reservedExportId, request: vi.fn(), inspect: vi.fn(),
+      cache: vi.fn(), whenCopySettled: vi.fn(), whenPrepared: vi.fn(), whenExportSettled: vi.fn() }, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   const jobId = randomUUID();
   const retryId = randomUUID();
   try {
@@ -398,6 +403,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         status: 'partial', completedCandidates: 1, playbackAvailable: false, sheetError: '暂时无法生成同步播放，可以重新生成。',
       } });
     }
+    const collidedJobId = randomUUID();
+    reserveExportOnObserve = collidedJobId;
+    await expect(run('rehearsal', { session, action: { ...continuousAction, jobId: collidedJobId,
+      continuous: { startFrame: 20, endFrame: 22, replaceQueuedJobId: continuousId },
+    } })).rejects.toThrow('This jobId belongs to another command.');
+    expect(observation.has(collidedJobId)).toBe(false);
+    reserveExportOnObserve = reservedExportId = undefined;
     const workBeforePriority = renderedTimes.length;
     const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
       continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27], previewInitialPlayback: true } };

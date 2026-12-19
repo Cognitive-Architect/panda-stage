@@ -2380,6 +2380,12 @@ export async function startDesktopAutomation(options: {
                 parsed.data.revision !== action.expectedRevision) {
               return failure('COMMAND_FAILED', 'The Editor did not return a verified rehearsal observation scope.');
             }
+            // Renderer verification is asynchronous; an export might acquire
+            // the same public job ID before observation admission.
+            if (options.exportJobs?.has(action.jobId)) return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
+            if (socket.destroyed && action.continuous?.replaceQueuedJobId) {
+              return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
+            }
             return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
           });
         });
