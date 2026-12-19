@@ -25,6 +25,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 import { isBundledGenesisFace } from '../../src/domain/services/genesis-face-art';
 import { renderGenesisActorImages } from '../../src/main/services/genesis-actor-art';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -532,14 +533,20 @@ it('swaps compatible fitted rig Art only in the selected instance without touchi
 it('borrows a foreign image through a read-only candidate and one formal file/appearance transaction', async () => {
   const target = await scene();
   const source = await scene();
-  const project = ProjectSchema.parse({ ...target.project, assets: target.project.assets.filter(asset => asset.id !== target.newWhole.id) });
-  await target.service.save(target.root, project);
+  // Two independently sourced pictures have equal bytes. Approval is for the
+  // target-local A only and may not be inherited by the selected source B.
+  expect(target.newWhole.sha256).toBe(source.newWhole.sha256);
+  const version = target.newWhole.sha256!;
+  await target.service.save(target.root, recordPartSourceEvidence(target.project, target.newWhole.id, version,
+    { use: 'project-use', decision: 'allowed', basis: '仅本工程原图的使用许可' }));
+  const project = (await target.service.openReadOnly(target.root)).project;
   const context = { projectRoot: target.root, project, baseRevision: 0, openInstanceId: 12 };
-  const snapshot = () => ({ project, revision: 0, openInstanceId: 12 });
+  let active = project, revision = 0;
+  const snapshot = () => ({ project: active, revision, openInstanceId: 12 });
   const { AssetImportService } = await import('../../src/main/services/AssetImportService');
   const importer = new AssetImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot });
   const transfer = new ProjectResourceImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot,
-    appearanceTransactions: { importer, getSavedProject: () => project, settleRecoveredSave: () => true } });
+    appearanceTransactions: { importer, getSavedProject: () => active, settleRecoveredSave: () => true } });
   const targetFiles = await readdir(path.join(target.root, 'assets'));
   const sourceFiles = await readdir(path.join(source.root, 'assets'));
   const selection = await transfer.selectSourceProject({ ...context, forAppearance: true }, source.root);
@@ -566,7 +573,10 @@ it('borrows a foreign image through a read-only candidate and one formal file/ap
   const result = await transfer.applyExternalAppearance(confirmed);
   if (!result.ok) throw new Error(result.message);
   const reopened = (await target.service.openReadOnly(target.root)).project;
-  const imported = reopened.assets.find(asset => asset.sha256 === image.sha256);
+  const imported = reopened.assets.find(asset => asset.sha256 === image.sha256 && asset.id !== target.newWhole.id);
+  expect(imported).toMatchObject({ importedImageOrigin: { projectId: source.project.id, assetId: source.newWhole.id, version } });
+  expect(readImageSourceEvidence(reopened, imported!.id, 'project-use')).toMatchObject({ status: 'unknown' });
+  expect(readImageSourceEvidence(reopened, target.newWhole.id, 'project-use')).toMatchObject({ status: 'allowed' });
   expect(imported?.id).not.toBe(image.id);
   expect(imported?.id).not.toBe(source.newWhole.id);
   expect(reopened.characters).toEqual(project.characters);
@@ -578,6 +588,22 @@ it('borrows a foreign image through a read-only candidate and one formal file/ap
   expect(await readdir(path.join(source.root, 'assets'))).toEqual(sourceFiles);
   expect((await source.service.openReadOnly(source.root)).project).toEqual(source.project);
   expect(await transfer.applyExternalAppearance(confirmed)).toEqual(result);
+
+  active = reopened; revision = result.savedRevision;
+  const current = { ...context, project: active, baseRevision: revision };
+  const again = await transfer.selectSourceProject({ ...current, forAppearance: true }, source.root);
+  if (!again.ok || again.status !== 'selected') throw new Error('Expected refreshed source selection');
+  const sameOrigin = again.appearanceImages!.find(row => row.sha256 === image.sha256)!;
+  const scoped = { ...input, choices: [{ ...input.choices[0]!, assetId: sameOrigin.id }],
+    scope: { ...input.scope, shotId: project.shots[1]!.id, layerId: target.w2 } };
+  const next = { ...current, input: scoped, sourceToken: again.sourceToken };
+  const nextPlan = transfer.planExternalAppearance(next);
+  if (!nextPlan.ok) throw new Error(nextPlan.message);
+  const reused = await transfer.applyExternalAppearance({ ...next, operationId: randomUUID(),
+    input: { ...scoped, legacyFaceChoices: Object.fromEntries(nextPlan.legacyFaces.map(row => [row.sourceAssetId, 'default'])) } });
+  if (!reused.ok) throw new Error(reused.message);
+  expect(reused.project.shots[1]!.layers.find(row => row.id === target.w2)?.characterAppearance?.whole?.assetId).toBe(imported!.id);
+  expect(await readdir(path.join(target.root, 'assets'))).toHaveLength(targetFiles.length + 1);
 });
 
 it('parks a rig during a scoped whole-image swap, preserves the root and voice, then restores after reopening', async () => {

@@ -545,6 +545,11 @@ export class ProjectResourceImportService {
             if (files.some((file, index) => file.sha256 !== selected[index]?.original.sha256)) {
               throw new Error('来源图片已变化，请重新选择。');
             }
+            const imageSourceOrigins = selected.map(({ original }) => {
+              const origin = imageSourceIdentity(session.sourceProject.id, original);
+              if (!origin) throw new Error('来源图片缺少可核实的版本，未换源。');
+              return origin;
+            });
             // Existing project choices and target hashes are verified before staging.
             const local = new Set([...request.input.choices.map(({ assetId }) => assetId),
               ...Object.values(request.input.legacyFaceChoices ?? {}).filter(id => id !== 'default')]);
@@ -563,13 +568,14 @@ export class ProjectResourceImportService {
               candidates: files.map((file, index) => ({ sourcePath: file.sourcePath, declaredMimeType: selected[index]!.original.mimeType })),
             }, {
               openInstanceId: request.openInstanceId, operationId: request.operationId,
-              imageHashes: new Set(files.map(file => file.sha256)), hasCommitted: hasCommit, settleRecoveredSave,
+              imageHashes: new Set(files.map(file => file.sha256)), imageSourceOrigins, hasCommitted: hasCommit, settleRecoveredSave,
               apply: (project, imports) => {
                 const remap = new Map<string, string>();
                 selected.forEach(({ preview, original }, index) => {
                   const result = imports[index];
                   if ((result?.status !== 'imported' && result?.status !== 'duplicate') || result.asset?.kind !== 'image' ||
-                      result.asset.sha256 !== original.sha256 || result.asset.width !== original.width || result.asset.height !== original.height) {
+                      result.asset.sha256 !== original.sha256 || result.asset.width !== original.width || result.asset.height !== original.height ||
+                      !canShareAssetIdentity(project, session.sourceProject, undefined, original, result.asset)) {
                     throw new Error('来源图片的实际内容与预演不符，未换源。');
                   }
                   remap.set(preview.id, result.asset.id);
