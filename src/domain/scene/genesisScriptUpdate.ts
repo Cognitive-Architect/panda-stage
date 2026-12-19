@@ -1210,7 +1210,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     next = ProjectSchema.parse({ ...next, updatedAt: new Date().toISOString(),
       genesisScriptSources: project.genesisScriptSources!.map(item => item.id === source.id ? nextSource : item) });
   }
-  return result(missingRecording ? preserveShotTakes(project, next) : next);
+  // All local rework is scoped to the live take, including a first recording.
+  return result(scope ? preserveShotTakes(project, next) : next);
 }
 
 export function applyGenesisScriptUpdate(current: Project, plan: GenesisScriptUpdatePlan): Project {

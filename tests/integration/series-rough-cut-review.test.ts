@@ -78,7 +78,10 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(review.localProviderCalls).toBe(0);
 
     const ep1Saved = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
-    const edited = await projects.save(ep1Cut.projectRoot, { ...ep1Saved, updatedAt: new Date().toISOString(),
+    const forkedVoice = editShotTake(ep1Saved, gap.shotId!, { kind: 'fork', name: 'B 版首录' });
+    const voiceTakes = forkedVoice.shotTakes!.find(set => set.shotId === gap.shotId)!;
+    const voiceTakeA = voiceTakes.takes.find(take => take.id !== voiceTakes.activeId)!.id;
+    const edited = await projects.save(ep1Cut.projectRoot, { ...forkedVoice, updatedAt: new Date().toISOString(),
       shots: ep1Saved.shots.map((shot, index) => index ? { ...shot, name: '保住这处镜头手改' } : { ...shot,
         dialogues: shot.dialogues.map(line => ({ ...line, text: '手调过的原句' })),
       }) });
@@ -106,6 +109,17 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     await work.command({ kind: 'continue', value: fix }); // Same operation does not duplicate clips.
     await work.settled(batch.batchId);
     expect(await readFile(file)).toEqual(afterBytes);
+    const originalVoiceTake = editShotTake(revised, gap.shotId!, { kind: 'switch', takeId: voiceTakeA });
+    await projects.save(ep1Cut.projectRoot, originalVoiceTake);
+    const reopenedVoiceA = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    expect(reopenedVoiceA.shots[0]!.dialogues[0]!.audioClipId).toBeUndefined();
+    expect(reopenedVoiceA.shots[0]!.audioClips).toEqual([]);
+    await projects.save(ep1Cut.projectRoot,
+      editShotTake(reopenedVoiceA, gap.shotId!, { kind: 'switch', takeId: voiceTakes.activeId }));
+    const reopenedVoiceB = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    expect(reopenedVoiceB.shots[0]!.dialogues).toEqual(revised.shots[0]!.dialogues);
+    expect(reopenedVoiceB.shots[0]!.audioClips).toEqual(revised.shots[0]!.audioClips);
+    expect(reopenedVoiceB.shots[0]!.audioClips[0]!.assetId).toBe(voice.id);
 
     const ep2Saved = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
     await writeFile(path.join(ep2Cut.projectRoot, prop.relativePath), png);
