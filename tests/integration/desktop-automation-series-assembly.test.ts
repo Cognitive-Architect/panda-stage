@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -166,7 +166,7 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
     await writeFile(path.join(officeRoot, 'project.json'), originals[0]!);
     expect(await data({ action: 'observe-assembly', episodeId: 'restaurant', recordId: 'office-cast',
       alternativeIndex: 0, timeMs: selection.contactMs, jobId: randomUUID() }, 'restaurant', true)).toMatchObject({ png: expect.stringMatching(/^data:/) });
-    expect(requestSaved.mock.calls[0]?.[0]).toMatchObject({ shotId: altShotId, root: officeRoot });
+    expect(requestSaved.mock.calls[0]?.[0]).toMatchObject({ shotId: altShotId, root: await realpath(officeRoot) });
     expect(await data({ ...comparison, selection: { ...selection, calibration: { kind: 'table-slam',
       partId: fixture.partIds[0], markId: randomUUID(), humanConfirmed: true } } }, 'restaurant', true)).toMatchObject({
       trial: { status: 'missing', reason: expect.stringContaining('接触标记') },
