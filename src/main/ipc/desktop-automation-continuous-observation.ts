@@ -92,15 +92,19 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
-<label>速度 <select id="speed"><option value="1">原速</option><option value=".5">半速</option><option value=".25">四分之一</option></select></label>
+<label>播放方向 <select id="direction"><option value="forward">正放</option><option value="reverse">倒放</option><option value="bounce">往返</option></select></label>
+<label>速度 <select id="speed"><option value="1">原速</option><option value=".5">半速</option><option value=".25">四分之一</option><option value="custom">自定</option></select></label>
+<label id="custom-speed-control" hidden>倍速 <input id="custom-speed" type="number" min="0.25" max="2" step="any" value="1"></label>
 <label><input type="checkbox" id="loop">循环</label><span id="loop-range" hidden>
 <button id="mark-loop-start" type="button">设起点</button><button id="mark-loop-end" type="button">设终点</button>
 <button id="clear-loop-range" type="button">全段</button> <output id="loop-frames" aria-label="循环范围"></output></span>
 <label>同期声 <select id="listen"></select></label><span id="audio-status" role="status"></span><audio id="audio" preload="metadata"></audio>
 <label>位置 <input id="seek" type="range" min="0" value="0"></label><output id="frame"></output>
 <label><input type="checkbox" id="full">只看原景</label>
-<label id="overlay-control" hidden>同帧叠加 <select id="overlay"><option value="">关闭</option></select></label></header>
-<section id="overlay-pane" hidden aria-label="同帧叠加"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
+<label id="overlay-control" hidden>画面对照 <select id="overlay"><option value="">关闭</option></select></label>
+<label id="comparison-mode-control" hidden>对照方式 <select id="comparison-mode"><option value="overlay">同帧叠加</option>
+<option value="ghost">上一帧残影</option><option value="difference">同帧视觉差异</option></select></label></header>
+<section id="overlay-pane" hidden aria-label="画面对照"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
 <main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
@@ -109,6 +113,11 @@ const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
 const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=byId('overlay-picture'), overlayStatus=byId('overlay-status');
 const loop=byId('loop'), loopRange=byId('loop-range'), loopFrames=byId('loop-frames');
+const direction=byId('direction'), speed=byId('speed'), customSpeed=byId('custom-speed');
+const comparisonMode=byId('comparison-mode'), comparisonModeControl=byId('comparison-mode-control');
+let customRate=1, travel=1, scanOrigin=0, differenceLayer;
+const firstFrame=()=>loop.checked?loopStart:0;
+const playRate=()=>speed.value==='custom'?customRate:Number(speed.value);
 byId('overlay-control').hidden=candidates.length<2;
 byId('clock-mode').hidden=!candidates.some(candidate=>candidate.alignment?.alignedFrames.some(Boolean));
 const alignedView=()=>viewClock.value==='aligned';
@@ -204,25 +213,48 @@ function renderReference(){
 }
 function renderOverlay(){
   overlayPane.hidden=!overlay.value;
+  comparisonModeControl.hidden=overlayPane.hidden;
+  const mode=comparisonMode.value;
+  if(overlayPane.hidden||mode!=='difference')differenceLayer=undefined;
   if(overlayPane.hidden)return;
-  const a=columns[0]?.frames[index], b=columns[Number(overlay.value)]?.frames[index];
+  const column=columns[Number(overlay.value)];
+  const current=column?.frames[index];
+  const ghost=mode==='ghost', diff=mode==='difference';
+  const a=ghost?current:columns[0]?.frames[index], b=ghost?column?.frames[index-1]:current;
   const first=a?.image, second=b?.image;
-  const unavailable=alignedView()?'切回真实时间可叠加同一帧。':
-    !a?.src||!b?.src||a.frameIndex!==b.frameIndex?'缺少同帧原景，不能叠加。':
+  const unavailable=alignedView()?'切回真实时间可核对原景。':
+    !a?.src||!b?.src||(ghost?a.frameIndex-1!==b.frameIndex:a.frameIndex!==b.frameIndex)
+      ?ghost?'缺少相邻原景，不能显示残影。':'缺少同帧原景，不能对照。':
     !first?.complete||!second?.complete||!first.naturalWidth||!first.naturalHeight||!second.naturalWidth||!second.naturalHeight
       ?'正在读取画格或画格不可用。':
-    first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight?'原景尺寸不同，不能叠加。':'';
+    first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight?'原景尺寸不同，不能对照。':'';
   overlayPicture.hidden=!!unavailable;overlayStatus.hidden=!unavailable;overlayStatus.textContent=unavailable;
   if(unavailable)return;
+  overlayPicture.setAttribute('aria-label',ghost?'当前帧与所选版上一帧残影':diff?'首版与选中版同帧视觉差异':'首版与选中版叠加原景');
   const width=first.naturalWidth,height=first.naturalHeight;
   if(overlayPicture.width!==width)overlayPicture.width=width;
   if(overlayPicture.height!==height)overlayPicture.height=height;
   const context=overlayPicture.getContext('2d');
   context.clearRect(0,0,width,height);
+  if(diff){
+    // Flatten both on the same background then visualize absolute RGB
+    // differences. No pixel read-back of file:// images or synthetic counts.
+    differenceLayer??=create('canvas');
+    if(differenceLayer.width!==width)differenceLayer.width=width;
+    if(differenceLayer.height!==height)differenceLayer.height=height;
+    const layer=differenceLayer.getContext('2d');
+    layer.fillStyle=context.fillStyle='#101115';
+    layer.fillRect(0,0,width,height);layer.drawImage(second,0,0);
+    context.fillRect(0,0,width,height);context.drawImage(first,0,0);
+    context.globalCompositeOperation='difference';
+    try{context.drawImage(differenceLayer,0,0);}finally{context.globalCompositeOperation='source-over';}
+    return;
+  }
   context.drawImage(first,0,0);
-  context.globalAlpha=.5;
+  context.globalAlpha=ghost ? .32 : .5;
   try{context.drawImage(second,0,0);}finally{context.globalAlpha=1;}
 }
+
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
@@ -259,16 +291,24 @@ function invalidateClock(){
 function startClock(epoch,position=index){
   if(!playing||epoch!==audioEpoch)return;
   start=position;clock=performance.now();
+  // Re-anchor after a speed/range change without flipping the current leg.
+  const lower=firstFrame(), span=lastFrame()-lower;
+  scanOrigin=travel===1?index-lower:2*span-(index-lower);
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
 function selectedSound(position){
   const candidate=Number(listen.value);
+  const recorded=candidates[candidate];
+  // A known unusable opening track stays muted in this window. A clip that
+  // legitimately starts only in the verified tail can still enter at its cue.
+  if(recorded?.audioError&&!recorded.audioSrc)return recorded;
   return (tailAudio&&position>=openingLength?tailAudio:candidates)[candidate];
 }
 function syncAudio(){
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
+  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';startClock(epoch);return;}
   if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
   if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
@@ -279,7 +319,7 @@ function syncAudio(){
   }
   audioStatus.textContent='';
   if(audio.getAttribute('src')!==src)audio.src=src;
-  audio.playbackRate=Number(byId('speed').value);
+  audio.playbackRate=playRate();
   audio.currentTime=index/fps;
   if(!playing)return;
   // The media promise settles when playback actually starts, not just
@@ -335,10 +375,32 @@ function holdFrontier(){
   index=length-1;heldAtFrontier=true;invalidateClock();render();
   audioStatus.textContent='正在补齐后续画格…';
 }
+function scan(epoch,steps){
+  const lower=firstFrame(), upper=lastFrame(), span=upper-lower;
+  if(span<=0){move(lower);return;}
+  let next;
+  if(direction.value==='reverse'){
+    next=start-steps;
+    if(next<lower){
+      if(!loop.checked){move(lower);return;}
+      const frames=span+1;
+      next=upper-((lower-1-next)%frames);
+    }
+  }else{
+    const end=2*span, distance=scanOrigin+steps;
+    if(distance>end&&!loop.checked){move(lower);return;}
+    const phase=distance%end;
+    travel=phase<span?1:-1;
+    next=phase<=span?lower+phase:upper-(phase-span);
+  }
+  if(next!==index){index=next;render();}
+  scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
+}
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
-  const delta=(now-clock)*fps/1000*Number(byId('speed').value);
+  const delta=(now-clock)*fps/1000*playRate();
+  if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
   const audible=!alignedView()&&audio.hasAttribute('src');
   // Follow the media clock when it drifts. Never seek over a slow audio buffer.
   let offset=Math.floor(start+delta);
@@ -381,10 +443,14 @@ function tick(now,epoch){
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
-  if(awaitingTail&&!loop.checked&&index===lastFrame()){
+  if(direction.value==='forward'&&awaitingTail&&!loop.checked&&index===lastFrame()){
     playing=true;play.textContent='暂停';holdFrontier();return;
   }
-  if(loop.checked ? index<loopStart||index>=lastFrame() : index===lastFrame())index=loop.checked?loopStart:0;
+  const lower=firstFrame(), upper=lastFrame();
+  if(direction.value==='reverse'&&(index<=lower||index>upper))index=upper;
+  if(direction.value==='bounce'&&(index<lower||index>upper))index=lower;
+  if(direction.value==='forward'&&(index<lower||index>=upper))index=lower;
+  travel=index===upper?-1:1;
   playing=true;play.textContent='暂停';render();syncAudio();
 };
 function setLoopBoundary(edge){
@@ -403,7 +469,10 @@ loop.onchange=()=>{
   renderLoop();
   if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
     heldAtFrontier=false;index=loopStart;render();syncAudio();
-  }else render();
+  }else{
+    render();
+    if(playing&&direction.value!=='forward')syncAudio();
+  }
 };
 byId('mark-loop-start').onclick=()=>setLoopBoundary('start');
 byId('mark-loop-end').onclick=()=>setLoopBoundary('end');
@@ -412,7 +481,19 @@ byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>m
 seek.oninput=queueSeek;
 seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;overlay.onchange=renderOverlay;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
+full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=syncAudio;
+direction.onchange=()=>{
+  heldAtFrontier=false;
+  travel=index===lastFrame()?-1:1;
+  syncAudio();
+};
+speed.onchange=()=>{byId('custom-speed-control').hidden=speed.value!=='custom';syncAudio();};
+customSpeed.onchange=()=>{
+  const value=Number(customSpeed.value);
+  if(!Number.isFinite(value)||value<.25||value>2){customSpeed.value=String(customRate);return;}
+  customRate=value;
+  syncAudio();
+};
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 syncAudio();renderLoop();render();
@@ -459,7 +540,10 @@ function receiveTail(update){
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
     if(heldAtFrontier){
       heldAtFrontier=false;index=oldLength;render();syncAudio();
-    }else render();
+    }else{
+      render();
+      if(playing&&direction.value!=='forward')syncAudio();
+    }
     renderLoop();
     if(decodingTail)return;
     const next=queuedTail;queuedTail=undefined;
