@@ -7,11 +7,11 @@ import { alignFootContacts, footContactObservation, type FootContactObservation 
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
-import { continuousFootRegions, writeContinuousComparison } from './desktop-automation-continuous-observation';
+import { comparisonHtml, continuousFootRegions, writeContinuousComparison } from './desktop-automation-continuous-observation';
 import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
-import { lstatSync, type BigIntStats } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -299,7 +299,8 @@ type Batch = {
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
   alignment?: { referenceId: string; layerId: string };
-  prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string };
+  prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
+    candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string> };
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
@@ -580,9 +581,35 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
     const prefix = batch.prefixPlayback;
     if (!prefix || batch.cancelling || batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
-    const audioUnavailable = prefix.soundtracks.some(({ owner, path }) => !verifiedFrameReader(owner)(path));
-    const file = verifiedFrameReader(prefix.owner)(audioUnavailable ? prefix.silentPath ?? null : prefix.path);
-    return { file, frames: prefix.frames, audioUnavailable };
+    const verify = verifiedFrameReader(prefix.owner);
+    const lost = new Set(prefix.soundtracks.filter(track => !verifiedFrameReader(track.owner)(track.path)).map(track => track.path));
+    if (!lost.size) return { file: verify(prefix.path), frames: prefix.frames, audioUnavailable: false };
+    const owned = prefix.owner.owned;
+    if (lost.size < prefix.soundtracks.length && owned && verify(prefix.path)) {
+      // Status and open are synchronous. Create one small immutable page only
+      // on a new partial loss, then reuse it without touching the WAVs.
+      const mask = prefix.candidates.map(row => row.audioPath && lost.has(row.audioPath) ? '1' : '0').join('');
+      let page = prefix.variants.get(mask);
+      if (!page) {
+        const candidates = prefix.candidates.map((row, index) => mask[index] === '1'
+          ? { ...row, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' } : row);
+        const file = path.join(owned.directory, 'continuous-comparison-' + batch.id + '-start-' + mask + '.html');
+        try {
+          const html = comparisonHtml(owned.directory, batch.fps!, candidates, undefined, { endFrame: batch.continuousFrames!.at(-1)! });
+          const fd = openSync(file, 'wx');
+          try { writeFileSync(fd, html); }
+          finally {
+            try { owned.files.set(file, fstatSync(fd, { bigint: true })); }
+            finally { closeSync(fd); }
+          }
+          prefix.variants.set(mask, file);
+          page = file;
+        } catch { /* The prebuilt silent page is still safe. */ }
+      }
+      const file = page && verify(page);
+      if (file) return { file, frames: prefix.frames, audioUnavailable: false };
+    }
+    return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true };
   };
   const describeBatch = (batch: Batch, gui = false) => {
     const pictureRule = batch.audit?.rules.pictureComparison;
@@ -716,8 +743,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (batch.expiry) clearTimeout(batch.expiry);
     batches.delete(batch.id);
     if (batch.prefixPlayback) {
-      const { owner, path, silentPath } = batch.prefixPlayback;
-      void clearObservation(owner, new Set(silentPath ? [path, silentPath] : [path]));
+      const { owner, path, silentPath, variants } = batch.prefixPlayback;
+      const pages = new Set([path, ...variants.values()]);
+      if (silentPath) pages.add(silentPath);
+      void clearObservation(owner, pages);
     }
     if (batch.referenceFiles) {
       if (batch.playback?.owner === batch.referenceFiles.owner) batch.referenceFiles.files.add(batch.playback.path);
@@ -1427,7 +1456,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const prefix = { endFrame: requested.at(-1)! };
       const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
         register, currentBatch.id + '-start', undefined, prefix);
-      const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks };
+      const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map() };
       currentBatch.prefixPlayback = record;
       if (soundtracks.length) {
         // Keep a truly silent player ready without rewriting the original or

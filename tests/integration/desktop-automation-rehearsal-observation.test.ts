@@ -418,6 +418,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     let prefix: ReturnType<typeof observation.inspect> | undefined;
     let openedPrefix: ReturnType<typeof observation.controls> | undefined;
     let prefixAfterAudioLoss: ReturnType<typeof observation.inspect> | undefined;
+    let openedPartialPrefix: ReturnType<typeof observation.controls> | undefined;
     let openedMutedPrefix: ReturnType<typeof observation.controls> | undefined;
     let firstPrefixAudioDuration: number | undefined;
     onRenderedTime = async () => {
@@ -440,6 +441,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           const first = path.resolve(path.dirname(file), decodeURIComponent(audioSources[0]![1]!));
           firstPrefixAudioDuration = (await sound.probeAudioFile(first)).durationSeconds;
           await unlink(path.resolve(path.dirname(file), decodeURIComponent(audioSources.at(-1)![1]!)));
+          openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+          for (const source of audioSources.slice(0, -1)) {
+            await unlink(path.resolve(path.dirname(file), decodeURIComponent(source[1]!)));
+          }
           prefixAfterAudioLoss = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
           openedMutedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
         }
@@ -463,6 +468,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(initialPlayer).toContain('可先看 F20–F31；完整范围至 F34');
     if (testAudio) {
       expect(firstPrefixAudioDuration).toBeCloseTo(12 / project.fps, 2);
+      if (!openedPartialPrefix?.ok) throw new Error('Healthy tracks must remain playable.');
+      expect(openedPartialPrefix.data).not.toHaveProperty('prefixAudioUnavailable');
+      const partialPlayer = await readFile(openedPartialPrefix.data.playbackPath as string, 'utf8');
+      const tracks = (html: string) => [...html.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match => match[1]);
+      expect(tracks(partialPlayer)).toEqual(tracks(initialPlayer).slice(0, -1));
+      expect(partialPlayer).toContain('开头同期声失效，当前为静音预览。');
       expect(prefixAfterAudioLoss).toMatchObject({ ok: true, data: { status: 'running', prefixAudioUnavailable: true,
         prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i) } });
       expect(openedMutedPrefix).toMatchObject({ ok: true, data: { prefixAudioUnavailable: true, playbackPath: expect.any(String) } });

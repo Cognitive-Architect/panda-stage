@@ -38,13 +38,29 @@ type ReferenceFrame = { frameIndex: number; sourceTimeMs: number; deltaMs: numbe
 type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readonly (ReferenceFrame | null)[];
   region?: { x: number; y: number; width: number; height: number } };
 
+type ComparisonCandidates = readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
+
 export async function writeContinuousComparison(directory: string, fps: number,
-  candidates: readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[],
+  candidates: ComparisonCandidates,
   register: (file: string, identity: BigIntStats) => void,
   retryId?: string,
   reference?: ReferenceLane,
   prefix?: { endFrame: number; muted?: true },
 ): Promise<string> {
+  const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
+  const handle = await open(file, 'wx');
+  try {
+    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix));
+  } finally {
+    try { register(file, await handle.stat({ bigint: true })); }
+    finally { await handle.close(); }
+  }
+  return file;
+}
+
+export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
+  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true },
+): string {
   const relative = (file: string | null | undefined) =>
     file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
   const data = JSON.stringify(candidates.map(candidate => ({
@@ -59,10 +75,7 @@ export async function writeContinuousComparison(directory: string, fps: number,
     real: reference.real.map(frame => frame && { ...frame, path: undefined, src: relative(frame.path) }),
     aligned: reference.aligned.map(frame => frame && { ...frame, path: undefined, src: relative(frame.path) }),
   } : null).replaceAll('<', '\\u003c');
-  const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
-  const handle = await open(file, 'wx');
-  try {
-    await handle.writeFile(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src file:; media-src file:"><title>连续排练对照</title>
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src file:; media-src file:"><title>连续排练对照</title>
 <style>
 body{color:#eee;background:#171920;font:16px system-ui;margin:16px}header{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center}
 #lanes{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}section{min-width:0}canvas{max-width:100%;height:auto;background:#101115;display:block;margin-block:8px}canvas[hidden]{display:none}
@@ -295,10 +308,5 @@ viewClock.onchange=()=>{stop();render();syncAudio();};
 full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();render();</script></html>`);
-  } finally {
-    try { register(file, await handle.stat({ bigint: true })); }
-    finally { await handle.close(); }
-  }
-  return file;
+syncAudio();render();</script></html>`;
 }
