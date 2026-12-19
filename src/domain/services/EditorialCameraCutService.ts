@@ -155,6 +155,16 @@ function copySequence(sequence: EditorialSequence, id: string, name: string, sel
     { ...row, takeId: receipt.takeId, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined }) };
 }
 
+/** Approved lenses for one shared-clock, read-only angle comparison. */
+export function sceneCutPreviewAngles(project: Project, sequenceId: string) {
+  const receipt = editorialSequence(project, sequenceId)?.cameraCut;
+  if (!receipt) return [];
+  const { span, source } = locate(project, receipt.sourceSequenceId, receipt.occurrenceId);
+  const { samplers, sourceCameraDigest } = angleSamplers(project, source, span.shot, receipt.angles);
+  if (sourceCameraDigest !== receipt.sourceCameraDigest) throw new Error('来源机位已变化，不能按旧试剪并看。');
+  return [...samplers].map(([angle, lens]) => ({ angle, cameraAt: lens.read }));
+}
+
 /** Three authored cut lists, one native source occurrence/audio schedule per version. */
 export function planSceneCuts(project: Project, raw: SceneCutRequest, createId = () => crypto.randomUUID()) {
   const input = SceneCutRequestSchema.parse(raw), location = locate(project, input.sourceSequenceId, input.occurrenceId);

@@ -30,15 +30,20 @@ it('switches three lenses in the same mounted native preview without changing so
   const { base, input } = sceneCameraCutFixture();
   const fixture = { ...base, shots: base.shots.map(shot => ({ ...shot, layers: [], backgroundLayerId: null })) };
   const comparison = planSceneCuts(fixture, input);
-  const draft = editorialView(comparison.project, comparison.sequenceIds[0]);
+  const store = new EditorProjectStore();
+  store.open('/tmp/camera-cut-preview', comparison.project);
+  const formalProject = store.getSnapshot()!.project;
+  const draft = editorialView(formalProject, comparison.sequenceIds[0]);
   const mount = document.createElement('div');
   document.body.append(mount);
   const root = createRoot(mount);
+  const onSceneCut = vi.fn(createPreviewSceneCutEditor(store, draft)!);
   try {
     await act(async () => root.render(createElement(ProductPreviewOverlay, {
-      projectRoot: '/tmp/camera-cut-preview', project: fixture, draftProject: draft, shotId: comparison.shotId, initialRange: 'project',
-      initialTimeMs: 1675, autoCameraEnabled: false, surfaceActive: false, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose: vi.fn(),
+      projectRoot: '/tmp/camera-cut-preview', project: formalProject, draftProject: draft, shotId: comparison.shotId, initialRange: 'project',
+      initialTimeMs: 1675, autoCameraEnabled: false, surfaceActive: true, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose: vi.fn(), onSceneCut,
     })));
+    await vi.waitFor(() => expect(mount.querySelector('[data-preview-surface]')?.getAttribute('data-preview-surface')).toBe('active'));
     const original = observed.value!;
     const shotTime = mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time');
     expect(shotTime).toBe('1075');
@@ -52,6 +57,27 @@ it('switches three lenses in the same mounted native preview without changing so
       expect(original.readMasterSnapshot(performance.now())).toMatchObject({ projectTimeMs: 1675, timeMs: 1075, clockGeneration: clock.clockGeneration });
       expect(mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time')).toBe(shotTime);
     }
+    const toggle = [...mount.querySelectorAll('button')].find(button => button.textContent === '机位并看')!;
+    expect(toggle.disabled).toBe(false);
+    await act(async () => toggle.click());
+    const grid = mount.querySelector('[aria-label="同一画格的可用机位"]')!;
+    expect(grid.parentElement?.getAttribute('data-angle-comparison')).toBe('true');
+    expect([...grid.querySelectorAll('section')].map(section => section.getAttribute('aria-label')))
+      .toEqual(['全景', '反应', '手部特写']);
+    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(3);
+    expect(observed.value).toBe(original);
+    expect(original.readMasterSnapshot(performance.now())).toMatchObject({ projectTimeMs: 1675, clockGeneration: clock.clockGeneration });
+    await act(async () => [...grid.querySelectorAll('button')].find(button => button.textContent === '切到手部特写')!.click());
+    expect(onSceneCut).toHaveBeenLastCalledWith({ sequenceId: comparison.sequenceIds[0],
+      occurrenceId: comparison.occurrenceId, atMs: 1675, angle: 'hand' });
+    expect(loadSceneCutComparison(store.getSnapshot()!.project, comparison.sequenceIds[0]).variants[0]!.cuts)
+      .toContainEqual({ sourceTimeMs: 1083, atMs: 1683, angle: 'hand' });
+    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="后一帧"]')!.click());
+    expect(mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time')).not.toBe(shotTime);
+    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(3);
+    expect(observed.value?.project).toBe(original.project);
+    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="首帧"]')!.click());
+    expect(mount.querySelector('[aria-label="同一画格的可用机位"]')).toBeNull();
   } finally {
     await act(async () => root.unmount());
     mount.remove(); context.mockRestore(); vi.unstubAllGlobals();
