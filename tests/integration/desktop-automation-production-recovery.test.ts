@@ -499,10 +499,12 @@ it.each([false, true])('resumes only the listed consumers of an exact verified p
     const separate = { id: 'independent', revise: DirectorUnitRevisionSchema.parse(revisionUnit('independent', rootXAt(500), 82).revise) };
     const recoveryPlan = [{ ...prior }, consumer('proven', 'cup'), consumer('missing-consumer', 'missing'),
       { id: 'plain', dependsOn: ['prior'], script: '镜头：不用已证产物' }, ...(independent ? [separate] : [])];
+    const plan = ProductionScriptSchema.parse({ units: recoveryPlan });
+    if (typeof plan === 'string') throw new Error('Expected an explicit recovered unit plan.');
     // The fixture starts at a previously durable native partial result.
     await createProductionRecoveryStore(dir).write({ version: 1, operationId, signature: 'native partial fixture',
       root: await productionRoot(doc.projectRoot), projectId: saved.id, baseRevision: 0, status: 'stopped',
-      plan: ProductionScriptSchema.parse({ units: recoveryPlan }), units: [{
+      plan, units: [{
         id: 'prior', state: 'settled', proof: { kind: 'shots', ids: [shotId] },
         step: { id: 'prior', status: 'partial', shotIds: [shotId], slotAliases: { cup: { shotId, layerId, binding } } },
       }, ...recoveryPlan.slice(1).map(unit => ({ id: unit.id, state: 'pending' as const,
