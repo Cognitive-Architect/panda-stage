@@ -564,6 +564,52 @@ it('auditions the two-frame landing follow before commit, refuses a stale lock, 
   expect(snap().project.shots[0]!.effectCues?.[0]?.audioClipIds).toEqual([clipId]);
 });
 
+it('previews a moved cue with one following sound and one locked sound, then commits once', () => {
+  const base = buildProject();
+  const assetId = randomUUID(), followId = randomUUID(), fixedId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
+  const audio = { id: assetId, name: '音效', kind: 'audio', relativePath: 'assets/cue.wav', mimeType: 'audio/wav',
+    durationMs: 1000, metadata: { status: 'ready', warnings: [] } };
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, audio], shots: base.shots.map(shot => ({
+    ...shot,
+    timelineMarkers: [{ id: markerId, name: '接住', timeMs: 500 }],
+    effectCues: [{ id: cueId, name: '接住', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [followId, fixedId] }],
+    audioClips: [followId, fixedId].map(id => ({ id, assetId, name: id === followId ? '接住' : '巴掌',
+      role: 'sfx', startMs: 515, endMs: 615, offsetMs: 0, volume: 1 })),
+  })) });
+  editorProjectStore.open('flash-cue-rehearsal.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { shown = candidate; return true; });
+  const move = { name: 'effects.marker.set', shotId: IDS.shot, markerId, title: '接住', timeMs: 750 };
+  const lock = { name: 'effects.audio.timing', shotId: IDS.shot, cueId, clipId: fixedId, mode: 'lock' };
+  const start = { kind: 'start', expectedRevision: initial.revision, shotIds: [IDS.shot], goal: '只移接住，巴掌不动' };
+  expect(run({ ...start, variants: [{ label: '越界', operations: [{ ...move, timeMs: project.shots[0]!.durationMs + 1 }, lock] }] }))
+    .toMatchObject({ ok: false });
+  const plan = run({ ...start, variants: [{ label: '巴掌不动', operations: [lock, move] }] });
+  if (!plan.ok) throw new Error(plan.message);
+  const { setId } = plan.data;
+  const [row] = plan.data.candidates as { id: string }[];
+  expect(row).toMatchObject({ linkedSoundChanges: [{ clipId: followId, beforeMs: 515, afterMs: 765 }] });
+  const address = { setId, candidateId: row!.id };
+  expect(run({ kind: 'preview', ...address, shotId: IDS.shot }).ok).toBe(true);
+  const audioAt = (scene: Project) => scene.shots[0]!.audioClips.map(clip => [clip.id, clip.startMs]);
+  expect(audioAt(shown!)).toEqual([[followId, 765], [fixedId, 515]]);
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', ...address, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: { changed: true } });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  expect(audioAt(saved)).toEqual([[followId, 765], [fixedId, 515]]);
+  expect(saved.shots[0]!.effectCues?.[0]).toMatchObject({ id: cueId, lastDriverMs: 750, lockedAudioClipIds: [fixedId] });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
+  run({ kind: 'release', setId });
+});
+
 it('prepares 100 ordinary-image variations in one bounded set and resolves only requested rows', () => {
   const project = buildProject();
   const secondLayerId = randomUUID();

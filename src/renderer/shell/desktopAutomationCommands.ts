@@ -578,6 +578,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
           case 'effects.marker.foot-contact':
             return setFootContactMarker(project, operation.shotId, operation.edit).project;
+          case 'effects.marker.set':
+            return setEffectMarker(project, operation.shotId, { id: operation.markerId, name: operation.title, timeMs: operation.timeMs }).project;
+          case 'effects.audio.timing':
+            return setEffectCueAudioTiming(project, operation.shotId, operation.cueId, operation.clipId, operation.mode);
           case 'audio.place':
           case 'audio.edit':
           case 'dialogue.create':

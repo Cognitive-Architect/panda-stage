@@ -820,6 +820,10 @@ const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shot
   edit: GuardedDialogueEditSchema.refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
     'Use the guarded dialogue.voice.splice.preview or dialogue.edit for local voice-splice material.') });
 const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
+const effectMarkerStep = z.strictObject({ name: z.literal('effects.marker.set'), shotId: z.uuid(),
+  markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema });
+const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
+  cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
@@ -839,7 +843,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
-  dialogueCreateStep, dialogueEditStep, footContactStep,
+  dialogueCreateStep, dialogueEditStep, footContactStep, effectMarkerStep.extend({ markerId: z.uuid() }), effectAudioTimingStep,
   z.strictObject({ name: z.literal('shot.artwork-return'), shotId: z.uuid(),
     input: ShotArtworkReturnInputSchema.extend({
       targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
@@ -970,13 +974,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     camera: z.enum(['external-background', 'native-shot']),
     input: FootContactObservationSchema }),
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
-  z.strictObject({ name: z.literal('effects.marker.set'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
-    markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema }),
+  effectMarkerStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
     title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
     eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
-  z.strictObject({ name: z.literal('effects.audio.timing'), ...GuardedScene, cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) }),
+  effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,

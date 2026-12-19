@@ -76,6 +76,8 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 「视图 → 排练 → 多段参考分阶段拼接」与 `rehearsal / combine-reference-phases` 共享同一排练合版。传 `expectedRevision / label / picks`；每项声明 `stage:"heel"|"settle"`、`source/target:{shotId,layerId,eventId,startMarkerId,endMarkerId}`、明确的 `partIds/boneIds`。先按既有落脚工具核对或手标同侧同次阶段边界。源动作需有可重验的原片帧依据；逐项标出缺测、手修、范围或重叠冲突，保留 A 原版并列出可独立试看的候选。两边都配对的阶段是原生动作布置，保留原帧、动作源时钟、目标范围和蒙版；只通过已有 `preview / confirm` 试演及采纳。重开后在动作属性查原帧；如需改单个源键，用正常的动作实例副本入口，不修改来源镜头或共享动作。
 
+已有关联的喜剧节拍也可先留版：`rehearsal.start / derive` 的变体可用 `effects.marker.set`（必填既有 `markerId`）挪普通时间标记，并用 `effects.audio.timing`（`cueId / clipId / mode`）让某条声音跟随、固定或解除关联。先比较并试听实际联动，确认后一次采纳；不会把固定声音跟着挪。落脚仍用专门的落脚入口；选用的事件标记和关联须先存在。
+
 脚步声绑定使用既有 `effects.bind`：用 `driver: {kind:"marker", id:<落脚标记编号>}` 与普通 `audioClipIds`，保留片段相对于落脚的现有偏移。只改腿而未移落脚不重排声音。`effects.audio.timing` 使用 `cueId / clipId / mode`，可锁定这一段时间（`lock`）、从当前偏移恢复跟随（`follow`），或只断开这一段声音（`detach`）；不会删片段或断开其他关联。将 `effects.marker.foot-contact` 作为排练候选操作，可在「视图 → 排练」试听同一音轨，候选回执区分 `directPaths / followingPaths`，列出 `linkedSoundChanges` 的前后时刻。关闭预览不写工程；采纳和撤销沿用正式工程事务。声音轨上可手动调偏移与音量，也可用 `audio.edit` 的 `replace-source`（`assetId`）更换现有片段素材、用 `mute`（`muted`）独立静音而保留原音量。替换素材不丢失原片段编号和关联，例如可选不同材质、力度或距离录制的脚步声。可在素材库给录音添加 `材质:木板`、`力度:轻`、`距离:近` 等关键词（也支持 `material:`、`force:`、`distance:`）；绑定行的「按录音属性换声」可独立筛选三项再选实际录音，找不到则保持原声。
 
 在「视图 → 排练 → 试演单次抬跟」选择已有抬跟标记、覆盖该次动作的原动作段和脚骨骼。用鞋跟和前掌手标确定鞋底方向；可选支撑图层，把同一鞋尖锚跟到运动的踏板。不改原动作，并排预览原版、抬跟及延迟版；默认晚两帧，时间从该次自由摆腿段取得，下一落地保持原时刻和姿势。腿够不到或剩余时间不足时不采纳任何改动，可降低抬跟角度或缩短延迟。采纳新增仅供当前角色实例使用的动作，骨骼源键可继续编辑。
