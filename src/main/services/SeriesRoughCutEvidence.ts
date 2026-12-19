@@ -54,8 +54,8 @@ export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
 }
 
 export function roughCutPropBinding(gap: SeriesCutGap, fills: readonly RoughCutPropFill[]) {
-  return gap.kind === 'prop' && !gap.layerId ? fills.find(fill =>
-    fill.shotId === gap.shotId && fill.block === gap.block && fill.item === gap.item) : undefined;
+  return gap.kind === 'prop' ? fills.find(fill =>
+    fill.shotId === gap.shotId && fill.block === gap.block && fill.item === gap.item && (!gap.layerId || gap.layerId === fill.layerId)) : undefined;
 }
 
 export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: (id: string) => boolean = () => true,

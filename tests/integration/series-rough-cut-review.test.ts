@@ -143,6 +143,25 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const final = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId }));
     expect(final.review!.episodes[0]!.gaps.some(item => item.kind === 'voice')).toBe(false);
     expect(final.review!.episodes[1]!.gaps.some(item => item.kind === 'prop')).toBe(false);
+    const beforeLost = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    const substitute = { ...prop, id: randomUUID(), relativePath: 'assets/prop-recovered.png' };
+    await writeFile(path.join(ep2Cut.projectRoot, substitute.relativePath), png);
+    await rm(path.join(ep2Cut.projectRoot, prop.relativePath));
+    const lost = (await projects.save(ep2Cut.projectRoot, { ...beforeLost, assets: [...beforeLost.assets, substitute] })).project;
+    const lostReview = await work.command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(lostReview.review!.episodes[1]!.gaps.filter(item => item.kind === 'prop')).toHaveLength(3);
+    const replacement = { ...latest, assetId: substitute.id, expectedProjectUpdatedAt: lost.updatedAt };
+    const recovery = await work.command({ kind: 'preview-prop', value: replacement });
+    expect(recovery.propFill).toMatchObject({ placement: 'retain-transform', layerId: propGap.layerId });
+    await work.command({ kind: 'fill-prop', value: { ...replacement, preview: recovery.propFill!.preview } });
+    const repaired = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    const repairedLayer = repaired.shots[1]!.layers.find(layer => layer.id === propGap.layerId);
+    expect(repairedLayer).toMatchObject({ x: 336, y: 145, source: { kind: 'asset', assetId: substitute.id } });
+    expect(repaired.shots[1]!.layers.filter(layer => layer.id !== propGap.layerId))
+      .toEqual(lost.shots[1]!.layers.filter(layer => layer.id !== propGap.layerId));
+    const repairedReview = await work.command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(repairedReview.review!.episodes[1]!.gaps.filter(item => item.kind === 'prop').map(item => item.item))
+      .toEqual(missing.map(item => item.item));
     const muted = await projects.save(ep1Cut.projectRoot, { ...revised, shots: revised.shots.map((shot, index) => index
       ? shot : { ...shot, audioClips: shot.audioClips.map(clip => ({ ...clip, muted: true as const })) }) });
     const again = await new SeriesProductionService(journal, projects).command({ kind: 'review-cuts', batchId: batch.batchId });
