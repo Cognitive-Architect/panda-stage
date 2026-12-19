@@ -70,7 +70,9 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
   const oldPass = conflicts[0];
   if (oldPass?.handoffSource) throw new Error('请从原镜头的交接道具发起跨镜重排。');
   if (input.cut && input.editorialCut) throw new Error('两种切镜方式需分别核对。');
-  if (oldPass?.handoffLink && (!(input.cut || input.editorialCut) || oldPass.startMs !== pass.startMs))
+  if (oldPass && oldPass.startMs !== pass.startMs)
+    throw new Error('新交接与已采用的交接重叠；请从原起拍重排，或另选不重叠的范围。');
+  if (oldPass?.handoffLink && !(input.cut || input.editorialCut))
     throw new Error('此次交接已有切镜，重排时须保留原起拍与切点。');
   if (input.editorialCut) return planEditorialHandoff(saved, shotId, input, input.editorialCut, pass, oldPass, createId);
   if (oldPass?.handoffLink && (oldPass.handoffLink.kind !== 'adjacent' || !input.cut ||
