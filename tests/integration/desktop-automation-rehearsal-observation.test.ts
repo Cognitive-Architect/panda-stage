@@ -620,6 +620,17 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect((await sound.probeAudioFile(afterTracked.audioPath)).durationSeconds).toBeCloseTo(15 / project.fps, 2);
     }
 
+    // The 2x2 fixture cannot fit this crop. Keep all originals, recompute the fallback.
+    const resized = { ...tracked, jobId: randomUUID(), continuous: { ...tracked.continuous,
+      reuseOf: trackedId, follow: { ...tracked.continuous.follow, width: 3 } } };
+    const beforeResize = renderedTimes.length;
+    expect((await run('rehearsal', { session, action: resized })).ok).toBe(true);
+    await observation.whenSettled(resized.jobId);
+    const resizedRow = (await run('job.status', { jobId: resized.jobId })).data.candidates[0];
+    expect(resizedRow).toMatchObject({ reusedFrames: 15, completedFrames: 15, missing: [] });
+    expect(resizedRow.frames[2].region).toBeNull();
+    expect(renderedTimes).toHaveLength(beforeResize);
+
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;
     dropPriorityFrame = true;

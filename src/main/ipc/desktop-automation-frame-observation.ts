@@ -1056,9 +1056,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         continuous: { ...action.continuous, startFrame: undefined, endFrame: undefined,
           retryOf: undefined, reuseOf: undefined, priorityFrames: undefined,
           previewInitialPlayback: undefined, replaceQueuedJobId: undefined,
-          // Hand-marked anchors are applied to the composed frames afterwards.
-          // Keep automatic targets, which are sampled during capture, in the key.
-          follow: action.continuous.follow && { ...action.continuous.follow, tracks: undefined } } },
+          // Only automatic targets affect capture. Crop dimensions and manual
+          // anchors are reapplied to the original frames after reuse.
+          follow: action.continuous.follow?.targets } },
         session, projectRoot, baseline.dirty, baseline.project.fps]);
       batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
       batch.frozenRequest = hash([{ ...action, jobId: undefined,
