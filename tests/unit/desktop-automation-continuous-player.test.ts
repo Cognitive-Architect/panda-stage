@@ -6,13 +6,18 @@ import { Window, type HTMLInputElement, type HTMLSelectElement, type HTMLAudioEl
 import { expect, it, vi } from 'vitest';
 import { writeContinuousComparison } from '../../src/main/ipc/desktop-automation-continuous-observation';
 
-it('coalesces a fast scrub and pins the exact released frame on the shared clock', async () => {
+async function withComparisonPlayer(test: (player: {
+  view: Window; seek: HTMLInputElement; loop: HTMLInputElement; listen: HTMLSelectElement; audio: HTMLAudioElement;
+  play: () => void; toggleFull: () => void; frame: () => string; status: () => string; playLabel: () => string;
+  queuedCount: () => number; advance: (ms: number) => void;
+}) => void | Promise<void>) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
     const frames = Array.from({ length: 8 }, (_, offset) => ({ frameIndex: 20 + offset, path: null, region: null }));
     const file = await writeContinuousComparison(directory, 24, [
       { label: '原版', frames }, { label: '候选', frames, audioPath: path.join(directory, 'audition.wav') },
+      { label: '第二候选', frames, audioPath: path.join(directory, 'alternate.wav') },
     ], () => undefined);
     const html = await readFile(file, 'utf8');
     const doc = view.document;
@@ -26,16 +31,35 @@ it('coalesces a fast scrub and pins the exact released frame on the shared clock
     vi.spyOn(view.HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
     vi.spyOn(view.HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
     doc.body.innerHTML = html.replace(/<script>[\s\S]*?<\/script>/u, '');
+    let now = 0;
     runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/u)![1]!, {
-      document: doc, Image: view.Image, performance: view.performance,
+      document: doc, Image: view.Image, performance: { now: () => now },
       requestAnimationFrame: view.requestAnimationFrame.bind(view),
       cancelAnimationFrame: view.cancelAnimationFrame.bind(view),
     });
 
-    const seek = doc.querySelector<HTMLInputElement>('#seek')!;
-    const listen = doc.querySelector<HTMLSelectElement>('#listen')!;
-    const audio = doc.querySelector<HTMLAudioElement>('#audio')!;
-    const frame = () => doc.querySelector('#frame')!.textContent;
+    const click = (selector: string) => doc.querySelector(selector)!.dispatchEvent(new view.Event('click'));
+    await test({
+      view, seek: doc.querySelector<HTMLInputElement>('#seek')!, loop: doc.querySelector<HTMLInputElement>('#loop')!,
+      listen: doc.querySelector<HTMLSelectElement>('#listen')!, audio: doc.querySelector<HTMLAudioElement>('#audio')!,
+      play: () => click('#play'), toggleFull: () => doc.querySelector('#full')!.dispatchEvent(new view.Event('change')),
+      frame: () => doc.querySelector('#frame')!.textContent,
+      status: () => doc.querySelector('#audio-status')!.textContent,
+      playLabel: () => doc.querySelector('#play')!.textContent,
+      queuedCount: () => queued.size,
+      advance: ms => {
+        now += ms;
+        for (const [id, redraw] of [...queued]) if (queued.delete(id)) redraw(now);
+      },
+    });
+  } finally {
+    await view.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+it('coalesces a fast scrub and pins the exact released frame on the shared clock', () =>
+  withComparisonPlayer(({ view, seek, listen, audio, frame, toggleFull, queuedCount, advance, playLabel }) => {
     function set(value: string, event: 'input' | 'change' = 'input') {
       seek.value = value;
       seek.dispatchEvent(new view.Event(event));
@@ -49,19 +73,117 @@ it('coalesces a fast scrub and pins the exact released frame on the shared clock
     expect(frame()).toBe('F20');
     // An intervening render (e.g. image ready or crop visibility toggle) must
     // not write an earlier frame index back into the native slider.
-    doc.querySelector('#full')!.dispatchEvent(new view.Event('change'));
+    toggleFull();
     expect(seek.value).toBe('6');
-    expect(queued.size).toBe(1);
-    for (const [id, redraw] of [...queued]) { queued.delete(id); redraw(16); }
+    expect(queuedCount()).toBe(1);
+    advance(16);
     expect(frame()).toBe('F26');
     set('5');
     set('3', 'change');
     expect(frame()).toBe('F23');
     expect(audio.currentTime).toBe(3 / 24);
-    expect(queued.size).toBe(0);
-    expect(doc.querySelector('#play')!.textContent).toBe('播放');
-  } finally {
-    await view.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+    expect(queuedCount()).toBe(0);
+    expect(playLabel()).toBe('播放');
+  }));
+
+it('starts the picture clock only when the selected audio can play and discards superseded starts', () =>
+  withComparisonPlayer(async ({ view, seek, listen, audio, play, frame, status, queuedCount, advance, playLabel }) => {
+    const starts: Array<{ resolve: () => void; reject: () => void }> = [];
+    vi.spyOn(audio, 'play').mockImplementation(() => new Promise<void>((resolve, reject) => {
+      starts.push({ resolve, reject: () => reject(new Error('Audio did not start')) });
+    }));
+    const select = (value: string) => {
+      listen.value = value;
+      listen.dispatchEvent(new view.Event('change'));
+    };
+
+    play(); // An original with no sound still plays immediately.
+    advance(50);
+    expect(frame()).toBe('F21');
+    play();
+
+    select('1');
+    play();
+    expect(queuedCount()).toBe(0);
+    advance(250);
+    expect(frame()).toBe('F21');
+    select('2');
+    starts[0]!.reject();
+    await Promise.resolve();
+    expect(queuedCount()).toBe(0);
+    expect(status()).not.toContain('无法播放');
+    starts[1]!.resolve();
+    await Promise.resolve();
+    advance(50);
+    expect(frame()).toBe('F22');
+    play();
+
+    play();
+    play(); // Pause while play() is still pending.
+    starts[2]!.resolve();
+    await Promise.resolve();
+    expect(queuedCount()).toBe(0);
+    expect(playLabel()).toBe('播放');
+
+    play();
+    seek.value = '5';
+    seek.dispatchEvent(new view.Event('input'));
+    starts[3]!.resolve(); // Cannot displace the pending released frame.
+    await Promise.resolve();
+    advance(16);
+    expect(frame()).toBe('F25');
+    expect(queuedCount()).toBe(0);
+
+    play();
+    select('mute');
+    starts[4]!.reject();
+    await Promise.resolve();
+    advance(50);
+    expect(frame()).toBe('F26');
+    expect(status()).toBe('已静音');
+
+    select('1');
+    starts[5]!.reject();
+    await Promise.resolve();
+    expect(playLabel()).toBe('播放');
+    expect(status()).toContain('重试或选择静音');
+    expect(queuedCount()).toBe(0);
+    expect(frame()).toBe('F26');
+  }));
+
+it('reanchors at an audio loop only after playback restarts and loops silently without media', () =>
+  withComparisonPlayer(async ({ view, loop, listen, audio, play, frame, queuedCount, advance }) => {
+    const starts: Array<() => void> = [];
+    const startMedia = vi.spyOn(audio, 'play').mockImplementation(() => new Promise<void>(resolve => starts.push(resolve)));
+    const select = (value: string) => {
+      listen.value = value;
+      listen.dispatchEvent(new view.Event('change'));
+    };
+    loop.checked = true;
+    select('1');
+    play();
+    starts[0]!();
+    await Promise.resolve();
+    expect(queuedCount()).toBe(1);
+
+    advance(350);
+    expect(frame()).toBe('F20');
+    expect(startMedia).toHaveBeenCalledTimes(2);
+    expect(queuedCount()).toBe(0);
+    advance(250);
+    expect(frame()).toBe('F20');
+    starts[1]!();
+    await Promise.resolve();
+    expect(queuedCount()).toBe(1);
+    advance(50);
+    expect(frame()).toBe('F21');
+
+    select('mute');
+    expect(queuedCount()).toBe(1);
+    advance(300);
+    expect(frame()).toBe('F20');
+    expect(startMedia).toHaveBeenCalledTimes(2);
+    expect(queuedCount()).toBe(1);
+    advance(50);
+    expect(frame()).toBe('F21');
+  }));

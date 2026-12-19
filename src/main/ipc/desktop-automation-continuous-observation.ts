@@ -90,6 +90,7 @@ const create=tag=>document.createElement(tag);
 for(const [i,candidate] of candidates.entries()){
   const option=create('option');option.textContent=candidate.label;option.value=String(i);listen.append(option);
 }
+const silentOption=create('option');silentOption.value='mute';silentOption.textContent='静音';listen.append(silentOption);
 const referenceSection=reference?create('section'):null, referenceCanvas=reference?create('canvas'):null;
 const referenceStatus=reference?create('p'):null, referenceImage=reference?new Image():null;
 if(referenceSection){
@@ -140,7 +141,8 @@ const columns=candidates.map(candidate=>{
 });
 const length=columns[0]?.frames.length??0;
 seek.max=String(Math.max(0,length-1));
-let index=0, playing=false, clock=0, start=0, scheduled=0;
+let index=0, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
+const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
@@ -187,23 +189,50 @@ function render(){
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
 }
-function syncAudio(){
-  const selected=candidates[Number(listen.value)];
-  const src=selected?.audioSrc;
+function invalidateClock(){
+  if(scheduled!==null)cancelAnimationFrame(scheduled);
+  scheduled=null;
+  const epoch=++audioEpoch;
   audio.pause();
-  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';return;}
+  return epoch;
+}
+function startClock(epoch){
+  if(!playing||epoch!==audioEpoch)return;
+  start=index;clock=performance.now();
+  scheduled=requestAnimationFrame(now=>tick(now,epoch));
+}
+function syncAudio(){
+  const muted=listen.value==='mute', selected=candidates[Number(listen.value)];
+  const src=selected?.audioSrc;
+  const epoch=invalidateClock();
+  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
   if(!src){
-    audio.removeAttribute('src');audio.load();
-    audioStatus.textContent=selected?.audioError??'这版没有同期声';
+    if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
+    audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
+    startClock(epoch);
     return;
   }
   audioStatus.textContent='';
   if(audio.getAttribute('src')!==src)audio.src=src;
   audio.playbackRate=Number(byId('speed').value);
   audio.currentTime=index/fps;
-  if(playing)audio.play().catch(()=>{if(audio.getAttribute('src')===src&&playing)audioStatus.textContent='同期声无法播放';});
+  if(!playing)return;
+  // The media promise settles when playback actually starts, not just
+  // when metadata arrives. A superseded play must not start the picture.
+  audioStatus.textContent=audioLoading;
+  audio.play().then(()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    audioStatus.textContent='';
+    startClock(epoch);
+  },()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
+  });
 }
-function stop(){playing=false;cancelAnimationFrame(scheduled);audio.pause();play.textContent='播放';}
+function stop(){
+  playing=false;invalidateClock();play.textContent='播放';
+  if(audioStatus.textContent===audioLoading)audioStatus.textContent='';
+}
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
   seekRedraw=null;pendingSeek=null;stop();
@@ -216,26 +245,28 @@ function queueSeek(){
     if(pendingSeek!==null)move(pendingSeek);
   });
 }
-function tick(now){
-  if(!playing)return;
+function tick(now,epoch){
+  if(!playing||epoch!==audioEpoch)return;
+  scheduled=null;
   const delta=Math.floor((now-clock)*fps/1000*Number(byId('speed').value));
   const offset=start+delta;
   if(offset>=length&&!byId('loop').checked){move(length-1);return;}
   const next=offset%length;
-  if(next!==index){const wrapped=next<index;index=next;render();if(wrapped)syncAudio();}
+  if(next!==index){index=next;render();}
+  if(offset>=length){syncAudio();return;}
   if(audio.getAttribute('src')&&!audio.paused&&Math.abs(audio.currentTime-index/fps)>.16)audio.currentTime=index/fps;
-  scheduled=requestAnimationFrame(tick);
+  scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
   if(index===length-1)index=0;
-  playing=true;start=index;clock=performance.now();play.textContent='暂停';render();syncAudio();scheduled=requestAnimationFrame(tick);
+  playing=true;play.textContent='暂停';render();syncAudio();
 };
 byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
 seek.oninput=queueSeek;
 seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=()=>{start=index;clock=performance.now();syncAudio();};
+full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 syncAudio();render();</script></html>`);
