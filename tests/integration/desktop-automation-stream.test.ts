@@ -664,3 +664,50 @@ it('streams opt-in scoped projection deltas and safely reseeds when the base was
     await rm(dir, { force: true, recursive: true });
   }
 });
+
+it('resumes a watched projection from its verified base after starting a fresh CLI', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-watch-resume-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'rehearsal.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const first = startClient(wire.file);
+  let second: ReturnType<typeof startClient> | undefined;
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const projection = { name: 'query', snapshot: identity,
+      target: { kind: 'production-context', sections: { shots: { limit: 1 }, characters: { limit: 1 } } } };
+    const watch = { name: 'watch', projection, delivery: 'delta', intervalMs: 250 };
+    const prior = await first.send(watch);
+    expect(prior.result).toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot', contextToken: expect.any(String) } } });
+    const { contextToken, revision } = prior.result.data.initial;
+    first.stop();
+    editorProjectStore.editProject(value => ({ ...value, shots: value.shots.map(shot =>
+      shot.id === IDS.shot ? { ...shot, name: '第一次断线间修改' } : shot),
+    }), 'Director change');
+
+    second = startClient(wire.file);
+    const resume = { contextToken, revision };
+    const next = await second.send({ ...watch, resumeFrom: resume });
+    expect(next.result).toMatchObject({ ok: true, data: { initial: { session: identity, revision: revision + 1,
+      contextMode: 'delta', baseContextToken: contextToken, baseRevision: revision,
+      sections: { shots: { items: [expect.objectContaining({ name: '第一次断线间修改' })] } },
+    } } });
+    expect(Object.keys(next.result.data.initial.sections)).toEqual(['shots']);
+    expect((await second.send({ ...watch, resumeFrom: { ...resume, revision: revision + 1 } })).result)
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    const unknown = await second.send({ ...watch, resumeFrom: { ...resume, contextToken: randomUUID() } });
+    expect(unknown.result).toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot',
+      sections: { shots: expect.any(Object), characters: expect.any(Object) },
+    } } });
+    const otherPage = { ...projection, target: { ...projection.target, sections: { characters: { limit: 1 } } } };
+    expect((await second.send({ ...watch, projection: otherPage, resumeFrom: resume })).result)
+      .toMatchObject({ ok: true, data: { initial: { contextMode: 'snapshot', sections: { characters: expect.any(Object) } } } });
+    expect((await second.send({ ...watch, delivery: undefined, resumeFrom: resume })).result)
+      .toMatchObject({ ok: false, code: 'CLI_ERROR' });
+  } finally {
+    first.stop();
+    second?.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
