@@ -46,8 +46,9 @@ import {
   timelineTimeSelectionKey,
   type TimelineTimeSelectionRef,
 } from '../../stores/selectionStore';
+import { positionAuthoringSessionStore, usePositionAuthoringSession } from '../../stores/positionAuthoringSessionStore';
 import { shotStore } from '../../stores/shotStore';
-import { isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
+import { canInsertLayerMotionKeyAtTime } from '../properties/layerTransformTemporalGuard';
 import { addLayerMotionKey } from './addLayerMotionKey';
 import { CharacterActionLane } from './CharacterActionLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
@@ -184,6 +185,7 @@ export function TimelineLayerTracks({
   openGraph,
 }: TimelineLayerTracksProps): React.JSX.Element {
   const actionWorkbench = useActionWorkbench();
+  const positionDraft = usePositionAuthoringSession();
   const [menu, setMenu] = useState<string | null>(null);
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState('');
@@ -699,7 +701,7 @@ export function TimelineLayerTracks({
         } = model;
         const open = expandable && expandedSet.has(layer.id);
         const frame = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-        const canAddKey = !characterScope && isLayerMotionTransformEditableAtTime(
+        const canAddKey = !characterScope && !positionDraft && canInsertLayerMotionKeyAtTime(
           snapshot.project,
           shot.id,
           layer.id,
@@ -916,6 +918,7 @@ export function TimelineLayerTracks({
                         <Menu.Item
                           disabled={layerCompositeKeyTimes(layer).includes(frame)}
                           onSelect={() => {
+                            if (positionAuthoringSessionStore.getSnapshot()) return;
                             pick();
                             timelineUiStore.setTrackExpanded(scopeKey, layer.id, true);
                             execute(() => addLayerMotionKey(snapshot, shot, layer));

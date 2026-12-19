@@ -63,6 +63,32 @@ it('places explicit neutral and changed root keys on native frames without mutat
   expect(view.layer().shotMotion?.tracks.map(track => track.keys.map(key => key.timeMs))).toEqual([[0, 42]]);
 });
 
+it('places a plain image and authors its first native root key at F118 without a rig', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 6000 })) });
+  const view = workspace(project, { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const placement = execute({ name: 'layer.place', session: view.session,
+    expectedRevision: view.snapshot().revision, shotId: view.shotId,
+    source: { kind: 'image', assetId: IDS.assetBg }, position: { x: 600, y: 330 } });
+  if (!placement.ok) throw new Error(placement.message);
+  const layerId = placement.data.layerId;
+  if (typeof layerId !== 'string') throw new Error('Missing placed layer ID');
+  const timeMs = frameTimeMs(118);
+  expect(view.keyframe({ kind: 'upsert', timeMs, values: { 'transform.offsetX': -50 } },
+    view.snapshot().revision, layerId)).toMatchObject({
+    ok: true, data: { layerId, frame: 118, keyValues: { 'transform.offsetX': -50 } },
+  });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+  const shot = reopened.shots.find(item => item.id === view.shotId)!;
+  const layer = shot.layers.find(item => item.id === layerId)!;
+  expect(layer).toMatchObject({ x: 600, y: 330, source: { kind: 'asset', assetId: IDS.assetBg } });
+  expect(layer.shotMotion?.graphicBasis).toBeUndefined();
+  expect(evaluateShotAtTime(shot, timeMs, reopened).layers.find(item => item.id === layerId))
+    .toMatchObject({ x: 550, y: 330 });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.shot().layers.find(item => item.id === layerId)?.shotMotion).toBeUndefined();
+});
+
 it('moves, copies, and removes authored composite root keys without altering neighboring frames', () => {
   const view = workspace();
   const add = (timeMs: number, values: Record<string, number>) => view.keyframe({ kind: 'upsert', timeMs, values });
@@ -122,7 +148,7 @@ it('rejects stale tokens, invalid frames, invalid scale values and unsupported o
   const before = view.snapshot();
   const legal = { kind: 'upsert', timeMs: 42, values: { 'transform.offsetX': 1 } };
   expect(view.keyframe(legal, before.revision + 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
-  for (const target of [IDS.layerBg, IDS.layerAsset, locked.layer.id, IDS.unknownExpression]) {
+  for (const target of [IDS.layerBg, IDS.layerChar, locked.layer.id, IDS.unknownExpression]) {
     expect(view.keyframe(legal, before.revision, target).ok).toBe(false);
   }
   for (const edit of [

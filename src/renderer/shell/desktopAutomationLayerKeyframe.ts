@@ -1,5 +1,5 @@
 import {
-  canAuthorLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
+  canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
@@ -29,7 +29,7 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   if (shot.backgroundLayerId === layerId || layer.locked) throw new Error('A background or locked Layer cannot be keyframed.');
   const target = edit.kind === 'easing' && edit.trackTarget ? edit.trackTarget : { kind: 'layer' as const, layerId };
   if (target.layerId !== layerId) throw new Error('The property target must belong to this layer.');
-  if (target.kind === 'layer' && !canAuthorLayerRootMotion(layer) && !findLayerMotionGraphic(project, layer)) {
+  if (target.kind === 'layer' && !canInsertLayerRootMotion(shot, layer) && !findLayerMotionGraphic(project, layer)) {
     throw new Error('This Layer does not support native root motion keys.');
   }
   const tracks = targetTracks(layer.shotMotion?.tracks ?? [], target);

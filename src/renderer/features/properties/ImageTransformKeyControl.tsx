@@ -10,7 +10,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { addLayerMotionKey } from '../timeline/addLayerMotionKey';
 import { timelineUiStore } from '../timeline/timelineUiStore';
-import { isLayerMotionTransformEditableAtTime, isSupportedLayerMotionLayer } from './layerTransformTemporalGuard';
+import { canInsertLayerMotionKeyAtTime, isSupportedLayerMotionLayer } from './layerTransformTemporalGuard';
 
 const layerMotionService = new LayerMotionService();
 
@@ -39,8 +39,8 @@ export function ImageTransformKeyControl({
   const atKey = times.includes(timeMs);
   const previous = times.filter(time => time < timeMs).at(-1);
   const next = times.find(time => time > timeMs);
-  const canAddRootKey = rootMotion && !suspended && !atKey &&
-    isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, timeMs);
+  const canAddRootKey = !suspended && !atKey && !positionDraft && (rootMotion || timeMs > 0) &&
+    canInsertLayerMotionKeyAtTime(snapshot.project, shot.id, layer.id, timeMs);
   const canAddPositionKey = !rootMotion && !suspended && !layer.locked && !readOnly && !hasDraft &&
     !atKey && Boolean(positionEntry?.canHold);
   const canStartPositionAuthoring = !rootMotion && !suspended && !layer.locked && !readOnly && !hasDraft &&
