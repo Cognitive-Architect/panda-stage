@@ -1,3 +1,4 @@
+import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
@@ -59,7 +60,7 @@ type Editor = {
   prepareConfirmation?: true;
   voiceLevelVerified?: true;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot') => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number) => boolean;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -591,6 +592,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         })), unavailableWaitsMs: blind.skipped, directorChoiceRequired: true });
       }
       if (!blind.revealed && action.kind === 'preview') {
+        if (action.auditLocation)
+          return { ok: false, code: 'INVALID_REQUEST', message: '请先完成匿名盲看并揭示意图，再跳转到观察位置。' };
         const entry = set.candidates.get(action.candidateId);
         if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silentIntentPreview(entry.project), action.shotId))
           return { ok: false, code: 'INVALID_REQUEST', message: '只可播放这个盲看集合内的候选。请先关闭其他预览。' };
@@ -1160,19 +1163,31 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           assets: view.assets.filter(asset => asset.kind !== 'video' || (!mediaListIncomplete && !unavailable.has(asset.id))),
         } : view;
         const artworkReview = [...set.candidates.values()].some(row => row.artworkVersions.length > 0);
+        if (action.auditLocation) {
+          const location = action.auditLocation;
+          if (location.revision !== editor.current.revision || set.revision !== location.revision) {
+            return { ok: false, code: 'REVISION_CONFLICT', message: '观察版本已变化，请重新观察该候选。' };
+          }
+          const shot = preview.shots.find(row => row.id === action.shotId);
+          if (!shot || location.timeMs >= shot.durationMs || location.layerIds.some(id => !shot.layers.some(row => row.id === id)) ||
+              (location.clipId && !shot.audioClips.some(row => row.id === location.clipId)) ||
+              (location.source && !matchesAuditNoteSource(shot, location.timeMs, location.source, location.layerIds[0]))) {
+            return { ok: false, code: 'COMMAND_FAILED', message: '该候选中没有相同的帧或对象，请重新观察。' };
+          }
+        }
         if (!set.shotIds.includes(action.shotId) || !editor.preview(preview, action.shotId, retained ? {
           draftId: retained.id, revision: editor.current.revision, session, imageIds,
           ...scopedPreviewAudio(candidate, mediaListIncomplete),
           unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable,
-        } : undefined, artworkReview ? 'shot' : undefined)) {
+        } : undefined, artworkReview ? 'shot' : undefined, action.auditLocation?.timeMs)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
-        set.voiceAudition?.previewed.add(candidate.id);
-        if (repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
+        if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);
+        if (!action.auditLocation && repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
-          revision: editor.current.revision,
+          revision: editor.current.revision, ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
           ...(retained ? retainedRehearsalCoverage(retained) : {}) });
       }
       case 'retain': {

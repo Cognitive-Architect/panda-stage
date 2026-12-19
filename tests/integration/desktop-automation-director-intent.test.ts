@@ -118,6 +118,12 @@ it('keeps real recording and camera, renders anonymous silent previews, requires
     expect(run({ kind: 'compare', setId, candidateIds: [choices[0]!.id] }).ok).toBe(false);
     expect(run({ kind: 'intent-reveal', setId, expectedRevision: original.revision }).ok).toBe(false);
     expect(run({ kind: 'intent-note', setId, candidateId: choices[0]!.id, expectedRevision: original.revision, saw: '装', unclear: '停顿' }).ok).toBe(false);
+    expect(run({ kind: 'preview', setId, candidateId: choices[0]!.id, shotId,
+      auditLocation: { revision: original.revision + 1, timeMs: 450, layerIds: [layerId] } }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(preview).toBeUndefined();
+    expect(run({ kind: 'intent-note', setId, candidateId: choices[0]!.id, expectedRevision: original.revision,
+      saw: '装', unclear: '停顿' })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     for (const choice of choices) {
       expect(run({ kind: 'preview', setId, candidateId: choice.id, shotId })).toMatchObject({ ok: true, data: { silent: true, subtitlesHidden: true } });
       expect(preview?.shots[0]!.audioClips[0]?.volume).toBe(0);

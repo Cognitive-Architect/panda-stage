@@ -1128,6 +1128,7 @@ export function EditorShell(): React.JSX.Element {
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
   const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
+  const draftPreviewPaused = useRef(false);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
   const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
   const actionDraftSerial = useRef(0);
@@ -2643,7 +2644,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(true);
   };
 
-  const openDraftPreview = (draft: Project, startMs = 0, fullProject = false): void => {
+  const openDraftPreview = (draft: Project, startMs = 0, fullProject = false, paused = false): void => {
     const shotId = shotStore.getCurrentShotId();
     if (fullProject && shotId) {
       openGenesisPreview.current(draft, shotId, 'project');
@@ -2653,6 +2654,7 @@ export function EditorShell(): React.JSX.Element {
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;
     draftPreviewTime.current = startMs;
+    draftPreviewPaused.current = paused;
     draftPreviewRange.current = 'shot';
     draftPreviewGeometry.current = undefined;
     setProductPreviewDraft({ ...draft, shots: [activeShot] });
@@ -2670,6 +2672,7 @@ export function EditorShell(): React.JSX.Element {
     }
     draftPreviewTime.current = geometry?.startTimeMs ?? 0;
     draftSceneCutEditor.current = createPreviewSceneCutEditor(editorProjectStore);
+    draftPreviewPaused.current = false;
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;
@@ -3966,12 +3969,13 @@ export function EditorShell(): React.JSX.Element {
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (range === 'shot') {
         if (productPreviewOpenRef.current || !openGenesisPreview.current(project, shotId, 'shot', geometry)) return false;
+        draftPreviewPaused.current = geometry?.startPaused === true;
         setRetainedRehearsalPreview(retained);
         return true;
       }
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       setRetainedRehearsalPreview(retained);
-      openDraftPreview(project);
+      openDraftPreview(project, geometry?.startTimeMs, false, geometry?.startPaused);
       return true;
     },
   });
@@ -4294,7 +4298,7 @@ export function EditorShell(): React.JSX.Element {
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
-              autoPlay={productPreviewDraft !== null}
+              autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
               autoCameraEnabled={autoCameraEnabled}
               initialRange={productPreviewDraft ? draftPreviewRange.current : "shot"}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}

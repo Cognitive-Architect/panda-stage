@@ -99,7 +99,7 @@ export interface RehearsalObservationControlsProps {
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
-  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number) => void;
+  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
@@ -314,9 +314,9 @@ export function RehearsalObservationControls({
         {group.entries.map((entry, index) => <p key={entry.candidateId + ':' + entry.frame + ':' + index}>
           {entry.label} · F{entry.frame} · {entry.message}
           {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length > 0 && ' · 含未查范围（见留档）'}
-          {entry.retained && entry.timeMs !== undefined && entry.candidateId === setId && jumpToAudit &&
+          {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
-              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source }, receipt.revision)}>回跳</Button>}
+              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source }, receipt.revision, entry.candidateId)}>回跳</Button>}
         </p>)}
       </details>)}
     </details> : null}
@@ -325,10 +325,10 @@ export function RehearsalObservationControls({
         {row.error ? ' · ' + row.error : ''}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
-        {!running && row.audit && <AuditReadout report={row.audit} jump={row.id === setId && jumpToAudit ? finding =>
-          jumpToAudit(row.audit!.shotId, finding, receipt.revision) : undefined}
-          referenceJump={row.audit.pictureEvidence?.referenceId === setId && jumpToAudit ? finding =>
-            jumpToAudit(row.audit!.shotId, finding, receipt.revision) : undefined} />}
+        {!running && row.audit && <AuditReadout report={row.audit} jump={jumpToAudit ? finding =>
+          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id) : undefined}
+          referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
+            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId) : undefined} />}
         {!running && row.alignment && <details><summary>落脚与关联位置</summary>
           <ul>{row.alignment.contacts.map(contact => <li key={contact.markerId}>
             {contact.side === 'left' ? '左脚' : '右脚'} {contact.occurrence} · {footContactPhaseLabel[contact.phase]} · {contact.timeMs} ms

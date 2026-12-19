@@ -1,3 +1,4 @@
+import { RehearsalAuditLocatorSchema } from './rehearsal-observation-audit';
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
 import { CastingAuditionInputSchema } from '../domain/models/castingAudition';
@@ -232,7 +233,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       picks: z.array(pick).min(1).max(32),
       conflictPolicy: z.enum(['report', 'prefer-first', 'prefer-last', 'skip-conflicts']).optional(),
       resolutions: z.array(conflictResolution).max(256).optional() }),
-    z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid() }),
+    z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid(),
+      auditLocation: RehearsalAuditLocatorSchema.extend({ revision: z.int().nonnegative() }).optional() }),
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
       repairApproval: z.literal(true).optional(),
       directorNote: z.string().trim().min(1).max(160).optional(),

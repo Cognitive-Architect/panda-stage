@@ -47,7 +47,9 @@ export const RehearsalAuditFindingSchema = z.strictObject({
   distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
 });
 export type RehearsalAuditFinding = z.infer<typeof RehearsalAuditFindingSchema>;
-export type RehearsalAuditLocator = Pick<RehearsalAuditFinding, 'timeMs' | 'layerIds' | 'clipId'> & { source?: AuthoredReviewSource };
+export const RehearsalAuditLocatorSchema = RehearsalAuditFindingSchema.pick({ timeMs: true, layerIds: true, clipId: true })
+  .extend({ source: AuthoredReviewSourceSchema.optional() });
+export type RehearsalAuditLocator = z.infer<typeof RehearsalAuditLocatorSchema>;
 const PixelChange = z.strictObject({
   frame: Frame, timeMs: Frame, changedPixels: Frame.positive(), bounds: ReviewPixelRegionSchema,
 });

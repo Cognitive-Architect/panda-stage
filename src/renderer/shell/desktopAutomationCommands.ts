@@ -422,7 +422,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number; startPaused?: boolean }, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -609,7 +609,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained, range) => previewDraft(project, shotId, range, undefined, retained),
+      preview: (project, shotId, retained, range, startPausedAtMs) => previewDraft(project, shotId, range ?? (startPausedAtMs === undefined ? undefined : 'shot'),
+        startPausedAtMs === undefined ? undefined : { width: project.width, height: project.height, fit: 'contain',
+          startTimeMs: startPausedAtMs, startPaused: true }, retained),
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;

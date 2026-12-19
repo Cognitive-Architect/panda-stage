@@ -185,11 +185,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     return () => { active = false; };
   }, [revision, session, offset]);
 
-  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number) {
+  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
     const current = editorProjectStore.getEditingSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
         current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
       setError('工程或镜头已变更，请重新观察。'); return;
+    }
+    if (candidateId !== setId) {
+      if (!setId || !candidates.some(row => row.id === candidateId)) {
+        setError('已找不到该候选，请重新观察。'); return;
+      }
+      handle(async run => {
+        await run({ kind: 'preview', setId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision } });
+      });
+      return;
     }
     const target = current.project.shots.find(item => item.id === shotId);
     if (!target || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
