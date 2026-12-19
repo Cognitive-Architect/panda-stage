@@ -3,7 +3,7 @@ import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegion
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalFollowMethodSchema, type ObserveRehearsalAction, type RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
 import { FootContactPhaseSchema } from '../../domain/models/effectCue';
 import { footContactPhaseLabel } from '../../domain/services/EffectCueService';
 import { Button } from '../ui';
@@ -27,6 +27,8 @@ const ObservationReceipt = z.object({
   prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
   prefixAudioUnavailable: z.literal(true).optional(),
   queued: z.boolean().optional(),
+  reusableFollowMethod: RehearsalFollowMethodSchema.optional(),
+  methodTrial: z.literal('preview-only').optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
   sheetError: z.string().optional(),
@@ -34,6 +36,7 @@ const ObservationReceipt = z.object({
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
     error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
+    followFallbackFrames: z.array(z.int().nonnegative()).optional(),
     version: z.int().positive().optional(), audit: RehearsalAuditReportSchema.optional(),
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
@@ -141,6 +144,9 @@ export function RehearsalObservationControls({
 
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
+  const [followMethodText, setFollowMethodText] = useState('');
+  const [occludedFrameText, setOccludedFrameText] = useState('');
+
   const requestOrder = useRef(0);
   const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
   const [busy, setBusy] = useState(false);
@@ -270,6 +276,27 @@ export function RehearsalObservationControls({
   const selectedCandidates = [setId, ...chosen.map(candidate => candidate.id)];
   const follow = followTargets?.length && !followInvalid ? { width: followWidth, height: followHeight, targets: followTargets } : undefined;
   const alignFootContactLayerId = contactLayers?.some(layer => layer.id === contactLayerId) ? contactLayerId : undefined;
+  const parsedMethod = (() => {
+    try { return RehearsalFollowMethodSchema.safeParse(JSON.parse(followMethodText)); }
+    catch { return undefined; }
+  })();
+  const trialActor = followTargets?.find(point => point.layerId === alignFootContactLayerId && point.boneId);
+  const occludedNames = occludedFrameText.trim() ? occludedFrameText.trim().split(/[,，、\s]+/u) : [];
+  const occludedFrames = occludedNames.map(Number);
+  const trialBlocked = busy || invalid || selectedCandidates.length !== 3 || !parsedMethod?.success ||
+    occludedNames.some((name, i) => !/^\d+$/u.test(name) || occludedFrames[i]! < first || occludedFrames[i]! > last) ||
+    new Set(occludedFrames).size !== occludedFrames.length;
+
+  function trialFollowMethod(skipFollow: boolean) {
+    if (trialBlocked || !parsedMethod?.success || (skipFollow ? false : !trialActor)) return;
+    return perform({
+      kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+      candidateIds: selectedCandidates, output,
+      continuous: { startFrame: first, endFrame: last, methodTrial: {
+        method: parsedMethod.data, ...(skipFollow ? {} : { target: trialActor }), occludedFrames,
+      } },
+    });
+  }
   const priorRange = acceptedAction?.continuous;
   const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
   const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
@@ -419,6 +446,20 @@ export function RehearsalObservationControls({
       </div>
       {followInvalid && <span role="alert">跟拍框须在原景尺寸内，宽高至少 2 像素。</span>}
     </details>
+    <details><summary>借用三版跟拍方法</summary>
+      <p>只带跟拍框比例和对照方式，不带演员、步态或旧画格。试用不改工程和长期默认。</p>
+      {receipt?.reusableFollowMethod && <Button variant="secondary" disabled={busy}
+        onClick={() => setFollowMethodText(JSON.stringify(receipt.reusableFollowMethod))}>取本次已核验的方法</Button>}
+      <label>方法文本<textarea maxLength={512} value={followMethodText} disabled={busy}
+        onChange={event => setFollowMethodText(event.target.value)} /></label>
+      {followMethodText.trim() && !parsedMethod?.success && <p role="alert">无法识别此版本的方法文本。</p>}
+      <label>我已确认遮挡的帧（逗号分隔）<input maxLength={180} value={occludedFrameText} disabled={busy}
+        onChange={event => setOccludedFrameText(event.target.value)} /></label>
+      <p>选原版和两个演法。在「落脚对齐」选本镜演员并绑定本演员的跟拍骨点；已标遮挡的帧保留原景，可补手标再试。</p>
+      <Button variant="secondary" disabled={trialBlocked || !trialActor} onClick={() => void trialFollowMethod(false)}>按新演员试用</Button>
+      <Button variant="secondary" disabled={trialBlocked} onClick={() => void trialFollowMethod(true)}>跳过跟拍，试原景三版</Button>
+      {receipt?.methodTrial && <p role="status">本次仅试用，收益未测。</p>}
+    </details>
     {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
       {shownPreview.rows.map(row => <figure key={row.id}>
@@ -501,6 +542,8 @@ export function RehearsalObservationControls({
     {receipt && <ul aria-live="polite">
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
         {row.error ? ' · ' + row.error : ''}
+        {!!row.followFallbackFrames?.length && ' · 未定位或跳过：' +
+          row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
         {!running && row.audit && <AuditReadout report={row.audit} jump={jumpToAudit ? finding =>

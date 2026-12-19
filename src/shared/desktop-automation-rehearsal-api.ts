@@ -141,6 +141,24 @@ export type RetainedRehearsalPreview = Omit<RetainedRehearsalImageRequest, 'asse
   historicalVideoUnavailable: boolean;
 };
 
+const FollowTargetSchema = z.strictObject({
+  layerId: z.uuid(), boneId: z.uuid().optional(),
+  offsetX: z.number().finite().optional(), offsetY: z.number().finite().optional(),
+});
+const FollowTracksSchema = z.array(z.strictObject({
+  candidateId: z.uuid(),
+  frames: z.array(z.strictObject({
+    frameIndex: z.int().nonnegative(),
+    points: z.array(z.strictObject({ x: z.number().finite(), y: z.number().finite() })).min(1).max(4),
+  })).max(24),
+})).max(5);
+/** The portable method deliberately excludes actor IDs, source poses and frame data. */
+export const RehearsalFollowMethodSchema = z.strictObject({
+  version: z.literal(1), kind: z.literal('three-view-foot-follow'),
+  widthRatio: z.number().positive().max(1), heightRatio: z.number().positive().max(1),
+});
+export type RehearsalFollowMethod = z.infer<typeof RehearsalFollowMethodSchema>;
+
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
@@ -155,17 +173,15 @@ const ObserveRehearsalActionSchema = z.strictObject({
     // Optional explicitly calibrated shoe anchors in composed output pixels.
     follow: z.strictObject({
       width: z.int().min(2).max(8192), height: z.int().min(2).max(8192),
-      targets: z.array(z.strictObject({
-        layerId: z.uuid(), boneId: z.uuid().optional(),
-        offsetX: z.number().finite().optional(), offsetY: z.number().finite().optional(),
-      })).min(1).max(4).optional(),
-      tracks: z.array(z.strictObject({
-        candidateId: z.uuid(),
-        frames: z.array(z.strictObject({
-          frameIndex: z.int().nonnegative(),
-          points: z.array(z.strictObject({ x: z.number().finite(), y: z.number().finite() })).min(1).max(4),
-        })).max(24),
-      })).max(5).optional(),
+      targets: z.array(FollowTargetSchema).min(1).max(4).optional(),
+      tracks: FollowTracksSchema.optional(),
+    }).optional(),
+    methodTrial: z.strictObject({
+      method: RehearsalFollowMethodSchema,
+      // Bind only an actor in this Shot; manual points also belong to this trial.
+      target: FollowTargetSchema.optional(),
+      occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
+      tracks: FollowTracksSchema.optional(),
     }).optional(),
   }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId }) =>
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
@@ -191,10 +207,19 @@ const ObserveRehearsalActionSchema = z.strictObject({
 'Choose continuous frames, common samples or one sample plan for each candidate.')
   .refine(a => !a.continuous || (a.delivery !== 'geometry' && !a.region &&
     (a.continuous.audit?.notes?.every(note => a.candidateIds.includes(note.candidateId)) ?? true) &&
-    new Set(a.continuous.follow?.tracks?.map(track => track.candidateId)).size === (a.continuous.follow?.tracks?.length ?? 0) &&
-    (a.continuous.follow?.tracks?.every(track => a.candidateIds.includes(track.candidateId) &&
-      new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&
-      track.frames.every(frame => frame.frameIndex >= a.continuous!.startFrame && frame.frameIndex <= a.continuous!.endFrame)) ?? true)),
+    (() => {
+      const range = a.continuous!;
+      const trial = range.methodTrial;
+      const tracks = range.follow?.tracks ?? trial?.tracks ?? [];
+      const inRange = (frame: number) => frame >= range.startFrame && frame <= range.endFrame;
+      return (!trial || (!range.follow && !range.alignFootContactLayerId && !range.reuseOf && !range.replaceQueuedJobId &&
+        a.candidateIds.length === 3 && a.candidateIds[0] === a.setId &&
+        new Set(trial.occludedFrames).size === (trial.occludedFrames?.length ?? 0) && (trial.occludedFrames?.every(inRange) ?? true))) &&
+        new Set(tracks.map(track => track.candidateId)).size === tracks.length &&
+        tracks.every(track => a.candidateIds.includes(track.candidateId) &&
+          new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&
+          track.frames.every(frame => inRange(frame.frameIndex)));
+    })()),
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
   .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');

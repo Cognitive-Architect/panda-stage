@@ -22,7 +22,7 @@ import {
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
-import type { ObserveRehearsalAction, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
+import type { ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
@@ -298,6 +298,8 @@ type FlatSilhouette = {
 
 type Batch = {
   silhouette?: FlatSilhouette;
+  followMethod?: RehearsalFollowMethod;
+  methodTrial?: true;
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
   playback?: { owner: Job; path: string };
@@ -701,6 +703,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ...(waiting.has(batch) && { queued: true }),
     ...(batch.replacesJobId && { replacesJobId: batch.replacesJobId }),
     ...(batch.replacedByJobId && { replacedByJobId: batch.replacedByJobId }),
+    ...(batch.methodTrial && { methodTrial: 'preview-only', benefit: 'not-measured' }),
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
       ? retained.get(row.id)?.size === batch.continuousFrames?.length
       : row.job?.status === 'completed').length,
@@ -734,6 +737,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               width: frame.frame.width, height: frame.frame.height }), region: continuous.regions[offset] ?? null };
         });
         const audioPath = !batch.invalidated && continuous.soundtrack && verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
+        const followFallbackFrames = batch.methodTrial && batch.status !== 'running'
+          ? frames.filter(frame => frame.path && !frame.region).map(frame => frame.frameIndex) : undefined;
         const alignment = batch.alignment && continuous.contacts && (() => {
           const reference = batch.continuousRows?.get(batch.alignment.referenceId)?.contacts;
           if (!reference) return undefined;
@@ -742,7 +747,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         })();
         const audit = auditContinuousLane(batch, id, available, !!audioPath);
         return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
-          ...(!gui && { frames }), missing, totalFrames: frames.length, completedFrames: available.size,
+          ...(!gui && { frames }), ...(followFallbackFrames && { followFallbackFrames }), missing, totalFrames: frames.length, completedFrames: available.size,
           ...(continuous.borrowedFrames && { reusedFrames: [...available].filter(([index, { job }]) =>
             continuous.borrowedFrames?.get(index) === job).length }),
           ...(!gui && audioPath && { audioPath }), ...(continuous.audioError && { audioError: continuous.audioError }),
@@ -766,10 +771,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       };
     }),
     };
+    const reusableFollowMethod = !batch.invalidated && batch.status === 'completed' && batch.followMethod &&
+      batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path) &&
+      description.candidates.every(lane => {
+        const regions = batch.continuousRows?.get(lane.id)?.regions;
+        return 'alignment' in lane && lane.alignment?.alignedFrames.some(Boolean) &&
+          lane.completedFrames === batch.continuousFrames?.length &&
+          regions?.length === batch.continuousFrames?.length && regions?.every(Boolean);
+      }) ? batch.followMethod : undefined;
     const reviewGroups = batch.audit && batch.status !== 'running'
       ? groupRehearsalAuditSources(description.candidates.map(row => ({ id: row.id, label: row.label,
         audit: 'audit' in row ? row.audit : undefined })), batch.audit.rules) : undefined;
-    return { ...description, ...(batch.priorityFrames && { priorityFrames: batch.priorityFrames, priorityFramesReady }),
+    return { ...description, ...(reusableFollowMethod && { reusableFollowMethod }), ...(batch.priorityFrames && { priorityFrames: batch.priorityFrames, priorityFramesReady }),
       ...(reviewGroups?.length && { reviewGroups }) };
   };
 
@@ -1105,6 +1118,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('COMMAND_FAILED', 'The Editor did not return the selected rehearsal candidates.');
     }
     const renderSettings = renderSettingsFor(action.output);
+    const methodTrial = action.continuous?.methodTrial;
+    if (methodTrial && action.continuous) {
+      const { method, target, tracks } = methodTrial;
+      action = { ...action, continuous: { ...action.continuous,
+        ...(target && { alignFootContactLayerId: target.layerId }),
+        follow: {
+          width: Math.max(2, Math.round(renderSettings.width * method.widthRatio)),
+          height: Math.max(2, Math.round(renderSettings.height * method.heightRatio)),
+          ...(target && { targets: [target] }), ...(tracks && { tracks }),
+        },
+      } };
+    }
+    const occluded = new Set(methodTrial?.occludedFrames);
     if (action.region && !observationRegionFits(action.region, renderSettings.width, renderSettings.height)) {
       return fail('INVALID_REQUEST', 'The observation region must fit within the composed output pixels.');
     }
@@ -1126,7 +1152,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     let common: number[] | undefined;
     try { if (action.samples) common = resolveTimes(action.samples, shot); }
     catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
-    const followsCandidate = (id: string) => !!(action.continuous?.follow?.targets ||
+    const followsCandidate = (id: string) => !!(methodTrial || action.continuous?.follow?.targets ||
       action.continuous?.follow?.tracks?.some(track => track.candidateId === id));
     const frameIndexes = action.continuous && Array.from({
       length: action.continuous.endFrame - action.continuous.startFrame + 1,
@@ -1144,7 +1170,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
     const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
+      silhouette, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -1152,6 +1178,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '请选择本镜头内标注落脚的角色。');
       }
       batch.alignment = { referenceId: variants[0]!.id, layerId };
+    }
+    const portableFollow = action.continuous?.follow;
+    if (variants.length === 3 && variants[0]?.id === action.setId && batch.alignment && portableFollow?.targets?.length === 1 &&
+        portableFollow.targets[0]?.layerId === batch.alignment.layerId &&
+        portableFollow.width <= renderSettings.width && portableFollow.height <= renderSettings.height) {
+      batch.followMethod = { version: 1, kind: 'three-view-foot-follow',
+        widthRatio: portableFollow.width / renderSettings.width, heightRatio: portableFollow.height / renderSettings.height };
     }
     if (action.continuous?.audit) batch.audit = { rules: action.continuous.audit, shotId: shot.id };
     if (frameIndexes) {
@@ -1426,7 +1459,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 const inferred = new Map([...retainedContinuousFrames(batch, variant.id)].map(([index, { frame }]) =>
                   [index, frame.footPoints]));
                 continuous.regions = continuousFootRegions(renderSettings, follow,
-                  frameIndexes!.map(frame => manual.get(frame) ?? inferred.get(frame)));
+                  frameIndexes!.map(frame => manual.get(frame) ?? (occluded.has(frame) ? undefined : inferred.get(frame))));
               }
               const audioOwners = continuous.jobs.filter(job => job.owned && job.status === 'completed');
               const owner = audioOwners.find(job => !batch.borrowedJobs?.has(job)) ?? audioOwners[0];
