@@ -374,7 +374,7 @@ export function AssetImportPanel({
       : null;
 
   const [psdMessage, setPsdMessage] = useState('');
-  const psdBridge = window.pandaStage?.autorig;
+  const psdBridge = typeof window === 'undefined' ? undefined : window.pandaStage?.autorig;
   const importPsd = async () => {
     if (!psdBridge) return;
     const live = editorProjectStore.getEditingSnapshot();
