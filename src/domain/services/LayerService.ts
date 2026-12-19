@@ -5707,6 +5707,7 @@ export class LayerService {
     if (duplicate.maskTargets !== undefined) delete duplicate.maskTargets;
     // The copy receives its own editable motion, not the source's arrangement receipt.
     delete duplicate.creativeActionBindings;
+    delete duplicate.contactPasses;
     const motionBasis = { x: position.x, y: position.y, rotationDeg, scaleX: layer.scaleX, scaleY: layer.scaleY };
     if (duplicate.shotMotion?.graphicBasis) {
       duplicate.shotMotion = syncLayerAnimationClipBasis(duplicate.shotMotion, duplicateId, motionBasis);

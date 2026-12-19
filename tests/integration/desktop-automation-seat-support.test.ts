@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { planSeatSupport } from '../../src/domain/services/SeatSupportService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
@@ -58,6 +59,29 @@ it('plays a read-only seat candidate, applies one Undo entry, saves/reopens and 
     const revisedPerformer = revised.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.layerId)!;
     expect(resolveLayerParentBindingAtTime(revisedPerformer, frameTimeMs(12)).parentLayerId).toBeUndefined();
     expect(revisedPerformer.endEffectorLocks).toEqual(performer.endEffectorLocks);
+    expect(() => planSeatSupport(revised, { ...input, shotId, releaseFrame: 14 })).toThrow('已手修');
+
+    const chair = shot.layers.find(layer => layer.id === SEAT)!;
+    const alternateId = randomUUID();
+    const alternate = { ...chair, id: alternateId, name: '换椅', x: chair.x + 4,
+      zIndex: Math.max(...shot.layers.map(layer => layer.zIndex)) + 1, shotMotion: undefined };
+    const changed = { ...reopened, shots: reopened.shots.map(row => row.id === shotId
+      ? { ...row, layers: [...row.layers, alternate] } : row) };
+    await projects.save(root, changed);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const active = editor.getSnapshot()!;
+    const resitInput = { ...input, seatLayerId: alternateId, releaseFrame: 14, limbs: undefined };
+    const second = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { name: 'character.seat-support.apply', session: { sessionId, projectId: active.project.id,
+        instanceId: editor.getProjectInstanceId() }, expectedRevision: active.revision, shotId, input: resitInput },
+    }), preview);
+    expect(second).toMatchObject({ ok: true, data: { status: 'applied', changed: true } });
+    const reedited = editor.getSnapshot()!.project.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.layerId)!;
+    expect(resolveLayerParentBindingAtTime(reedited, frameTimeMs(13)).parentLayerId).toBe(alternateId);
+    expect(resolveLayerParentBindingAtTime(reedited, frameTimeMs(14)).parentLayerId).toBeUndefined();
+    expect(reedited.endEffectorLocks).toBeUndefined();
+    expect(reedited.shotMotion).toEqual(performer.shotMotion);
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });

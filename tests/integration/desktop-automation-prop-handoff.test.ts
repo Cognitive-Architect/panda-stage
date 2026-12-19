@@ -68,3 +68,50 @@ it('previews both release orders, applies only the accepted cut, and preserves e
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+it('replans an adopted handoff after real save and reopen without trampling a later hand lock edit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-prop-reedit-'));
+  const root = path.join(dir, '再排.pandastage');
+  try {
+    const projects = new ProjectService();
+    const created = await projects.create(root, { name: '再排' });
+    const { project, shotId, input } = handoffFixture();
+    await projects.save(root, { ...project, id: created.project.id });
+    const reopen = async () => {
+      editor.clear();
+      editor.open(root, (await projects.openReadOnly(root)).project);
+    };
+    await reopen();
+    const sessionId = randomUUID();
+    const apply = (input: ReturnType<typeof handoffFixture>['input']) => {
+      const snap = editor.getSnapshot()!;
+      return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name: 'prop.handoff.apply', session: { sessionId, projectId: snap.project.id,
+          instanceId: editor.getProjectInstanceId() }, expectedRevision: snap.revision, shotId, input },
+      }), () => true);
+    };
+    expect(apply(input)).toMatchObject({ ok: true, data: { status: 'applied' } });
+    await projects.save(root, editor.getSnapshot()!.project);
+    await reopen();
+    const reversed = { ...input, first: { ...input.first, releaseFrame: 10 }, second: { ...input.second, releaseFrame: 7 } };
+    expect(apply(reversed)).toMatchObject({ ok: true, data: { status: 'applied' } });
+    const after = editor.getSnapshot()!.project, shot = after.shots.find(row => row.id === shotId)!;
+    const prop = shot.layers.find(row => row.id === input.propId)!;
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(8)).parentLayerId).toBe(input.first.actorId);
+    const adjusted = { ...after, shots: after.shots.map(row => row.id !== shotId ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== input.first.actorId ? layer : {
+        ...layer, endEffectorLocks: layer.endEffectorLocks?.map(lock => ({ ...lock, target: { ...lock.target, x: lock.target.x + 2 } })),
+      }),
+    }) };
+    await projects.save(root, adjusted);
+    await reopen();
+    const beforeConflict = editor.getSnapshot();
+    expect(apply(input)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(editor.getSnapshot()).toBe(beforeConflict);
+  } finally {
+    editor.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

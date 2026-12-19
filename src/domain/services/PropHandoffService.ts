@@ -17,6 +17,7 @@ import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { rebindShotContentCharacterActions, ShotService } from './ShotService';
+import { clearGeneratedContactPass, recordGeneratedContactPass } from './GeneratedContactPass';
 import { LayerService } from './LayerService';
 import type { Point } from '../geometry';
 
@@ -56,9 +57,14 @@ function handDefinition(project: Project, actor: Layer, handId: string) {
 
 /** Native owner transitions and child pose continuity, then bounded IK on the
  * two hand pivots. The prop never reads either solved hand as its parent. */
-export function planPropHandoff(project: Project, shotId: string, raw: PropHandoff, createId = () => crypto.randomUUID()) {
+export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId = () => crypto.randomUUID()) {
   const input = PropHandoffSchema.parse(raw);
-  assertShotEditable(project, shotId);
+  assertShotEditable(saved, shotId);
+  const initial = saved.shots.find(row => row.id === shotId);
+  if (!initial?.layers.some(row => row.id === input.propId)) throw new Error('请选择可编辑的单件舞台图像道具。');
+  const pass = { kind: 'handoff' as const, shotId, layerId: input.propId,
+    startMs: frameTimeMs(Math.min(input.first.graspFrame, input.second.graspFrame)), endMs: frameTimeMs(input.flightEndFrame) };
+  const project = clearGeneratedContactPass(saved, pass);
   const shot = project.shots.find(row => row.id === shotId);
   const prop = shot?.layers.find(row => row.id === input.propId);
   const assetId = prop?.source.kind === 'asset' ? prop.source.assetId : undefined;
@@ -166,7 +172,8 @@ export function planPropHandoff(project: Project, shotId: string, raw: PropHando
     next = linked.project;
     split = linked.split;
   }
-  return { project: ProjectSchema.parse(next), changes, launch, velocity, maxResidual,
+  const output = input.cut || input.editorialCut ? ProjectSchema.parse(next) : recordGeneratedContactPass(project, next, pass);
+  return { project: output, changes, launch, velocity, maxResidual,
     ...(transfer && { transfer }), ...(split && { split }) };
 }
 

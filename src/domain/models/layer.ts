@@ -329,6 +329,18 @@ export const CharacterEndEffectorLocksSchema = z
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;
 
+const ContactPassSchema = z.strictObject({
+  kind: z.enum(['seat', 'handoff']), shotId: IdSchema, layerId: IdSchema, startMs: MillisecondsSchema, endMs: MillisecondsSchema,
+  parents: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: LayerParentKeySchema.optional(),
+    after: LayerParentKeySchema.optional() })).max(256),
+  positions: z.array(z.strictObject({ property: z.enum(['transform.offsetX', 'transform.offsetY']),
+    keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
+      after: AnimationKeySchema.optional() })).max(256) })).max(2),
+  locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
+  createdMotion: z.boolean(),
+});
+export type ContactPass = z.infer<typeof ContactPassSchema>;
+
 export const CharacterPartInstanceAdjustmentSchema = z.strictObject({
   offsetX: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
   offsetY: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
@@ -474,6 +486,7 @@ export const LayerSchema = z
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
     contactMarks: LayerContactMarksSchema.optional(),
     doorGrip: DoorGripReceiptSchema.optional(),
+    contactPasses: z.array(ContactPassSchema).max(24).optional(),
     proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),

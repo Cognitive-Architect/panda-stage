@@ -13,6 +13,7 @@ import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
+import { clearGeneratedContactPass, recordGeneratedContactPass } from './GeneratedContactPass';
 import { LayerService } from './LayerService';
 import { recordLocalOverrideOnLinkedShot } from './SharedSceneService';
 
@@ -60,9 +61,14 @@ const sampleMark = (pose: EvaluatedLayer, mark: LayerContactMark) => {
  * Write an explicitly bounded seating candidate to native parent keys + ordinary
  * end-effector locks. Layer/rig/action transforms and shared definitions remain authored.
  */
-export function planSeatSupport(project: Project, raw: SeatSupportInput, createId = () => crypto.randomUUID()) {
+export function planSeatSupport(saved: Project, raw: SeatSupportInput, createId = () => crypto.randomUUID()) {
   const input = SeatSupportInputSchema.parse(raw);
   const { shotId, layerId, seatLayerId, approachFrame, sitFrame, releaseFrame, recoveryFrame, reactionDelayFrames } = input;
+  const initial = saved.shots.find(row => row.id === shotId);
+  if (!initial || !initial.layers.some(row => row.id === layerId)) throw new Error('请选择分件角色和独立的支撑图层。');
+  const startMs = frameTimeMs(approachFrame), endMs = frameTimeMs(recoveryFrame), releaseMs = frameTimeMs(releaseFrame);
+  const pass = { kind: 'seat' as const, shotId, layerId, startMs, endMs };
+  const project = clearGeneratedContactPass(saved, pass);
   const shot = project.shots.find(row => row.id === shotId);
   const actorLayer = shot?.layers.find(row => row.id === layerId);
   const chair = shot?.layers.find(row => row.id === seatLayerId);
@@ -74,7 +80,6 @@ export function planSeatSupport(project: Project, raw: SeatSupportInput, createI
     recoveryFrame - approachFrame > 120 || frameTimeMs(recoveryFrame) > lastValidFrameTime(shot.durationMs)) {
     throw new Error('请选择镜头内顺序有效的入座、受力、释放和回原帧；反应至少留一帧、总长最多 120 帧。');
   }
-  const startMs = frameTimeMs(approachFrame), endMs = frameTimeMs(recoveryFrame), releaseMs = frameTimeMs(releaseFrame);
   if (actorLayer.parentKeys?.some(key => key.timeMs >= startMs && key.timeMs < endMs)) {
     throw new Error('该区段已有手排的亲子键；请另留候选或选择不重叠的区段。');
   }
@@ -217,6 +222,6 @@ export function planSeatSupport(project: Project, raw: SeatSupportInput, createI
       }
     }
   }
-  return { project: result, approachFrame, sitFrame, releaseFrame, recoveryFrame, reaction: input.reaction,
+  return { project: recordGeneratedContactPass(project, result, pass), approachFrame, sitFrame, releaseFrame, recoveryFrame, reaction: input.reaction,
     seatLayerId, limbCount: limbTargets.length, sampledFrames: newKeys.length };
 }
