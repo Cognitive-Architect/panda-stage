@@ -218,7 +218,22 @@ export function RehearsalObservationControls({
     finally { setBusy(false); }
   }
 
-  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false) {
+  const selectedCandidates = [setId, ...chosen.map(candidate => candidate.id)];
+  const follow = followTargets?.length ? {
+    width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)),
+    targets: followTargets,
+  } : undefined;
+  const alignFootContactLayerId = contactLayers?.some(layer => layer.id === contactLayerId) ? contactLayerId : undefined;
+  const priorRange = acceptedAction?.continuous;
+  const canReuseGroup = Boolean(receipt && !running && !invalid && chosen.length && acceptedAction?.shotId === shotId &&
+    priorRange && !priorRange.audit && priorRange.startFrame === first && priorRange.endFrame === last &&
+    acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
+    priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
+    receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id)) &&
+    (acceptedAction.candidateIds.length !== selectedCandidates.length ||
+      selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
+
+  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
     if (!context && (invalid || (!audit && !chosen.length))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
@@ -235,20 +250,21 @@ export function RehearsalObservationControls({
     } : undefined;
     return perform({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
-      candidateIds: context ? [setId] : [setId, ...chosen.map(candidate => candidate.id)],
+      candidateIds: context ? [setId] : selectedCandidates,
       continuous: { startFrame: from, endFrame: to, ...(rules && { audit: rules }),
         ...(!context && Number.isInteger(currentFrame) && currentFrame >= from && currentFrame <= to
           ? { priorityFrames: [currentFrame] } : {}),
-        ...(!context && contactLayers?.some(layer => layer.id === contactLayerId) ? { alignFootContactLayerId: contactLayerId } : {}), ...(!context && followTargets?.length ? {
-        follow: { width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)), targets: followTargets },
-      } : {}) }, output,
+        ...(!context && alignFootContactLayerId && { alignFootContactLayerId }),
+        ...(!context && follow && { follow }),
+        ...(reuseOf && { reuseOf }),
+      }, output,
     });
   }
 
   function retry() {
     if (!acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
-      continuous: { ...acceptedAction.continuous, retryOf: acceptedAction.jobId } });
+      continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
 
   const priorityFrame = receipt?.priorityFramesReady ? receipt.priorityFrames?.[0] : undefined;
@@ -298,6 +314,9 @@ export function RehearsalObservationControls({
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
       <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid}>连续对照</Button>
+      {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
+        复用原组画格
+      </Button>}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
         onChange={event => { setJobId(event.target.value); setError(undefined); }}>
         {entries.map(({ action }, index) => <option key={action.jobId} value={action.jobId}>

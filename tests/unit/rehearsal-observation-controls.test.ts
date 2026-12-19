@@ -220,3 +220,40 @@ it('opens scoped priority stills before playback is available', async () => {
     vi.unstubAllGlobals();
   }
 });
+
+
+it('offers explicit reuse when one candidate is swapped in the same observation range', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const [a, b, c] = ['A', 'B', 'C'].map(label => ({ id: crypto.randomUUID(), label }));
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: true,
+      candidates: [a!, b!].map(row => ({ ...row, completedFrames: 19, totalFrames: 19, missing: [] })) },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [a!, b!, c!], currentFrame: 20, frameCount: 72,
+      output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    const previous = submit.mock.calls[0]![0];
+    expect(button('复用原组画格')).toBeUndefined();
+    const boxes = host.querySelectorAll<HTMLInputElement>('input[type=checkbox]');
+    await act(async () => boxes[1]!.click());
+    await act(async () => boxes[2]!.click());
+    await act(async () => button('复用原组画格').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidateIds: [setId, a!.id, c!.id],
+      continuous: expect.objectContaining({ reuseOf: previous.jobId, startFrame: 20, endFrame: 38 }),
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
