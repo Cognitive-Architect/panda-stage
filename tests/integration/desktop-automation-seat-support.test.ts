@@ -50,6 +50,16 @@ it('plays a read-only seat candidate, applies one Undo entry, saves/reopens and 
     const shot = reopened.shots.find(row => row.id === shotId)!;
     const performer = shot.layers.find(row => row.id === input.layerId)!;
     expect(resolveLayerParentBindingAtTime(performer, frameTimeMs(12)).parentLayerId).toBe(SEAT);
+    const conflictingApproach = fixture.input.recoveryFrame - 1;
+    const stableHistory = editor.history.getSnapshot();
+    expect(() => planSeatSupport(reopened, { ...input, shotId, approachFrame: conflictingApproach,
+      sitFrame: conflictingApproach + 2, releaseFrame: conflictingApproach + 5,
+      recoveryFrame: conflictingApproach + 9 })).toThrow('与另一段已采用的入座重叠');
+    const kept = (await projects.openReadOnly(root)).project.shots.find(row => row.id === shotId)!
+      .layers.find(row => row.id === input.layerId)!;
+    expect(kept.parentKeys).toEqual(performer.parentKeys);
+    expect(kept.endEffectorLocks).toHaveLength(1);
+    expect(editor.history.getSnapshot()).toEqual(stableHistory);
     const stage = (frame: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(shot, frameTimeMs(frame), reopened)
       .layers.find(row => row.id === input.layerId)!);
     expect(stage(5)).toMatchObject({ tx: 401, ty: 500 });

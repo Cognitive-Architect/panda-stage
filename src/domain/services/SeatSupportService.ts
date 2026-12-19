@@ -68,6 +68,11 @@ export function planSeatSupport(saved: Project, raw: SeatSupportInput, createId 
   if (!initial || !initial.layers.some(row => row.id === layerId)) throw new Error('请选择分件角色和独立的支撑图层。');
   const startMs = frameTimeMs(approachFrame), endMs = frameTimeMs(recoveryFrame), releaseMs = frameTimeMs(releaseFrame);
   const pass = { kind: 'seat' as const, shotId, layerId, startMs, endMs };
+  const owned = initial.layers.find(row => row.id === layerId)?.contactPasses ?? [];
+  // The original approach frame identifies an existing seating pass. A new
+  // approach that grazes another pass is a conflict, not permission to erase it.
+  if (owned.some(prior => prior.kind === 'seat' && prior.startMs < endMs && startMs < prior.endMs && prior.startMs !== startMs))
+    throw new Error('这次入座与另一段已采用的入座重叠。保留旧段；请错开区间，或从原接近帧重排该段。');
   const project = clearGeneratedContactPass(saved, pass);
   const shot = project.shots.find(row => row.id === shotId);
   const actorLayer = shot?.layers.find(row => row.id === layerId);
