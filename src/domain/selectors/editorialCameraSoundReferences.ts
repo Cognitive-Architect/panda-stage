@@ -30,6 +30,24 @@ export function editorialCameraSoundReferences(project: Project, sequenceId: str
   return [...byTime.values()].sort((a, b) => a.atMs - b.atMs).slice(0, 48);
 }
 
+/** Map visible editorial output frames to the formal native camera sampling clock. */
+export function sceneCutOutputClock(span: EditorialSpan, fps: number) {
+  const firstFrame = exportFrameIndexAtOrAfter(span.startMs, fps);
+  const frameLimit = exportFrameIndexAtOrAfter(span.endMs, fps);
+  const sourceAtOutput = (atMs: number) =>
+    resolveExportFrameAuthoringTime(editorialSourceTime(span, atMs), span.shot.durationMs);
+  const firstVisible = (keyTime: number) => {
+    let left = firstFrame, right = frameLimit;
+    while (left < right) {
+      const middle = Math.floor((left + right) / 2);
+      if (sourceAtOutput(exportFrameTimeMs(middle, fps)) < keyTime) left = middle + 1;
+      else right = middle;
+    }
+    return left;
+  };
+  return { firstFrame, frameLimit, sourceAtOutput, firstVisible };
+}
+
 /** Convert a relative output-frame intent to a legal persisted source camera key. */
 export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: EditorialSpan,
   intent: 'hold' | 'sound-first' | 'picture-first',
@@ -39,8 +57,7 @@ export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: E
   const frame = anchor + (intent === 'sound-first' ? 2 : intent === 'picture-first' ? -2 : 0);
   const outputTime = exportFrameTimeMs(frame, fps);
   if (!bounds && (frame < 0 || outputTime <= span.startMs || outputTime >= span.endMs)) return;
-  const sourceAtOutput = (atMs: number) =>
-    resolveExportFrameAuthoringTime(editorialSourceTime(span, atMs), span.shot.durationMs);
+  const { firstFrame, frameLimit, sourceAtOutput, firstVisible } = sceneCutOutputClock(span, fps);
   const source = sourceAtOutput(outputTime);
   const previousOutputTime = exportFrameTimeMs(frame - 1, fps);
   const previousSource = frame > 0 && previousOutputTime >= span.startMs
@@ -50,22 +67,11 @@ export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: E
   const candidate = intent === 'sound-first' && (nearest < source || nearest <= previousSource) ? frameTimeMs(index + 1, fps)
     : intent === 'picture-first' && nearest > source ? frameTimeMs(index - 1, fps) : nearest;
   if (bounds) {
-    const firstFrame = exportFrameIndexAtOrAfter(span.startMs, fps);
-    const lastFrame = exportFrameIndexAtOrAfter(span.endMs, fps) - 1;
-    const firstVisible = (keyTime: number) => {
-      let left = firstFrame, right = lastFrame + 1;
-      while (left < right) {
-        const middle = Math.floor((left + right) / 2);
-        if (sourceAtOutput(exportFrameTimeMs(middle, fps)) < keyTime) left = middle + 1;
-        else right = middle;
-      }
-      return left;
-    };
     const visible = (keyTime: number) => {
       if (keyTime <= bounds.previousSourceTimeMs || keyTime >= bounds.nextSourceTimeMs ||
         keyTime <= span.sourceInMs || keyTime >= span.sourceOutMs || keyTime > span.shot.durationMs) return false;
       const visibleFrame = firstVisible(keyTime);
-      if (visibleFrame > lastFrame || visibleFrame <= firstVisible(bounds.previousSourceTimeMs) ||
+      if (visibleFrame >= frameLimit || visibleFrame <= firstVisible(bounds.previousSourceTimeMs) ||
         sourceAtOutput(exportFrameTimeMs(visibleFrame, fps)) >= bounds.nextSourceTimeMs) return false;
       const visibleTime = exportFrameTimeMs(visibleFrame, fps);
       return intent === 'sound-first' ? visibleTime > soundAtMs
@@ -77,7 +83,7 @@ export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: E
     const distance = intent === 'hold' ? 0 : 2;
     for (let step = 0; step <= distance; step++) {
       const retryFrame = frame + (intent === 'picture-first' ? step : -step);
-      if (retryFrame < firstFrame || retryFrame > lastFrame) continue;
+      if (retryFrame < firstFrame || retryFrame >= frameLimit) continue;
       const retrySource = sourceAtOutput(exportFrameTimeMs(retryFrame, fps));
       const nearestKey = frameIndexForTimeMs(Math.min(retrySource, bounds.nextSourceTimeMs - 1), fps);
       const key = frameTimeMs(nearestKey, fps);
@@ -93,7 +99,7 @@ export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: E
   if (intent === 'picture-first' && (outputTime >= soundAtMs || source < candidate)) return;
   if (intent === 'sound-first') {
     if (outputTime <= soundAtMs || previousSource >= candidate) return;
-    const lastInSpan = exportFrameIndexAtOrAfter(span.endMs, fps) - 1;
+    const lastInSpan = frameLimit - 1;
     if (lastInSpan < frame || sourceAtOutput(exportFrameTimeMs(lastInSpan, fps)) < candidate) return;
   }
   return candidate;

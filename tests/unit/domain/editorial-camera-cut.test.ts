@@ -4,7 +4,7 @@ import { ProjectSchema } from '../../../src/domain';
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../../src/domain/services/EditorialCameraCutService';
 import { editShotTake } from '../../../src/domain/services/ShotTakeService';
 import { shotTakeOverrides } from '../../../src/domain/services/RehearsalChanges';
-import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { frameTimeMs, resolveExportFrameAuthoringTime } from '../../../src/domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../../src/domain/selectors/editorialMix';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
@@ -192,4 +192,61 @@ it('retains a 31-second authored lens without resampling or blocking the other t
   const uncut = editorialClock(editorialView(result.project, result.sequenceIds[2])).spans.find(
     span => span.occurrence?.id === input.occurrenceId)!;
   expect(uncut.shot.camera?.keys).toEqual(keys);
+});
+
+it('refuses manual changes that hide a camera at 4x in the shared service and desktop apply', async () => {
+  const { base, input, targetId } = sceneCameraCutFixture();
+  const source = base.editorialSequences![0]!;
+  const model = ProjectSchema.parse({ ...base, editorialSequences: [{ ...source,
+    occurrences: [{ ...source.occurrences[1], sourceInMs: 0, transitionIn: undefined, rate: 4 }], subtitleCues: [],
+  }] });
+  const recipes = structuredClone(input);
+  recipes.variants[0].cuts = [{ sourceTimeMs: 500, angle: 'reaction' }, { sourceTimeMs: 1000, angle: 'hand' }];
+  const saved = planSceneCuts(model, recipes);
+  const project = await saveAndReopenProject(saved.project);
+  const sequenceId = saved.sequenceIds[0];
+  const want = { sequenceId, occurrenceId: targetId, angle: 'reaction' as const, replaceSourceTimeMs: 500 };
+  expect(locateSceneCut(project, sequenceId, 240)).toMatchObject({ cutSourceTimeMs: 958, editable: true });
+  expect(() => editSceneCut(project, { ...want, atMs: 240 })).toThrow('「反应」没有可见画格');
+  const closer = editSceneCut(project, { ...want, atMs: 135 });
+  expect(closer.sourceTimeMs).toBe(542);
+  expect(() => editSceneCut(closer.project, { ...want, atMs: 145, angle: 'hand', replaceSourceTimeMs: 1000 }))
+    .toThrow('「反应」没有可见画格');
+  expect(loadSceneCutComparison(project, sequenceId).variants[0]!.cuts).toMatchObject(recipes.variants[0].cuts);
+
+  editorProjectStore.open('manual-cuts.pandastage', project);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, expectedRevision = before.revision) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'editorial.camera-cut', session, expectedRevision, action },
+    }), () => false);
+    expect(run({ kind: 'inspect', sequenceId, atMs: 240 }))
+      .toMatchObject({ ok: true, data: { location: { cutSourceTimeMs: 958, occurrenceId: targetId } } });
+    expect(run({ kind: 'cut.apply', request: { ...want, atMs: 240 } }))
+      .toMatchObject({ ok: false, message: expect.stringContaining('原切点已保留') });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    expect(run({ kind: 'cut.apply', request: { ...want, atMs: 200 } }))
+      .toMatchObject({ ok: true, data: { status: 'applied', sourceTimeMs: 792 } });
+    const applied = await saveAndReopenProject(editorProjectStore.getSnapshot()!.project);
+    const view = editorialView(applied, sequenceId);
+    const center = (atMs: number) => {
+      const { shot, shotLocalTimeMs } = mapProjectTime(view, atMs);
+      if (!shot) throw new Error('expected a visible shot');
+      const camera = prepareShotCamera(view, shot, 'static')(resolveExportFrameAuthoringTime(shotLocalTimeMs, shot.durationMs));
+      if (!camera) throw new Error('expected a visible camera');
+      return camera.centerX;
+    };
+    expect([center(166), center(208), center(250)]).toEqual([960, 940, 1100]);
+    expect(loadSceneCutComparison(applied, sequenceId).variants[0]!.cuts[1]).toMatchObject(recipes.variants[0].cuts[1]!);
+    expect(applied.shots).toEqual(project.shots);
+    expect(selectExportAudioGroups(view)).toEqual(selectExportAudioGroups(editorialView(project, sequenceId)));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+  } finally { editorProjectStore.clear(); }
 });

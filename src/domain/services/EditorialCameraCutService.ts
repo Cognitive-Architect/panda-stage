@@ -7,7 +7,7 @@ import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
 import { assertShotEditable } from '../models/shotFinal';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
-import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../selectors/editorialCameraSoundReferences';
+import { cameraCutRelativeToSound, editorialCameraSoundReferences, sceneCutOutputClock } from '../selectors/editorialCameraSoundReferences';
 import { editorialTimeForSource } from '../selectors/editorialTiming';
 import { mapProjectTime } from '../selectors/projectTime';
 import { prepareShotCamera } from '../shot-camera';
@@ -269,8 +269,24 @@ export function editSceneCut(project: Project, raw: SceneCutEdit) {
   if (input.replaceSourceTimeMs !== undefined && !receipt.cuts.some(row => row.sourceTimeMs === input.replaceSourceTimeMs))
     throw new Error('要回调的原切点已不存在。');
   const cuts = receipt.cuts.filter(row => row.sourceTimeMs !== (input.replaceSourceTimeMs ?? time.cutSourceTimeMs));
+  const edited = { angle: input.angle, sourceTimeMs: time.cutSourceTimeMs };
+  const proposed = [...cuts, edited].sort((a, b) => a.sourceTimeMs - b.sourceTimeMs);
+  const { span } = original;
+  const { firstVisible } = sceneCutOutputClock(span, project.fps);
+  const initial = { angle: receipt.firstAngle, sourceTimeMs: span.sourceInMs };
+  const originalCuts = [initial, ...receipt.cuts];
+  const proposedCuts = [initial, ...proposed];
+  const endOf = (items: typeof proposedCuts, index: number) => items[index + 1]?.sourceTimeMs ?? span.sourceOutMs;
+  for (const [index, cut] of proposedCuts.entries()) {
+    const first = firstVisible(cut.sourceTimeMs);
+    if (first < firstVisible(endOf(proposedCuts, index))) continue;
+    const originalIndex = originalCuts.indexOf(cut);
+    if (cut === edited || (originalIndex >= 0 && first < firstVisible(endOf(originalCuts, originalIndex)))) {
+      throw new Error(`这个切点会让「${SCENE_ANGLE_LABELS[cut.angle]}」没有可见画格；原切点已保留，请换一个时间。`);
+    }
+  }
   const { track, ordered } = cameraTrack(project, original, receipt.angles, {
-    ...receipt, cuts: [...cuts, { angle: input.angle, sourceTimeMs: time.cutSourceTimeMs }],
+    ...receipt, cuts: proposed,
   }, { receipt, keys: location.span.shot.camera.keys, editedTimeMs: time.cutSourceTimeMs });
   const updatedReceipt = { ...receipt, cuts: ordered, cameraDigest: fingerprint(track) };
   let next = ProjectSchema.parse({ ...project, shotTakes: project.shotTakes?.map(row => row.shotId !== receipt.shotId ? row : {
