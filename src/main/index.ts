@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { createMuseResourceSearch } from './ipc/muse-resource-search';
+import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
 import { analyzeReferenceFootContacts } from './services/ReferenceFootContactService';
 import { SeriesDeliveryService } from './services/SeriesDeliveryService';
@@ -6,6 +9,7 @@ import {
   app,
   dialog,
   ipcMain,
+  nativeImage,
   Menu,
   powerMonitor,
   safeStorage,
@@ -556,9 +560,10 @@ async function initialize(): Promise<void> {
     },
   });
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator);
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'));
   const seriesContinuity = createDesktopAutomationSeries({
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
+    voiceAuditionRenderer: ffmpegAdapter,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,
     readLiveOpeningSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   });
@@ -621,7 +626,7 @@ async function initialize(): Promise<void> {
   try {
     const profile = app.getPath('userData');
     releaseQueueProfile = await claimQueueProfile(profile);
-    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions);
+    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
       output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
@@ -763,6 +768,55 @@ async function initialize(): Promise<void> {
     pathService,
   });
   const resourceLibrary: ResourceLibraryAccess = {
+    readMuseLibraryUse: async (source, assertCurrent) => {
+      if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
+      const jobId = randomUUID();
+      const requested = frameObservationJobs.requestSaved({ ...source, jobId });
+      if (!requested.ok) throw new Error(requested.message);
+      const image = await frameObservationJobs.readSavedStill(jobId);
+      await assertCurrent();
+      if (!image) throw new Error('所选库中原帧不可用。');
+      return image;
+    },
+    openMuseHistory: async ({ range, frameMs }, snapshot) => {
+      if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
+      const jobId = randomUUID();
+      const pending = await seriesContinuity.observeSearchFrame(range, frameMs, jobId, snapshot.project, snapshot.projectRoot);
+      if (!pending.ok) throw new Error(pending.message);
+      await frameObservationJobs.whenSettled(jobId);
+      const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
+      if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
+        active?.project.id !== snapshot.project.id ||
+        !await seriesContinuity.searchApprovedRange(range, snapshot.project, snapshot.projectRoot))
+        throw new Error('工程或旧作许可范围已改变。');
+      const ready = frameObservationJobs.inspect({ name: 'job.status', jobId });
+      const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
+      if (typeof source !== 'string' || await shell.openPath(source)) throw new Error('旧作原帧不可用。');
+    },
+    museSearch: createMuseResourceSearch({
+      history: seriesContinuity.searchApprovedRange,
+      historyChoices: seriesContinuity.listSearchRanges,
+      appearance: async (project, projectRoot, assetId, region) => {
+        const asset = project.assets.find(row => row.id === assetId && row.kind === 'image');
+        if (!asset?.sha256) return undefined;
+        const result = await assetCanvasImageService?.readFromValidatedProject(project, { projectRoot, assetId, sha256: asset.sha256 });
+        if (!result?.ok) return undefined;
+        let decoded = nativeImage.createFromBuffer(Buffer.from(result.bytes));
+        if (decoded.isEmpty()) return { verified: true };
+        if (region) {
+          const { width, height } = decoded.getSize();
+          const x = Math.floor(width * region.x), y = Math.floor(height * region.y);
+          const w = Math.min(width - x, Math.ceil(width * (region.x + region.width)) - x);
+          const h = Math.min(height - y, Math.ceil(height * (region.y + region.height)) - y);
+          if (w < 1 || h < 1) return { verified: true };
+          decoded = decoded.crop({ x, y, width: w, height: h });
+        }
+        const pixels = decoded.resize({ width: 4, height: 4 }).toBitmap();
+        const feature: number[] = [];
+        for (let i = 0; i < pixels.length; i += 4) feature.push(pixels[i]!, pixels[i + 1]!, pixels[i + 2]!);
+        return { verified: true, feature };
+      },
+    }),
     library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
     resources: projectResourceImportService,
     readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
@@ -828,9 +882,12 @@ async function initialize(): Promise<void> {
   });
   const autoRigJobService = new AutoRigJobService();
   removeAutoRigIpcHandlers = registerAutoRigIpcHandlers({
+    projectService,
+    getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     getMainWindow: () => mainWindow,
     autoRigJobService,
     assetImportService,
+    getCurrentProjectSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
@@ -1196,7 +1253,7 @@ async function initialize(): Promise<void> {
       seriesProduction,
       seriesContinuity,
       seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
-      readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,
@@ -1212,13 +1269,19 @@ async function initialize(): Promise<void> {
         if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
             target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
         try {
-          return { ok: true, data: await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
+          const data = await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
             projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
-          }) };
+          });
+          // The installed automation bridge caps each reply at 512 KiB.
+          // Never stream a native-size frame or return an alternate path.
+          if ('museFrame' in data && data.museFrame && data.museFrame.length > 384 * 1024)
+            return { ok: false, code: 'UNAVAILABLE', message: '此原帧超过自动化回传上限，请在素材库面板查看。' };
+          return { ok: true, data };
         } catch (error) {
           return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
         }
       },
+      readSavedCameraBorrowSource: (root, token, video) => projectResourceImportService.readSavedCameraBorrowSource(root, token, video),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')

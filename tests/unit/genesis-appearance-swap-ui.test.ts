@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, type ImageAsset } from '../../src/domain';
 import { planCharacterAppearance, type CharacterAppearanceInput } from '../../src/domain/services/CharacterAppearanceService';
+import { CharacterManager } from '../../src/renderer/features/characters/CharacterManager';
 import { CharacterAppearanceSwapDialog } from '../../src/renderer/features/characters/CharacterAppearanceSwapDialog';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { IDS, buildProject } from './domain/testProject';
 
 it('stages a whole-image choice in the real picker, cancels by Escape, then applies once on explicit confirmation', async () => {
@@ -175,5 +177,96 @@ it('shows the donor-only slot in the shared borrowed rig and in a shot with mixe
     act(() => root.unmount());
     host.remove();
     delete env.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+it('locks the knee fallback picker to whole art on its captured occurrence', async () => {
+  const env = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  env.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), store = new EditorProjectStore();
+  const fixture = buildBoneFixture();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    assets: fixture.project.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) });
+  const shot = project.shots.find(row => row.id === fixture.shotId)!;
+  const layer = shot.layers.find(row => row.id === fixture.layerId)!;
+  if (layer.source.kind !== 'character') throw new Error('expected character');
+  const id = layer.source.characterId;
+  const assetList = project.assets.filter((item): item is ImageAsset => item.kind === 'image');
+  store.open('D:/knee-fallback.pandastage', project);
+  const apply = vi.fn(async (input: CharacterAppearanceInput) => {
+    const plan = planCharacterAppearance(store.getSnapshot()!.project, input);
+    store.updateProject(plan.project, '整图替代');
+  });
+  try {
+    act(() => root.render(createElement(CharacterAppearanceSwapDialog, {
+      snapshot: store.getSnapshot()!, character: project.characters.find(row => row.id === id)!,
+      thumbnails: {}, assets: assetList, initialShotId: shot.id, initialLayerId: layer.id,
+      preferInstance: true, wholeFallback: true, returnFocusTo: null, onThumbnailError: vi.fn(),
+      onCancel: vi.fn(), onApply: apply,
+    })));
+    const dialog = document.querySelector('[data-testid=character-resource-swap-dialog]')!;
+    const selects = [...dialog.querySelectorAll('select')];
+    for (const value of ['instance', layer.id, 'whole']) expect(selects.find(control => control.value === value)?.disabled).toBe(true);
+    const confirm = dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')!;
+    expect(confirm.disabled).toBe(true);
+    const first = dialog.querySelector<HTMLButtonElement>('button[data-asset-id]')!;
+    const before = JSON.stringify(store.getSnapshot()!.project);
+    act(() => first.click());
+    expect(JSON.stringify(store.getSnapshot()!.project)).toBe(before);
+    expect(apply).not.toHaveBeenCalled();
+    expect(confirm.disabled).toBe(false);
+    await act(async () => confirm.click());
+    expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      rigAppearance: 'whole', scope: { kind: 'instance', shotId: shot.id, layerId: layer.id },
+    }), undefined);
+    expect(store.getSnapshot()?.project.characters).toEqual(project.characters);
+    expect(store.getSnapshot()?.project.shots[0]?.layers.filter(row => row.id !== layer.id))
+      .toEqual(project.shots[0]?.layers.filter(row => row.id !== layer.id));
+    expect(store.history.getSnapshot().undoCount, dialog.textContent ?? '').toBe(1);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project).toEqual(project);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    delete env.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+it('refuses a whole-knee fallback if the captured target changes while media is checked', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let resolveRead!: (value: { ok: true }) => void;
+  const readCanvasImage = vi.fn(() => new Promise<{ ok: true }>(resolve => { resolveRead = resolve; }));
+  vi.stubGlobal('pandaStage', { assets: { readCanvasImage, readThumbnail: vi.fn(async () => ({ ok: false, error: { code: 'ASSET_THUMBNAIL_SOURCE_MISSING' } })) } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), fixture = buildBoneFixture();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    assets: fixture.project.assets.map(asset => ({ ...asset, sha256: 'b'.repeat(64) })) });
+  const shot = project.shots.find(row => row.id === fixture.shotId)!;
+  const layer = shot.layers.find(row => row.id === fixture.layerId)!;
+  if (layer.source.kind !== 'character') throw new Error('expected character');
+  editorProjectStore.open('D:/stale-knee-fallback.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  let current = true;
+  const launch = { shotId: shot.id, layerId: layer.id, characterId: layer.source.characterId,
+    wholeFallback: { isCurrent: () => current, returnFocusTo: host } };
+  try {
+    await act(() => root.render(createElement(CharacterManager, { snapshot, view: 'list', appearanceLaunch: launch })));
+    const dialog = document.querySelector('[data-testid=character-resource-swap-dialog]')!;
+    const first = dialog.querySelector<HTMLButtonElement>('button[data-asset-id]')!;
+    await act(() => first.click());
+    const confirm = dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')!;
+    expect(confirm.disabled).toBe(false);
+    await act(() => confirm.click());
+    expect(readCanvasImage).toHaveBeenCalled();
+    await act(() => { current = false; resolveRead({ ok: true }); });
+    expect(dialog.textContent).toContain('替换目标已变化');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    await act(() => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
   }
 });

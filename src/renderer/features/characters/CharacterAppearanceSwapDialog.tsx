@@ -109,7 +109,7 @@ function CharacterAppearanceComparison({
 }
 
 export function CharacterAppearanceSwapDialog({
-  snapshot, character, thumbnails, assets, initialShotId, initialLayerId, preferInstance, returnFocusTo, onThumbnailError, onCancel, onApply, onChooseProject,
+  snapshot, character, thumbnails, assets, initialShotId, initialLayerId, preferInstance, wholeFallback, returnFocusTo, onThumbnailError, onCancel, onApply, onChooseProject,
 }: {
   snapshot: EditorProjectSnapshot;
   character: Character;
@@ -118,6 +118,7 @@ export function CharacterAppearanceSwapDialog({
   initialShotId: string | null;
   initialLayerId?: string | null;
   preferInstance?: boolean;
+  wholeFallback?: boolean;
   returnFocusTo: HTMLElement | null;
   onThumbnailError: (assetId: string) => void;
   onCancel: () => void;
@@ -137,7 +138,7 @@ export function CharacterAppearanceSwapDialog({
       ? window.pandaStage.projectResourceImport.readAppearance({ ...request, sourceToken: external.sourceToken })
       : window.pandaStage.assets.readCanvasImage(request), [external, externalImages]);
   const [structure, setStructure] = useState<CharacterAppearanceInput['rigAppearance']>(() =>
-    !preferInstance && character.mode === 'adaptive-parts' && character.riglessAppearance ? 'whole' : undefined);
+    wholeFallback || (!preferInstance && character.mode === 'adaptive-parts' && character.riglessAppearance) ? 'whole' : undefined);
   const [scopeKind, setScopeKind] = useState<CharacterAppearanceScope['kind']>(preferInstance ? 'instance' : 'project');
   const originShot = project.shots.find(shot => shot.id === initialShotId);
   const occurrences = useMemo(() => originShot?.layers.filter(layer => layer.source.kind === 'character' &&
@@ -358,7 +359,7 @@ export function CharacterAppearanceSwapDialog({
             </select></label> : null}
           </div> : null}
           {occurrences.length ? <div className="character-appearance-controls">
-            <label>替换范围 <select disabled={busy} value={scopeKind} onChange={event => {
+            <label>替换范围 <select disabled={busy || wholeFallback} value={scopeKind} onChange={event => {
               const next = event.currentTarget.value as CharacterAppearanceScope['kind'];
               setScopeKind(next); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
               if (structure === 'restore') setStructure(undefined);
@@ -367,7 +368,7 @@ export function CharacterAppearanceSwapDialog({
               <option value="shot">当前镜头：{originShot?.name}</option>
               <option value="instance" disabled={!occurrences.some(layer => !layer.locked)}>单个出场</option>
             </select></label>
-            {scopeKind === 'instance' ? <label>出场 <select disabled={busy} value={instanceId} onChange={event => {
+            {scopeKind === 'instance' ? <label>出场 <select disabled={busy || wholeFallback} value={instanceId} onChange={event => {
               setInstanceId(event.currentTarget.value); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
             }}>
               {occurrences.map((layer, index) => <option key={layer.id} value={layer.id} disabled={layer.locked}>
@@ -375,7 +376,7 @@ export function CharacterAppearanceSwapDialog({
               </option>)}
             </select></label> : null}
           </div> : null}
-          {character.mode === 'adaptive-parts' ? <label>借用整套图片骨骼 <select disabled={busy}
+          {character.mode === 'adaptive-parts' && !wholeFallback ? <label>借用整套图片骨骼 <select disabled={busy}
             value={rigDonor ? `${rigDonor.external ? 'external' : 'local'}:${rigDonor.id}` : ''}
             onChange={event => {
               const [origin, id] = event.currentTarget.value.split(':');
@@ -388,7 +389,7 @@ export function CharacterAppearanceSwapDialog({
             {external?.appearanceRoles?.filter(role => role.rig)
               .map(role => <option key={role.id} value={`external:${role.id}`}>{external.sourceProjectName} / {role.name}</option>)}
           </select></label> : null}
-          {character.mode === 'adaptive-parts' ? <label>结构 <select disabled={busy} value={structure ?? (inferredWhole ? 'whole' : 'compatible')}
+          {character.mode === 'adaptive-parts' ? <label>结构 <select disabled={busy || wholeFallback} value={structure ?? (inferredWhole ? 'whole' : 'compatible')}
             onChange={event => {
               const value = event.currentTarget.value;
               setStructure(value === 'whole' || value === 'restore' ? value : undefined); setRigDonor(undefined);

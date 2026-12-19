@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { repairPermits } from '../../src/domain/services/RehearsalRepairPolicy';
+import { REPAIR_TIERS, type RepairScope } from '../../src/shared/rehearsal-repair-api';
+import { reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { DirectorReceiptSchema } from '../../src/shared/desktop-automation-director-api';
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema, characterEndEffectorLayerStageMatrix, evaluateShotAtTime } from '../../src/domain';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -98,6 +102,43 @@ describe('single-contact rehearsal', () => {
     expect(Math.hypot(moved.tx + 32 * moved.a - old.tx - 32 * old.a - 10,
       moved.ty + 32 * moved.b - old.ty - 32 * old.b + 5)).toBeLessThan(0.75);
     expect(mat(delayed, 15)).toEqual(mat(withPlatform, 15));
+  });
+
+  it('retains an unmarked moving platform in the exact scoped repair operation', () => {
+    const { base, mat, input } = fixture();
+    const shot = base.shots.find(row => row.id === input.shotId)!;
+    const platform = shot.layers.find(row => row.id === IDS.layerBg)!;
+    const marker = shot.timelineMarkers!.find(row => row.id === input.markerId)!;
+    const moving = ProjectSchema.parse({ ...base, shots: base.shots.map(row => row === shot
+      ? { ...row, timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'move', layerId: platform.id,
+        startMs: times(5), endMs: times(8), from: { x: platform.x, y: platform.y },
+        to: { x: platform.x + 10, y: platform.y - 5 }, easing: 'linear' }] } : row) });
+    editorProjectStore.open('moving-platform-repair.pandastage', moving);
+    try {
+      const before = editorProjectStore.getSnapshot()!;
+      const session = { sessionId: randomUUID(), projectId: moving.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      let preview: Project | undefined;
+      const run = (action: object) => {
+        const reply = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+          deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } }),
+        draft => { preview = draft; return true; });
+        if (!reply.ok) throw new Error(reply.message);
+        return reply.data;
+      };
+      const scope: RepairScope = { shotId: shot.id, layerId: marker.footContact!.layerId,
+        markerId: input.markerId, sourceEventId: input.sourceEventId, footBoneId: input.footBoneId,
+        range: { startFrame: 5, endFrame: 15 }, tier: 'trial', maxAttempts: 3, maxElapsedMs: 20_000, maxCostMinor: 0,
+        ground: { layerId: platform.id } };
+      const open = run({ kind: 'repair-start', expectedRevision: before.revision, scope });
+      const outcome = run({ kind: 'repair-derive', setId: open.setId, expectedRevision: before.revision,
+        attempt: { cause: 'ground', heelLiftDeg: 12, delayFrames: 2 } });
+      expect(outcome).toMatchObject({ status: 'repair-candidate' });
+      run({ kind: 'preview', setId: open.setId, candidateId: (outcome.candidate as { id: string }).id, shotId: shot.id });
+      const origin = mat(moving, 5), result = mat(preview!, 8);
+      expect(Math.hypot(result.tx + 32 * result.a - origin.tx - 32 * origin.a - 10,
+        result.ty + 32 * result.b - origin.ty - 32 * origin.b + 5)).toBeLessThan(0.75);
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+    } finally { editorProjectStore.clear(); }
   });
 
   it('keeps the transformed toe pinned across animated nonuniform actor scale', () => {
@@ -224,4 +265,131 @@ describe('single-contact rehearsal', () => {
     expect(() => rehearseFootContact(base, { ...input, delayFrames: 9 })).toThrow(/缩短延迟/);
     expect(() => rehearseFootContact(base, { ...input, footBoneId: rightFoot })).toThrow(/左右脚不符/);
   });
+});
+
+it('separates five scoped permissions and retains a reverted repair across formal save/reopen', async () => {
+  expect(REPAIR_TIERS.map(tier => REPAIR_TIERS.map(action => repairPermits(tier, action)))).toEqual([
+    [true, false, false, false, false], [true, true, false, false, false], [true, true, true, false, false],
+    [true, true, true, true, false], [true, true, true, true, true],
+  ]);
+  const { base, input } = fixture();
+  const shot = base.shots.find(row => row.id === input.shotId)!;
+  const marker = shot.timelineMarkers!.find(row => row.id === input.markerId)!;
+  const scope: RepairScope = { shotId: shot.id, layerId: marker.footContact!.layerId,
+    markerId: input.markerId, sourceEventId: input.sourceEventId, footBoneId: input.footBoneId,
+    range: { startFrame: 5, endFrame: 15 }, tier: 'local', maxAttempts: 3, maxElapsedMs: 20_000, maxCostMinor: 0 };
+  editorProjectStore.open('bounded-foot-repair.pandastage', base);
+  const run = (action: object, prepareRehearsalConfirmation?: true) => {
+    const session = { sessionId: '00000000-0000-4000-8000-000000000981', projectId: editorProjectStore.getSnapshot()!.project.id,
+      instanceId: editorProjectStore.getProjectInstanceId()! };
+    return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId, requestId: randomUUID(),
+      deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action }, prepareRehearsalConfirmation }), () => true);
+  };
+  const data = (result: ReturnType<typeof run>) => {
+    if (!result.ok) throw new Error(result.message);
+    return result.data;
+  };
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const open = (args: Partial<RepairScope> = {}) => run({ kind: 'repair-start', expectedRevision: before.revision, scope: { ...scope, ...args } });
+    const attempt = { cause: 'ground', groundLocalYOffset: 1, heelLiftDeg: 10, delayFrames: 0 };
+    const sample = (setId: unknown, trial = attempt) => run({ kind: 'repair-derive', setId, expectedRevision: before.revision, attempt: trial });
+    expect(open({ range: { startFrame: 6, endFrame: 15 } })).toMatchObject({ ok: false });
+    expect(open({ protectedRanges: [{ startFrame: 7, endFrame: 8 }] })).toMatchObject({ ok: false });
+    expect(sample(data(open({ tier: 'observe' })).setId)).toMatchObject({ ok: false });
+    expect(sample(data(open({ tier: 'suggest' })).setId)).toMatchObject({ ok: false });
+    const onlyTrial = data(open({ tier: 'trial' })).setId;
+    const trialId = (data(sample(onlyTrial)).candidate as { id: string }).id;
+    expect(run({ kind: 'repair-review', setId: onlyTrial, candidateId: trialId, expectedRevision: before.revision, verdict: 'improved' }))
+      .toMatchObject({ ok: false, message: expect.stringContaining('先用正式预览') });
+    expect(run({ kind: 'preview', setId: onlyTrial, candidateId: trialId, shotId: shot.id })).toMatchObject({ ok: true });
+    expect(data(run({ kind: 'repair-review', setId: onlyTrial, candidateId: trialId, expectedRevision: before.revision, verdict: 'improved' })))
+      .toMatchObject({ status: 'repair-reviewed' });
+    expect(data(run({ kind: 'confirm', setId: onlyTrial, candidateId: trialId, expectedRevision: before.revision,
+      repairApproval: true, authorizeSharedImpact: true }))).toMatchObject({ status: 'repair-authorization-required' });
+    const setId = data(open()).setId;
+    const candidateId = (data(sample(setId)).candidate as { id: string }).id;
+    expect(run({ kind: 'derive', setId, variant: { label: '越权', operations: [{ name: 'shot.rename', shotId: shot.id, title: '越权' }] } })).toMatchObject({ ok: false });
+    expect(run({ kind: 'preview', setId, candidateId, shotId: shot.id })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    const confirm = { kind: 'confirm', setId, candidateId, expectedRevision: before.revision, repairApproval: true, authorizeSharedImpact: true };
+    expect(data(run(confirm))).toMatchObject({ status: 'repair-authorization-required' });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(data(run({ kind: 'repair-review', setId, candidateId, expectedRevision: before.revision, verdict: 'improved' })))
+      .toMatchObject({ status: 'repair-reviewed' });
+    expect(data(run(confirm, true))).toMatchObject({ status: 'confirmation-draft-ready', retainedDraft: { repairReadOnly: true } });
+    const confirmed = data(run(confirm));
+    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true });
+    const receipt = DirectorReceiptSchema.parse(confirmed.directorReceipt);
+    editorProjectStore.editProject(project => ({ ...project, name: '后续独立手修' }), '独立手修');
+    const reopened = await saveAndReopenProject(editorProjectStore.getSnapshot()!.project);
+    const reversed = reverseDirectorReview(reopened, receipt);
+    expect(reversed.project.name).toBe('后续独立手修');
+    expect(reversed.project.shots).toEqual(base.shots);
+    expect(reversed.project.characters).toEqual(base.characters);
+  } finally { editorProjectStore.clear(); }
+});
+
+it('stops only the selected item for no gain, disagreement, repeated curves, elapsed time or attempt budget', () => {
+  const { base: unmarked, input, mat } = fixture();
+  const original = unmarked.shots.find(row => row.id === input.shotId)!;
+  const mark = original.timelineMarkers!.find(row => row.id === input.markerId)!;
+  const shifted = mat(unmarked, 18);
+  const secondMarker = randomUUID();
+  let base: Project = ProjectSchema.parse({ ...unmarked, shots: unmarked.shots.map(shot => shot.id !== input.shotId ? shot : {
+    ...shot, timelineMarkers: [...shot.timelineMarkers!,
+      { ...mark, id: secondMarker, name: '独立第二段', timeMs: times(18), footContact: { ...mark.footContact!, occurrence: 2,
+        heel: { x: shifted.tx - 10 * shifted.a, y: shifted.ty - 10 * shifted.b },
+        forefoot: { x: shifted.tx + 32 * shifted.a, y: shifted.ty + 32 * shifted.b } } },
+      { id: randomUUID(), name: '独立第二次落地', timeMs: times(28), footContact: { ...mark.footContact!, occurrence: 2, phase: 'landing' } },
+    ],
+  }) });
+  const supportMarkId = randomUUID(), toe = mark.footContact!.forefoot!;
+  base = editLayerContactMark(base, input.shotId, IDS.layerBg, { kind: 'contact.mark', timeMs: times(5), mark: {
+    kind: 'ground', name: '另一个支点', start: { x: toe.x - 40, y: toe.y + 1 }, end: { x: toe.x + 40, y: toe.y + 1 },
+  } }, () => supportMarkId);
+  editorProjectStore.open('repair-stops.pandastage', base);
+  const originalNow = Date.now;
+  const session = { sessionId: randomUUID(), projectId: base.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+  const run = (action: object) => {
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+    if (!result.ok) throw new Error(result.message);
+    return result.data;
+  };
+  const args = { markerId: input.markerId, sourceEventId: input.sourceEventId, footBoneId: input.footBoneId,
+    shotId: input.shotId, layerId: mark.footContact!.layerId, range: { startFrame: 5, endFrame: 15 },
+    tier: 'continuous', maxAttempts: 4, maxElapsedMs: 60_000, maxCostMinor: 0,
+    alternate: { layerId: IDS.layerBg, markId: supportMarkId } } as const;
+  const open = (changes: object = {}) => run({ kind: 'repair-start', expectedRevision, scope: { ...args, ...changes } }).setId;
+  const ground = { cause: 'ground', groundLocalYOffset: 2, delayFrames: 0, heelLiftDeg: 10 }, alternate =
+    { cause: 'alternate-support', delayFrames: 0, heelLiftDeg: 10 };
+  const attempt = (setId: unknown, motion = ground) => run({ kind: 'repair-derive', setId, expectedRevision, attempt: motion });
+  try {
+    const first = open(), independent = open({ markerId: secondMarker, range: { startFrame: 18, endFrame: 28 } });
+    const grouped = run({ kind: 'repair-batch', expectedRevision,
+      items: [{ setId: first, attempt: ground }, { setId: first, attempt: alternate }] });
+    expect(grouped).toMatchObject({ items: [
+      { result: { data: { status: 'repair-candidate', candidate: { label: '校地面' } } } },
+      { result: { data: { status: 'repair-candidate', candidate: { label: '换支点' } } } },
+    ] });
+    expect(attempt(first)).toMatchObject({ status: 'repair-stopped', reason: 'oscillation', attempts: 3 });
+    expect(attempt(independent)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
+    for (const reason of ['no-gain', 'worse', 'uncertain']) {
+      const item = open();
+      const selected = (attempt(item).candidate as { id: string }).id;
+      expect(run({ kind: 'repair-review', setId: item, expectedRevision, candidateId: selected, verdict: reason }))
+        .toMatchObject({ status: 'repair-stopped', reason });
+      expect(attempt(item)).toMatchObject({ status: 'repair-stopped', reason, attempts: 1 });
+    }
+    const limited = open({ maxAttempts: 1 });
+    expect(attempt(limited)).toMatchObject({ status: 'repair-candidate' });
+    expect(attempt(limited)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap', attempts: 1, spentMinor: 0 });
+    const timed = open({ maxElapsedMs: 1000 });
+    Date.now = () => originalNow() + 1500;
+    expect(attempt(timed)).toMatchObject({ status: 'repair-stopped', reason: 'time-cap', attempts: 0 });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(expectedRevision);
+  } finally { Date.now = originalNow; editorProjectStore.clear(); }
 });

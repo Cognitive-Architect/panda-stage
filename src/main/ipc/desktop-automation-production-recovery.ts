@@ -1,0 +1,357 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionScriptUnit } from '../../shared/structured-script-input';
+import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
+import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { animationTargetIdentity, ShotMotionSchema } from '../../domain/models/animationCore';
+import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
+import type { Project } from '../../domain/models/project';
+import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
+import { ProjectService } from '../services/ProjectService';
+import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
+
+const maxBytes = 512 * 1024;
+const UnitState = z.enum(['pending', 'in-flight', 'unknown', 'failed', 'cancelled', 'settled']);
+const FileIdentity = z.strictObject({ size: z.string(), mtime: z.string(), ctime: z.string(), inode: z.string(), device: z.string() });
+const Proof = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('no-change') }),
+  z.strictObject({ kind: z.literal('director-no-change'), targetEvidence: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('director-root-no-change'), targetEvidence: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('director'), reviewId: z.uuid(), sessionId: z.uuid(), instanceId: z.number(),
+    beforeRevision: z.number(), afterRevision: z.number() }),
+  z.strictObject({ kind: z.literal('shots'), ids: z.array(z.uuid()).min(1).max(64) }),
+  z.strictObject({ kind: z.literal('copy'), root: z.string(), projectId: z.uuid(), jobId: z.uuid(),
+    identity: FileIdentity, contentDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('export'), file: z.string(), identity: FileIdentity, jobId: z.uuid() }),
+]);
+export type ProductionRecoveryProof = z.infer<typeof Proof>;
+const UnitId = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
+const Step = z.object({
+  id: UnitId, status: z.enum(['succeeded', 'partial', 'failed', 'blocked', 'unknown', 'cancelled', 'running']),
+  revision: z.number().int().nonnegative().optional(),
+  shotIds: z.array(z.uuid()).max(64).optional(),
+  shotAliases: z.record(UnitId, z.uuid()).optional(),
+  slotAliases: z.record(UnitId, ProductionSavedSlotSchema).optional(),
+  directorReviewId: z.uuid().optional(),
+  copyJobId: z.uuid().optional(), exportJobId: z.uuid().optional(),
+});
+export type ProductionRecoveryStep = z.infer<typeof Step>;
+const journalSchema = z.strictObject({
+  version: z.literal(1), operationId: z.uuid(), generation: z.uuid().optional(), signature: z.string(),
+  root: z.string(), projectId: z.uuid(), baseRevision: z.number().int().nonnegative(),
+  // This is an explicitly retained plan and checkpoint, not an executable disk queue.
+  plan: ProductionScriptSchema.refine(plan => typeof plan !== 'string'),
+  status: z.enum(['active', 'stopped', 'cancelled']),
+  units: z.array(z.strictObject({ id: UnitId, state: UnitState,
+    step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional() })).min(1).max(32),
+}).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
+  new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
+    plan.units[index]?.id === row.id && (!row.step || row.step.id === row.id)), 'Production checkpoint does not match its original unit plan.');
+export type ProductionRecoveryJournal = z.infer<typeof journalSchema>;
+const projects = new ProjectService();
+
+export async function productionRoot(projectRoot: string) {
+  const root = await realpath(projectRoot);
+  return process.platform === 'win32' ? root.toLowerCase() : root;
+}
+
+export function createProductionRecoveryStore(userData: string) {
+  const writes = new Map<string, Promise<void>>();
+  function file(operationId: string) {
+    return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
+  }
+  return {
+    read: async (operationId: string) => {
+      const result = await readBoundedJsonFile(file(operationId), maxBytes, journalSchema, 'Production recovery checkpoint');
+      if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
+      return result;
+    },
+    write: (journal: ProductionRecoveryJournal) => {
+      const targetPath = file(journal.operationId);
+      const snapshot = journalSchema.parse(journal);
+      const previous = writes.get(journal.operationId);
+      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
+        writeDurableJsonFile(snapshot, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Production recovery checkpoint' }));
+      writes.set(journal.operationId, pending);
+      const release = () => { if (writes.get(journal.operationId) === pending) writes.delete(journal.operationId); };
+      void pending.then(release, release);
+      return pending;
+    },
+  };
+}
+
+export async function productionOutputIdentity(file: string): Promise<z.infer<typeof FileIdentity>> {
+  const entry = await lstat(file, { bigint: true });
+  if (!entry.isFile() || entry.size === 0n) throw Error('Formal output is missing or not a regular file.');
+  return { size: String(entry.size), mtime: String(entry.mtimeNs), ctime: String(entry.ctimeNs),
+    inode: String(entry.ino), device: String(entry.dev) };
+}
+
+export async function savedProductionProject(root: string, projectId: string) {
+  const { project } = await projects.openReadOnly(root);
+  if (project.id !== projectId) throw Error('Original saved Project no longer matches.');
+  return project;
+}
+
+export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Project) {
+  const shots = new Map(project.shots.map(shot => [shot.id, shot]));
+  return Object.values(step.shotAliases ?? {}).every(id => shots.has(id)) &&
+    Object.values(step.slotAliases ?? {}).every(({ shotId, layerId, binding }) => {
+      const source = shots.get(shotId)?.layers.find(layer => layer.id === layerId)?.source;
+      if (binding.kind === 'cast') return source?.kind === 'character' && source.characterId === binding.characterId &&
+        source.expressionId === binding.expressionId && project.characters.some(actor => actor.id === binding.characterId);
+      if (binding.kind === 'image') return source?.kind === 'asset' && source.assetId === binding.assetId &&
+        project.assets.some(asset => asset.id === binding.assetId && asset.kind === 'image');
+      return source?.kind === 'animation' && source.animationId === binding.animationId &&
+        project.animations.some(animation => animation.id === binding.animationId);
+    });
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
+
+/** A proved no-op still depends on the selected result being durable. */
+export function productionDirectorNoChangeProof(evidence: unknown, revision: DirectorUnitRevision): ProductionRecoveryProof | undefined {
+  const observed = z.object({ before: z.string(), after: z.string(),
+    rootNoChangeEvidence: z.string().regex(/^[0-9a-f]{64}$/u).optional() }).safeParse(evidence);
+  if (!observed.success || observed.data.before !== observed.data.after) return undefined;
+  if (revision.target.kind === 'root-key') {
+    return observed.data.rootNoChangeEvidence
+      ? { kind: 'director-root-no-change', targetEvidence: observed.data.rootNoChangeEvidence } : undefined;
+  }
+  return { kind: 'director-no-change', targetEvidence: digest(observed.data.after) };
+}
+
+// Titles are shared across alternate takes. Dialogue and keys belong to
+// the selected take; null is the explicit identity of a Shot without takes.
+export function productionRevisionTakeOwner(project: Project, revision: DirectorUnitRevision) {
+  if (revision.target.kind === 'shot-title') return undefined;
+  return project.shotTakes?.find(set => set.shotId === revision.shotId)?.activeId ?? null;
+}
+
+// Hash the declared native write target, not the Project/revision. Other
+// dialogues and metadata may legitimately change while the editor is offline.
+export function productionRevisionBaseline(project: Project, revision: DirectorUnitRevision): string | undefined {
+  const { target, shotId } = revision;
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || shot.sharedSceneLink) return undefined;
+  if (target.kind === 'shot-title') return digest(shot.name);
+  const takeOwner = productionRevisionTakeOwner(project, revision);
+  if (target.kind === 'dialogue-text') {
+    const line = shot.dialogues.find(row => row.id === target.dialogueId);
+    return line && digest([takeOwner, line.text, line.audioClipId, line.preparedAudio,
+      shot.dialogueAnchors?.filter(row => row.dialogueId === line.id) ?? []]);
+  }
+  const layer = shot.layers.find(row => row.id === target.layerId);
+  if (!layer || target.timeMs >= shot.durationMs) return undefined;
+  const base = {
+    'transform.offsetX': layer.x, 'transform.offsetY': layer.y, 'transform.rotationDeg': layer.rotationDeg,
+    'transform.scaleX': layer.scaleX, 'transform.scaleY': layer.scaleY,
+  }[target.property];
+  return digest([takeOwner, layer.source, base, layer.shotMotion?.tracks.filter(track =>
+    track.target.kind === 'layer' && track.property === target.property) ?? []]);
+}
+
+export async function productionCopyProof(root: string, projectId: string, jobId: string): Promise<Extract<ProductionRecoveryProof, { kind: 'copy' }>> {
+  const canonical = await productionRoot(root);
+  const file = path.join(canonical, PROJECT_FILE_NAME);
+  const identity = await productionOutputIdentity(file);
+  const project = await savedProductionProject(canonical, projectId);
+  if (digest(await productionOutputIdentity(file)) !== digest(identity)) throw Error('The native copy changed during verification.');
+  return { kind: 'copy', root: canonical, projectId, jobId, identity, contentDigest: digest(project) };
+}
+
+export function productionRestartState(status: ProductionRecoveryJournal['status'],
+  units: readonly { state: string; step?: ProductionRecoveryStep }[], eligibleCount: number): 'cancelled' | 'unknown' | 'interrupted' | 'completed' | 'partial' {
+  if (status === 'cancelled') return 'cancelled';
+  if (units.some(row => row.state === 'unknown')) return 'unknown';
+  if (eligibleCount) return 'interrupted';
+  return units.every(row => row.state === 'verified' && row.step?.status === 'succeeded') ? 'completed' : 'partial';
+}
+
+/** Older native receipts record first motion creation as a whole object. A
+ * proved root-key write that creates only its declared track can be checked
+ * (and projected back) at that track without removing later sibling tracks. */
+function directorRecoveryChanges(receipt: DirectorReceipt, revision?: DirectorUnitRevision): DirectorReceipt['changes'] {
+  if (revision?.target.kind !== 'root-key') return receipt.changes;
+  const { layerId, property } = revision.target;
+  const root = [{ field: 'shots' }, { id: revision.shotId }, { field: 'layers' },
+    { id: layerId }, { field: 'shotMotion' }];
+  return receipt.changes.map(change => {
+    if (change.before !== undefined || JSON.stringify(change.path) !== JSON.stringify(root)) return change;
+    const motion = ShotMotionSchema.safeParse(change.after);
+    if (!motion.success || Object.keys(motion.data).some(key => key !== 'tracks') || motion.data.tracks.length !== 1) return change;
+    const track = motion.data.tracks[0]!;
+    if (track.target.kind !== 'layer' || track.target.layerId !== layerId || track.property !== property) return change;
+    return { ...change, path: [...change.path, { field: 'tracks' },
+      { track: animationTargetIdentity(track.target) + '/' + property }], after: track };
+  });
+}
+
+export async function verifyProductionRecoveryProof(proof: ProductionRecoveryProof, project: Project,
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>, revision?: DirectorUnitRevision): Promise<boolean> {
+  try {
+    switch (proof.kind) {
+      case 'no-change': return !revision; // Legacy revision no-ops lack durable target evidence.
+      case 'director-root-no-change': return !!revision && proof.targetEvidence === observeDirectorRootTrackEvidence(project, revision);
+      case 'director-no-change': return !!revision && revision.target.kind !== 'root-key' &&
+        proof.targetEvidence === digest(observeDirectorUnitTarget(project, revision));
+      case 'director': {
+        const receipt = await readDirector(proof.reviewId);
+        const capture = receipt.capture;
+        return receipt.changes.length > 0 && capture?.sessionId === proof.sessionId && capture.instanceId === proof.instanceId &&
+          capture.beforeRevision === proof.beforeRevision && capture.afterRevision === proof.afterRevision &&
+          directorRecoveryChanges(receipt, revision).every(change => {
+            const current = readRehearsalValue(project, change.path);
+            return change.after === undefined ? current.value === undefined : current.found && digest(current.value) === digest(change.after);
+          });
+      }
+      case 'shots': return proof.ids.every(id =>
+        project.shots.some(shot => shot.id === id) && project.genesisScriptSources?.some(source => source.shots.some(shot => shot.shotId === id)));
+      case 'copy': {
+        const current = await productionCopyProof(proof.root, proof.projectId, proof.jobId);
+        return current.root === proof.root && current.contentDigest === proof.contentDigest &&
+          digest(current.identity) === digest(proof.identity);
+      }
+      case 'export': return digest(await productionOutputIdentity(proof.file)) === digest(proof.identity);
+    }
+  } catch {
+    return false; // Missing evidence cannot make one of the writes eligible to replay.
+  }
+}
+
+type DependencyReceipt = Pick<ProductionRecoveryStep, 'status' | 'shotAliases' | 'slotAliases'> &
+  { importedMedia?: { assetId: string; kind: string } };
+
+const ownAlias = <T,>(values: Record<string, T> | undefined, id: string) =>
+  values && Object.hasOwn(values, id) ? values[id] : undefined;
+
+/** Resolve exactly the declared native product for both inspection and
+ * dispatch. A partial receipt is not blanket success for other operations. */
+export function productionUnitInputs(unit: ProductionScriptUnit,
+  read: (id: string) => DependencyReceipt | undefined) {
+  const observe = 'observe' in unit ? unit.observe : undefined;
+  const observedShot = observe && ownAlias(read(observe.unitId)?.shotAliases, observe.shotAlias);
+  const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
+    ref, slot: ownAlias(read(ref.unitId)?.slotAliases, ref.alias),
+  }));
+  const requiredAudio = ('audioFromUnit' in unit ? Object.entries(unit.audioFromUnit ?? {}) : [])
+    .map(([ordinal, id]) => ({ ordinal, id, media: read(id)?.importedMedia }));
+  const missingSlot = requiredSlots.find(item => !item.slot);
+  const missingAudio = requiredAudio.find(item => item.media?.kind !== 'audio');
+  const dependency = unit.dependsOn?.find(id => {
+    const status = read(id)?.status;
+    return status !== 'succeeded' && !(status === 'partial' &&
+      ((id === observe?.unitId && observedShot) || requiredSlots.some(item => item.ref.unitId === id && item.slot)));
+  });
+  return { observedShot, requiredSlots, requiredAudio, missingSlot, missingAudio, dependency };
+}
+
+/** Read-only view shared with the native series rough-cut checklist. */
+export async function inspectProductionRestart(journal: ProductionRecoveryJournal, project: Project,
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>) {
+    const steps = new Map<string, ProductionRecoveryStep>();
+    const plan = typeof journal.plan === 'string' ? [] : journal.plan.units;
+    const revisions = new Map(plan.flatMap(unit => 'revise' in unit ? [[unit.id, unit.revise] as const] : []));
+    const receipts = new Map<string, Promise<DirectorReceipt>>();
+    const receipt = (id: string) => {
+      const existing = receipts.get(id);
+      if (existing) return existing;
+      const pending = Promise.resolve().then(() => readDirector(id));
+      receipts.set(id, pending);
+      return pending;
+    };
+    // The original plan is topological. Only explicitly declared ancestors
+    // can supply a successor's expected write (never an unrelated sibling).
+    const dependencies = new Map<string, ReadonlySet<string>>();
+    for (const unit of plan) {
+      const ancestors = new Set(unit.dependsOn);
+      for (const id of unit.dependsOn ?? []) {
+        for (const ancestor of dependencies.get(id) ?? []) ancestors.add(ancestor);
+      }
+      dependencies.set(unit.id, ancestors);
+    }
+    // A root key can change interpolation throughout its track, which is the
+    // scope hashed by productionRevisionBaseline. Key time is not that scope.
+    const writeScope = (write: DirectorUnitRevision) => {
+      const { shotId, target } = write;
+      if (target.kind === 'shot-title') return digest([shotId, target.kind]);
+      if (target.kind === 'dialogue-text') return digest([shotId, target.kind, target.dialogueId]);
+      return digest([shotId, target.kind, target.layerId, target.property]);
+    };
+    async function withoutVerifiedWrites(revision: DirectorUnitRevision, include: (id: string) => boolean) {
+      const wanted = writeScope(revision);
+      let baseline = project;
+      // Reverse authenticated writes in this baseline scope on an in-memory projection
+      // only. The real current Project is never altered by restart inspection.
+      for (const row of [...journal.units].reverse()) {
+        if (!include(row.id)) continue;
+        const write = revisions.get(row.id);
+        if (!write || writeScope(write) !== wanted || row.state !== 'settled' ||
+            row.step?.status !== 'succeeded' || row.proof?.kind !== 'director' ||
+            row.takeOwner !== productionRevisionTakeOwner(project, write) ||
+            !await verifyProductionRecoveryProof(row.proof, baseline, receipt, write)) continue;
+        const proof = await receipt(row.proof.reviewId);
+        const reversed = applyRehearsalChanges(baseline, invertRehearsalChanges(directorRecoveryChanges(proof, write)));
+        if (reversed.conflicts.length) return undefined;
+        baseline = reversed.project;
+      }
+      return baseline;
+    }
+    const units = await Promise.all(journal.units.map(async row => {
+      const revision = revisions.get(row.id);
+      if (row.state === 'pending' && revision) {
+        const original = row.baselineDigest
+          ? await withoutVerifiedWrites(revision, id => dependencies.get(row.id)?.has(id) === true) : undefined;
+        const conflict = !original || row.baselineDigest !== productionRevisionBaseline(original, revision);
+        if (conflict) {
+          steps.set(row.id, { id: row.id, status: 'blocked' });
+          return { id: row.id, state: 'unknown' as const,
+            conflict: row.baselineDigest ? 'target-changed' as const : 'baseline-unavailable' as const };
+        }
+      }
+      const ownerMatches = !revision || row.takeOwner === productionRevisionTakeOwner(project, revision);
+      const proofProject = revision && row.state === 'settled' && (row.proof?.kind === 'director' || row.proof?.kind === 'director-no-change' || row.proof?.kind === 'director-root-no-change') && ownerMatches
+        ? await withoutVerifiedWrites(revision, id => dependencies.get(id)?.has(row.id) === true) : project;
+      const verified = row.state === 'settled' && row.step && row.proof && ownerMatches && proofProject &&
+        recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt, revision);
+      // Only records validated by the original native writer are ever seeded.
+      const prior = row.step;
+      const state = verified ? 'verified' as const : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' as const : row.state;
+      if (state === 'verified' && prior) steps.set(row.id, prior);
+      else if (state !== 'pending') steps.set(row.id, { id: row.id,
+        status: state === 'verified' ? 'unknown' : state });
+      const output = row.proof?.kind === 'copy' ? { kind: 'copy', projectRoot: row.proof.root, jobId: row.proof.jobId }
+        : row.proof?.kind === 'export' ? { kind: 'export', outputPath: row.proof.file, jobId: row.proof.jobId } : undefined;
+      return { id: row.id, state, ...(verified && prior ? { step: prior, ...(output ? { output } : {}) } : {}),
+        ...(row.original ? { original: row.original } : {}) };
+
+    }));
+    const planned = new Map(plan.map(unit => [unit.id, unit]));
+    const canContinue = new Set<string>();
+    const conditional: string[] = [];
+    const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
+      if (units.find(row => row.id === unit.id)?.state !== 'pending') return [];
+      const inputs = productionUnitInputs(unit, id => steps.get(id) ?? (canContinue.has(id) ? { status: 'succeeded' } : undefined));
+      // A pending producer is not a receipt. Include only explicitly
+      // declared matching products in the conditional dispatch envelope.
+      // The live dispatcher still resolves every input against actual steps.
+      const missingSlots = inputs.requiredSlots.filter(({ slot }) => !slot);
+      if (inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot ||
+          missingSlots.some(({ ref }) => {
+            const producer = planned.get(ref.unitId);
+            return !unit.dependsOn?.includes(ref.unitId) || !canContinue.has(ref.unitId) || !producer ||
+              !('script' in producer) || ownAlias(producer.slotAliases, ref.alias)?.kind !== ref.target.kind;
+          })) return [];
+      if (unit.dependsOn?.some(id => canContinue.has(id))) conditional.push(unit.id);
+      canContinue.add(unit.id);
+      return [unit.id];
+    });
+    return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
+      status: productionRestartState(journal.status, units, eligible.length),
+      units, eligible, conditional }, steps };
+}

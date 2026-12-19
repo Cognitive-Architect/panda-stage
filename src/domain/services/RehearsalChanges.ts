@@ -1,3 +1,4 @@
+import { referencePhaseStillUsable } from './ReferencePhaseSpliceService';
 import type { Project } from '../models/project';
 import type { AnimationInterpolationSchema } from '../models/animationKeys';
 import type { z } from 'zod';
@@ -380,6 +381,13 @@ export function rehearsalEventsConflict(project: Project, shotId: string, a: unk
   if ((a.type !== 'graphic-playback' && a.type !== 'character-action') ||
       !(Number(a.startMs) < Number(b.endMs) && Number(b.startMs) < Number(a.endMs))) return false;
   if (a.type === 'graphic-playback') return true;
+  if (isRecord(a.referencePhase) && isRecord(b.referencePhase)) {
+    const pick = (row: Record<string, unknown>, field: string) => Array.isArray(row[field]) ? row[field] as unknown[] : [];
+    for (const field of ['partIds', 'boneIds']) {
+      const left = pick(a.referencePhase, field), right = pick(b.referencePhase, field);
+      if (left.some(id => right.includes(id))) return true;
+    }
+  }
   const source = project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === a.layerId)?.source;
   const actor = source?.kind === 'character' && project.characters.find(character => character.id === source.characterId);
   return !actor || actor.mode !== 'adaptive-parts' || ![a, b].every(event =>
@@ -821,7 +829,8 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
       if (fieldOf(change.path[2]) === 'timelineEvents') {
         const shot = project.shots.find(row => row.id === idOf(change.path[1]));
         const event = shot?.timelineEvents.find(row => row.id === idOf(change.path[3]));
-        if (event && shot?.timelineEvents.some(other => rehearsalEventsConflict(project, shot.id, event, other))) {
+        if (event && shot && (shot.timelineEvents.some(other => rehearsalEventsConflict(project, shot.id, event, other)) ||
+          event.type === 'character-action' && !referencePhaseStillUsable(project, shot, event))) {
           semanticConflicts.push(change.path);
           continue;
         }

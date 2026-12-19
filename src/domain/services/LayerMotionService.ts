@@ -67,6 +67,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { recognizePositionChain } from '../position-chain';
 import {
+  frameIndexForTimeMs,
   frameTimeMs,
   isValidFrameTime,
   lastValidFrameTime,
@@ -467,6 +468,43 @@ export class LayerMotionService {
       throw new Error('曲线路径长度为 0，请调整控制点或终点后再生成。');
     }
 
+    return this.writeStagePositionSamples(project, shot, layer,
+      sampled.points.map((point, index) => ({ timeMs: frameTimeMs(input.startFrame + index), point })),
+      replacing ? 'keep-boundaries' : 'fresh', evaluateCurveLayer);
+  }
+
+  /** Add an explicitly staged position path while preserving the source pose and outside keys. */
+  applyStagedPositionSamples(
+    project: Project, input: LayerMotionTargetInput,
+    samples: readonly { timeMs: number; point: Point }[],
+    replaceInside: boolean,
+  ): Project {
+    const { shot, layer } = reusableActionLayerContext(project, input);
+    const start = samples[0]?.timeMs, end = samples.at(-1)?.timeMs;
+    if (start === undefined || end === undefined || start >= end) throw new Error('请选择有效的对象编排区间。');
+    for (const [index, sample] of samples.entries()) {
+      assertValidFrame(shot, sample.timeMs);
+      if ((index && sample.timeMs <= samples[index - 1]!.timeMs) ||
+        !Number.isFinite(sample.point.x) || !Number.isFinite(sample.point.y)) throw new Error('对象路径关键帧无效。');
+    }
+    const interior = layerCurveMotionPositionTracks(layer).flatMap(track => track.keys)
+      .filter(key => key.timeMs > start && key.timeMs <= end);
+    if (interior.some(key => key.dialogueAnchorId)) throw new Error('区间有对白绑定的位移键，不能覆盖。');
+    if (interior.length && !replaceInside) throw new Error('选段已有位移键；请明确同意替换选段内的键。');
+    const conflict = getLayerCurveMotionConflict(shot, layer, { startMs: start, endMs: end });
+    if (conflict) throw new Error(conflict);
+    const evaluate = (timeMs: number) => projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project))
+      .layers.find(layer => layer.id === input.layerId);
+    return this.writeStagePositionSamples(project, shot, layer, samples, 'keep-start', evaluate);
+  }
+
+  private writeStagePositionSamples(
+    project: Project, shot: Shot, layer: Layer,
+    samples: readonly { timeMs: number; point: Point }[],
+    mode: 'fresh' | 'keep-boundaries' | 'keep-start',
+    evaluate: (timeMs: number) => ReturnType<typeof evaluateShotAtTime>['layers'][number] | undefined,
+  ): Project {
+    const startTimeMs = samples[0]!.timeMs, endTimeMs = samples.at(-1)!.timeMs;
     const existingClip = layerRootMotionClip(layer);
     const clip = existingClip
       ? structuredClone(existingClip)
@@ -476,17 +514,15 @@ export class LayerMotionService {
     const samplesNeedParentSpace = Boolean(layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset);
     const offsetXKeys: AnimationKey[] = [];
     const offsetYKeys: AnimationKey[] = [];
-    if (!replacing && startTimeMs > 0) {
+    if (mode === 'fresh' && startTimeMs > 0) {
       offsetXKeys.push({ timeMs: 0, value: 0, interpolationToNext: 'linear' });
       offsetYKeys.push({ timeMs: 0, value: 0, interpolationToNext: 'linear' });
     }
 
-    for (let step = 0; step <= stepCount; step += 1) {
-      const timeMs = frameTimeMs(input.startFrame + step);
-      const worldPoint = sampled.points[step]!;
+    for (const { timeMs, point: worldPoint } of samples) {
       let samplePoint = worldPoint;
       if (samplesNeedParentSpace) {
-        const evaluated = evaluateCurveLayer(timeMs);
+        const evaluated = evaluate(timeMs);
         if (!evaluated || evaluated.parentSpaceUnavailable) throw new Error('无法解析曲线区段的图层坐标。');
         if (evaluated.parentSpace) {
           const inverse = invertAffineMatrix(evaluated.parentSpace);
@@ -535,19 +571,28 @@ export class LayerMotionService {
       { target, property: 'transform.offsetX' as const, keys: offsetXKeys },
       { target, property: 'transform.offsetY' as const, keys: offsetYKeys },
     ];
-    if (replacing) {
+    if (mode !== 'fresh') {
+      const nextFrameTime = frameTimeMs(frameIndexForTimeMs(endTimeMs) + 1);
+      const firstLaterKey = original.flatMap(track => track.keys).reduce((first, key) =>
+        key.timeMs > endTimeMs ? Math.min(first, key.timeMs) : first, Infinity);
+      const resumeAt = mode === 'keep-start' && Number.isFinite(firstLaterKey)
+        ? Math.min(firstLaterKey, nextFrameTime) : undefined;
       for (const track of positionTracks) {
         const oldKeys = original.find(({ property }) => property === track.property)?.keys ??
           [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const }];
-        const anchors = insertAnimationTrackSample(insertAnimationTrackSample(oldKeys, startTimeMs), endTimeMs);
-        const start = anchors.find(({ timeMs }) => timeMs === startTimeMs)!;
-        const end = anchors.find(({ timeMs }) => timeMs === endTimeMs)!;
+        const prefix = insertAnimationTrackSample(oldKeys, startTimeMs);
+        const start = prefix.find(({ timeMs }) => timeMs === startTimeMs)!;
+        const tail = mode === 'keep-boundaries' ? insertAnimationTrackSample(prefix, endTimeMs)
+          : resumeAt === undefined ? [] : insertAnimationTrackSample(oldKeys, resumeAt);
+        // In staged mode the next existing-motion frame is a right-side
+        // guard, preserving the old evaluated tail and its easing pieces.
+        // Without authored tail motion the new landing remains in force.
         track.keys = [
-          ...anchors.filter(({ timeMs }) => timeMs < startTimeMs),
+          ...(mode === 'keep-boundaries' ? tail : prefix).filter(({ timeMs }) => timeMs < startTimeMs),
           { ...track.keys[0]!, value: start.value },
           ...track.keys.slice(1, -1),
-          end,
-          ...anchors.filter(({ timeMs }) => timeMs > endTimeMs),
+          mode === 'keep-boundaries' ? tail.find(({ timeMs }) => timeMs === endTimeMs)! : track.keys.at(-1)!,
+          ...tail.filter(({ timeMs }) => timeMs > endTimeMs),
         ];
       }
     }

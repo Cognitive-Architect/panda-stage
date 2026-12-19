@@ -427,6 +427,11 @@ function projectResolvedMouth(
     // open/closed art. Do not reinterpret older legacy/no-source projections.
     if (line.autoSpeechDisabled || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
     const startMs = voice?.clip.startMs ?? line.startMs;
+    const silence = voice && dialogueSilence?.[voice.asset.id];
+    if (line.voiceSplice && voice && silence?.sha256 === voice.asset.sha256 && silence?.intervals.some(([start, end]) => {
+      const sourceTime = audioClipSourceTimeMs(voice.clip, timeMs);
+      return sourceTime >= start && sourceTime < end;
+    })) continue;
     const character = project.characters.find(({ id }) => id === line.characterId);
     if ((timeMs - startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
@@ -469,7 +474,9 @@ function projectResolvedMouth(
     const performance = activeByLayer.get(layer.id);
     const voiceForLayer = performance?.line;
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
-      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled);
+      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled &&
+        !((voiceForLayer.voiceSplice?.beforeGeneratedMouthPoses?.includes(generated.id)) &&
+          timeMs >= voiceForLayer.voiceSplice.changedStartMs && timeMs < voiceForLayer.voiceSplice.changedEndMs));
     }) : undefined;
     const pose = poseEvent && (poseEvent.origin === 'manual' ||
       (poseSet?.driveMode === 'mouth-poses' && cue === 'none'))

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -18,9 +18,14 @@ import {
   type Layer,
   type Shot,
 } from '../../../domain';
-import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
+import { timelineUiStore } from '../timeline/timelineUiStore';
+import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { CharacterArmChainControl } from './CharacterArmChainControl';
+import type { KneePoseHandoff } from './KneeAuditionControl';
 import { CharacterBodyPoseControl } from './CharacterBodyPoseControl';
 import { CharacterMotionMappingControl } from './CharacterMotionMappingControl';
 import { CharacterMotionTemplateControl } from './CharacterMotionTemplateControl';
@@ -53,10 +58,12 @@ interface CharacterProfessionalToolsProps {
   suspended: boolean;
   /** Definition authoring has a separate, explicit professional assembly entry. */
   scopedInstance?: boolean;
+  kneePoseHandoff?: KneePoseHandoff;
+  onConsumeKneePoseHandoff?: () => void;
 }
 
 export function CharacterProfessionalTools({
-  snapshot, shot, layer, docked, suspended, scopedInstance = false,
+  snapshot, shot, layer, docked, suspended, scopedInstance = false, kneePoseHandoff, onConsumeKneePoseHandoff,
 }: CharacterProfessionalToolsProps): React.JSX.Element | null {
   const [activeTask, setActiveTask] = useState<CharacterToolTaskId | null>(null);
   const [visitedTasks, setVisitedTasks] = useState<readonly CharacterToolTaskId[]>([]);
@@ -161,6 +168,26 @@ export function CharacterProfessionalTools({
     focusTarget?.focus();
   }, [resolvedActiveTask]);
 
+  const openTask = useCallback((taskId: CharacterToolTaskId): void => {
+    setVisitedTasks((current) => current.includes(taskId) ? current : [...current, taskId]);
+    setActiveTask(taskId);
+  }, []);
+
+  const handoffHere = kneePoseHandoff && !suspended && kneePoseHandoff.snapshot === snapshot &&
+    kneePoseHandoff.snapshot === editorProjectStore.getEditingSnapshot() &&
+    kneePoseHandoff.instance === editorProjectStore.getProjectInstanceId() &&
+    kneePoseHandoff.shotId === shot.id && shot.id === shotStore.getCurrentShotId() &&
+    kneePoseHandoff.layerId === layer.id && layer.id === selectionStore.getSelectedLayerId() &&
+    kneePoseHandoff.frame === frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs);
+
+  useLayoutEffect(() => {
+    if (!kneePoseHandoff) return;
+    if (!handoffHere) onConsumeKneePoseHandoff?.();
+    else if (docked) openTask('body-pose');
+  }, [docked, handoffHere, kneePoseHandoff, onConsumeKneePoseHandoff, openTask]);
+
+  const kneePoseArrival = handoffHere ? onConsumeKneePoseHandoff : undefined;
+
   if (!character) return null;
 
   const target = { snapshot, shot, layer };
@@ -168,7 +195,7 @@ export function CharacterProfessionalTools({
     const taskActive = !suspended;
     return <>
       <CharacterMotionTemplateControl {...target} taskActive={taskActive} />
-      <CharacterBodyPoseControl {...target} taskActive={taskActive} />
+      <CharacterBodyPoseControl {...target} taskActive={taskActive} onKneePoseArrival={kneePoseArrival} />
       {!scopedInstance && <>
         <CharacterAutoRigControl {...target} />
         <CharacterArmChainControl {...target} taskActive={taskActive} />
@@ -178,11 +205,6 @@ export function CharacterProfessionalTools({
       <CharacterMotionMappingControl {...target} taskActive={taskActive} />
     </>;
   }
-
-  const openTask = (taskId: CharacterToolTaskId): void => {
-    setVisitedTasks((current) => current.includes(taskId) ? current : [...current, taskId]);
-    setActiveTask(taskId);
-  };
 
   const exitTask = (): void => {
     if (resolvedActiveTask) lastExitedTask.current = resolvedActiveTask;
@@ -199,7 +221,7 @@ export function CharacterProfessionalTools({
       case 'templates':
         return <CharacterMotionTemplateControl {...target} embedded taskActive={isTaskActive} />;
       case 'body-pose':
-        return <CharacterBodyPoseControl {...target} embedded taskActive={isTaskActive} />;
+        return <CharacterBodyPoseControl {...target} embedded taskActive={isTaskActive} onKneePoseArrival={isTaskActive ? kneePoseArrival : undefined} />;
       case 'motion-mapping':
         return <CharacterMotionMappingControl {...target} embedded taskActive={isTaskActive} />;
       case 'arm-chain':

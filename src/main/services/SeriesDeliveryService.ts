@@ -1,3 +1,5 @@
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
+import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
 import type { Project } from '../../domain/models/project';
 import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
@@ -5,6 +7,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { resolveExportScope } from '../../shared/export-types';
+import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { SeriesDeliveryBatchSchema, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -32,6 +35,21 @@ const readSourceSignature = (file: string) => deliveryFile(async () => digest(aw
   '无法读取已保存的工程文件，请检查读取权限；如果文件缺失，请从备份恢复后重新预览。');
 const outputDirectoryRecovery = '无法使用输出目录，请重新选择可写文件夹后再试。';
 
+function cutReview(project: Project, scope: ExportScope) {
+  const { shots, durationMs } = resolveExportScope(project, scope);
+  // resolveExportScope returns the resolved native Shot for each included
+  // occurrence, including retained takes. The same source UUID may look and
+  // sound different in two occurrences, so never deduplicate by that UUID.
+  const flags = new Set(project.characters.filter(actor => actor.appearanceStatus === 'placeholder').map(actor => actor.id));
+  const placeholderActors = shots.reduce((count, shot) => count + new Set(shot.layers.flatMap(layer =>
+    layer.visible && layer.source.kind === 'character' && flags.has(layer.source.characterId) ? [layer.source.characterId] : [])).size, 0);
+  const silentDialogues = shots.reduce((count, shot) => count + shot.dialogues.filter(line => line.text.trim() &&
+    !shot.audioClips.some(clip => clip.id === line.audioClipId && clip.role === 'dialogue' &&
+      !clip.muted && clip.volume > 0 && clip.endMs > clip.startMs && clip.startMs < line.endMs && clip.endMs > line.startMs)).length, 0);
+  return { durationMs, review: { placeholderActors, silentDialogues, audition: 'unverified' as const,
+    status: placeholderActors || silentDialogues ? 'known-gaps' as const : 'unverified' as const } };
+}
+
 function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceIdToBake: string, jobId: string) {
   const original = editorialSequence(project, sequenceId);
   const occurrence = original?.occurrences.find(row => row.id === occurrenceIdToBake);
@@ -46,14 +64,94 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
 }
 
 export class SeriesDeliveryService {
-  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'>) {}
+  constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'> &
+    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>) {}
+
+  private async batchItems(batchId: string) {
+    const rows = [];
+    for (let offset = 0; ; ) {
+      const page = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId, offset, limit: 100 }));
+      rows.push(...page.items);
+      if (!page.items.length || rows.length >= page.total) return rows;
+      offset += page.items.length;
+    }
+  }
 
   private openDeliveryProject(root: string) {
     return deliveryFile(() => this.projects.openReadOnly(root),
       '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
   }
 
+  private async audioStems(action: Extract<SeriesDeliveryAction, { kind: 'audio-stems' }>) {
+    if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.directory))
+      throw new Error('请选择保存工程和本机分轨输出目录。');
+    const fingerprint = digest(JSON.stringify({ ...action, mode: undefined }));
+    const prior = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 })).items;
+    if (prior.some(row => row.series?.requestFingerprint !== fingerprint || !row.series.audioStem))
+      throw new Error('这个批次 ID 已绑定另一份交付计划。');
+    const jobs = action.buses.map(bus => ({ bus, jobId: occurrenceId(action.batchId, [], 'audio-stem:' + bus) }));
+    const known = new Map(prior.map(row => [row.jobId, row]));
+    if (prior.length) return { batchId: action.batchId, results: jobs.map(({ bus, jobId }) => {
+      const receipt = known.get(jobId);
+      return receipt ? { ...receipt, existing: true as const } : { jobId, projectRoot: action.projectRoot, format: 'wav',
+        presetName: SERIES_AUDIO_BUS_LABELS[bus], error: '该批已有冻结录音；允许重试已有项，未分配的规格须另行确认保存版。' };
+    }) };
+    const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
+    const sourceSignature = await readSourceSignature(file);
+    const { project } = await this.openDeliveryProject(root);
+    if (project.id !== action.projectId || project.updatedAt !== action.expectedUpdatedAt ||
+      sourceSignature !== action.expectedSourceSignature || sourceSignature !== await readSourceSignature(file))
+      throw new Error('保存版内容已变，重新读取后再确认分轨。');
+    const sequence = project.editorialSequences?.find(item => item.id === action.sequenceId);
+    if (!sequence) throw new Error('所选作品序列已不存在。');
+    const scope = { kind: 'sequence' as const, sequenceId: sequence.id, selectedRange: action.selectedRange };
+    const { startMs, durationMs } = resolveExportScope(project, scope);
+    const directory = await deliveryFile(() => realpath(action.directory), outputDirectoryRecovery);
+    if (!(await deliveryFile(() => stat(directory), outputDirectoryRecovery)).isDirectory())
+      throw new Error('分轨输出目标不是目录。');
+    const relative = path.relative(root, directory);
+    if (!relative || !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+      throw new Error('请把 WAV 交付到工程目录之外，避免回填或覆盖原素材。');
+    const rows = await Promise.all(jobs.map(async ({ bus, jobId }, priority) => {
+      const presetName = SERIES_AUDIO_BUS_LABELS[bus];
+      const outputPath = path.join(directory, `${sanitize(project.name)}-${sanitize(sequence.name)}-${presetName}.wav`);
+      const conflict = await deliveryFile(() => lstat(outputPath).then(() => true, error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }), '无法核对分轨目标。');
+      const output = DEFAULT_EXPORT_OUTPUT_CONFIGURATION;
+      const series = { batchId: action.batchId, requestFingerprint: fingerprint, projectRoot: root, sourceUpdatedAt: project.updatedAt,
+        sourceSignature, sequenceId: sequence.id, sequenceName: sequence.name, selectedRange: action.selectedRange,
+        presetId: jobId, presetName, output, libraryVersions: [], priority,
+        productionOrder: project.seriesTemplate?.episode?.productionOrder ?? 0, audioStem: { bus, originMs: startMs, durationMs } };
+      return { row: { jobId, projectId: project.id, projectName: project.name, durationMs, outputPath, conflict, series },
+        request: QueueSubmissionSchema.parse({ jobId, outputPath, startPaused: action.startPaused, series, target: { format: 'mp4', output, scope } }) };
+    }));
+    if (action.mode === 'preview') return { batchId: action.batchId, results: rows.map(item => item.row) };
+    const snapshot = { project, dirty: false, openInstanceId: 1, revision: Number.parseInt(sourceSignature.slice(0, 12), 16) };
+    const submitted = await this.queue.submitMany(root, snapshot, rows.map(item => item.request));
+    return { batchId: action.batchId, results: rows.map(({ row }) => {
+      const item = submitted.deliveries.find(receipt => receipt.jobId === row.jobId);
+      return item?.ok ? { ...row, queue: QueueReceiptSchema.parse(item.data) } :
+        { ...row, error: item?.reason ?? '未获得队列回执。' };
+    }) };
+  }
+
   async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'inspect-artifact') {
+      if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
+      return this.queue.inspectSeriesArtifact(action.jobId);
+    }
+    if (action.kind === 'retry-item' || action.kind === 'cancel-item') {
+      const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
+      if (row.series?.batchId !== action.batchId) throw new Error('没有找到这个批次里的指定交付项。');
+      if (action.kind === 'retry-item' && !['failed', 'attention'].includes(row.state))
+        throw new Error('只允许重试失败或待处理的交付项。');
+      return QueueReceiptSchema.parse(await this.queue.command({
+        kind: action.kind === 'retry-item' ? 'retry' : 'cancel', jobId: row.jobId,
+      }));
+    }
+    if (action.kind === 'audio-stems') return this.audioStems(action);
     if (action.kind === 'otio.bake') {
       if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
           path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
@@ -81,8 +179,10 @@ export class SeriesDeliveryService {
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: request.jobId }));
       const original = row.series;
       if (!original) throw new Error('该任务不是系列交付。');
+      if (original.audioStem) throw new Error('WAV 分轨不能更换冻结目标；原任务可在原位置确认后重试。');
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
+      if (original.approval?.kind === 'master') throw new Error('已确认的母版只可重试原冻结稿；新保存版需另行确认母版。');
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
       const root = await readSourceRoot(original.projectRoot);
       const file = path.join(root, PROJECT_FILE_NAME);
@@ -110,17 +210,22 @@ export class SeriesDeliveryService {
         libraryVersions: [...new Set((project.libraryInstallations ?? []).map(item => item.versionId))].slice(0, 256) };
       const scope = isolated?.scope ?? (sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
         selectedRange: original.selectedRange } : { kind: 'project' as const });
-      resolveExportScope(snapshot.project, scope);
-      const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath, series,
+      const inspection = original.approval ? cutReview(snapshot.project, scope) : undefined;
+      const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath,
+        series: { ...series, ...(inspection ? { review: inspection.review } : {}) },
         target: { format: row.format, output, scope } });
       return this.queue.retarget(request, { root, snapshot, submission });
     }
-    if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: action.batchId, limit: 100 }));
+    if (action.kind === 'status') return QueuePageSchema.parse(await this.queue.command({
+      kind: 'list', batchId: action.batchId, offset: action.offset ?? 0, limit: action.limit ?? 100,
+    }));
     if (action.kind === 'list-source') {
       if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
-      const document = await this.openDeliveryProject(await readSourceRoot(action.root));
+      const root = await readSourceRoot(action.root), file = path.join(root, PROJECT_FILE_NAME);
+      const sourceSignature = await readSourceSignature(file), document = await this.openDeliveryProject(root);
+      if (sourceSignature !== await readSourceSignature(file)) throw new Error('已保存工程正在变化，请重新读取。');
       const project = document.project;
-      return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt,
+      return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt, sourceSignature,
         productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
           id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations,
         })) ?? [] };
@@ -133,7 +238,7 @@ export class SeriesDeliveryService {
       throw new Error('交付目标不是文件夹，请重新选择可写文件夹。');
     if (/[<>:"/\\|?*]/u.test(batch.pattern) || /\{(?!episode\}|sequence\}|preset\}|order\})/u.test(batch.pattern))
       throw new Error('文件名规则只能使用 {episode}、{sequence}、{preset}、{order}；不能包含路径符号。');
-    const existing = QueuePageSchema.parse(await this.queue.command({ kind: 'list', batchId: batch.batchId, limit: 100 })).items;
+    const existing = await this.batchItems(batch.batchId);
     if (existing.some(item => item.series?.requestFingerprint !== fingerprint)) throw new Error('该批次 ID 已绑定另一份交付规则。');
     const existingById = new Map(existing.map(row => [row.jobId, row]));
     const destinations = new Set<string>();
@@ -198,7 +303,7 @@ export class SeriesDeliveryService {
         const sequence = project.editorialSequences?.find(row => row.id === source.sequenceId);
         sequenceName = sequence?.name ?? sequenceName;
         if (sourceSignature !== await readSourceSignature(file) || project.id !== source.projectId ||
-          project.updatedAt !== source.expectedUpdatedAt) throw new Error('已保存工程版本已变化，请重新预览。');
+          project.updatedAt !== source.expectedUpdatedAt || source.expectedSourceSignature && source.expectedSourceSignature !== sourceSignature) throw new Error('已保存工程版本已变化，请重新预览。');
         if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列，请重新读取工程并选择剪法。');
         const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
         const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
@@ -208,13 +313,20 @@ export class SeriesDeliveryService {
             const jobId = expectedJobs[presetIndex]!;
             const previous = existingById.get(jobId);
             if (previous) { result.push({ existing: true, ...previous }); continue; }
+            if (preset.approval?.kind === 'master' && !source.expectedSourceSignature)
+              throw new Error('确认母版前，必须读取这份已保存内容的指纹。');
+            // A missing specification never mixes newly read material into a
+            // previously issued cut. Retrying an allocated item uses its own receipt.
+            if (receipts.some(row => row?.series))
+              throw new Error('本剪法已有冻结记录；只可重试已有单项。新增规格请以新批次确认保存版。');
             const profile = preset.profileId ? sequence?.presentations?.find(row => row.id === preset.profileId) : undefined;
             if (preset.profileId && !profile) throw new Error('该序列不存在选定的横竖包装，请重选规格后再预览。');
             const output = profile ? { ...preset.output, width: profile.width, height: profile.height,
               fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
             const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
               selectedRange: source.selectedRange, profileId: profile?.id } : { kind: 'project' as const };
-            const durationMs = resolveExportScope(sourceView, scope).durationMs;
+            const inspection = preset.approval ? cutReview(sourceView, scope) : undefined;
+            const durationMs = inspection?.durationMs ?? resolveExportScope(sourceView, scope).durationMs;
             const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
               preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
             const filename = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
@@ -231,6 +343,7 @@ export class SeriesDeliveryService {
             const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
               sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
               profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
+              ...(preset.approval ? { approval: preset.approval, review: inspection?.review } : {}),
               productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
             const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
               startPaused: batch.startPaused });

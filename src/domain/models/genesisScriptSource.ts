@@ -50,6 +50,12 @@ const ScriptShotBaselineSchema = z.object({
   confirmationReceipt: z.string().optional(),
 }).strict();
 
+const RoughCutPropFillSchema = z.strictObject({
+  episodeId: IdSchema, shotId: IdSchema, block: z.number().int().positive(), item: z.number().int().nonnegative(),
+  layerId: IdSchema, assetId: IdSchema, takeId: IdSchema.optional(),
+});
+export type RoughCutPropFill = z.infer<typeof RoughCutPropFillSchema>;
+
 export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
@@ -57,6 +63,7 @@ export const GenesisScriptSourceSchema = z.object({
   direction: ScriptDirectionSchema.optional(),
   directionBaseline: z.literal(true).optional(),
   reworkReceipts: z.array(ScriptReworkReceiptSchema).max(24).optional(),
+  roughCutPropFills: z.array(RoughCutPropFillSchema).max(120).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
 }).strict();

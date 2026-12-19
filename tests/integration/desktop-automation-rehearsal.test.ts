@@ -303,11 +303,12 @@ it('previews face, bone and dialogue in one of five native variants without touc
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const initial = editorProjectStore.getSnapshot()!;
   let preview: Project | undefined;
+  let pausedAt: number | undefined;
   const request = (action: unknown) => ({ sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
     appVersion: 'test', command: { name: 'rehearsal', session, action } });
   const run = (action: unknown) => {
     const answer = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request(action)),
-      draft => { preview = draft; return true; });
+      (draft, _shot, _range, geometry) => { preview = draft; pausedAt = geometry?.startPaused ? geometry.startTimeMs : undefined; return true; });
     if (!answer.ok) throw new Error(answer.message);
     return answer.data;
   };
@@ -327,6 +328,16 @@ it('previews face, bone and dialogue in one of five native variants without touc
   run({ kind: 'preview', setId, candidateId, shotId });
   const shot = preview!.shots[0]!;
   expect(shot.dialogues[0]?.text).toBe('你瞅啥？');
+  const location = { revision: initial.revision, timeMs: 500, layerIds: [],
+    source: { kind: 'dialogue', id: shot.dialogues[0]!.id } };
+  expect(run({ kind: 'preview', setId, candidateId, shotId, auditLocation: location }))
+    .toMatchObject({ status: 'previewed', candidateId, auditLocation: location });
+  expect(pausedAt).toBe(500);
+  expect(preview!.shots[0]!.dialogues[0]!.id).toBe(location.source.id);
+  expect(initial.project.shots[0]!.dialogues).toEqual([]);
+  expect(() => run({ kind: 'preview', setId, candidateId: candidates[1]!.id, shotId, auditLocation: location }))
+    .toThrow(/没有相同的帧或对象/);
+  expect(() => run({ kind: 'preview', setId, candidateId, shotId, auditLocation: { ...location, revision: 77 } })).toThrow(/版本已变化/);
   // Face keys store an offset from the authored 10px rest placement.
   for (const [layerId, value] of [[IDS.layerChar, 5], [fixture.layerId, 20]] as const) {
     const motion = shot.layers.find(layer => layer.id === layerId)!.shotMotion;

@@ -30,6 +30,7 @@ export interface FootContactRehearsalInput {
   footBoneId: string;
   heelLiftDeg: number;
   delayFrames: number;
+  groundLocalYOffset?: number;
   supportLayerId?: string;
   supportMarkId?: string;
 }
@@ -127,7 +128,10 @@ export function rehearseFootContact(project: Project, input: FootContactRehearsa
   const localToe = startSupportInverse ? point(startSupportInverse, foot.forefoot) : foot.forefoot;
   // Bind one material point on the support. Projecting on the Stage line
   // every frame would make the toe slide when the support skews or stretches.
-  const supportAnchor = supportMark?.end ? projectPointOnContactLine(localToe, supportMark.start, supportMark.end) : localToe;
+  const groundLocalYOffset = input.groundLocalYOffset ?? 0;
+  const measuredAnchor = supportMark?.end ? projectPointOnContactLine(localToe, supportMark.start, supportMark.end) : localToe;
+  // Fit the candidate to a temporarily corrected ground, not an edit to the shared mark.
+  const supportAnchor = { ...measuredAnchor, y: measuredAnchor.y + groundLocalYOffset };
   // Rotate toward the lifted heel for either screen direction (including mirrored shoes).
   const lift = (foot.forefoot.x >= foot.heel.x ? 1 : -1) * heelLiftDeg;
   const values = new Map(mobility.map(id => [id, [] as { timeMs: number; value: number; interpolationToNext: 'linear' }[]]));

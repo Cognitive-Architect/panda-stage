@@ -856,7 +856,7 @@ export function previewCharacterReplacementMotion(project: Project, input: Repla
  * - Preserves layerId, coordinates, parent bindings, timeline placement, and dialogues.
  * - Migrates compatible part/bone tracks via structural mapping.
  * - Preserves any incompatible tracks inside `parkedRigPerformance` (NEVER silently deletes!).
- * - Updates dialogue `characterId` ONLY when `migrateDialogues: true` is explicitly set.
+ * - Updates dialogue speaker identity and canonical VoiceProfile ONLY when `migrateDialogues: true` is explicitly set.
  */
 export function replaceCharacterDefinitionInPlace(
   rawProject: Project,
@@ -1524,7 +1524,12 @@ export function replaceCharacterDefinitionInPlace(
   const nextDialogues = shot.dialogues.map((dialogue) => {
     if (input.migrateDialogues && dialogue.speakerLayerId === layer.id) {
       migratedDialogueIds.push(dialogue.id);
-      return { ...dialogue, characterId: targetChar.id };
+      // Preserve any selected profile that already belongs to this Character.
+      // Use the default only when the opt-in speaker migration would otherwise
+      // make the previous profile invalid. The existing audio stays bound.
+      const compatibleProfile = project.voiceProfiles.some(profile => profile.id === dialogue.voiceProfileId && profile.characterId === targetChar.id);
+      return { ...dialogue, characterId: targetChar.id,
+        voiceProfileId: compatibleProfile ? dialogue.voiceProfileId : targetChar.defaultVoiceProfileId };
     }
     return dialogue;
   });

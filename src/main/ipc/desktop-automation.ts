@@ -1,3 +1,8 @@
+import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
+  type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
+import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
+import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
+import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
@@ -61,11 +66,17 @@ type ProductionReceipt = {
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
+  submittedAt: number;
+  copyReceiptObservedMs?: number;
+  audioReceiptObservedMs?: number;
   result?: DesktopAutomationResult;
   steps?: ProductionStepReceipt[];
   unitDetails?: Map<string, ProductionUnitDetail[]>;
   cancelRequested?: true;
   cancelled?: true;
+  recovery?: ProductionRecoveryJournal;
+  recoveredSteps?: Map<string, ProductionStepReceipt>;
+  resumeEligible?: ReadonlySet<string>;
 };
 type UnitReceiptSpec = {
   id: string;
@@ -175,7 +186,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'series.continuity') return { status: 'conditional', reason: 'EXPLICIT_SERIES_SCOPE_REQUIRED' };
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
-  if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
+  if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
@@ -243,7 +254,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -302,7 +313,7 @@ export async function startDesktopAutomation(options: {
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
-  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
@@ -313,7 +324,7 @@ export async function startDesktopAutomation(options: {
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
-  readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
+  readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
   referenceFootContacts?: {
@@ -322,13 +333,14 @@ export async function startDesktopAutomation(options: {
   };
   openRehearsalObservation?: (filePath: string) => Promise<string>;
   resourceLibrary?: (projectRoot: string, command: ResourceLibraryCommand) => Promise<DesktopAutomationResult>;
+  readSavedCameraBorrowSource?: (projectRoot: string, sourceToken?: string, videoAssetId?: string) => Promise<import('../../domain').Project>;
   selectResourceSource?: (projectRoot: string, command: ResourceSourceCommand) => Promise<ProjectResourceImportChooseResponse>;
 }): Promise<() => void> {
   const secret = randomBytes(32);
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
-    exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveSeriesSnapshot });
+    exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveProjectSnapshot });
   const directorReviews = createDirectorReviewStore(options.userData);
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
@@ -338,6 +350,8 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
+  const recoveryStore = createProductionRecoveryStore(options.userData);
+  const recoveryReservations = new Set<string>();
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
@@ -437,6 +451,8 @@ export async function startDesktopAutomation(options: {
     return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision, status,
       ...(job.generation ? { generation: job.generation } : {}),
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}),
+      ...(job.recovery ? { durable: true, recoveryUnits: job.recovery.units.map(({ id, state, original }) =>
+        ({ id, state, ...(original ? { original } : {}) })) } : {}),
       ...(status === 'unknown' && job.write ? { recoveryTarget: {
         kind: job.write.kind, revision: job.write.revision, unitId: job.write.unit?.id,
         ...('jobId' in job.write ? { jobId: job.write.jobId, destination: job.write.destination } : { requestId: job.write.requestId, ...('source' in job.write ? { source: job.write.source } : {}), projectRoot: job.write.projectRoot }),
@@ -446,7 +462,7 @@ export async function startDesktopAutomation(options: {
 
   function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand | DirectBatchCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
     productionSlotAliases?: DesktopAutomationRendererRequest['productionSlotAliases'], unit?: ProductionScriptUnit) {
-    const requestId = randomUUID();
+    const requestId = unit && job.recovery?.units.find(row => row.id === unit.id)?.original?.requestId || randomUUID();
     const isBatch = command.name === 'batch';
     job.write = { kind: isBatch ? 'batch' : 'genesis', requestId, senderId: target.webContents.id, revision: command.expectedRevision ?? job.revision, ...(unit ? { unit: productionReceiptSpec(unit) } : {}) };
     const timeoutMs = isBatch ? DESKTOP_AUTOMATION_TIMEOUT_MS : PRODUCTION_SCRIPT_TIMEOUT_MS;
@@ -550,7 +566,7 @@ export async function startDesktopAutomation(options: {
   }
 
   function checkedProjectRoot(result: DesktopAutomationResult, requested: ProductionReceipt['session'], revision?: number):
-    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string } {
+    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean } {
     if (!result.ok) return result;
     const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
       project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
@@ -562,13 +578,14 @@ export async function startDesktopAutomation(options: {
     if (revision !== undefined && state.data.revision !== revision) {
       return failure('REVISION_CONFLICT', 'The Project revision changed; query the editor before retrying.');
     }
-    return { ok: true, root: state.data.project.root };
+    return { ok: true, root: state.data.project.root, dirty: state.data.desktopAvailability.dirty };
   }
 
   // Desktop state establishes the real root; the observation service checks
   // the same revision against its synchronized Main snapshot before reading.
   function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number | undefined,
-    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string }) => void) {
+    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }) => void,
+    captureProductionBaseline = false) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project scope.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
@@ -576,7 +593,8 @@ export async function startDesktopAutomation(options: {
       onComplete: result => run(checkedProjectRoot(result, requested, revision)) });
     try {
       target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, { requestId, sessionId, deadlineMs,
-        appVersion: options.appVersion, command: { name: 'query', target: { kind: 'project' } } });
+        appVersion: options.appVersion, command: { name: 'query', target: { kind: 'project' } },
+        ...(captureProductionBaseline ? { captureProductionBaseline: true } : {}) });
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
     }
@@ -617,9 +635,17 @@ export async function startDesktopAutomation(options: {
     step.revision = revision;
     const rows = unitDetails(result.data);
     const copy = z.object({ projectId: z.uuid(), projectRoot: z.string(), assetCount: z.number() }).safeParse(result.data.copy);
-    if (copy.success) rows.push({ kind: 'project-copy', ...copy.data });
+    if (copy.success) {
+      rows.push({ kind: 'project-copy', ...copy.data });
+      job.copyReceiptObservedMs ??= Math.round(performance.now() - job.submittedAt);
+    }
     const output = ProductionMediaDelivery.safeParse(result.data.output);
-    if (output.success) rows.push({ kind: 'media-export', ...output.data });
+    if (output.success) {
+      rows.push({ kind: 'media-export', ...output.data });
+      if (output.data.verification === 'formal-media-probe' && output.data.audioPresent === true) {
+        job.audioReceiptObservedMs ??= Math.round(performance.now() - job.submittedAt);
+      }
+    }
 
     if (rows.length) {
       details.set(unit.id, rows);
@@ -775,14 +801,62 @@ export async function startDesktopAutomation(options: {
     return proof.settlement;
   }
 
+  async function settleRecoveryUnit(job: ProductionReceipt, unit: ProductionScriptUnit, step: ProductionStepReceipt,
+    result: DesktopAutomationResult, beforeRevision: number) {
+    const journal = job.recovery;
+    if (!journal) return;
+    const row = journal.units.find(item => item.id === unit.id)!;
+    row.step = { ...step };
+    if (!result.ok || step.status === 'failed') {
+      row.state = !result.ok && result.outcomeUnknown ? 'unknown' : 'failed';
+    } else {
+      const shots = step.shotIds;
+      const copy = z.object({ projectRoot: z.string(), projectId: z.uuid() }).safeParse(result.data.copy);
+      const output = ProductionMediaDelivery.safeParse(result.data.output);
+      let proof: ProductionRecoveryProof | undefined;
+      if ('saveCopy' in unit && copy.success && step.copyJobId) {
+        try { proof = await productionCopyProof(copy.data.projectRoot, copy.data.projectId, step.copyJobId); }
+        catch { /* No exact saved copy evidence. Never replay the unit. */ }
+      } else if ('exportMedia' in unit && output.success && step.exportJobId) {
+        try { proof = { kind: 'export', file: output.data.outputPath, identity: await productionOutputIdentity(output.data.outputPath), jobId: step.exportJobId }; }
+        catch { /* No exact output evidence. Never replay the unit. */ }
+      } else if ('revise' in unit || 'script' in unit) {
+        if (result.data.changed === false) proof = 'revise' in unit
+          ? productionDirectorNoChangeProof(result.data.revisionEvidence, unit.revise) : { kind: 'no-change' };
+        else if ('revise' in unit && step.directorReviewId && step.revision !== undefined) proof = {
+          kind: 'director', reviewId: step.directorReviewId, sessionId: job.session.sessionId, instanceId: job.session.instanceId,
+          beforeRevision, afterRevision: step.revision,
+        };
+        else if ('script' in unit && shots?.length) proof = { kind: 'shots', ids: shots };
+      }
+      row.state = proof ? 'settled' : 'unknown';
+      row.proof = proof;
+    }
+    await recoveryStore.write(journal);
+  }
+
+  async function readRestartEvidence(journal: ProductionRecoveryJournal, activeRoot: string, projectId: string) {
+    if (await productionRoot(activeRoot) !== journal.root || projectId !== journal.projectId) return null;
+    const project = await savedProductionProject(activeRoot, projectId);
+    return inspectProductionRestart(journal, project, reviewId => directorReviews.get(projectId, activeRoot, reviewId));
+  }
+
   function runProductionUnits(target: BrowserWindow, operationId: string, units: readonly ProductionScriptUnit[],
     job: ProductionReceipt) {
     const steps: ProductionStepReceipt[] = [];
     job.steps = steps;
     const details = job.unitDetails = new Map();
     let revision = job.revision;
-    const outcomes = new Map<string, ProductionStepReceipt['status']>();
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
+    const checkpointUnavailable = () => {
+      job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+        message: 'The original production checkpoint could not be saved. Check this operation before continuing.' };
+    };
+    function finish(result: DesktopAutomationResult) {
+      if (!job.recovery) { job.result = result; return; }
+      job.recovery.status = job.cancelRequested ? 'cancelled' : 'stopped';
+      void recoveryStore.write(job.recovery).then(() => { job.result = result; }, checkpointUnavailable);
+    }
     function stop(index: number, result?: Extract<DesktopAutomationResult, { ok: false }>) {
       const status = job.cancelRequested ? 'cancelled' : 'blocked';
       for (const unit of units.slice(index)) steps.push({ id: unit.id, status,
@@ -790,46 +864,50 @@ export async function startDesktopAutomation(options: {
           ? 'Earlier unit has an unknown write outcome. Verify its saved Project before continuing.'
           : result.message } : {}) });
       if (status === 'cancelled') job.cancelled = true;
-      job.result = result ?? { ok: true, data: summarize() };
+      finish(result ?? { ok: true, data: summarize() });
     }
     function advance(from: number): void {
       if (job.cancelRequested) { stop(from); return; }
       for (let index = from; index < units.length; index++) {
         const unit = units[index]!;
-        const observe = 'observe' in unit ? unit.observe : undefined;
-        const producer = observe ? steps.find(entry => entry.id === observe.unitId) : undefined;
-        const aliases = producer?.shotAliases;
-        const observedShot = observe && aliases && Object.hasOwn(aliases, observe.shotAlias) ? aliases[observe.shotAlias] : undefined;
-        const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
-          ref, saved: steps.find(item => item.id === ref.unitId)?.slotAliases,
-        })).map(({ ref, saved }) => ({ ref, slot: saved && Object.hasOwn(saved, ref.alias) ? saved[ref.alias] : undefined }));
-        const requiredAudio = ('audioFromUnit' in unit ? Object.entries(unit.audioFromUnit ?? {}) : [])
-          .map(([ordinal, id]) => ({ ordinal, id, media: steps.find(item => item.id === id)?.importedMedia }));
-        const missingAudio = requiredAudio.find(item => item.media?.kind !== 'audio');
+        const recovered = job.recoveredSteps?.get(unit.id);
+        if (recovered) { steps.push(recovered); continue; }
+        if (job.resumeEligible && !job.resumeEligible.has(unit.id)) {
+          steps.push({ id: unit.id, status: 'blocked' });
+          continue;
+        }
+        const { observedShot, requiredSlots, requiredAudio, missingAudio, missingSlot, dependency } =
+          productionUnitInputs(unit, id => steps.find(item => item.id === id));
         if (missingAudio) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency: missingAudio.id,
             message: `对白 ${missingAudio.ordinal} 需要已正式导入的录音，未找到相符的音频。` });
           continue;
         }
-        const missingSlot = requiredSlots.find(item => !item.slot);
         if (missingSlot) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency: missingSlot.ref.unitId,
             message: `正式产物未提供别名 ${missingSlot.ref.alias}；没有按名称推测替代对象。` });
           continue;
         }
-        const dependency = unit.dependsOn?.find(id => outcomes.get(id) !== 'succeeded' &&
-          !(outcomes.get(id) === 'partial' && ((id === observe?.unitId && observedShot) ||
-            requiredSlots.some(item => item.ref.unitId === id))));
         if (dependency) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency });
           continue;
+        }
+        const row = job.recovery?.units.find(item => item.id === unit.id);
+        if (row?.state === 'pending' && job.recovery) {
+          row.state = 'in-flight';
+          row.original = 'script' in unit || 'revise' in unit ? { requestId: randomUUID() } : { jobId: randomUUID() };
+          // Persist the original identity before any call that can write. If
+          // no trusted result arrives, this row can never be resent on restart.
+          void recoveryStore.write(job.recovery).then(() => {
+            if (job.cancelRequested) { row.state = 'cancelled'; stop(index); return; }
+            if (status !== null) advance(index);
+          }, checkpointUnavailable);
+          return;
         }
         const step: ProductionStepReceipt = { id: unit.id, status: 'running' };
         steps.push(step);
         job.write = undefined;
+        const beforeUnitRevision = revision;
         const onOutcome = (result: DesktopAutomationResult) => {
           if (result.ok) {
             const actual = result.data.revision;
@@ -850,13 +928,16 @@ export async function startDesktopAutomation(options: {
             step.message = result.message;
             // A stale/paused editor or uncertain save is global to this
             // job. Do not issue further writes until its owner checks state.
-            if (result.outcomeUnknown || result.code !== 'COMMAND_FAILED' && result.code !== 'BUDGET_EXHAUSTED') {
+          }
+          const proceed = () => {
+            if (!result.ok && (result.outcomeUnknown || result.code !== 'COMMAND_FAILED' && result.code !== 'BUDGET_EXHAUSTED')) {
               stop(index + 1, result);
               return;
             }
-          }
-          outcomes.set(unit.id, step.status);
-          if (status !== null) advance(index + 1);
+            if (status !== null) advance(index + 1);
+          };
+          if (job.recovery) void settleRecoveryUnit(job, unit, step, result, beforeUnitRevision).then(proceed, checkpointUnavailable);
+          else proceed();
         };
         if ('script' in unit) {
           const scene: NonNullable<ScriptApplyCommand['scene']> = {};
@@ -883,7 +964,7 @@ export async function startDesktopAutomation(options: {
           readObservationScope(target, job.session, beforeRevision, scope => {
             if (job.cancelRequested) { step.status = 'cancelled'; stop(index + 1); return; }
             if (!scope.ok) { onOutcome(scope); return; }
-            const requestId = randomUUID();
+            const requestId = row?.original?.requestId ?? randomUUID();
             const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
             const timer = setTimeout(() => complete(requestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
               message: 'No revision receipt arrived. Check the original Project and do not replay this unit.' }), DESKTOP_AUTOMATION_TIMEOUT_MS);
@@ -929,7 +1010,7 @@ export async function startDesktopAutomation(options: {
             onOutcome(failure('COMMAND_FAILED', 'Formal export is unavailable.'));
             return;
           }
-          const jobId = randomUUID();
+          const jobId = row?.original?.jobId ?? randomUUID();
           const matches = (data: Record<string, unknown>) => data.jobId === jobId &&
             data.projectId === job.session.projectId && data.instanceId === job.session.instanceId && data.revision === revision;
           const unknown = () => {
@@ -1013,7 +1094,7 @@ export async function startDesktopAutomation(options: {
             onOutcome(failure('COMMAND_FAILED', 'Native Project copy is unavailable.'));
             return;
           }
-          const jobId = randomUUID();
+          const jobId = row?.original?.jobId ?? randomUUID();
           readObservationScope(target, job.session, revision, scope => {
             if (job.cancelRequested) {
               step.status = 'cancelled'; stop(index + 1); return;
@@ -1040,10 +1121,9 @@ export async function startDesktopAutomation(options: {
             }, unknown);
           });
         } else if (!observedShot || !options.frameObservation) {
-          step.status = 'failed';
-          step.message = !observedShot ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.';
-          outcomes.set(unit.id, step.status);
-          continue;
+          onOutcome(failure('COMMAND_FAILED', !observedShot
+            ? 'The named Shot was not formally committed.' : 'Formal frame observation is unavailable.'));
+          return;
         } else {
           const jobs = options.frameObservation;
           const jobId = randomUUID();
@@ -1077,9 +1157,9 @@ export async function startDesktopAutomation(options: {
         }
         return;
       }
-      job.result = steps.some(step => step.status === 'succeeded' || step.status === 'partial')
+      finish(steps.some(step => step.status === 'succeeded' || step.status === 'partial')
         ? { ok: true, data: summarize() }
-        : failure('COMMAND_FAILED', 'No production unit succeeded. Inspect the unit receipts.');
+        : failure('COMMAND_FAILED', 'No production unit succeeded. Inspect the unit receipts.'));
     }
     advance(0);
   }
@@ -1113,7 +1193,7 @@ export async function startDesktopAutomation(options: {
     let inputBytes = 0;
     let persistent = false;
 
-    function parseLine(chunk: Buffer): void {
+    async function parseLine(chunk: Buffer): Promise<void> {
       const prefixBytes = inputBytes;
       const requestBytes = prefixBytes + chunk.byteLength;
       if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
@@ -1199,6 +1279,10 @@ export async function startDesktopAutomation(options: {
           const { jobId, sourceJobId, target, outputPath } = command;
           void options.exportQueue.worker.derive({ jobId, sourceJobId, target, outputPath }).then(data => reply({ ok: true, data }),
             error => reply(queueFailure(error)));
+        } else if (command.action.kind === 'provenance') {
+          const queue = options.exportQueue.worker;
+          if (!queue.provenance) reply(failure('UNAVAILABLE', 'Frozen delivery provenance is unavailable.'));
+          else void queue.provenance(command.action).then(data => reply({ ok: true, data }), error => reply(queueFailure(error)));
         } else void options.exportQueue.worker.command(command.action).then(data => reply({ ok: true, data }),
           error => reply(queueFailure(error)));
         return;
@@ -1365,6 +1449,158 @@ export async function startDesktopAutomation(options: {
           status: upload.chunks.length === count ? 'ready' : 'uploading' } });
         return;
       }
+      if (command.name === 'production.resume' || command.name === 'production.submit' || command.name === 'edit.submit' ||
+          command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') {
+        if (command.session.sessionId !== sessionId) {
+          reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+          return;
+        }
+        const { operationId } = command;
+        const live = production.get(productionKey(operationId, 'generation' in command ? command.generation : undefined));
+        const sameLive = live && sameProductionSession(live.session, command.session);
+        const durableSubmit = command.name === 'production.submit' && command.durable;
+        if (durableSubmit && live && (!sameLive || !live.recovery)) {
+          // A settled non-durable receipt is still the sole owner of its ID.
+          // Changing persistence mode is not authorization to start it again.
+          reply(failure(sameLive ? 'INVALID_REQUEST' : 'NOT_FOUND', 'This operation already owns a receipt. Read its original status.'));
+          return;
+        }
+        const start = durableSubmit || command.name === 'production.resume';
+        const historical = (command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') &&
+          (!sameLive || command.name === 'production.cancel' && live.recovery && live.result);
+        const submitted = (command.name === 'production.submit' || command.name === 'edit.submit') && !sameLive;
+        const reserved = start || submitted || (historical && command.name === 'production.cancel');
+        if ((reserved || historical) && recoveryReservations.has(operationId)) {
+          reply(failure('UNAVAILABLE', 'This production checkpoint is being opened. Check the original operation.'));
+          return;
+        }
+        // Start/legacy submission races on the same identity are serialized
+        // before any read of the durable owner, not after inspecting the file.
+        if (reserved) recoveryReservations.add(operationId);
+        let journal: ProductionRecoveryJournal | null = null;
+        try {
+          if (start || historical || submitted) journal = await recoveryStore.read(operationId);
+        } catch {
+          recoveryReservations.delete(operationId);
+          reply(failure('UNAVAILABLE', 'The production checkpoint cannot be read. Do not resend the original operation.'));
+          return;
+        }
+        if (durableSubmit && sameLive && journal) {
+          const signature = createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex');
+          recoveryReservations.delete(operationId);
+          reply(journal.signature === signature ? describeProduction(operationId, live)
+            : failure('INVALID_REQUEST', 'This operationId is already bound to different production input.'));
+          return;
+        }
+        const recovering = (historical && journal) || start;
+        if (recovering) {
+          if (!readyWindow || status === null || live && !live.result) {
+            recoveryReservations.delete(operationId);
+            reply(failure('UNAVAILABLE', 'The current editor or production operation is not ready.'));
+            return;
+          }
+          if ((start && 'generation' in command && command.generation) || (!journal && command.name !== 'production.submit')) {
+            recoveryReservations.delete(operationId);
+            reply(failure('INVALID_REQUEST', 'Use an original durable operation without a session generation.'));
+            return;
+          }
+          const expectedRevision = start && 'expectedRevision' in command ? command.expectedRevision : undefined;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            void (async () => {
+              try {
+                if (!scope.ok) { reply(scope); return; }
+                const plan = journal?.plan ?? (command.name === 'production.submit' ? command.script : null);
+                const units = plan && typeof plan !== 'string' && 'units' in plan ? orderedProductionUnits(plan.units) : null;
+                if (!units || units.some(unit => !('script' in unit || 'revise' in unit || 'saveCopy' in unit || 'exportMedia' in unit))) {
+                  reply(failure('INVALID_REQUEST', 'Durable production accepts native script, revision, copy and export units only.'));
+                  return;
+                }
+                const evidence = journal ? await readRestartEvidence(journal, scope.root, command.session.projectId) : null;
+                if (journal && !evidence) { reply(failure('NOT_FOUND', 'The checkpoint belongs to a different Project or root.')); return; }
+                if (command.name === 'production.status' || command.name === 'production.reconcile') {
+                  if (command.name === 'production.status' && (command.unit || command.view)) {
+                    reply(failure('INVALID_REQUEST', 'Read the durable operation summary after reopening.'));
+                  } else reply({ ok: true, data: evidence!.data });
+                  return;
+                }
+                if (command.name === 'production.cancel') {
+                  journal!.status = 'cancelled';
+                  await recoveryStore.write(journal!);
+                  reply({ ok: true, data: { ...evidence!.data, status: 'cancelled', eligible: [], conditional: [] } });
+                  return;
+                }
+                if (journal && command.name !== 'production.resume') {
+                  reply(failure('INVALID_REQUEST', 'This operation already has a durable plan. Read it or explicitly resume its outstanding units.'));
+                  return;
+                }
+                if (status === null || production.size >= PRODUCTION_RECEIPT_LIMIT ||
+                    [...production.values()].some(job => job !== live && !job.result)) {
+                  reply(failure('UNAVAILABLE', 'Another production operation is still active or the editor is closing.'));
+                  return;
+                }
+                if (command.name === 'production.resume' && (scope.dirty || !evidence?.data.eligible.length)) {
+                  reply(failure('UNAVAILABLE', scope.dirty
+                    ? 'Save the current Project before resuming from the original saved evidence.'
+                    : 'Nothing is proven eligible to continue. Check the original operation; no write was repeated.'));
+                  return;
+                }
+                let recoveredSteps: Map<string, ProductionStepReceipt> | undefined = evidence?.steps;
+                if (!journal && command.name === 'production.submit') {
+                  if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
+                    reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
+                    return;
+                  }
+                  // A disk save can still contain another take even when the
+                  // desktop request names a valid open instance and revision.
+                  const liveSnapshot = units.some(unit => 'revise' in unit)
+                    ? options.readLiveProjectSnapshot?.(scope.root) : undefined;
+                  const baseline = liveSnapshot?.project.id === command.session.projectId &&
+                    liveSnapshot.openInstanceId === command.session.instanceId &&
+                    liveSnapshot.revision === command.expectedRevision ? liveSnapshot.project : undefined;
+                  journal = { version: 1, operationId, root: await productionRoot(scope.root), projectId: command.session.projectId,
+                    signature: createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex'),
+                    baseRevision: command.expectedRevision, plan: { units }, status: 'active',
+                    units: units.map(unit => {
+                      const baselineDigest = baseline && 'revise' in unit ? productionRevisionBaseline(baseline, unit.revise) : undefined;
+                      const takeOwner = baseline && 'revise' in unit ? productionRevisionTakeOwner(baseline, unit.revise) : undefined;
+                      return { id: unit.id, state: 'pending', ...(baselineDigest ? { baselineDigest } : {}),
+                        ...(takeOwner !== undefined ? { takeOwner } : {}) };
+                    }) };
+                  for (const [index, unit] of units.entries()) {
+                    if ('revise' in unit && !journal.units[index]?.baselineDigest) {
+                      recoveredSteps ??= new Map();
+                      recoveredSteps.set(unit.id, { id: unit.id, status: 'blocked',
+                        message: 'The original editor target could not be verified. Check the target before starting a new operation for this unit.' });
+                    }
+                  }
+                }
+                if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');
+                journal.status = 'active';
+                const job: ProductionReceipt = { signature: journal.signature, session: command.session, revision: expectedRevision,
+                  submittedAt: performance.now(), recovery: journal, recoveredSteps,
+                  ...(evidence && { resumeEligible: new Set(evidence.data.eligible) }) };
+                production.set(productionKey(operationId), job);
+                try { await recoveryStore.write(journal); }
+                catch (error) { production.delete(productionKey(operationId)); throw error; }
+                if (status === null) return;
+                runProductionUnits(readyWindow, operationId, units, job);
+                reply(describeProduction(operationId, job));
+              } catch {
+                reply(failure('UNAVAILABLE', 'The original checkpoint or saved Project could not be verified. No unproven unit was replayed.'));
+              } finally {
+                recoveryReservations.delete(operationId);
+              }
+            })();
+          }, !journal && command.name === 'production.submit' && typeof command.script !== 'string' &&
+            'units' in command.script && command.script.units.some(unit => 'revise' in unit));
+          return;
+        }
+        if (reserved) recoveryReservations.delete(operationId);
+        if (journal && submitted) {
+          reply(failure('INVALID_REQUEST', 'This operation already has a durable plan. Use status/reconcile and explicitly resume outstanding units.'));
+          return;
+        }
+      }
       if (command.name === 'edit.submit' || command.name === 'production.submit' || command.name === 'production.status' || command.name === 'production.cancel' || command.name === 'production.reconcile') {
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
@@ -1407,6 +1643,11 @@ export async function startDesktopAutomation(options: {
                 step.message = settled.message;
               }
             }
+            const savedPlan = prior.recovery?.plan;
+            const originalUnit = unit && savedPlan && typeof savedPlan !== 'string' ? savedPlan.units.find(item => item.id === unit.id) : undefined;
+            if (originalUnit && step && prior.recovery?.status !== 'cancelled') {
+              void settleRecoveryUnit(prior, originalUnit, step, settled, proof.revision).catch(() => undefined);
+            }
             prior.result = prior.steps?.some(entry => entry.status === 'succeeded' || entry.status === 'partial')
               ? { ok: true, data: { hasIssues: prior.steps.some(entry => entry.status !== 'succeeded'),
                 revision: Math.max(prior.revision, ...prior.steps.map(entry => entry.revision ?? prior.revision)) } }
@@ -1442,16 +1683,62 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+            if (prior.recovery) {
+              prior.recovery.status = 'cancelled';
+              try { await recoveryStore.write(prior.recovery); }
+              catch {
+                reply(failure('UNAVAILABLE', 'Stop was requested, but its durable checkpoint could not be saved.'));
+                return;
+              }
+            }
             if (prior.activeExportJobId) options.exportJobs?.inspect({ name: 'job.cancel', jobId: prior.activeExportJobId });
             if (prior.activeImportRequestId && pending.get(prior.activeImportRequestId)?.fileCommand) {
               complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
             }
+          }
+          if (command.name === 'production.status' && command.compare && (command.view !== 'feedback' || command.unit)) {
+            reply(failure('INVALID_REQUEST', 'Feedback comparison requires view feedback, without a unit detail.'));
+            return;
           }
           if (command.name === 'production.status' && command.view === 'feedback') {
             if (!prior) { reply(failure('NOT_FOUND', 'Production receipt not found in this desktop session.')); return; }
             if (command.unit) { reply(failure('INVALID_REQUEST', 'Request the operation feedback and a unit detail separately.')); return; }
             const status = describeProduction(command.operationId, prior);
             if (!status.ok) { reply(status); return; }
+            if (command.compare) {
+              if (command.compare.operationId === command.operationId) {
+                reply(failure('INVALID_REQUEST', 'Choose two distinct operations to compare.'));
+                return;
+              }
+              const earlier = production.get(productionKey(command.compare.operationId, command.generation));
+              if (!earlier || !sameProductionSession(earlier.session, command.session)) {
+                reply(failure('NOT_FOUND', 'Comparison receipt not found in this Project instance.'));
+                return;
+              }
+              const before = describeProduction(command.compare.operationId, earlier);
+              if (!before.ok) { reply(before); return; }
+              const exportStats = z.object({ elapsedMs: z.number().nonnegative().optional(),
+                renderedFrames: z.number().int().nonnegative().optional(), encoderInputFrames: z.number().int().nonnegative().optional(),
+                encodedReuseFrames: z.number().int().nonnegative().optional() });
+              const evidence = (receipt: ProductionReceipt, operationStatus: unknown) => ({
+                status: operationStatus, steps: (receipt.steps ?? []).map(({ id, status: stepStatus }) => ({ id, status: stepStatus })),
+                copyReceiptObservedMs: receipt.copyReceiptObservedMs, audioReceiptObservedMs: receipt.audioReceiptObservedMs,
+                verifiedMediaCount: [...receipt.unitDetails?.values() ?? []].flat()
+                  .filter(row => row.kind === 'media-export' && row.verification === 'formal-media-probe').length,
+                exports: (receipt.steps ?? []).flatMap(step => {
+                  if (!step.exportJobId) return [];
+                  const native = options.exportJobs?.inspect({ name: 'job.status', jobId: step.exportJobId });
+                  if (!native?.ok || native.data.status !== 'completed' || native.data.jobId !== step.exportJobId ||
+                      native.data.projectId !== receipt.session.projectId || native.data.instanceId !== receipt.session.instanceId ||
+                      native.data.revision !== step.revision) return [];
+                  const stats = exportStats.safeParse(native.data.exportStats);
+                  return stats.success ? [{ jobId: step.exportJobId, ...stats.data }] : [];
+                }),
+              });
+              reply({ ok: true, data: { operationId: command.operationId, earlierOperationId: command.compare.operationId, draftOnly: true,
+                comparison: compareProductionFeedback(evidence(earlier, before.data.status), evidence(prior, status.data.status), command.compare) } });
+              return;
+            }
             const steps = prior.steps ?? [];
             const issues = steps.filter(step => step.status !== 'succeeded' && step.status !== 'running').map(step => ({
               unitId: step.id, status: step.status, ...(step.code ? { code: step.code } : {}),
@@ -1521,7 +1808,7 @@ export async function startDesktopAutomation(options: {
             reply(failure('INVALID_REQUEST', 'This operationId already belongs to a staged script.'));
             return;
           }
-          const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision };
+          const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, submittedAt: performance.now() };
           production.set(key, receipt);
           runProduction(readyWindow, operationId, { name: 'batch', session: command.session,
             expectedRevision: command.expectedRevision, operations: command.operations }, receipt, value => {
@@ -1572,7 +1859,7 @@ export async function startDesktopAutomation(options: {
           reply(failure('INVALID_REQUEST', 'Production units have repeated IDs, unknown dependencies or Shot aliases, or a cycle.'));
           return;
         }
-        const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest };
+        const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest, submittedAt: performance.now() };
         production.set(key, receipt);
         if (typeof input === 'string') {
           const scriptCommand: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
@@ -1897,11 +2184,32 @@ export async function startDesktopAutomation(options: {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           const action = command.action;
+          const verifyArtworkReverse = async (receipt: DirectorReceipt): Promise<boolean> => {
+            if (!receipt.artworkVersions?.length || (action.kind !== 'reverse' && action.kind !== 'restore')) return true;
+            const groups = action.kind === 'reverse' ? action.groups : undefined;
+            const selection = action.kind === 'reverse' ? action.selection : undefined;
+            const selectedShots = selection && new Set(receipt.changes.flatMap((change, index) => {
+              const [, owner] = change.path;
+              const same = change.sources?.some(source => source.candidateId === selection.candidateId &&
+                source.candidateVersion === selection.candidateVersion) &&
+                (receipt.sourceSelectionIds?.[index] ?? undefined) === selection.selectionId;
+              return same && owner && 'id' in owner ? [owner.id] : [];
+            }));
+            const sources = receipt.artworkVersions.filter(({ shotId }) =>
+              (!groups || groups.some(group => group.kind === 'content' && group.shotId === shotId)) &&
+              (!selectedShots || selectedShots.has(shotId)));
+            try {
+              // Both reverse and restore invert their respective actual persisted
+              // diff. A reverse receipt already swaps these version fingerprints.
+              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sources.map(source => source.before));
+              return true;
+            } catch { return false; }
+          };
           if (edit?.operationId) {
             const operationId = edit.operationId;
             const root = scope.root;
             const projectId = command.session.projectId;
-            const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts } : {};
+            const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts, groups: edit.groups } : {};
             const revisionOf = { kind: edit.kind, reviewId: edit.reviewId, ...choice };
             const key = JSON.stringify([projectId, root, operationId]);
             const signature = JSON.stringify(revisionOf);
@@ -1958,6 +2266,9 @@ export async function startDesktopAutomation(options: {
               if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
               if (!saved) return failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.');
+              if (!await verifyArtworkReverse(saved)) return failure('COMMAND_FAILED', '将恢复的画稿缺失或内容已变；正式工程未改动。');
+              // The renderer verifies the original command revision and editor
+              // instance again when dispatch reaches the live editing queue.
               if (socket.destroyed) return failure('UNAVAILABLE', 'No live requester remains.');
               return new Promise(resolve => dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, response => {
                 resolve(response);
@@ -1983,9 +2294,14 @@ export async function startDesktopAutomation(options: {
             );
             return;
           }
-          void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(receipt => {
+          void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(async receipt => {
             if (socket.destroyed) return;
             if (action.kind === 'reverse' || action.kind === 'restore') {
+              if (!await verifyArtworkReverse(receipt)) {
+                reply(failure('COMMAND_FAILED', '将恢复的画稿缺失或内容已变；正式工程未改动。'));
+                return;
+              }
+              if (socket.destroyed) return;
               dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
               return;
             }
@@ -2108,6 +2424,33 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'editorial.camera-borrow' && command.action.kind !== 'inspect') {
+        const read = options.readSavedCameraBorrowSource;
+        if (!read || command.session.sessionId !== sessionId) {
+          reply(failure('UNAVAILABLE', '摄影来源或项目会话不可用。')); return;
+        }
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const token = action.kind === 'source' ? action.sourceToken
+            : action.source.kind === 'saved-camera' ? action.source.sourceToken : undefined;
+          const videoAssetId = action.kind !== 'source' && action.source.kind === 'manual-video' ? action.source.assetId : undefined;
+          void read(scope.root, token, videoAssetId).then(saved => {
+            if (!token && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
+            if (socket.destroyed) return;
+            if (action.kind === 'source') {
+              reply({ ok: true, data: cameraBorrowCatalog(saved) }); return;
+            }
+            const reference = cameraBorrowReference(saved, action.source);
+            if (action.kind === 'apply' && action.expectedPlanDigest !==
+                cameraBorrowPlanDigest(reference, action.target, command.expectedRevision, command.session)) {
+              reply(failure('REVISION_CONFLICT', '来源、目标或画幅已变更；请重新检查同一摄影方案。')); return;
+            }
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, undefined, undefined, undefined, reference);
+          }).catch(error => reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 800))));
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
         const { observeAfter, candidateId, acceptPartialMedia } = command.action;
         if (command.session.sessionId !== sessionId) {
@@ -2142,6 +2485,12 @@ export async function startDesktopAutomation(options: {
                 prepared.data.revision !== beforeRevision) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
+            try {
+              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
+                draft.data.artworkVersions?.flatMap(version => [version.before, version.after]));
+            } catch {
+              return failure('COMMAND_FAILED', '新画稿缺失、旧画稿不可恢复或入库内容已变；请检查来源后重新试演。');
+            }
             let stored: RehearsalDraft;
             try {
               const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
@@ -2151,6 +2500,10 @@ export async function startDesktopAutomation(options: {
               return failure('COMMAND_FAILED', 'Could not retain this candidate. Nothing was applied; the rehearsal is still available.');
             }
             const coverage = retainedRehearsalCoverage(stored);
+            if (stored.artworkVersions?.some(({ after }) => !stored.images?.some(asset =>
+              asset.id === after.id && asset.sha256 === after.sha256) || coverage.missingImageIds.includes(after.id))) {
+              return failure('COMMAND_FAILED', '换源所用的新画稿缺失或内容已变；请重新导入后试演。');
+            }
             if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
               return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
@@ -2166,7 +2519,7 @@ export async function startDesktopAutomation(options: {
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
-              if (verified.success) {
+              if (verified.success && JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
                 try {
                   const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
                     sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
@@ -2181,6 +2534,33 @@ export async function startDesktopAutomation(options: {
             return undefined;
           }, undefined, undefined, undefined, undefined, true);
         });
+        return;
+      }
+      if ((command.name === 'impact.rework.plan' || command.name === 'impact.rework.apply') && command.basis.kind === 'frozen') {
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        const queue = options.exportQueue?.worker;
+        if (!queue?.provenance) { reply(failure('UNAVAILABLE', 'Frozen delivery provenance is unavailable.')); return; }
+        const { jobId, timeMs } = command.basis;
+        void queue.provenance({ kind: 'provenance', jobId, timeMs }).then(trace => {
+          if (socket.destroyed) return;
+          const { locator, edit } = command;
+          const hit = trace.status === 'frozen' ? trace.picture.find(row => row.occurrenceId === locator.occurrenceId) : undefined;
+          const matchingSound = edit.kind !== 'sound' || (trace.status === 'frozen' && trace.sound.find(sound =>
+            sound.role === 'sfx' && sound.origin.kind === 'occurrence' && sound.origin.occurrenceId === locator.occurrenceId &&
+            sound.origin.clipId === edit.clipId && !sound.origin.instancePath?.length && sound.assetId === edit.expectedAssetId));
+          if (trace.status !== 'frozen' || !hit?.contentSha256 || !matchingSound || trace.projectId !== locator.projectId ||
+            trace.sequenceId !== locator.sequenceId || trace.sequenceTimeMs !== locator.sequenceTimeMs ||
+            hit.shotId !== locator.shotId || hit.takeId !== locator.takeId || hit.sourceTimeMs !== locator.sourceTimeMs ||
+            hit.startMs !== locator.startMs || hit.endMs !== locator.endMs || hit.sourceInMs !== locator.sourceInMs ||
+            hit.sourceOutMs !== locator.sourceOutMs || hit.rate !== locator.rate || hit.reverse !== locator.reverse ||
+            locator.contentSha256 !== hit.contentSha256) {
+            reply(failure('COMMAND_FAILED', 'The locator does not match the verified frozen delivery.')); return;
+          }
+          dispatch(readyWindow, { ...command,
+            ...(edit.kind === 'sound' && matchingSound !== true
+              ? { edit: { ...edit, expectedAssetSha256: matchingSound.assetSha256 } } : {}),
+          });
+        }, error => reply(queueFailure(error)));
         return;
       }
       dispatch(readyWindow, command);
@@ -2203,7 +2583,8 @@ export async function startDesktopAutomation(options: {
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true,
-        bindLateDirector?: (requestId: string, senderId: number) => void): void {
+        bindLateDirector?: (requestId: string, senderId: number) => void,
+        cameraBorrowReference?: CameraBorrowReference): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const timer = setTimeout(() => complete(requestId, bindLateDirector
@@ -2238,6 +2619,7 @@ export async function startDesktopAutomation(options: {
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),
             ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
+            ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
@@ -2305,6 +2687,15 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    if (command.data.name === 'production.status') {
+      const window = options.getWindow();
+      if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
+      const { session: requested } = command.data;
+      const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+        readObservationScope(window, requested, undefined, resolve));
+      if (!scope.ok) return scope;
+      if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    }
     const bound = server.address();
     if (!bound || typeof bound === 'string') return failure('UNAVAILABLE', 'The formal rehearsal entry is unavailable.');
     // The workbench uses exactly the same scopes, render queue, and retained

@@ -1,3 +1,5 @@
+import type { ImpactReworkEntry } from './ImpactReworkControls';
+import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -35,10 +37,111 @@ function ReviewDetails({ report }: { report: ReviewResult }) {
   </section>;
 }
 
-function ReviewTools({ item, previous, choose, run, pending }: {
+const pipelineFallbacks: Record<string, string> = {
+  segments: '独立片段不能安全拼接，改用普通编码',
+  hardware: '设备编码未通过，改用软件',
+  rgba: 'RGBA 输入失败，改用 PNG',
+  'png-stream': 'PNG 流失败，改用帧序列',
+  soundtrack: '已留存的声轨未通过核对，重新混音',
+  'edition-verification': '留存成片未通过核对，重新封装',
+  'picture-track-verification': '留存画轨未通过核对，重新检查可用帧和片段',
+};
+
+function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> }) {
+  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: '帧序列编码' };
+  return <details>
+    <summary>复用与重做</summary>
+    <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
+    <div>复用已编码画面 {stats.encodedReuseFrames} 帧
+      {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
+    {(stats.visualReuseFrames !== undefined || stats.checkpointFrames !== undefined) && <div>
+      {stats.visualReuseFrames !== undefined && `单帧复用 ${stats.visualReuseFrames} 帧`}
+      {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
+    </div>}
+    {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
+    {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
+      stats.avMux === 'unchanged-edition' ? '沿用原成片' : '无需合并独立声轨'}</div>}
+    {!!stats.discardedCaptures && <div>回退前丢弃 {stats.discardedCaptures} 次绘制</div>}
+    {!!stats.fallbacks?.length && <ul>{stats.fallbacks.map((fallback, index) =>
+      <li key={fallback + index}>{pipelineFallbacks[fallback] ?? '此路径未通过核对，改用兼容路径'}</li>)}</ul>}
+  </details>;
+}
+
+export type DeliveryDraftLocator = { projectId: string; shotId: string; draftId: string };
+type DraftNavigation = { currentProjectId?: string; openDraft?: (locator: DeliveryDraftLocator) => void; openImpact?: (entry: ImpactReworkEntry) => void };
+
+function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }: { trace: DeliveryProvenanceResult } & DraftNavigation) {
+  if (trace.status === 'unknown') {
+    return <p role="status">{trace.reason === 'OUTPUT_CHANGED' ? '成片已移动或替换，无法确认旧来源。'
+      : trace.reason === 'TIME_OUTSIDE' ? '此时刻不在交付区间内。' : '这条交付没有可核实的留档来源。'}</p>;
+  }
+  return <section aria-label="交付来源" className="export-review-report">
+    <strong>{trace.sequenceName} · 导出修订 {trace.revision} · 第 {trace.frameIndex + 1} 帧</strong>
+    {trace.transition && <span>转场 · {Math.round(trace.transition.progress * 100)}%</span>}
+    {trace.picture.map(shot => <div key={shot.occurrenceId}>
+      <strong>{shot.role === 'outgoing' ? '转场前' : shot.role === 'incoming' ? '转场后' : '画面'}</strong>
+      <span>出镜 {shot.index + 1} · {shot.shotName}{shot.takeName ? ' · ' + shot.takeName : ''} · 源时刻 {timing(shot.sourceTimeMs)}
+        {shot.reverse ? ' · 倒放' : ''}{shot.rate !== 1 ? ' · ' + shot.rate + '×' : ''}
+        {shot.selectionReason ? ' · ' + (shot.reasonScope === 'occurrence' ? '出镜说明：' : '') + shot.selectionReason : ' · 未留选版理由'}
+        {shot.rehearsalDraftId && <Button variant="secondary" disabled={!openDraft || currentProjectId !== trace.projectId}
+          title={currentProjectId === trace.projectId ? undefined : '先打开本交付的原工程'}
+          onClick={() => openDraft?.({ projectId: trace.projectId, shotId: shot.shotId, draftId: shot.rehearsalDraftId! })}>打开关联排练</Button>}
+        {shot.contentSha256 && openImpact && currentProjectId === trace.projectId && <Button variant="secondary" onClick={() => openImpact({
+          locator: { projectId: trace.projectId, sequenceId: trace.sequenceId, occurrenceId: shot.occurrenceId, shotId: shot.shotId, takeId: shot.takeId, contentSha256: shot.contentSha256,
+            sequenceTimeMs: trace.sequenceTimeMs, sourceTimeMs: shot.sourceTimeMs, startMs: shot.startMs, endMs: shot.endMs,
+            sourceInMs: shot.sourceInMs, sourceOutMs: shot.sourceOutMs, rate: shot.rate, reverse: shot.reverse },
+          jobId: trace.jobId, outputTimeMs: trace.outputTimeMs,
+          sounds: trace.sound.flatMap(sound => sound.role === 'sfx' && sound.origin.kind === 'occurrence' &&
+            sound.origin.occurrenceId === shot.occurrenceId && !sound.origin.instancePath?.length
+            ? [{ clipId: sound.origin.clipId, assetId: sound.assetId, assetSha256: sound.assetSha256, name: sound.name }] : []),
+        })}>返工这次出镜</Button>}</span>
+    </div>)}
+    {trace.sound.length > 0 && <span>{trace.audioEvidence === 'unverified' ? '混音安排（未验证输出音轨）' : '输出音轨存在；下列为此刻的混音安排，不代表已回听。'}</span>}
+    {trace.sound.map(sound => <div key={sound.id}>
+      <strong>{sound.role === 'dialogue' ? '配音' : sound.role === 'bgm' ? '音乐' : '音效'}</strong>
+      <span>{sound.name} · 源时刻 {timing(sound.sourceTimeMs)}{sound.origin.kind === 'occurrence' && (() => {
+        const { occurrenceId, shotName, takeName, selectionReason, index: audioIndex } = sound.origin;
+        // Older archives lack independent audio labels; only then may an
+        // identical picture occurrence supply known display information.
+        const index = audioIndex ?? trace.picture.find(row => row.occurrenceId === occurrenceId)?.index;
+        return (index !== undefined ? ' · 出镜 ' + (index + 1) : '') +
+          (shotName ? ' · ' + shotName : '') + (takeName ? ' · ' + takeName : '') +
+          (selectionReason ? ' · 选用说明：' + selectionReason : '');
+      })()}</span>
+    </div>)}
+    {!trace.sound.length && <span>{trace.audioEvidence === 'stream-absent' ? '交付成片没有音轨。' : '此时刻没有安排混音片段。'}</span>}
+    {trace.omittedSounds > 0 && <span>另有 {trace.omittedSounds} 段同期声音未显示。</span>}
+    {!trace.picture.some(shot => shot.rehearsalDraftId) && <span>此时刻没有可核实的排练留档。</span>}
+  </section>;
+}
+
+function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft, openImpact }: { jobId: string; timeMs: number; disabled: boolean } & DraftNavigation) {
+  const [trace, setTrace] = useState<DeliveryProvenanceResult>();
+  const [problem, setProblem] = useState('');
+  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  useEffect(() => () => { request.current++; }, []);
+  return <>
+    <Button variant="secondary" disabled={disabled || loading} onClick={() => {
+      const id = ++request.current;
+      setLoading(true); setProblem('');
+      void window.pandaStage.exportPreparation.queue({ kind: 'provenance', jobId, timeMs }).then(reply => {
+        if (id !== request.current) return;
+        if (reply.ok && 'status' in reply.data) setTrace(reply.data);
+        else setProblem(reply.ok ? '无法读取此成片来源。' : queueProblem(reply.problem));
+      }, () => { if (id === request.current) setProblem('目前无法读取此成片来源。'); }).finally(() => {
+        if (id === request.current) setLoading(false);
+      });
+    }}>查这一刻的来源</Button>
+    {trace && <FrozenSourceDetails trace={trace} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
+    {problem && <p role="status">{problem}</p>}
+  </>;
+}
+
+function ReviewTools({ item, previous, choose, run, pending, currentProjectId, openDraft, openImpact }: {
   item: QueueReceipt; previous?: QueueReceipt; choose: (item?: QueueReceipt) => void;
   run: (action: Control) => Promise<void>; pending: boolean;
-}) {
+} & DraftNavigation) {
   const [position, setPosition] = useState('0');
   if (!item.media || !item.canReview) return null;
   const derive = (target: ReviewTarget) => void run({ kind: 'derive', sourceJobId: item.jobId, target });
@@ -50,6 +153,8 @@ function ReviewTools({ item, previous, choose, run, pending }: {
       max={(item.media.durationMs - 1) / 1000} onChange={event => setPosition(event.target.value)} />秒</label>
     <Button variant="secondary" disabled={pending || !position || timeMs < 0 || timeMs >= item.media.durationMs}
       onClick={() => derive({ kind: 'still', timeMs })}>取画格</Button>
+    <ShowFrozenSource key={String(timeMs)} jobId={item.jobId} timeMs={timeMs} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact}
+      disabled={pending || !position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= item.media.durationMs} />
     <Button variant="secondary" disabled={pending} onClick={() => choose(item.jobId === previous?.jobId ? undefined : item)}>
       {item.jobId === previous?.jobId ? '取消选定' : '设为旧版'}</Button>
     {previous && previous.jobId !== item.jobId && <Button disabled={pending}
@@ -58,7 +163,7 @@ function ReviewTools({ item, previous, choose, run, pending }: {
 }
 
 
-export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
+export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openImpact }: { onClose: () => void } & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState<QueuePage>();
   const [offset, setOffset] = useState(0);
@@ -142,6 +247,7 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
             </span>}
             {item.media?.warnings.length ? <span className="export-queue-reason">请复核音画起点和时长</span> : null}
             {item.review?.excerpts?.length === 0 && <span>未生成对照片</span>}
+            {item.stats && <PipelineDetails stats={item.stats} />}
             {item.reason && <span className="export-queue-reason">{!item.snapshotId && !item.sourceJobId && retry ? '请核对素材和位置后重新提交。' : queueProblem(item.reason)}</span>}
           </div>
           <div className="export-queue-progress">
@@ -170,7 +276,7 @@ export function ExportQueueDialog({ onClose }: { onClose: () => void }) {
       </div>
           {expanded === jobId && item.review && <ReviewDetails report={item.review} />}
           {expanded === jobId && item.canReview && <ReviewTools item={item} previous={previous}
-            choose={setPrevious} run={run} pending={pending} />}
+            choose={setPrevious} run={run} pending={pending} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
         </li>;
       })}
     </ol>

@@ -1,14 +1,19 @@
 import { z } from 'zod';
-import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
+import { RehearsalChangeSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
 const DirectorSelectionSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive(), selectionId: z.uuid().optional() });
 export type DirectorSelection = z.infer<typeof DirectorSelectionSchema>;
 export const directorSelectionKey = ({ candidateId, candidateVersion, selectionId }: DirectorSelection) =>
   `${candidateId}:${candidateVersion}${selectionId ? `:${selectionId}` : ''}`;
+const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
+export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
+const DirectorReverseGroupsSchema = z.array(DirectorReverseGroupSchema).min(1).max(64)
+  .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length, 'Reverse groups must be unique.');
 const DirectorRevisionSchema = z.strictObject({
   kind: z.enum(['reverse', 'restore']), reviewId: z.uuid(), selection: DirectorSelectionSchema.optional(),
   preserveConflicts: z.literal(true).optional(),
+  groups: DirectorReverseGroupsSchema.optional(),
 });
 export const DirectorReceiptSchema = z.strictObject({
   id: z.uuid(),
@@ -18,6 +23,7 @@ export const DirectorReceiptSchema = z.strictObject({
   sharedShotIds: z.array(z.uuid()).optional(),
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
+  artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   sourceSelectionIds: z.array(z.uuid().nullable()).min(1).max(512).optional(),
   exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
@@ -28,7 +34,10 @@ export const DirectorReceiptSchema = z.strictObject({
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
 }).refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
-  'Source selection IDs must match the recorded changes.').refine(receipt => receipt.changes.every(change => {
+  'Source selection IDs must match the recorded changes.').refine(receipt => receipt.artworkVersions?.every(version =>
+    receipt.shotIds.includes(version.shotId) && receipt.changes.some(({ path: [, owner] }) =>
+      owner && 'id' in owner && owner.id === version.shotId)) ?? true,
+  'Artwork versions must belong to an updated Shot.').refine(receipt => receipt.changes.every(change => {
   const [root, shot] = change.path;
   if (root && 'field' in root && root.field !== 'shots') return receipt.sharedScope === true;
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
@@ -40,8 +49,6 @@ export const DirectorReceiptSchema = z.strictObject({
 }), 'The exact observation frame must identify a changed layer.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });
-const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
-export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
@@ -52,10 +59,8 @@ export const DesktopDirectorCommandSchema = z.strictObject({
       shotTimeMs: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid(), preview: z.boolean().optional(),
       selection: DirectorSelectionSchema.optional(), operationId: z.uuid().optional(), receiptOnly: z.literal(true).optional(), preserveConflicts: z.literal(true).optional(),
-      groups: z.array(DirectorReverseGroupSchema).min(1).max(64)
-        .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length,
-          'Reverse groups must be unique.').optional() }).refine(action =>
-      !(action.groups && (action.selection || action.operationId)) && (!action.preserveConflicts || action.selection !== undefined) &&
+      groups: DirectorReverseGroupsSchema.optional() }).refine(action =>
+      !(action.groups && action.selection) && (!action.preserveConflicts || action.selection !== undefined) &&
       (!action.selection || action.preview === true || action.operationId !== undefined) &&
       (!action.receiptOnly || (!action.preview && action.operationId !== undefined)),
     'Choose only one kind of reversals. Applying a source selection requires an operation ID.'),

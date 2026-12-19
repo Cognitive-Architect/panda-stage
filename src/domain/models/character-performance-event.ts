@@ -1,3 +1,4 @@
+import { ReferencePhaseEvidenceSchema } from './referencePhase';
 import { z } from 'zod';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
 import { AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema } from './animationKeys';
@@ -73,6 +74,7 @@ export const CharacterActionEventSchema = z.object({
   fadeOutCurve: CharacterActionFadeCurveSchema.optional(),
   /** V5.03 / #1522 Body-part / Bone channel mask (e.g. upper-body wave + lower-body walk). */
   mask: CharacterActionChannelMaskSchema.optional(),
+  referencePhase: ReferencePhaseEvidenceSchema.optional(),
 }).strict().superRefine((event, context) => {
   if (event.endMs <= event.startMs) {
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character action ranges must have positive duration.' });

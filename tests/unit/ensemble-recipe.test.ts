@@ -1,3 +1,5 @@
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
 import { randomUUID } from 'node:crypto';
 import { planEnsembleExtraction, extractEnsembleRecipe } from '../../src/domain/actions/extract-ensemble-recipe';
 import { packLibraryResource } from '../../src/domain/services/ResourceLibraryCharacterPackage';
@@ -145,4 +147,106 @@ it('extracts and packages a performed handoff without copying actor IDs, then bi
   expect(replay.project.shots[0]!.layers.find(row => row.id === prop)?.parentKeys?.find(row => row.parentLayerId === actors[1]!.layerId)?.timeMs).toBe(417);
   expect(JSON.stringify(performed)).toBe(before);
   expect(packed.shots).toHaveLength(0);
+});
+
+it('keeps crossing identities and every original frame when borrowing just one performer (#1843)', () => {
+  const { registered, run, actors, prop } = setup();
+  const prepared = applyEnsembleRecipe(registered, run).project;
+  const videoId = id(30), sha256 = 'e'.repeat(64), receiver = actors[0]!.layerId;
+  const project = ProjectSchema.parse({ ...prepared, shots: prepared.shots.map(shot => ({ ...shot,
+    timelineEvents: [...shot.timelineEvents, { id: id(31), type: 'move', layerId: IDS.layerChar,
+      startMs: 42, endMs: 333, from: { x: 330, y: 300 }, to: { x: 810, y: 300 }, easing: 'linear' }],
+  })), assets: [...prepared.assets, {
+    id: videoId, kind: 'video', name: 'Crossing (fixture)', relativePath: 'crossing.mp4', mimeType: 'video/mp4', sha256,
+    width: 640, height: 480, videoTiming: { codec: 'h264', streamIndex: 0, timeBase: { numerator: 1, denominator: 1000 },
+      startTick: 0, endTick: 250, presentationTicks: [0, 43, 86, 100, 170, 210], hasAudio: false },
+  }] });
+  const point = (frame: number, x: number) => ({ kind: 'point' as const, frame, point: { x, y: 0.42 } });
+  const region = (x: number) => ({ x, y: 0.2, width: 0.18, height: 0.55 });
+  const base = { name: '交叉递包裹', shotId: IDS.shot, layerIds: [IDS.layerChar, receiver, prop], startMs: 0, endMs: 1100,
+    reference: { assetId: videoId, expectedSha256: sha256, firstFrame: 1, lastFrame: 5, handoffFrames: [2], subjects: [
+      { layerId: IDS.layerChar, region: region(0.15), regionFrame: 1, marks: [point(1, 0.2), point(2, 0.48), point(4, 0.68), point(5, 0.8)] },
+      { layerId: receiver, region: region(0.65), regionFrame: 1, marks: [point(1, 0.8), point(2, 0.52), { kind: 'occluded' as const, frame: 3 }, point(4, 0.32), point(5, 0.25)] },
+      { layerId: prop, region: region(0.48), regionFrame: 2, marks: [point(2, 0.5), { kind: 'missing' as const, frame: 4 }] },
+    ] } };
+  const full = planEnsembleExtraction(project, base);
+  expect(full.ensemble.steps.some(step => step.slot === 'actor-2' && step.kind === 'action')).toBe(true);
+  expect(full.ensemble.reference).toMatchObject({ frameTimesMs: [43, 86, 100, 170, 210], handoffFrames: [2],
+    source: { sourceHashes: [sha256], firstFrame: 1, lastFrame: 5 } });
+  expect(full.ensemble.markers).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'handoff-1', offsetMs: 43 })]));
+
+  // Replay the identical source with A alone, B alone, and both bound.
+  // The selected target actor is already at the replay origin; never add
+  // that actor's captured formation offset a second time.
+  for (const primaryLayerId of [IDS.layerChar, receiver, undefined]) {
+    const captured = extractEnsembleRecipe(project, { ...base, name: '分别借演员', reference: { ...base.reference, primaryLayerId } });
+    const clean = ProjectSchema.parse({ ...captured.project, shots: captured.project.shots.map(shot => ({
+      ...shot, timelineEvents: [], effectCues: [],
+    })) });
+    const replay = applyEnsembleRecipe(clean, { shotId: IDS.shot, recipeId: captured.recipeId, startMs: 1000,
+      tempo: 1, spacing: 1, strength: 1, slotBindings: {
+        ...(primaryLayerId !== receiver && { 'actor-1': IDS.layerChar }),
+        ...(primaryLayerId !== IDS.layerChar && { 'actor-2': receiver }),
+      } });
+    const read = (shotProject: typeof clean, layerId: string, at: number) =>
+      evaluatedLayerWorldMatrix(evaluateShotAtTime(shotProject.shots[0]!, at, shotProject)
+        .layers.find(row => row.id === layerId)!).tx;
+    for (const chosen of primaryLayerId ? [primaryLayerId] : [IDS.layerChar, receiver]) {
+      const starting = read(clean, chosen, 1000);
+      expect(read(replay.project, chosen, 1000)).toBeCloseTo(starting);
+      expect(read(replay.project, chosen, 1042)).toBeCloseTo(starting);
+    }
+  }
+
+  const saved = extractEnsembleRecipe(project, { ...base, reference: { ...base.reference, primaryLayerId: IDS.layerChar } });
+  expect(saved.project.shots).toEqual(project.shots);
+  expect(saved.ensemble.steps.every(step => step.slot === 'actor-1')).toBe(true);
+  expect(saved.ensemble.reference?.subjects[1]?.marks[2]).toEqual({ kind: 'occluded', frame: 3 });
+  const item = { kind: 'action-recipe' as const, id: saved.recipeId };
+  const when = '2026-12-16T18:50:00.000Z';
+  const packed = packLibraryResource(saved.project, item, randomUUID(), when);
+  expect(packed.assets.some(asset => asset.id === videoId)).toBe(false);
+  expect(packed.characters).toEqual([]);
+  const target = { ...registered, id: randomUUID() };
+  const closure = collectProjectResourceClosure(packed, [item]);
+  const scope = collectEffectiveImportScope(packed, [item], closure);
+  const imported = buildImportedProjectCandidate({ sourceProject: packed, targetProject: target, closure, selections: [item],
+    plannedAssets: scope.assetsToTransfer.map(sourceAsset => ({ sourceAsset, targetId: randomUUID(), reused: false,
+      sha256: sourceAsset.sha256, targetRelativePath: `assets/${sourceAsset.id}.${sourceAsset.kind === 'audio' ? 'wav' : 'png'}` })),
+    createId: randomUUID, updatedAtIso: when });
+  const installed = installNativeLibraryDefinition(target, imported, item.kind, item,
+    { entryId: randomUUID(), versionId: randomUUID(), mode: 'independent' }, packed);
+  const recipeId = installed.libraryInstallations!.at(-1)!.targetId;
+  const reloaded = ProjectSchema.parse(JSON.parse(JSON.stringify(installed)));
+  expect(reloaded.actionRecipes?.find(recipe => recipe.id === recipeId)?.ensemble?.reference).toEqual(saved.ensemble.reference);
+  const dest = new ShotService().duplicate(reloaded, IDS.shot);
+  const destination = dest.shots.at(-1)!;
+  const newGiver = destination.layers.find(layer => layer.name === project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.name)!;
+  const newPartner = destination.layers.find(layer => layer.name === 'Receiver')!;
+  const cleaned = { ...dest, shots: dest.shots.map(shot => shot.id === destination.id
+    ? { ...shot, timelineEvents: [], effectCues: [] } : shot) };
+  const result = applyEnsembleRecipe(cleaned, { shotId: destination.id, recipeId, startMs: 1000, tempo: 1, strength: 1,
+    spacing: 1, slotBindings: { 'actor-1': newGiver.id, 'actor-2': newPartner.id } });
+  const out = result.project.shots.at(-1)!;
+  expect(result.referenceTargets?.map(target => target.frames), result.warnings.join("; ")).toEqual([[1, 2], [4, 5]]);
+  expect(out.timelineEvents.some(event => event.layerId === newPartner.id)).toBe(false);
+  expect(out.timelineEvents.filter(event => event.type === 'visibility' && result.referenceTargets?.some(target => target.layerId === event.layerId))
+    .map(event => event.type === 'visibility' && [event.startMs, event.visible])).toEqual([
+    [0, false], [1000, true], [1083, false], [0, false], [1125, true], [1208, false],
+  ]);
+  const [before, after] = result.referenceTargets!;
+  const keys = (layerId: string) => out.layers.find(layer => layer.id === layerId)?.shotMotion?.tracks
+    .find(track => track.property === 'transform.offsetX')?.keys.filter(key => key.timeMs > 0);
+  expect(keys(before!.layerId)?.map(key => key.timeMs)).toEqual([1000, 1042]);
+  expect(keys(after!.layerId)?.map(key => key.timeMs)).toEqual([1125, 1167]);
+  const worldX = (layerId: string, time: number) => evaluatedLayerWorldMatrix(
+    evaluateShotAtTime(out, time, result.project).layers.find(row => row.id === layerId)!).tx;
+  expect(worldX(newGiver.id, 1167)).toBeGreaterThan(worldX(newGiver.id, 1000));
+  expect(worldX(before!.layerId, 1000) - worldX(newGiver.id, 1000)).toBeCloseTo((0.8 - 0.2) * project.width);
+  expect(worldX(before!.layerId, 1042) - worldX(newGiver.id, 1042)).toBeCloseTo((0.52 - 0.48) * project.width);
+  expect(worldX(after!.layerId, 1167) - worldX(newGiver.id, 1167)).toBeCloseTo((0.25 - 0.8) * project.width);
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(result.project))).shots.at(-1)?.layers.find(layer => layer.id === after!.layerId))
+    .toMatchObject({ source: { kind: 'control' } });
+  expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, expectedSha256: 'f'.repeat(64) } })).toThrow('可信版本');
+  expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, handoffFrames: [3] } })).toThrow('握点');
 });

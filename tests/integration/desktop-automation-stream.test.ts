@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -144,6 +145,52 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
+
+it('returns two correlated replies before EOF through the packaged bootstrap and waits for a clean exit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda installed stream '));
+  const require = createRequire(import.meta.url);
+  const { verifyStream } = require('../../scripts/verify-installed-automation-stream.cjs') as {
+    verifyStream(child: ReturnType<typeof spawn>): Promise<object>;
+  };
+  const projectId = randomUUID();
+  const wire = await openWire(dir, ({ command, sessionId }) => {
+    expect(command).toMatchObject({ name: 'query', target: { kind: 'project' } });
+    return { ok: true, data: { session: { sessionId, projectId, instanceId: 3 }, revision: 4 } };
+  });
+  try {
+    // Emulate only Electron's startup services; run packaged bootstrap code,
+    // bundled CLI, stdin/stdout streams and the authenticated local wire.
+    const launcher = path.join(dir, 'app-bootstrap.cjs');
+    const bootstrap = path.resolve('scripts/panda-stage-bootstrap.cjs');
+    const cli = path.resolve('scripts/panda-live.cjs');
+    await writeFile(launcher, `
+      const { readFileSync } = require('node:fs');
+      const { runInNewContext } = require('node:vm');
+      const resourcesPath = __dirname;
+      const args = ['Panda Stage.exe', '--panda-stage-cli', '--', ...process.argv.slice(2)];
+      const imports = id => {
+        if (id === 'electron') return { app: { isPackaged: true, exit: code => process.exit(code) } };
+        if (id === 'node:path') return require(id);
+        if (id === require('node:path').join(resourcesPath, 'automation', 'panda-live.cjs')) return require(${JSON.stringify(cli)});
+        throw new Error('Unexpected bootstrap import');
+      };
+      runInNewContext(readFileSync(${JSON.stringify(bootstrap)}, 'utf8'), {
+        require: imports, process: { argv: args, resourcesPath }, console,
+      });
+    `);
+    const child = spawn(process.execPath, [launcher, '--session-file', wire.file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    expect(await verifyStream(child)).toEqual({
+      replies: [
+        { id: 'session-a', ok: true, stdinOpen: true, reusedConnection: false },
+        { id: 'project-b', ok: true, stdinOpen: true, reusedConnection: true },
+      ],
+      exitCode: 0,
+    });
+  } finally {
+    wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 20_000);
 
 function startClient(file: string) {
   const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
@@ -329,13 +376,20 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
     socket.setEncoding('utf8');
     socket.on('data', chunk => {
       request += chunk;
-      if (!request.endsWith('\n')) return;
-      const frame = JSON.parse(request);
-      seen.push(frame.command.name);
-      const result = { ok: true, data: { session: { sessionId, projectId, instanceId: 1 },
-        revision: frame.command.name === 'shot.rename' ? 5 : 4 } };
-      // A network endpoint retiring an idle connection does not change its credential or Project.
-      socket.end(JSON.stringify({ id: frame.stream.id, result }) + '\n');
+      let newline = request.indexOf('\n');
+      while (newline >= 0) {
+        const frame = JSON.parse(request.slice(0, newline));
+        request = request.slice(newline + 1);
+        newline = request.indexOf('\n');
+        seen.push(frame.command.name);
+        const result = { ok: true, data: { session: { sessionId, projectId, instanceId: 1 },
+          revision: frame.command.name === 'shot.rename' ? 5 : 4 } };
+        const reply = JSON.stringify({ id: frame.stream.id, result }) + '\n';
+        // Close after the first reads to exercise reconnect. The last read
+        // establishes a live connection for the write, not a race against FIN.
+        if (seen.length <= 2) { socket.end(reply); return; }
+        socket.write(reply);
+      }
     });
     socket.on('error', () => undefined);
   });
@@ -351,6 +405,42 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
     expect((await client.send({ name: 'shot.rename', shotId, title: 'Take' }, true)).result)
       .toMatchObject({ ok: true, data: { revision: 5 } });
     expect(seen).toEqual(['query', 'query', 'query', 'shot.rename']);
+  } finally {
+    client.stop();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('does not present a mismatched wire receipt as the current stream result', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-wrong-id-'));
+  const file = path.join(dir, 'descriptor.json');
+  const fakeSession = randomUUID();
+  const requests: Array<{ name: string; id: string }> = [];
+  const server = createServer(socket => {
+    let input = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      input += chunk;
+      if (!input.endsWith('\n')) return;
+      const frame = JSON.parse(input);
+      if (!frame.stream) { socket.end(JSON.stringify({ ok: false }) + '\n'); return; }
+      requests.push({ name: frame.command.name, id: frame.stream.id });
+      socket.end(JSON.stringify({ id: 'unrelated', result: { ok: true, data: { sessionId: fakeSession } } }) + '\n');
+    });
+    socket.on('error', () => undefined);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Test server did not open a TCP port.');
+  await writeFile(file, JSON.stringify({ protocol: 1, port: address.port, credential: 'a'.repeat(64) }));
+  const client = startClient(file);
+  try {
+    const { result } = await client.send({ name: 'session.info' });
+    expect(result).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(result).not.toHaveProperty('data');
+    expect(requests.map(request => request.name)).toEqual(['session.info', 'session.info']);
+    expect(new Set(requests.map(request => request.id)).size).toBe(2);
   } finally {
     client.stop();
     await new Promise<void>(resolve => server.close(() => resolve()));

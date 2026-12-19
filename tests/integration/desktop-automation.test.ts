@@ -274,6 +274,13 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(await run('export.deliver', { session, expectedRevision: 7, items }))
       .toMatchObject({ ok: true, data: { deliveries: [{ ok: true, jobId }] } });
     expect(worker.submitMany).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), items);
+    const series = { batchId: randomUUID(), approval: { kind: 'master', approved: true } };
+    await expect(run('export.deliver', { session, expectedRevision: 7, items: [{ ...items[0], series }] }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    await expect(run('export.enqueue', { ...params, series }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(worker.submitMany).toHaveBeenCalledTimes(1);
+    expect(worker.submit).toHaveBeenCalledTimes(1);
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
@@ -368,6 +375,31 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
     const lost = await run('production.reconcile', uncertain);
     expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    const comparisonRequest = { ...uncertain, view: 'feedback', compare: {
+      operationId: args.operationId,
+      earlierNotes: { manualMs: 5000, waiting: [{ startMs: 100, endMs: 800 }, { startMs: 300, endMs: 1200 }] },
+      currentNotes: { manualMs: 4000, waiting: [], directorNotes: '先别把候选当出片。' },
+    } };
+    expect(await run('production.status', comparisonRequest)).toMatchObject({ ok: true, data: {
+      operationId: uncertain.operationId, earlierOperationId: args.operationId, draftOnly: true, comparison: {
+        timeOrigins: { formal: 'application-submit', reported: 'operator-request' },
+        earlier: { status: 'completed', formal: { audioExportReceiptObservedMs: expect.any(Number),
+          copyReceiptObservedMs: null, verifiedMediaCount: 1 }, reported: { waitElapsedMs: 1100 } },
+        current: { status: 'unknown', formal: { audioExportReceiptObservedMs: null, verifiedMediaCount: 0 },
+          reported: { waitElapsedMs: 0, directorNotes: '先别把候选当出片。' } },
+        currentMinusEarlier: { audioExportReceiptObservedMs: null, waitElapsedMs: -1100, manualMs: -1000, visibleTokens: null },
+        steps: null,
+      },
+    } });
+    await expect(run('production.status', { ...comparisonRequest, view: undefined })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    await expect(run('production.status', { ...comparisonRequest, compare: { operationId: uncertain.operationId } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('INVALID_REQUEST'),
+    });
+    await expect(run('production.status', { ...comparisonRequest, compare: { operationId: randomUUID() } })).rejects.toMatchObject({
+      stdout: expect.stringContaining('NOT_FOUND'),
+    });
     const draft = await run('production.status', { ...uncertain, view: 'feedback' });
     expect(draft).toMatchObject({ ok: true, data: { draftOnly: true, status: 'unknown', timingEvidence: 'not-recorded',
       issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],
@@ -494,6 +526,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   const frameObservation = {
     reviewComparison: () => undefined,
     readReviewStill: async () => undefined,
+    readSavedStill: async () => undefined,
     requestSaved: vi.fn(),
     has: () => false, inspect: vi.fn(), whenSettled: () => undefined,
     request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({

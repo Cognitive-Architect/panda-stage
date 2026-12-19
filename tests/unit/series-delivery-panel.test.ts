@@ -122,3 +122,68 @@ it('keeps an unconfirmed retarget receipt on refresh, but drops the draft on a b
     vi.unstubAllGlobals();
   }
 });
+
+it('requires a different master confirmation for every saved cut, range and output profile', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const projectId = crypto.randomUUID(), cut = crypto.randomUUID();
+  let savedSignature = 'a'.repeat(64);
+  const request = vi.fn(async (action: SeriesDeliveryAction) => {
+    if (action.kind === 'list-source') return { ok: true, value: {
+      root: action.root, projectId, name: '一集', updatedAt: '2026-12-16T00:00:00Z', sourceSignature: savedSignature,
+      sequences: [{ id: cut, name: '正片', selectedRange: { startMs: 1000, endMs: 2000 } }],
+    } };
+    if (action.kind === 'preview') return { ok: true, value: { batchId: action.batch.batchId, results: [] } };
+    throw Error('Unexpected operation');
+  });
+  vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (name: string) => [...host.querySelectorAll('button')].find(item => item.textContent === name)!;
+  const label = (name: string) => [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith(name))!;
+  const click = async (item: HTMLElement) => act(async () => item.click());
+  const input = (name: string) => label(name).querySelector('input')!;
+  const last = () => {
+    const action = request.mock.lastCall?.[0];
+    if (action?.kind !== 'preview') throw Error('No preview request');
+    return action.batch.sources[0]!.presets.map(row => [row.label, row.approval?.kind]);
+  };
+  try {
+    await act(async () => root.render(createElement(SeriesDeliveryPanel, { roots: ['D:/One.pandastage'] })));
+    await click(button('读取已保存工程与序列'));
+    await act(async () => {
+      const directory = input('输出目录');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(directory, 'D:/Output');
+      directory.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(input('输出竖版'));
+    await click(input('确认横版为本机母版'));
+    await click(button('预览输出路径和冲突'));
+    expect(last()).toEqual([['横版', 'master']]);
+
+    await click(input('输出竖版'));
+    await click(button('预览输出路径和冲突'));
+    expect(last()).toEqual([['横版', 'master'], ['竖版', 'rough-cut']]);
+
+    await click(input('只交付保存的选区'));
+    await click(button('预览输出路径和冲突'));
+    expect(last()).toEqual([['横版', 'rough-cut'], ['竖版', 'rough-cut']]);
+    await click(input('确认横版为本机母版'));
+    await act(async () => {
+      const fps = label('帧率').querySelector('select')!;
+      fps.value = '30';
+      fps.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click(button('预览输出路径和冲突'));
+    expect(last()).toEqual([['横版', 'rough-cut'], ['竖版', 'rough-cut']]);
+
+    await click(input('确认横版为本机母版'));
+    savedSignature = 'b'.repeat(64);
+    await click(button('读取已保存工程与序列'));
+    await click(button('预览输出路径和冲突'));
+    expect(last()).toEqual([['横版', 'rough-cut'], ['竖版', 'rough-cut']]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

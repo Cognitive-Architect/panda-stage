@@ -1,3 +1,12 @@
+import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
+import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
+import { KneeAuditionControl, type KneePoseHandoff } from '../features/properties/KneeAuditionControl';
+import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
+import { DoorGripControl } from '../features/properties/DoorGripControl';
+import { PropHandoffControl } from '../features/properties/PropHandoffControl';
+import { PropReboundControl } from '../features/properties/PropReboundControl';
+import type { Project } from '../../domain/models/project';
+import { SeatSupportControl } from '../features/properties/SeatSupportControl';
 import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
@@ -348,10 +357,12 @@ export interface RightInspectorProps {
   layerListDocked?: boolean;
   editingSuspended?: boolean;
   onClose?(): void;
+  onPreviewDraft?(project: Project, startMs: number, fullProject?: boolean): void;
 }
 
 export function RightInspector({
   onClose,
+  onPreviewDraft,
   layerListDocked = false,
   editingSuspended = false,
 }: RightInspectorProps): React.JSX.Element {
@@ -521,6 +532,8 @@ export function RightInspector({
   useLayoutEffect(() => {
     if (scrollContext && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[scrollContext];
   }, [scrollContext]);
+  const [kneePoseHandoff, setKneePoseHandoff] = useState<KneePoseHandoff>();
+  const consumeKneePoseHandoff = useCallback(() => setKneePoseHandoff(undefined), []);
   const [createControlError, setCreateControlError] = useState('');
   const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
   const [graphicStructureOpen, setGraphicStructureOpen] = useState(false);
@@ -914,6 +927,19 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      {snapshot && <DoorGripControl key={`door:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}
+      {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <KneeAuditionControl key={"knee:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft}
+        onOpenAlternatePose={setKneePoseHandoff} />}
+      {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PinWarpControl
@@ -987,7 +1013,8 @@ export function RightInspector({
       {((editingCharacterInstance && !nestedPartGraphicActive) || (!selectedBone && !dockedPart)) &&
         <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
           snapshot={snapshot} shot={currentShot} layer={selection.layer}
-          docked={dockedCharacter || editingCharacterInstance} scopedInstance={editingCharacterInstance} suspended={editingSuspended} />}
+          docked={dockedCharacter || editingCharacterInstance} scopedInstance={editingCharacterInstance} suspended={editingSuspended}
+          kneePoseHandoff={kneePoseHandoff} onConsumeKneePoseHandoff={consumeKneePoseHandoff} />}
     </>
   ) : null;
 
@@ -1146,6 +1173,9 @@ export function RightInspector({
         );
       })()}
       {layerInspectorActive && editingCharacterInstance && selectedPartId && <CharacterPartGraphicEntry suspended={editingSuspended} />}
+      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && snapshot && currentShot && selection.layer && selectedPartId &&
+        <PartSourceEvidenceDetails key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id, selectedPartId])}
+          project={snapshot.project} projectRoot={snapshot.projectRoot} address={{ shotId: currentShot.id, layerId: selection.layer.id, partId: selectedPartId, timeMs: motionUi.currentTimeMs }} />}
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && protectedInstancePart && (
         <p role="status">此部件由角色表情、口型或随头控制。</p>
       )}
@@ -1218,6 +1248,8 @@ export function RightInspector({
     <>
       {inspectorHeading}
       <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      {snapshot && <CameraBorrowControl key={currentShot.id} snapshot={snapshot} shot={currentShot}
+        timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />}
       {snapshot ? (
         <SharedSceneInspectorSection
           snapshot={snapshot}

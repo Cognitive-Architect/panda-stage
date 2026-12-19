@@ -1,3 +1,5 @@
+import { EnsembleExchangeRunSchema, EnsembleExchangeSchema } from './ensembleExchange';
+import { EnsembleReferenceSchema } from './ensembleReference';
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
 import { CHARACTER_ACTION_SOURCE_MIN_RATE, CHARACTER_ACTION_SOURCE_MAX_RATE } from '../constants';
@@ -60,12 +62,32 @@ export const EnsembleRecipeStepSchema = z.discriminatedUnion('kind', [
 export const EnsembleRecipeSchema = z.strictObject({
   roles: z.array(EnsembleRoleSchema).min(2).max(8),
   markers: z.array(z.strictObject({ id: EnsembleRoleId, label: NameSchema, offsetMs: z.number().int().nonnegative() })).max(24).default([]),
-  steps: z.array(EnsembleRecipeStepSchema).min(1).max(48),
+  steps: z.array(EnsembleRecipeStepSchema).max(48),
+  exchange: EnsembleExchangeSchema.optional(),
+  reference: EnsembleReferenceSchema.optional(),
 }).superRefine((recipe, context) => {
+  if (!recipe.steps.length && !recipe.exchange) context.addIssue({ code: 'custom', message: '多人配方需要步骤或交接节拍。' });
+  if (recipe.exchange && (recipe.reference || recipe.roles.length !== 3 || recipe.markers.length > 0 ||
+    recipe.steps.some(step => step.slot === 'prop' || step.kind !== 'action' && step.kind !== 'preset') ||
+    !recipe.roles.some(row => row.id === 'first' && row.kind === 'actor') ||
+    !recipe.roles.some(row => row.id === 'second' && row.kind === 'actor') ||
+    !recipe.roles.some(row => row.id === 'prop' && row.kind === 'prop'))) {
+    context.addIssue({ code: 'custom', message: '物件争抢需要两位独立演员和一个道具槽。' });
+  }
   const roleIds = new Set(recipe.roles.map(row => row.id)), markerIds = new Set(recipe.markers.map(row => row.id));
   const stepIds = new Set(recipe.steps.map(row => row.id));
   if (roleIds.size !== recipe.roles.length || markerIds.size !== recipe.markers.length || stepIds.size !== recipe.steps.length)
     context.addIssue({ code: 'custom', message: '角色槽、同步点或步骤身份重复。' });
+  if (recipe.reference) {
+    const { primarySlot, subjects, source, handoffFrames } = recipe.reference;
+    const inside = (frame: number) => frame >= source.firstFrame && frame <= source.lastFrame;
+    if (primarySlot && recipe.roles.find(role => role.id === primarySlot)?.kind !== 'actor' ||
+      new Set(subjects.map(subject => subject.slot)).size !== subjects.length ||
+      subjects.length !== roleIds.size || subjects.some(subject => !roleIds.has(subject.slot) ||
+        !inside(subject.regionFrame) || subject.marks.some(mark => !inside(mark.frame))) || handoffFrames.some(frame => !inside(frame))) {
+      context.addIssue({ code: 'custom', message: '多人参考的对象或原帧范围与配方不一致。' });
+    }
+  }
   for (const [index, row] of recipe.steps.entries()) {
     if (!roleIds.has(row.slot) || row.syncId && !markerIds.has(row.syncId) || row.requires?.some(id => id === row.id || !stepIds.has(id)) ||
       row.kind === 'prop' && (row.propSlot === row.slot || recipe.roles.find(role => role.id === row.propSlot)?.kind !== 'prop') ||
@@ -77,7 +99,7 @@ export const EnsembleRecipeSchema = z.strictObject({
 export type EnsembleRecipe = z.infer<typeof EnsembleRecipeSchema>;
 export type EnsembleRecipeStep = z.infer<typeof EnsembleRecipeStepSchema>;
 export const EnsembleRecipeRunSchema = z.strictObject({
-  shotId: IdSchema, recipeId: IdSchema, startMs: z.number().int().nonnegative(),
+  shotId: IdSchema, recipeId: IdSchema, exchange: EnsembleExchangeRunSchema.optional(), startMs: z.number().int().nonnegative(),
   slotBindings: z.record(EnsembleRoleId, IdSchema.nullable()),
   stepBindings: z.record(IdSchema, IdSchema.nullable()).optional(),
   tempo: z.number().finite().min(0.25).max(4).default(1),
@@ -85,6 +107,7 @@ export const EnsembleRecipeRunSchema = z.strictObject({
   spacing: z.number().finite().min(0.1).max(4).default(1),
 });
 export type EnsembleRecipeRun = z.infer<typeof EnsembleRecipeRunSchema>;
+export type EnsembleRecipeRunInput = z.input<typeof EnsembleRecipeRunSchema>;
 
 export function ensembleRecipeAssetDependencies(ensemble: EnsembleRecipe | undefined) {
   return [...new Map((ensemble?.steps ?? []).flatMap((step): Array<[string, { id: string; kind: 'image' | 'audio' }]> => {

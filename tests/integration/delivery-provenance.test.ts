@@ -1,0 +1,226 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain/models/project';
+import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
+import { createRehearsalDraftStore } from '../../src/main/ipc/desktop-automation-rehearsal-drafts';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import type { ExportService } from '../../src/main/services/ExportService';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { freezeDeliveryProvenance, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { buildProject } from '../unit/domain/testProject';
+import { DeliveryProvenanceResultSchema } from '../../src/shared/delivery-provenance';
+import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+
+function pcmWav() {
+  const wav = Buffer.alloc(44 + 16000 * 2 * 3);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+  return wav;
+}
+
+// The encoder boundary is represented by a published file and a probe.
+// Preparation, reference resolution, queue storage, reopen and socket are real.
+function exporter(hasAudio = true): ConstructorParameters<typeof ExportQueue>[1] {
+  const start = (({ candidate }: FrozenExportInput) => ({
+    jobId: randomUUID(),
+    completion: writeFile(candidate.outputIntent.targetPath, 'publisher boundary fixture').then(() => ({
+      outputPath: candidate.outputIntent.targetPath, probe: {
+        codecName: 'h264', pixelFormat: 'yuv420p', width: 1920, height: 1080, fps: 24, frameCount: 60,
+        durationSeconds: 2.5, hasAudio, audioCodecName: hasAudio ? 'aac' : null, audioSampleRate: hasAudio ? 48000 : null,
+        audioChannels: hasAudio ? 2 : null, audioDurationSeconds: hasAudio ? 2.5 : null, audioStartSeconds: hasAudio ? 0 : null, formatDurationSeconds: 2.5, raw: null,
+      },
+    })),
+  })) as ExportService['startFormalExport'];
+  return { getJob: () => null, getActiveJobId: () => null, startFormalExport: start,
+    startPngSequenceExport: vi.fn(), interruptIdle: async () => undefined, cancelJob: () => false };
+}
+
+it('reads archived repeated-shot transition and exact tape from a released, reopened delivery over the trusted socket', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-provenance-'));
+  const root = path.join(folder, 'source.pandastage');
+  const projectService = new ProjectService();
+  const drafts = createRehearsalDraftStore(folder);
+  const makeStore = () => new ExportQueueStore(path.join(folder, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null }, drafts);
+  let queue = new ExportQueue(makeStore(), exporter());
+  let close: Awaited<ReturnType<typeof startDesktopAutomation>> | undefined;
+  try {
+    const created = await projectService.create(root, { name: '旧交付源' });
+    const withShot = new ShotService().create(created.project, { name: '重复出现', durationMs: 3000 });
+    const base = withShot.shots.at(-1)!;
+    const [wavId, clipId, seqId, first, repeat, mixId, draftId, changingTake, pinnedTake] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()] as const;
+    const wav = pcmWav();
+    const relativePath = 'assets/line.wav';
+    await mkdir(path.dirname(path.join(root, relativePath)), { recursive: true });
+    await writeFile(path.join(root, relativePath), wav);
+    const project = ProjectSchema.parse({
+      ...withShot, assets: [{ id: wavId, kind: 'audio', name: '未修改音源', relativePath, mimeType: 'audio/wav', durationMs: 3000,
+        sha256: createHash('sha256').update(wav).digest('hex') }],
+      shots: [{ ...base, audioClips: [{ id: clipId, assetId: wavId, name: '原话', role: 'dialogue',
+        startMs: 0, endMs: 2800, offsetMs: 100, volume: 1 }] }],
+      shotTakes: [{ shotId: base.id, activeId: changingTake, takes: [
+        { id: changingTake, name: '临时当前演法', overrides: [] }, { id: pinnedTake, name: '指定的演法', overrides: [] },
+      ] }],
+      editorialSequences: [{ id: seqId, name: '旧剪辑', occurrences: [
+        { id: first, shotId: base.id, sourceInMs: 0, sourceOutMs: 1500, selectionReason: '这次始终先露面', rehearsalDraft: { draftId, takeId: changingTake } },
+        { id: repeat, shotId: base.id, takeId: pinnedTake, sourceInMs: 500, sourceOutMs: 2500, rate: 2, reverse: true,
+          transitionIn: { kind: 'dissolve', durationMs: 500 }, selectionReason: '第二次露面故意迟一拍', selectionReasonTakeId: pinnedTake, rehearsalDraft: { draftId, takeId: pinnedTake } },
+      ], range: { startMs: 250, endMs: 1900 }, audioMix: { clips: [{ id: mixId, name: '序列音效', assetId: wavId,
+        bus: 'effects', startMs: 1100, endMs: 1300, offsetMs: 60, gain: 0.5 }] } }],
+      activeEditorialSequenceId: seqId,
+    });
+    const saved = await projectService.save(root, project, 7);
+    const revised = ProjectSchema.parse({ ...saved.project, shots: saved.project.shots.map(shot => ({
+      ...shot, audioClips: shot.audioClips.map(clip => ({ ...clip, volume: 0.5 })),
+    })) });
+    await drafts.retain(saved.project.id, root, RehearsalDraftSchema.parse({ version: 1, id: draftId, projectId: saved.project.id,
+      projectSchemaVersion: saved.project.schemaVersion, source: { candidateId: randomUUID(), candidateVersion: 1 },
+      goal: '另一版声音', label: '第二次露面', shotIds: [base.id], changes: rehearsalChanges(saved.project, revised, [base.id]) }));
+
+    await queue.open();
+    const jobId = randomUUID(), outputPath = path.join(folder, 'old.mp4');
+    const silentJobId = randomUUID();
+    await queue.submit(root, { project: saved.project, revision: 7, dirty: false, openInstanceId: 12 }, {
+      jobId, outputPath, target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    queue.close();
+    queue = new ExportQueue(makeStore(), exporter(false));
+    await queue.open();
+    // Dynamic first occurrence points at this new active take in the next
+    // export, but its explanation remains occurrence-only, with no draft link.
+    const nextTake = ProjectSchema.parse({ ...saved.project,
+      shotTakes: saved.project.shotTakes?.map(set => ({ ...set, activeId: pinnedTake })) });
+    await queue.submit(root, { project: nextTake, revision: 8, dirty: false, openInstanceId: 12 }, {
+      jobId: silentJobId, outputPath: path.join(folder, 'silent.mp4'),
+      target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: silentJobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    queue.close();
+
+    await projectService.save(root, { ...saved.project, shots: [{ ...saved.project.shots[0]!, name: '后来改名' }],
+      editorialSequences: [{ ...saved.project.editorialSequences![0]!, name: '新剪辑' }] }, 8);
+    queue = new ExportQueue(makeStore(), exporter());
+    await queue.open();
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    editorProjectStore.open(root, (await projectService.openReadOnly(root)).project);
+    const senderFrame = { routingId: 2 };
+    const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    } };
+    close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: folder, cliFile: 'panda-live.cjs', appVersion: 'test',
+      getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      exportQueue: { worker: queue, snapshot: () => null } });
+    const descriptor = (await readdir(folder)).find(name => name.startsWith('desktop-automation-'))!;
+    const send = await desktopAutomationSocket(path.join(folder, descriptor));
+    const session = await send('session.info');
+    if (!session.ok) throw new Error(session.message);
+    const sessionId = session.data.sessionId as string;
+    const query = async (timeMs: number, targetId = jobId) => {
+      const result = await send('export.queue', { sessionId, action: { kind: 'provenance', jobId: targetId, timeMs } });
+      if (!result.ok) throw new Error(result.message);
+      return DeliveryProvenanceResultSchema.parse(result.data);
+    };
+    const overlap = await query(958);
+    expect(overlap).toMatchObject({ status: 'frozen', sequenceName: '旧剪辑', revision: 7,
+      outputFrameMs: 958, sequenceTimeMs: 1208, audioEvidence: 'stream-present', transition: { kind: 'dissolve', progress: 0.416 },
+      picture: [
+        { occurrenceId: first, role: 'outgoing', sourceTimeMs: 1208, shotName: '重复出现', takeId: changingTake, reasonScope: 'occurrence' },
+        { occurrenceId: repeat, role: 'incoming', sourceTimeMs: 2083, reverse: true, rate: 2,
+          selectionReason: '第二次露面故意迟一拍', reasonScope: 'take', rehearsalDraftId: draftId },
+      ],
+      sound: expect.arrayContaining([
+        expect.objectContaining({ assetId: wavId, sourceTimeMs: 1308, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: first, clipId, takeId: changingTake, index: 0, shotName: '重复出现', takeName: '临时当前演法',
+          selectionReason: '这次始终先露面', reasonScope: 'occurrence' } }),
+        expect.objectContaining({ assetId: wavId, sourceTimeMs: 2184, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: repeat, clipId, takeId: pinnedTake, index: 1, shotName: '重复出现', takeName: '指定的演法',
+          selectionReason: '第二次露面故意迟一拍', reasonScope: 'take' } }),
+        expect.objectContaining({ assetId: wavId, sourceTimeMs: 168, origin: { kind: 'sequence', clipId: mixId } }),
+      ]),
+    });
+    if (overlap.status !== 'frozen') throw new Error('Expected valid trace.');
+    expect(overlap.picture[0]).not.toHaveProperty('rehearsalDraftId');
+    const { session: projectSession, revision } = (await send('query', { target: { kind: 'project' } })).data;
+    const resume = await send('rehearsal', { session: projectSession, action: { kind: 'resume',
+      draftId: overlap.picture[1]?.rehearsalDraftId, expectedRevision: revision } });
+    expect(resume).toMatchObject({ ok: true, data: { status: 'resumed', draftId, candidate: { changed: 1 } } });
+    expect(editorProjectStore.getSnapshot()).toMatchObject({ revision,
+      project: { shots: [{ name: '后来改名', audioClips: [{ volume: 1 }] }] } });
+    const silent = await query(958, silentJobId);
+    expect(silent).toMatchObject({ status: 'frozen', audioEvidence: 'stream-absent', sound: [],
+      picture: [{ occurrenceId: first, takeId: pinnedTake, reasonScope: 'occurrence', selectionReason: '这次始终先露面' },
+        { occurrenceId: repeat, takeId: pinnedTake, reasonScope: 'take' }] });
+    if (silent.status !== 'frozen') throw new Error('Expected valid trace.');
+    expect(silent.picture[0]).not.toHaveProperty('rehearsalDraftId');
+    expect(await query(1300)).toMatchObject({ status: 'frozen', picture: [{ occurrenceId: repeat, role: 'single' }] });
+    expect(await query(1650)).toEqual({ status: 'unknown', jobId, reason: 'TIME_OUTSIDE' });
+    await drafts.discard(saved.project.id, root, draftId);
+    const later = await query(958);
+    if (later.status !== 'frozen') throw new Error('Expected still valid evidence');
+    expect(later.picture[1]).not.toHaveProperty('rehearsalDraftId');
+    expect(later.picture[1]).toHaveProperty('selectionReason', '第二次露面故意迟一拍');
+    await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
+    await writeFile(outputPath, 'other file');
+    expect(await query(958)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
+    await queue.command({ kind: 'dismiss', jobId });
+    expect(await makeStore().readDeliveryProvenance(jobId)).toBeUndefined();
+  } finally {
+    if (close) await close();
+    editorProjectStore.clear();
+    queue.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it('freezes off-picture provenance for two repeats of the same late dialogue across cuts', () => {
+  const sequenceId = randomUUID(), shotId = randomUUID(), assetId = randomUUID(), clipId = randomUUID();
+  const appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const seed = buildProject();
+  const project = ProjectSchema.parse({ ...seed, activeEditorialSequenceId: sequenceId,
+    assets: [...seed.assets, { id: assetId, kind: 'audio', name: '同一录音',
+      relativePath: 'assets/late.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: 'a'.repeat(64) }],
+    shots: [{ ...seed.shots[0]!, id: shotId, durationMs: 1000, name: '重复镜头', dialogues: [], timelineEvents: [],
+      audioClips: [{ id: clipId, assetId, name: '延迟配音', role: 'dialogue', startMs: 800, endMs: 1000, offsetMs: 100, volume: 1 }] }],
+    editorialSequences: [{ id: sequenceId, name: '冻结时的版本', occurrences: appearances.map((id, index) => ({
+      id, shotId, sourceInMs: 0, sourceOutMs: 1000, dialogueOffsetMs: index < 2 ? 300 : 0,
+      selectionReason: '这段配音来自第 ' + (index + 1) + ' 次出镜',
+    })) }],
+  });
+  const candidate = { project, projectId: project.id, projectRoot: '/fixture', capturedAt: '2026-01-01T00:00:00.000Z', revision: 7,
+    scope: { kind: 'range', startMs: 1000, endMs: 2500 },
+    renderSettings: { fps: 24 }, mediaManifest: [{ assetId, sha256: 'a'.repeat(64) }],
+  } as unknown as FrozenExportInput['candidate'];
+  const archive = freezeDeliveryProvenance(randomUUID(), candidate, true)!;
+  // The first audio origin is not in the archived picture range at all.
+  expect(archive.picture.map(row => row.occurrenceId)).toEqual(appearances.slice(1));
+  for (const index of [0, 1]) {
+    const result = locateDeliveryProvenance(archive, index * 1000 + 180);
+    expect(result).toMatchObject({ status: 'frozen', picture: [{ occurrenceId: appearances[index + 1], index: index + 1 }],
+      sound: [{ assetId, sourceTimeMs: 180, origin: { kind: 'occurrence', occurrenceId: appearances[index], index, clipId,
+        shotName: '重复镜头', selectionReason: `这段配音来自第 ${index + 1} 次出镜`, reasonScope: 'occurrence' } }] });
+  }
+});

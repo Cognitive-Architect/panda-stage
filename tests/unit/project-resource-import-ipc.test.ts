@@ -15,6 +15,8 @@ vi.mock('electron', () => ({
   },
 }));
 
+import * as libraryOperations from '../../src/main/ipc/resource-library-access';
+import { buildProject } from './domain/testProject';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { registerProjectResourceImportIpcHandlers } from '../../src/main/ipc/register-project-resource-import-ipc-handlers';
 import type { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
@@ -50,6 +52,31 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
         .resolves.toMatchObject({ status: 'catalog' });
       expect(browse).toHaveBeenLastCalledWith('/native-selected-assets', { favoriteOnly: true });
     } finally { dispose(); }
+  });
+
+  it('discards a saved-frame reply after the native library selection changes', async () => {
+    const window = { isDestroyed: () => false, webContents: { id: 42 } } as unknown as BrowserWindow;
+    const service = {} as ProjectResourceImportService;
+    const choose = vi.fn().mockResolvedValueOnce('/library-one').mockResolvedValueOnce('/library-two');
+    let finish!: (result: { museFrame: string }) => void;
+    const pending = new Promise<{ museFrame: string }>(resolve => { finish = resolve; });
+    const operation = vi.spyOn(libraryOperations, 'runLibraryOperation').mockImplementationOnce(async () => pending);
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => window, projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      resourceLibrary: { library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory: choose },
+    });
+    try {
+      const event = { sender: { id: 42 } } as unknown as IpcMainInvokeEvent;
+      const handler = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const old = await handler(event, { kind: 'choose' }) as { libraryToken: string };
+      const preview = handler(event, { kind: 'muse-open-library-use', libraryToken: old.libraryToken,
+        searchId: randomUUID(), rowKey: 'row', useIndex: 0, scope: { project: buildProject(), projectRoot: '/project', openInstanceId: 2, baseRevision: 3 } });
+      const current = await handler(event, { kind: 'choose' }) as { libraryToken: string };
+      expect(current.libraryToken).not.toBe(old.libraryToken);
+      finish({ museFrame: 'data:image/png;base64,AAAA' });
+      await expect(preview).resolves.toMatchObject({ status: 'error', message: expect.stringContaining('资源库窗口已变化') });
+    } finally { operation.mockRestore(); dispose(); }
   });
 
   it('rejects untrusted senders and invalid Zod payloads on all channels', async () => {

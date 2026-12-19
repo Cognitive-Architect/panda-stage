@@ -38,6 +38,7 @@ import { AssetVideoReference } from './AssetVideoReference';
 
 export interface AssetDetailsProps {
   asset: Asset | null;
+  sourceEvidence?: React.ReactNode;
   references: readonly { label: string; path: string }[];
   busy: boolean;
   metadataEditingDisabled?: boolean;
@@ -166,6 +167,7 @@ function preview(
 export function AssetDetails({
   asset,
   references,
+  sourceEvidence,
   busy,
   metadataEditingDisabled = false,
   mediaPreview,
@@ -566,6 +568,7 @@ export function AssetDetails({
         </div>
       </div>
 
+      {sourceEvidence}
       {asset.kind === 'video' && mediaPreview?.enabled && (
         <AssetVideoReference key={`${mediaPreview.projectRoot}:${asset.id}:${asset.sha256}`} asset={asset} projectRoot={mediaPreview.projectRoot} canSelect />
       )}

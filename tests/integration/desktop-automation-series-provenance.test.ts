@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rename, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rename, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -90,7 +90,19 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const editorAlias = path.join(folder, 'editor-project-alias');
     await symlink(root, editorAlias, 'junction');
     expect(await series(uiApproval, { ...uiScope, projectRoot: editorAlias })).toMatchObject({ ok: true });
+    const exact = { seriesId: 'series', resourceRecordId: resource.id, ...selection };
+    expect(await series.searchApprovedRange(exact, otherProject, otherRoot)).toBeNull();
+    expect(await series.searchApprovedRange({ ...exact, startMs: 99 }, staged, root)).toBeNull();
+    expect(await series.observeSearchFrame(exact, exact.endMs, randomUUID(), staged, root)).toMatchObject({ ok: false });
+    expect(await series.searchApprovedRange(exact, staged, otherRoot)).toBeNull();
+    const canonicalRoot = await realpath(root);
+    for (const currentRoot of [root, canonicalRoot, editorAlias]) {
+      expect(await series.searchApprovedRange(exact, staged, currentRoot)).toMatchObject({
+        root: canonicalRoot, resourceId: actionId, episodeId: 'e1',
+      });
+    }
     await rm(editorAlias);
+
     expect(await suggestions()).toMatchObject({ recommendations: [{ resourceRecordId: resource.id,
       sourcePin: { definitionHash: firstPin.definitionHash }, approval: { performance } }], counterexamples: [] });
     const styledApproval = { director: 'Director', scope: { kind: 'style' as const, label: '机器人戏' }, performance,
@@ -115,6 +127,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       recommendations: [], excludedRecommendations: [{ resourceRecordId: 'door', excludedInCurrentWork: true }],
     });
     expect(await suggestions('机器人戏')).toMatchObject({ recommendations: [{ resourceRecordId: resource.id }] });
+
     expect(await series({ ...excludeCommand, excluded: false }, receivingScope)).toMatchObject({ ok: true });
     expect(await data({ action: 'query', episodeId: 'e2', recommendResources: true, recommendationStyle: '机器人戏' })).toMatchObject({
       recommendations: [{ resourceRecordId: 'door' }], excludedRecommendations: [],
@@ -169,6 +182,13 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await uses()).toMatchObject({ resources: [{ id: 'door', evidenceStatus: 'verified', actualUses: [{ evidenceStatus: 'verified' }] }] });
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),
       approval: { ...approval, scope: { kind: 'series' }, note: '稳住上身' } });
+    const otherAlias = path.join(folder, 'receiving-project-alias');
+    await symlink(otherRoot, otherAlias, 'junction');
+    for (const currentRoot of [otherRoot, await realpath(otherRoot), otherAlias]) {
+      expect(await series.listSearchRanges(otherProject, currentRoot)).toMatchObject([{ range: exact }]);
+    }
+    expect(await series.listSearchRanges(otherProject, moved)).toEqual([]);
+    await rm(otherAlias);
     await projects.save(moved, {
       ...staged, characters: staged.characters.map(item => item.id === actor.id ? { ...actor, actions: [{ ...action, placement: { ...action.placement, offsetX: 3 } }] } : item),
     });

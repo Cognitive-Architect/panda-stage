@@ -105,7 +105,7 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
         const selected = projectEditorialPresentation(project, sequence.id, profile.id);
         const first = editorialClock(selected.project).spans[0];
         if (first && !actions?.preview(selected.project, first.shot.id, 'project',
-          { width: selected.profile.width, height: selected.profile.height, fit: selected.profile.fit })) setIssue('请先关闭其他预览。');
+          { width: selected.profile.width, height: selected.profile.height, fit: selected.profile.fit, cropPosition: selected.profile.cropPosition })) setIssue('请先关闭其他预览。');
       })}>按包装试播</button>
     </fieldset>
     {issue && <p role="status">{issue}</p>}

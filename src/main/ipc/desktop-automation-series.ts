@@ -1,3 +1,4 @@
+import type { MuseHistorySelection } from '../../shared/muse-search-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -11,14 +12,19 @@ import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-gri
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
-  DesktopSeriesCommandSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
+  DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
   type DesktopSeriesCommand, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
+import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
+import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
+import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
+import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
+import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
 const ProjectionSchema = z.strictObject({
@@ -27,6 +33,10 @@ const ProjectionSchema = z.strictObject({
 });
 const FactSchema = z.strictObject({
   id: z.string(), context: SeriesFactContextSchema,
+  identityReview: z.strictObject({
+    alternativeIds: z.array(z.string()).min(2).max(2), labels: z.record(z.string(), z.string()).optional(),
+  }).optional(),
+  historicalIdentityLabel: z.string().optional(),
   state: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('engineering-fact'), evidence: SeriesEvidenceSchema, projection: ProjectionSchema }),
     z.strictObject({ kind: z.literal('story-declaration'), declaredBy: z.string(), value: z.string() }),
@@ -37,7 +47,8 @@ const SeriesStoreSchema = z.strictObject({
   version: z.literal(1),
   series: z.array(z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
-    facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]),
+    facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
+    assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
   })),
 });
 type Store = z.infer<typeof SeriesStoreSchema>;
@@ -83,6 +94,34 @@ function sample(project: Project, binding: Binding, evidence: z.infer<typeof Ser
     visible: evaluated.visible, parentLayerId: resolveLayerParentBindingAtTime(layer, evidence.timeMs)?.parentLayerId ?? null,
   };
 }
+function matchingLayerBindings(project: Project, bindings: readonly Binding[], episodeId: string,
+  shot: Project['shots'][number], layer: Project['shots'][number]['layers'][number]) {
+  if (layer.source.kind === 'character')
+    return matchingCharacterBindings(bindings, episodeId, layer.source.characterId, layer.id);
+  return bindings.filter(binding => binding.episodeId === episodeId && matchesLayer(project, binding, shot, layer));
+}
+
+function matchingEvidenceBinding(project: Project, bindings: readonly Binding[], episodeId: string, identityId: string,
+  evidence: z.infer<typeof SeriesEvidenceSchema>) {
+  const shot = project.shots.find(row => row.id === evidence.shotId);
+  const layer = shot?.layers.find(row => row.id === evidence.layerId);
+  return shot && layer && matchingLayerBindings(project, bindings, episodeId, shot, layer)
+    .find(binding => binding.identityId === identityId);
+}
+
+function overlappingCharacterBinding(project: Project, left: Binding, right: Binding) {
+  return left.kind === 'character' && right.kind === 'character' && left.episodeId === right.episodeId &&
+    (left.objectId === right.objectId || project.shots.some(shot => shot.layers.some(layer =>
+      matchesLayer(project, left, shot, layer) && matchesLayer(project, right, shot, layer))));
+}
+
+function isIdentityOperation(command: DesktopSeriesCommand): command is Extract<DesktopSeriesCommand, {
+  action: 'identity-list' | 'bind-appearance' | 'preview-identity-split' | 'apply-identity-split' | 'resolve-identity-fact';
+}> {
+  return command.action === 'identity-list' || command.action === 'bind-appearance' ||
+    command.action === 'preview-identity-split' || command.action === 'apply-identity-split' || command.action === 'resolve-identity-fact';
+}
+
 type EngineeringFact = Fact & { state: Extract<Fact['state'], { kind: 'engineering-fact' }> };
 type Projection = z.infer<typeof ProjectionSchema>;
 type EvidenceStatus = 'declared' | 'inferred' | 'verified' | 'stale' | 'unavailable' | 'mismatched';
@@ -141,9 +180,9 @@ function compareProjections(series: Series,
       const shot = side.project.shots.find(item => item.id === side.evidence.shotId);
       const layer = shot?.layers.find(item => item.id === side.projection.parentLayerId);
       if (!shot || !layer) return undefined;
-      const matches = series.bindings.filter(item => item.episodeId === side.context.episodeId &&
-        matchesLayer(side.project, item, shot, layer));
-      return matches.length === 1 ? matches[0]!.identityId : undefined;
+      const matches = new Set(matchingLayerBindings(side.project, series.bindings, side.context.episodeId,
+        shot, layer).map(item => item.identityId));
+      return matches.size === 1 ? matches.values().next().value : undefined;
     };
     const leftParent = mapParent(left), rightParent = mapParent(right);
     if (!leftParent || !rightParent) gaps.push('unbound-parent-identity');
@@ -357,12 +396,20 @@ function statusOf(resource: Resource): Resource['status'] {
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
-  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'>;
+  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill'>>;
   exportUsesJobId?: (jobId: string) => boolean;
+  voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
-}): (command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult> {
+}): ((command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
+  observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, project: Project, currentRoot: string): Promise<DesktopAutomationResult>;
+  listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
+  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
+    root: string; project: Project; episodeId: string; resourceId: string; labels: string[];
+  } | null>;
+} {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
+  const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, options.userData);
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
   let tail: Promise<unknown> = Promise.resolve();
   const read = async () => await readBoundedJsonFile(filename, MAX_STORE_BYTES, SeriesStoreSchema, 'Series continuity') ??
@@ -385,19 +432,27 @@ export function createDesktopAutomationSeries(options: {
       .update([stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')).digest('hex') : undefined;
   };
 
+  // Linked episodes persist a real path; a live editor can use a Windows short
+  // path or a junction spelling. Project IDs alone do not authorize a scope.
+  const canonicalEditorRoot = (root: string) =>
+    path.isAbsolute(root) ? realpath(root).catch(() => undefined) : undefined;
+
   const matchedEditor = (scope: WorkbenchPerformanceScope) => {
     const live = options.readLiveOpeningSnapshot?.(scope.projectRoot);
     return live && live.project.id === scope.projectId && live.revision === scope.revision &&
       live.openInstanceId === scope.openInstanceId ? live : undefined;
   };
 
-  return async (raw, workbench) => {
-    const parsed = DesktopSeriesCommandSchema.safeParse(raw);
+  return Object.assign(async (raw: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> => {
+    const parsed = workbench && raw.action === 'voice-audition' ? WorkbenchVoiceAuditionSchema.safeParse(raw) : DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
     if (command.action === 'query' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
-      command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references') {
+      command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
+      command.action === 'identity-list' || command.action === 'preview-identity-split' ||
+      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' ||
+      (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
         ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to read series continuity records.' }));
@@ -406,16 +461,71 @@ export function createDesktopAutomationSeries(options: {
       ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to update series continuity records.' }));
     tail = run;
     return run;
-  };
+  }, { searchApprovedRange, listSearchRanges, observeSearchFrame });
 
-  async function execute(command: DesktopSeriesCommand, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
+  async function listSearchRanges(current: Project, currentRoot: string) {
+    await tail;
+    const editorRoot = await canonicalEditorRoot(currentRoot);
+    if (!editorRoot) return [];
+    const { series } = await read();
+    return series.flatMap(row => {
+      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
+      if (!work) return [];
+      const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work.episodeId;
+      return row.resources.flatMap(resource => {
+        if (!resource.sourcePin || resource.recommendationExclusions?.some(scoped)) return [];
+        const episode = row.episodes.find(episode => episode.episodeId === resource.episodeId);
+        if (!episode || episode.projectId === current.id) return [];
+        return approvalsOf(resource).flatMap(approval => {
+          const range = approval.performance;
+          if (!range || !approval.performanceHash || !scoped(approval.scope) || range.usage !== 'example') return [];
+          return [{ label: episode.label + ' · ' + (resource.suitability || approval.note || '已认可表演'),
+            range: { seriesId: row.id, resourceRecordId: resource.id, shotId: range.shotId, layerId: range.layerId,
+              eventId: range.eventId, startMs: range.startMs, endMs: range.endMs } }];
+        });
+      });
+    }).slice(0, 24);
+  }
+
+  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string) {
+    if (frameMs < selection.startMs || frameMs >= selection.endMs) return reject('所选帧不在获准区段。');
+    const allowed = await searchApprovedRange(selection, current, currentRoot);
+    if (!allowed) return reject('旧作范围已不再可核对。');
+    return observeSaved(allowed.episode, { jobId, shotId: selection.shotId, timeMs: frameMs },
+      project => resourceEvidence(project, allowed.resource).status === 'verified' &&
+        performanceEvidence(project, allowed.resource, allowed.confirmed.performance!) === allowed.confirmed.performanceHash);
+  }
+
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string) {
+    await tail;
+    const editorRoot = await canonicalEditorRoot(currentRoot);
+    if (!editorRoot) return null;
+    const series = (await read()).series.find(item => item.id === request.seriesId);
+    const resource = series?.resources.find(row => row.id === request.resourceRecordId);
+    const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
+    const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, editorRoot));
+    if (!series || !resource || !episode || !work || !resource.sourcePin) return null;
+    const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work?.episodeId;
+    if (resource.recommendationExclusions?.some(scoped)) return null;
+    const approved = approvalsOf(resource).filter(row => scoped(row.scope) && row.performanceHash && row.performance &&
+      row.performance.usage === 'example' && row.performance.shotId === request.shotId &&
+      row.performance.layerId === request.layerId && row.performance.eventId === request.eventId &&
+      row.performance.startMs <= request.startMs && row.performance.endMs >= request.endMs);
+    // Never open an episode merely because someone supplied its name/path.
+    if (!approved.length) return null;
+    const checked = await verify(episode);
+    if (checked.status !== 'verified' || resourceEvidence(checked.project, resource).status !== 'verified') return null;
+    const confirmed = approved.find(row => performanceEvidence(checked.project, resource, row.performance!) === row.performanceHash);
+    if (!confirmed) return null;
+    return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
+      resourceId: resource.resourceId, labels: [resource.suitability, confirmed.note ?? '', confirmed.performance?.conditions ?? ''].filter(Boolean) };
+  }
+
+  async function execute(command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
     const store = await read();
     const editor = workbench && matchedEditor(workbench);
     if (workbench && !editor) return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
-    // link-episode stores a real path. An open editor can present a Windows short
-    // path or a junction spelling; do not equate nearby paths or Project IDs alone.
-    const editorRoot = workbench && path.isAbsolute(workbench.projectRoot)
-      ? await realpath(workbench.projectRoot).catch(() => undefined) : undefined;
+    const editorRoot = workbench ? await canonicalEditorRoot(workbench.projectRoot) : undefined;
     if (workbench && !matchedEditor(workbench)) {
       return { ok: false, code: 'STALE_SESSION', message: '当前工程已切换或修改，请重新打开表演场记。' };
     }
@@ -435,7 +545,19 @@ export function createDesktopAutomationSeries(options: {
       const currentScope = (command.action === 'query' && command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
-      if (!forTarget) {
+      if (isVoiceOperation(command)) {
+        if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程使用本集声音场记。');
+        if (editor?.dirty && (command.action === 'voice-review' || command.action === 'voice-approve' ||
+          command.action === 'voice-resolve' || command.action === 'voice-audition' && command.trial)) return reject('请先保存当前工程，再认可或试替本集声音。');
+      } else if (isIdentityOperation(command)) {
+        if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
+        if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
+      } else if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
+        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+        if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
+          (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
+          return reject('请在当前已保存的分集中核对组合。');
+      } else if (!forTarget) {
         const recordId = 'resourceRecordId' in command ? command.resourceRecordId : null;
         const resourceEpisode = command.action === 'save-resource' ? command.resource.episodeId :
           series?.resources.find(record => record.id === recordId)?.episodeId;
@@ -452,7 +574,7 @@ export function createDesktopAutomationSeries(options: {
       const verified = await verify(command.episode);
       if (verified.status !== 'verified') return reject('Select an existing local project with the declared project ID.');
       if (!series) {
-        series = { id: command.seriesId, episodes: [], bindings: [], facts: [], resources: [] };
+        series = { id: command.seriesId, episodes: [], bindings: [], facts: [], resources: [], voices: [] };
         store.series.push(series);
       }
       const prior = series.episodes.find(item => item.episodeId === command.episode.episodeId);
@@ -468,6 +590,18 @@ export function createDesktopAutomationSeries(options: {
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');
+    if (isVoiceOperation(command)) {
+      return handleSeriesVoice(command, { series, audioRenderer: options.voiceAuditionRenderer,
+        validateEditor: workbench ? () => {
+          const current = matchedEditor(workbench);
+          return !!current && (command.action !== 'voice-audition' || !command.trial || !current.dirty);
+        } : undefined,
+        save: () => save(store, workbench), open: async episode => {
+        const saved = await verify(episode);
+        return saved.status === 'verified' ? saved : undefined;
+      } });
+    }
+    if (isIdentityOperation(command)) return manageIdentity(store, series, command, workbench);
     if (command.action === 'asset-references') {
       const episode = series.episodes.find(item => item.episodeId === command.episodeId);
       if (!episode) return reject('Link the exact saved episode before reading its asset references.');
@@ -488,6 +622,111 @@ export function createDesktopAutomationSeries(options: {
         }),
       });
     }
+    if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
+      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+      const active = series.episodes.find(row => row.episodeId === command.episodeId);
+      if (!active) return reject('当前分集未关联系列。');
+      const rows = series.assemblies ?? [];
+      const prior = 'recordId' in command ? rows.find(row => row.id === command.recordId) : undefined;
+      if (command.action === 'list-assemblies') return ok({ assemblies: rows.slice().reverse() });
+      if (command.action === 'withdraw-assembly') {
+        if (!prior || prior.episodeId !== active.episodeId) return reject('只有原分集可撤回这个组合。');
+        if (prior.status !== 'withdrawn') {
+          prior.status = 'withdrawn';
+          await save(store, workbench);
+        }
+        return ok({ status: prior.status, historicalEvidenceRetained: true });
+      }
+      const directory = await library.knownDirectory();
+      const entries = directory ? await library.list(directory, { includeRetired: true }).catch(() => []) : [];
+      const lookup = (id: string, versionId: string) => {
+        const entry = entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
+        return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+      };
+      const readPinned = async (episode: Episode) => {
+        const root = await realpath(episode.projectRoot).catch(() => undefined);
+        const before = root && await projectFileVersion(root).catch(() => undefined);
+        const checked = await verify(episode);
+        return before && checked.status === 'verified' && checked.root === root && before === await projectFileVersion(root).catch(() => undefined)
+          ? { ...checked, version: before } : undefined;
+      };
+      if (command.action === 'observe-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
+        if (!source || !captured || command.timeMs < captured.selection.startMs || command.timeMs >= captured.selection.endMs)
+          return reject('请选择保存的实演片段内的时刻。');
+        const observed = await observeSaved(source, { jobId: command.jobId, timeMs: command.timeMs, shotId: captured.selection.shotId }, async (project, root) => {
+          const current = await inspectSavedAssembly(project, root, captured.selection, lookup);
+          return current?.evidenceHash === captured.projection.evidenceHash &&
+            await verifySavedAssemblyMedia(project, root, captured.selection.shotId);
+        });
+        if (!workbench || !observed.ok) return observed;
+        const png = await options.frameObservation?.readSavedStill?.(command.jobId);
+        if (!matchedEditor(workbench)) return reject('工程已切换，重新打开场记。');
+        return png ? ok({ png }) : reject('保存的画面暂不可用，仍可阅读原有场记和否决理由。');
+      }
+      const checked = await readPinned(active);
+      if (!checked) return reject('读取当前已保存的工程失败。');
+      const projection = await inspectSavedAssembly(checked.project, checked.root, command.selection, lookup);
+      if (!projection) return reject('选择镜头中已保存的演员、布景、独立道具、同一演员的动作和对白录音；试演区间最长 5 秒。');
+      const reviewHash = assemblyHash([command.selection, projection, checked.version]);
+      if (command.action === 'inspect-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const old = source && await readPinned(source);
+        const latest = old && prior && await inspectSavedAssembly(old.project, old.root, prior.selection, lookup);
+        const recommendation = prior && compareAssembly(latest ?? prior.projection, projection, prior.status === 'approved' && !!latest);
+        if (recommendation && prior && latest) for (const part of recommendation) {
+          const then = prior.projection.parts.find(row => row.kind === part.kind);
+          const now = latest.parts.find(row => row.kind === part.kind);
+          if (part.status === 'retain' && then?.version !== now?.version) {
+            part.status = 'retest'; part.reason = '旧认可绑定的确切组件版本已经变化。';
+          }
+          if (part.status === 'retain' && part.kind === 'action' &&
+            (prior.projection.fitHash !== latest.fitHash || !prior.projection.stageBounds)) {
+            part.status = 'retest'; part.reason = '原认可绑定的旧场几何或触点已经变化，需重试动作。';
+          }
+          if (part.status === 'retain' && now?.medium.some(row => !row.bytes)) {
+            part.status = 'retest'; part.reason = '旧实演对应的原件已不可核对。';
+          }
+        }
+        if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined) ||
+          (old && old.version !== await projectFileVersion(old.root).catch(() => undefined)) ||
+          (workbench && !matchedEditor(workbench))) return reject('核对期间工程已变更，请重试。');
+        const selectedTrial = !prior || (recommendation?.find(row => row.kind === 'action')?.status === 'retest' &&
+          recommendation.every(row => !['actor', 'prop'].includes(row.kind) || row.status === 'retain' ||
+            (row.status === 'retest' && projection.parts.find(part => part.kind === row.kind)?.medium.every(media =>
+              media.bytes && media.use === 'allowed' && !media.conditions))));
+        const trial = selectedTrial ? retryAssemblyContact(checked.project, command.selection) : undefined;
+        const conditionsHash = prior?.status === 'approved' && latest ? assemblyHash({
+          recordId: prior.id, recordedConditions: prior.conditions, original: prior.projection,
+          latest, target: reviewHash, episodeId: active.episodeId,
+        }) : undefined;
+        if (conditionsHash && command.confirmedConditionsHash !== conditionsHash) {
+          for (const part of recommendation ?? []) if (part.status === 'retain') {
+            part.status = 'confirm-conditions';
+            part.reason = '已有对应项；先明确确认旧场记中的人工条件适用于本工程，不能自动沿用。';
+          }
+        }
+        return ok({ projection, reviewHash, recommendation, historical: prior, conditionsHash, trial, wroteProject: false });
+      }
+      if (prior || rows.length >= 128 || command.reviewHash !== reviewHash)
+        return reject('组合标识已存在、场记已满或工程已变化；请重新核对保存版本。');
+      const alternatives = [];
+      for (const item of command.alternatives) {
+        const other = await inspectSavedAssembly(checked.project, checked.root, item.selection, lookup);
+        if (!other) return reject('落选实演必须同样关联到已保存的确切表演。');
+        alternatives.push({ ...item, projection: other, trial: item.selection.calibration &&
+          retryAssemblyContact(checked.project, item.selection) });
+      }
+      if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined)) return reject('保存期间工程已变化。');
+      const record = { id: command.recordId, episodeId: active.episodeId, selection: command.selection, projection,
+        status: command.approve ? 'approved' as const : 'recorded' as const,
+        director: command.director, reason: command.reason, conditions: command.conditions, alternatives,
+        trial: command.selection.calibration && retryAssemblyContact(checked.project, command.selection) };
+      series.assemblies = [...rows, record];
+      await save(store, workbench);
+      return ok({ record, wroteProject: false });
+    }
     if (command.action === 'observe-history') {
       const episode = series.episodes.find(item => item.episodeId === command.episodeId);
       if (!episode) return reject('The historical episode is not linked.');
@@ -502,11 +741,16 @@ export function createDesktopAutomationSeries(options: {
       }
       const binding = command.binding;
       const identity = series.bindings.find(item => item.identityId === binding.identityId);
-      if (identity && identity.kind !== binding.kind) return reject('An existing series identity keeps its object kind.');
-      const prior = series.bindings.find(item => item.identityId === binding.identityId && item.episodeId === binding.episodeId);
-      if (prior && prior.objectId !== binding.objectId) return reject('An episode identity already has a different binding.');
+      if (identity && identity.kind !== binding.kind || binding.kind !== 'character' && series.facts.some(fact =>
+        fact.context.identityId === binding.identityId && fact.historicalIdentityLabel)) {
+        return reject('An existing series identity keeps its object kind.');
+      }
+      const sameIdentity = series.bindings.filter(item => item.identityId === binding.identityId && item.episodeId === binding.episodeId);
+      const prior = sameIdentity.find(item => item.objectId === binding.objectId);
+      if (sameIdentity.length && !prior) return reject('An episode identity already has a different binding.');
       if (series.bindings.some(item => item.episodeId === binding.episodeId && item.kind === binding.kind &&
-        item.objectId === binding.objectId && item.identityId !== binding.identityId)) {
+        item.identityId !== binding.identityId && (item.objectId === binding.objectId ||
+          overlappingCharacterBinding(verified.project, item, binding)))) {
         return reject('That object is already bound to another series identity in this episode.');
       }
       if (!prior) {
@@ -524,13 +768,13 @@ export function createDesktopAutomationSeries(options: {
     if (command.action === 'query') return query(series, command);
     if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
       const fact = series.facts.find(item => item.id === command.factId);
-      if (!fact || !isEngineering(fact)) return reject('No formal saved observation belongs to this fact.');
+      if (!fact || fact.identityReview || !isEngineering(fact)) return reject('No resolved formal saved observation belongs to this fact.');
       const episode = series.episodes.find(item => item.episodeId === fact.context.episodeId)!;
       const verified = await verify(episode);
       if (verified.status !== 'verified') return command.action === 'observe-evidence'
         ? { ok: false, code: 'NOT_FOUND', message: 'The saved source project is unavailable or has a different identity.' }
         : ok({ evidenceStatus: verified.status });
-      const binding = series.bindings.find(item => item.episodeId === episode.episodeId && item.identityId === fact.context.identityId);
+      const binding = matchingEvidenceBinding(verified.project, series.bindings, episode.episodeId, fact.context.identityId, fact.state.evidence);
       const projection = binding && sample(verified.project, binding, fact.state.evidence);
       if (JSON.stringify(projection) !== JSON.stringify(fact.state.projection)) return command.action === 'observe-evidence'
         ? { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' }
@@ -742,11 +986,12 @@ export function createDesktopAutomationSeries(options: {
     const binding = series.bindings.find(item => item.episodeId === context.episodeId && item.identityId === context.identityId);
     if (!episode || !binding) return reject('The fact must refer to an explicitly bound identity in a linked episode.');
     const existing = series.facts.find(item => item.id === command.factId);
-    if (existing && (existing.context.episodeId !== context.episodeId || existing.context.identityId !== context.identityId)) {
+    if (existing && (existing.identityReview || existing.context.episodeId !== context.episodeId || existing.context.identityId !== context.identityId)) {
       return reject('A fact ID cannot overwrite evidence for a different episode or object.');
     }
     if (command.action === 'record') {
-      withFact(series, { id: command.factId, context, state: {
+      withFact(series, { id: command.factId, context,
+        ...(existing?.historicalIdentityLabel ? { historicalIdentityLabel: existing.historicalIdentityLabel } : {}), state: {
         kind: command.kind, declaredBy: command.declaredBy, value: command.value,
       } });
     } else {
@@ -757,7 +1002,8 @@ export function createDesktopAutomationSeries(options: {
       const evidence = { ...command.evidence,
         timeMs: Math.min(lastValidFrameTime(shot.durationMs - 1), snapToFrame(command.evidence.timeMs)),
       };
-      const projection = sample(verified.project, binding, evidence);
+      const selectedBinding = matchingEvidenceBinding(verified.project, series.bindings, episode.episodeId, context.identityId, evidence);
+      const projection = selectedBinding && sample(verified.project, selectedBinding, evidence);
       if (!projection) return reject('No formal pose was found for the bound object at that time.');
       withFact(series, { id: command.factId, context, state: { kind: 'engineering-fact', evidence, projection } });
     }
@@ -766,7 +1012,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
-    matchEvidence?: (project: Project) => boolean): Promise<DesktopAutomationResult> {
+    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
     }
@@ -782,9 +1028,10 @@ export function createDesktopAutomationSeries(options: {
     }
     const shot = pinned.project.shots.find(item => item.id === request.shotId);
     if (!shot || request.timeMs >= shot.durationMs) return reject('Choose a shot and time inside the saved episode.');
-    if (matchEvidence && !matchEvidence(pinned.project)) {
+    if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
+    if (version !== await projectFileVersion(root).catch(() => undefined)) return reject('画面核对期间工程发生变化。');
     if (options.exportUsesJobId?.(request.jobId)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
@@ -810,8 +1057,8 @@ export function createDesktopAutomationSeries(options: {
     const byEpisode = new Map(series.episodes.map(item => [item.episodeId, item]));
     const topic = command.topic && canonicalTopic(command.topic);
     const storyTime = command.storyTime ?? (command.openingShotId ? current?.story.start : undefined);
-    const relevant = series.facts.filter(({ context }) =>
-      ((!current && !command.identityIds) || identities.has(context.identityId)) &&
+    const relevant = series.facts.filter(({ context, identityReview }) =>
+      !identityReview && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
       (!topic || canonicalTopic(context.topic) === topic) &&
       (storyTime === undefined || (context.story.start <= storyTime && storyTime < context.story.end))
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
@@ -838,7 +1085,7 @@ export function createDesktopAutomationSeries(options: {
         if (!check) examined.set(episode.episodeId, check = verify(episode));
         const verified = await check;
         if (verified.status !== 'verified') return { status: verified.status };
-        const binding = series.bindings.find(item => item.episodeId === context.episodeId && item.identityId === context.identityId);
+        const binding = matchingEvidenceBinding(verified.project, series.bindings, context.episodeId, context.identityId, state.evidence);
         const latest = binding && sample(verified.project, binding, state.evidence);
         return JSON.stringify(latest) === JSON.stringify(state.projection)
           ? { status: 'verified', project: verified.project } : { status: 'stale' };
@@ -980,9 +1227,12 @@ export function createDesktopAutomationSeries(options: {
     if (index < 0) return wrap({ status: 'shot-unavailable', currentSource });
     const shot = targetProject.shots[index]!;
     const boundLayer = (episode: Episode, project: Project, input: typeof shot, identityId: string) => {
-      const binding = series.bindings.find(item => item.episodeId === episode.episodeId && item.identityId === identityId);
-      const layers = binding ? input.layers.filter(layer => matchesLayer(project, binding, input, layer)) : [];
-      return binding && layers.length === 1 ? { binding, layerId: layers[0]!.id } : undefined;
+      const layers = input.layers.flatMap(layer => {
+        const binding = matchingLayerBindings(project, series.bindings, episode.episodeId, input, layer)
+          .find(row => row.identityId === identityId);
+        return binding ? [{ binding, layerId: layer.id }] : [];
+      });
+      return layers.length === 1 ? layers[0] : undefined;
     };
     const present = new Map([...identities].slice(0, 24).flatMap(identityId => {
       const target = boundLayer(current, targetProject, shot, identityId);
@@ -1056,6 +1306,120 @@ export function createDesktopAutomationSeries(options: {
       previousShotId: previousShot.id, previousTimeMs, historySource, sceneContinuity,
       previousFacts: openingShotFacts(prior.project, previousShot, previousTimeMs, previousLayers, priorFrame),
       currentFacts: openingShotFacts(targetProject, shot, 0, currentLayers, currentFrame), observations }, presentIdentityIds);
+  }
+
+  async function manageIdentity(store: Store, series: Series,
+    command: Extract<DesktopSeriesCommand, { action: 'identity-list' | 'bind-appearance' | 'preview-identity-split' | 'apply-identity-split' | 'resolve-identity-fact' }>,
+    workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
+    const episode = series.episodes.find(row => row.episodeId === command.episodeId);
+    if (!episode) return reject('请先关联保存的分集。');
+    const beforeVersion = await projectFileVersion(episode.projectRoot).catch(() => undefined);
+    const verified = await verify(episode);
+    const afterVersion = verified.status === 'verified' && await projectFileVersion(verified.root).catch(() => undefined);
+    if (verified.status !== 'verified' || beforeVersion !== afterVersion ||
+      (command.action !== 'identity-list' && !beforeVersion)) return reject('当前分集文件不可读或正被修改。');
+    const { project } = verified;
+    const bindings = series.bindings.filter(binding => binding.episodeId === episode.episodeId && binding.kind === 'character');
+    const retired = series.facts.flatMap(fact => fact.historicalIdentityLabel
+      ? [[fact.context.identityId, { identityId: fact.context.identityId, label: fact.historicalIdentityLabel }] as const] : []);
+    const identities = [...new Map([...retired, ...series.bindings.filter(binding => binding.kind === 'character')
+      .map(binding => [binding.identityId, { identityId: binding.identityId, label: binding.label }] as const)]).values()];
+    if (command.action === 'identity-list') {
+      const assemblies = project.characters.map(row => {
+        const occurrences = project.shots.flatMap(shot => shot.layers.flatMap(layer =>
+          layer.source.kind === 'character' && layer.source.characterId === row.id
+            ? [{ shotId: shot.id, shotName: shot.name, layerId: layer.id, layerName: layer.name }] : []));
+        return { id: row.id, label: row.name, mode: row.mode, occurrences,
+          identityId: bindings.find(binding => binding.objectId === row.id)?.identityId };
+      });
+      const unresolved = series.facts.filter(fact => fact.context.episodeId === episode.episodeId && fact.identityReview)
+        .map(fact => ({ factId: fact.id, topic: fact.context.topic, ...fact.identityReview,
+          choices: fact.identityReview!.alternativeIds.map(identityId => {
+            const label = fact.identityReview!.labels?.[identityId] ?? identities.find(row => row.identityId === identityId)?.label;
+            return { identityId, label, available: bindings.some(binding => binding.identityId === identityId) ||
+              (fact.state.kind === 'story-declaration' && !!label) };
+          }),
+          ...(isEngineering(fact) ? { evidence: fact.state.evidence } : { value: 'value' in fact.state ? fact.state.value : undefined }) }));
+      return ok({ assemblies, identities, bindings, unresolved });
+    }
+    if (command.action === 'resolve-identity-fact') {
+      const fact = series.facts.find(row => row.id === command.factId && row.context.episodeId === episode.episodeId);
+      if (!fact?.identityReview?.alternativeIds.includes(command.identityId)) return reject('这条记录未等待该身份的明确选择。');
+      const assembly = bindings.find(binding => binding.identityId === command.identityId);
+      const declaredLabel = fact.identityReview.labels?.[command.identityId] ?? identities.find(row => row.identityId === command.identityId)?.label;
+      if (!assembly && (fact.state.kind !== 'story-declaration' || !declaredLabel)) {
+        return reject('该身份在本集尚无绑定装配，不能把未核证的观察归到该身份。');
+      }
+      if (assembly) delete fact.historicalIdentityLabel;
+      else fact.historicalIdentityLabel = declaredLabel;
+      fact.context.identityId = command.identityId;
+      delete fact.identityReview;
+      await save(store, workbench);
+      return ok({ factId: fact.id, identityId: fact.context.identityId, affectsSavedProjects: false });
+    }
+    if (command.action === 'bind-appearance') {
+      const same = bindings.find(binding => binding.objectId === command.objectId && binding.identityId === command.identityId);
+      if (same) return ok({ binding: same, affectsSavedProjects: false });
+      const known = series.bindings.find(binding => binding.identityId === command.identityId);
+      if (known && known.kind !== 'character') return reject('此系列身份已登记为其他种类。');
+      const candidate: Binding = { kind: 'character', episodeId: episode.episodeId, identityId: command.identityId,
+        objectId: command.objectId, label: known?.label ?? identities.find(row => row.identityId === command.identityId)?.label ?? command.label };
+      if (!bindingExists(project, candidate)) return reject('找不到保存的角色装配或出场实例。');
+      if (bindings.some(binding => binding.identityId !== candidate.identityId && overlappingCharacterBinding(project, candidate, binding))) {
+        return reject('该装配/实例已经属于另一身份，请先预览拆绑。');
+      }
+      series.bindings.push(candidate);
+      await save(store, workbench);
+      return ok({ binding: candidate, affectsSavedProjects: false });
+    }
+
+    if (command.fromIdentityId === command.toIdentityId) return reject('请选择不同的身份。');
+    const old = bindings.find(binding => binding.objectId === command.objectId && binding.identityId === command.fromIdentityId);
+    const known = series.bindings.find(binding => binding.identityId === command.toIdentityId);
+    if (!old || !bindingExists(project, old) || known && known.kind !== 'character') return reject('原角色绑定或目标身份已失效。');
+    const moved: Binding = { ...old, identityId: command.toIdentityId,
+      label: known?.label ?? identities.find(row => row.identityId === command.toIdentityId)?.label ?? command.toLabel };
+    if (bindings.some(binding => binding !== old && binding.objectId === moved.objectId)) {
+      return reject('同一装配或出场已有另一直接绑定，请先核对该对象的明确归属。');
+    }
+    // Keep the other (appearance/assembly) half of an explicit split. The
+    // effective occurrence scope is disjoint even for old redundant bindings.
+    const effectiveAfter = bindings.map(binding => binding === old ? moved : binding);
+    const candidates = series.facts.filter(fact => fact.context.episodeId === episode.episodeId && fact.context.identityId === old.identityId && !fact.identityReview);
+    const impact = candidates.flatMap<{
+      factId: string; topic: string; status: 'move' | 'needs-choice'; evidence?: z.infer<typeof SeriesEvidenceSchema>; value?: string;
+    }>(fact => {
+      if (isEngineering(fact)) {
+        const { evidence, projection } = fact.state;
+        const trusted = (identityId: string, choices: readonly Binding[]) => {
+          const selected = matchingEvidenceBinding(project, choices, episode.episodeId, identityId, evidence);
+          return selected && JSON.stringify(sample(project, selected, evidence)) === JSON.stringify(projection);
+        };
+        if (trusted(old.identityId, bindings)) {
+          if (trusted(old.identityId, effectiveAfter)) return [];
+          if (trusted(moved.identityId, effectiveAfter)) return [{ factId: fact.id, topic: fact.context.topic, status: 'move' as const, evidence }];
+        }
+      }
+      return [{ factId: fact.id, topic: fact.context.topic, status: 'needs-choice' as const,
+        ...(isEngineering(fact) ? { evidence: fact.state.evidence } : { value: 'value' in fact.state ? fact.state.value : undefined }) }];
+    });
+    const expectedImpact = fingerprint({ beforeVersion, episode: episode.episodeId, bindings, old, moved, candidates, impact });
+    if (command.action === 'preview-identity-split') return ok({ expectedImpact, from: old, to: moved, impact, affectsSavedProjects: false });
+    if (command.expectedImpact !== expectedImpact ||
+      beforeVersion !== await projectFileVersion(verified.root).catch(() => undefined)) {
+      return reject('分集或历史记录已变更，请重新预览拆绑影响。');
+    }
+    series.bindings = series.bindings.map(binding => binding === old ? moved : binding);
+    const changes = new Map(impact.map(row => [row.factId, row.status]));
+    for (const fact of candidates) {
+      const status = changes.get(fact.id);
+      if (status === 'move') fact.context.identityId = moved.identityId;
+      if (status === 'needs-choice') fact.identityReview = {
+        alternativeIds: [old.identityId, moved.identityId], labels: { [old.identityId]: old.label, [moved.identityId]: moved.label },
+      };
+    }
+    await save(store, workbench);
+    return ok({ binding: moved, impact, affectsSavedProjects: false });
   }
 
   async function save(store: Store, workbench?: WorkbenchPerformanceScope): Promise<void> {

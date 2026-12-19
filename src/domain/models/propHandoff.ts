@@ -1,0 +1,18 @@
+import { z } from 'zod';
+import { IdSchema } from './common';
+
+const Frame = z.int().min(0).max(86_400);
+const Grip = z.strictObject({ actorId: IdSchema, handId: IdSchema, markId: IdSchema, graspFrame: Frame, releaseFrame: Frame });
+export const PropHandoffSchema = z.strictObject({
+  propId: IdSchema,
+  first: Grip, second: Grip,
+  leadSwitchFrame: Frame.optional(),
+  flightEndFrame: Frame,
+  releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
+  depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
+  editorialCut: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, frame: Frame }).optional(),
+  cut: z.strictObject({ shotId: IdSchema, propId: IdSchema, afterFrame: Frame, ownerId: IdSchema.nullable(), carry: z.literal(true).optional() }).optional(),
+});
+export type PropHandoff = z.input<typeof PropHandoffSchema>;
+
+export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, editorialCut: true, cut: true });

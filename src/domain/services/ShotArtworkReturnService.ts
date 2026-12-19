@@ -1,0 +1,107 @@
+import { resolveCharacterPartVisualSource } from '../models/character';
+import { ProjectSchema, type Project } from '../models/project';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { scanAssetReferences } from '../validators/referenceScanner';
+import { projectShotAssetClosure } from './ProjectResourceImportPlanner';
+import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem, planCharacterAppearance } from './CharacterAppearanceService';
+
+export interface ShotArtworkReturnInput {
+  originalAssetId: string;
+  replacementAssetId: string;
+  targets?: readonly { layerId: string; partId?: string }[];
+}
+
+function artwork(project: Project, id: string) {
+  const asset = project.assets.find(asset => asset.id === id && asset.kind === 'image');
+  if (asset?.kind !== 'image' || !asset.sha256) throw new Error('请选择项目中有来源校验的原画和新画稿。');
+  return asset;
+}
+
+export function artworkReturnShotBlock(project: Project, shot: Project['shots'][number]): string | undefined {
+  return project.shotFinals?.some(entry => entry.shotId === shot.id) ? '已定稿'
+    : shot.sharedSceneLink ? '共享场景，请在共享场景中检查'
+    : project.shotTakes?.some(set => set.shotId === shot.id && set.takes.length > 1) ? '有独立表演方案，请逐方案检查' : undefined;
+}
+
+/** Only ordinary image instances and exactly matched bitmap parts are editable here.
+ * Scope remains native Shot data; definitions, alternate Takes, and protected Shots never change. */
+export function planShotArtworkReturn(project: Project, input: ShotArtworkReturnInput, shotId?: string) {
+  const original = artwork(project, input.originalAssetId);
+  const replacement = artwork(project, input.replacementAssetId);
+  if (original.id === replacement.id || original.sha256 === replacement.sha256) {
+    throw new Error('请选不同内容的新画稿。');
+  }
+  const key = (layerId: string, partId?: string) => layerId + '/' + (partId ?? '');
+  const selected = input.targets && new Set(input.targets.map(({ layerId, partId }) => key(layerId, partId)));
+  if (input.targets && selected?.size !== input.targets.length) throw new Error('画稿换源项不能重复。');
+  const selectedForEdit = (layerId: string, partId?: string) => shotId && (!selected || selected.has(key(layerId, partId)));
+  const references = shotId ? undefined : scanAssetReferences(project, original.id);
+  const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string }[] = [];
+  let candidate = project;
+  for (const shot of project.shots) {
+    if (shotId && shot.id !== shotId) continue;
+    const shotBlock = artworkReturnShotBlock(project, shot);
+    for (const layer of shot.layers) {
+      const owner = { shotId: shot.id, shotName: shot.name, layerId: layer.id };
+      const layerBlock = shotBlock ?? (layer.locked ? '已锁定' : undefined);
+      if (layer.source.kind === 'asset' && layer.source.assetId === original.id) {
+        const blocked = layerBlock ?? (layer.id === shot.backgroundLayerId || layer.localProp || layer.visualPlaceholder || layer.pinWarp
+          ? '有独立图像约束，请在原编辑入口换源'
+          : original.width !== replacement.width || original.height !== replacement.height ? '新图尺寸不同；可单独导入等尺寸替代图' : undefined);
+        rows.push({ ...owner, label: layer.name, blocked });
+        if (!blocked && selectedForEdit(layer.id)) candidate = ProjectSchema.parse({ ...candidate,
+          shots: candidate.shots.map(s => s.id !== shot.id ? s : { ...s, layers: s.layers.map(l =>
+            l.id !== layer.id ? l : { ...l, source: { kind: 'asset', assetId: replacement.id } }) }) });
+        continue;
+      }
+      if (layer.source.kind !== 'character') continue;
+      const character = resolveLayerCharacter(project, layer);
+      if (character?.mode !== 'adaptive-parts') continue;
+      const changed: string[] = [];
+      const proposal = new Map<string, ReturnType<typeof planCharacterAppearance>>();
+      for (const part of character.parts) {
+        const source = resolveCharacterPartVisualSource(part);
+        if (source.kind !== 'image' || source.assetId !== original.id) continue;
+        const slot = { kind: 'part' as const, partId: part.partId };
+        const privateVisual = layer.characterPartOverrides?.[part.partId]?.visual;
+        const hasSwitch = shot.timelineEvents.some(event => event.layerId === layer.id && event.type === 'character-skin');
+        const frozen = layer.shotMotion?.adaptiveBasis?.parts.find(entry => entry.target.partId === part.partId);
+        let blocked = layerBlock ?? (privateVisual ? '保留此处私有画稿'
+          : hasSwitch ? '此处有换装事件，请逐外观检查'
+          : frozen && stableReceiptJson(frozen.visualSource) !== stableReceiptJson(source) ? '冻结动作使用独立画稿'
+          : character.bitmapSkins?.some(skin => skin.partId === part.partId) ? '保留像素绑定；请在蒙皮编辑器检查'
+          : characterAppearanceCandidateProblem(project, character, slot, replacement.id));
+        if (!blocked) {
+          const effect = planCharacterAppearance(project, { characterId: character.id,
+            scope: { kind: 'instance', shotId: shot.id, layerId: layer.id }, choices: [{ slot, assetId: replacement.id }] });
+          if (!effect.layerIds.includes(layer.id) || effect.retainedFrozenLayers || effect.legacyFaces.length) {
+            blocked = '此部件没有可独立采用的安全替代；原画保留';
+          } else {
+            assertCharacterAppearanceConfirmed(effect);
+            if (selectedForEdit(layer.id, part.partId)) {
+              changed.push(part.partId);
+              proposal.set(part.partId, effect);
+            }
+          }
+        }
+        rows.push({ ...owner, partId: part.partId, label: layer.name + ' / ' + (part.displayName ?? '部件 ' + (part.drawOrder + 1)), blocked });
+      }
+      if (changed.length) {
+        candidate = changed.length === 1 && candidate === project ? proposal.get(changed[0]!)!.project
+          : planCharacterAppearance(candidate, { characterId: character.id,
+            scope: { kind: 'instance', shotId: shot.id, layerId: layer.id },
+            choices: changed.map(partId => ({ slot: { kind: 'part', partId }, assetId: replacement.id })) }).project;
+      }
+    }
+  }
+  if (shotId && selected) {
+    const eligible = new Set(rows.filter(row => !row.blocked).map(row => key(row.layerId, row.partId)));
+    if ([...selected].some(id => !eligible.has(id))) throw new Error('部分指定位置已变化或不兼容；请重新检查影响。');
+  }
+  const covered = new Set(rows.map(row => row.shotId));
+  const referenceOnly = shotId ? [] : project.shots.flatMap(shot => !covered.has(shot.id) &&
+    projectShotAssetClosure(project, shot.id)?.assetIds.has(original.id) ? [{ shotId: shot.id, shotName: shot.name }] : []);
+  return { project: candidate, rows, referenceOnly, dimensions: { old: [original.width, original.height], new: [replacement.width, replacement.height] },
+    referenceCount: references?.length };
+}

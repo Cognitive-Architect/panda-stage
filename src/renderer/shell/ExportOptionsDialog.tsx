@@ -1,3 +1,4 @@
+import { withPresentationViewport } from '../../shared/export-output-profile';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport, type CompositionExportSelection } from '../../shared/composition-export';
@@ -58,6 +59,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [sequenceId, setSequenceId] = useState(project.activeEditorialSequenceId ?? project.editorialSequences?.[0]?.id ?? '');
   const [selectedSequenceRange, setSelectedSequenceRange] = useState(false);
   const [profileId, setProfileId] = useState('');
+  const selectedPresentation = project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.find(item => item.id === profileId);
+
   const previewProject = useMemo(() => {
     const view = deliveryProject(project, edition);
     return scopeMode === 'sequence' && sequenceId ? profileId ? projectEditorialPresentation(view, sequenceId, profileId).project : editorialView(view, sequenceId)
@@ -76,7 +79,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     ? projectShotStart + Math.min(playheadMs, Math.max(0, shot.durationMs - 1)) : 0);
   const [endMs, setEndMs] = useState(initialPreviewRange === 'shot' && shot ? projectShotStart + shot.durationMs : projectDuration);
   const [positionMs, setPositionMs] = useState(0);
-  const [output, setOutput] = useState<ExportOutputConfiguration>(() => {
+  const [freeOutput, setOutput] = useState<ExportOutputConfiguration>(() => {
     const defaults = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: project.width, height: project.height,
       fps: initial.videoOutput?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps };
     const editing = project.compositions?.find(row => row.id === editingCompositionId);
@@ -84,7 +87,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     return size ? { ...(exportOutputPreference.read() ?? defaults), width: Math.max(2, Math.ceil(size.width / 2) * 2),
       height: Math.max(2, Math.ceil(size.height / 2) * 2) } : exportOutputPreference.read() ?? defaults;
   });
-  const [webmAlpha, setWebmAlpha] = useState(output.transparent);
+  const output = withPresentationViewport(freeOutput, scopeMode === 'sequence' && sourceMode === 'normal' ? selectedPresentation : undefined);
+  const [webmAlpha, setWebmAlpha] = useState(freeOutput.transparent);
   const [filePrefix, setFilePrefix] = useState('frame');
   const [columns, setColumns] = useState<number | undefined>();
   const [trimAlpha, setTrimAlpha] = useState(true);
@@ -228,7 +232,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   function begin(enqueue = false, checkProduction = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
-    exportOutputPreference.write({ ...output, transparent: webmAlpha });
+    exportOutputPreference.write({ ...freeOutput, transparent: webmAlpha });
     if (chosen) onExport(preferences, sequence, scope, config, enqueue ? {} : undefined, checkProduction, chosen);
     else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested });
     else if (checkProduction) onExport(preferences, sequence, scope, config, undefined, true);
@@ -298,11 +302,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); setProfileId(''); }}>
           {project.editorialSequences?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        <label>包装规格<select value={profileId} onChange={event => {
-          const id = event.target.value; setProfileId(id);
-          const profile = project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.find(item => item.id === id);
-          if (profile) setOutput(state => ({ ...state, width: profile.width, height: profile.height, fit: profile.fit === 'cover' ? 'crop' : 'fit' }));
-        }}>
+        <label>包装规格<select value={profileId} onChange={event => setProfileId(event.target.value)}>
           <option value="">无额外包装</option>
           {project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.map(item =>
             <option key={item.id} value={item.id}>{item.name} · {item.width}×{item.height}</option>)}
@@ -319,9 +319,9 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         <button type="button" onClick={() => setEndMs(positionMs)}>设出点</button>
       </div>}
       <div className="export-options-range">
-        <label>宽度<input type="number" min={2} max={8192} value={output.width}
+        <label>宽度<input type="number" min={2} max={8192} value={output.width} disabled={scope.kind === 'sequence' && !!selectedPresentation}
           onChange={event => setOutput(value => ({ ...value, width: Number(event.target.value) }))} /></label>
-        <label>高度<input type="number" min={2} max={8192} value={output.height}
+        <label>高度<input type="number" min={2} max={8192} value={output.height} disabled={scope.kind === 'sequence' && !!selectedPresentation}
           onChange={event => setOutput(value => ({ ...value, height: Number(event.target.value) }))} /></label>
         <label>帧率<select value={output.fps} onChange={event =>
           setOutput(value => ({ ...value, fps: Number(event.target.value) as ExportOutputConfiguration['fps'] }))}>
@@ -329,12 +329,13 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
           {(gif ? [8, 12, 15, 24, 25, 30] : [8, 12, 15, 24, 25, 30, 48, 50, 60]).map(fps => <option key={fps} value={fps}>{fps} fps</option>)}
         </select></label>
       </div>
-      <label>画面适配<select value={output.fit} onChange={event => setOutput(value => ({ ...value, fit: event.target.value === 'crop' ? 'crop' : 'fit' }))}>
+      <label>画面适配<select value={output.fit} disabled={scope.kind === 'sequence' && !!selectedPresentation} onChange={event => setOutput(value => ({ ...value, fit: event.target.value === 'crop' ? 'crop' : 'fit' }))}>
         <option value="fit">完整适配</option><option value="crop">填充裁切</option>
       </select></label>
       {output.fit === 'crop' && output.width * project.height !== output.height * project.width && <label>
         {output.width * project.height < output.height * project.width ? '左右取景' : '上下取景'}
         <input type="range" min={0} max={100} value={Math.round(100 * (output.cropPosition ?? 0.5))}
+          disabled={scope.kind === 'sequence' && !!selectedPresentation}
           onChange={event => setOutput(value => ({ ...value, cropPosition: Number(event.target.value) / 100 }))} />
       </label>}
       {png ? <>

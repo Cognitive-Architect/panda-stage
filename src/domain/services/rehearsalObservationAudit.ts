@@ -1,0 +1,188 @@
+import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
+import { createCharacterPartAnimationClip } from '../character-part-animation';
+import type { EvaluatedLayer } from '../evaluate-shot-at-time';
+import type { Project } from '../models/project';
+import { effectDriverTime } from '../models/effectCue';
+import type { Shot } from '../models/shot';
+import { frameIndexForTimeMs } from '../timeline/frame-grid';
+import type { ObservationAnomaly } from './observationAnomalies';
+
+type Points = { x: number; y: number };
+type Range = RehearsalAuditReport['requested'];
+export type AuditSample = { frameIndex: number; shotTimeMs: number; anomalies: readonly ObservationAnomaly[];
+  layerIds: readonly string[]; truncated: boolean; support?: Points };
+export type AuditAudioClock = { kind: 'unavailable' } | { kind: 'checked'; frame: number; timeMs: number; clipId: string;
+  layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number };
+
+export function readAuditSupportPoint(project: Project, shot: Shot, layers: readonly EvaluatedLayer[],
+  input: NonNullable<RehearsalObservationAudit['fixedSupport']>): Points | undefined {
+  const authored = shot.layers.find(layer => layer.id === input.layerId);
+  if (authored?.source.kind !== 'character') return;
+  const standing = layers.find(layer => layer.id === input.layerId && layer.visible && layer.opacity > .01 &&
+    !layer.control && !layer.parentSpaceUnavailable && !layer.parentAttachmentFallback && layer.effectiveCameraSpace !== 'screen');
+  const bone = standing?.characterBonePose?.find(row => row.boneId === input.boneId);
+  if (!standing || !bone) return;
+  try {
+    const center = authored.shotMotion?.adaptiveBasis?.fixedCharacterCenter ??
+      createCharacterPartAnimationClip(project, shot.id, authored.id).adaptiveBasis.fixedCharacterCenter;
+    const { tx: x, ty: y } = multiplyAffineMatrices(characterEndEffectorLayerStageMatrix(standing, center), bone.world);
+    if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+  } catch {
+    // An unresolved source basis leaves this frame unchecked, not displaced.
+  }
+}
+
+export function rehearsalAuditRanges(frames: readonly number[]): Range[] {
+  const out: Range[] = [];
+  for (const frame of frames) {
+    const previous = out.at(-1);
+    if (previous?.endFrame === frame - 1) previous.endFrame = frame;
+    else out.push({ startFrame: frame, endFrame: frame });
+  }
+  return out;
+}
+
+export function readAuditAudioClock(shot: Shot, fps: number, input: NonNullable<RehearsalObservationAudit['contactSound']>): AuditAudioClock {
+  const cue = shot.effectCues?.find(row => row.id === input.cueId);
+  const clip = shot.audioClips.find(row => row.id === input.clipId);
+  if (!cue || !clip || !cue.audioClipIds.includes(clip.id) || clip.muted || clip.volume <= 0 || clip.startMs >= shot.durationMs)
+    return { kind: 'unavailable' };
+  const timeMs = effectDriverTime(shot, cue.driver);
+  if (timeMs === undefined || timeMs >= shot.durationMs) return { kind: 'unavailable' };
+  const markerId = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
+  const layerId = shot.timelineMarkers?.find(marker => marker.id === markerId)?.footContact?.layerId ?? cue.sourceLayerId;
+  return { kind: 'checked', frame: frameIndexForTimeMs(timeMs, fps), timeMs, clipId: clip.id, layerIds: layerId ? [layerId] : [],
+    actualOffsetMs: clip.startMs - timeMs, expectedOffsetMs: input.expectedOffsetMs,
+    toleranceMs: input.toleranceMs ?? Math.floor(500 / fps) };
+}
+
+/** First retained evidence per kind/object, independent of capture chunk or retry order. */
+export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, samples, rules, audioClock, soundtrack, noteSources }:
+{ shotId: string; requestedFrames: readonly number[]; finalShotFrame: number; samples: readonly AuditSample[];
+  rules: RehearsalObservationAudit; audioClock?: AuditAudioClock; soundtrack: boolean;
+  noteSources?: ReadonlySet<string> }): RehearsalAuditReport {
+  const received = new Map(samples.map(sample => [sample.frameIndex, sample]));
+  const startFrame = requestedFrames[0]!, endFrame = requestedFrames.at(-1)!;
+  const geometryIds = new Set(samples.flatMap(sample => sample.layerIds));
+  const found = new Map<string, RehearsalAuditFinding>();
+  const note = (key: string, item: RehearsalAuditFinding) => { if (!found.has(key)) found.set(key, item); };
+  let geometryComplete = true;
+  let supportCertain = true;
+  let anchor: Points | undefined;
+  const uncheckedSupport: number[] = [];
+  for (const frame of requestedFrames) {
+    const sample = received.get(frame);
+    if (!sample || sample.truncated) geometryComplete = false;
+    for (const anomaly of sample?.anomalies ?? []) {
+      const key = [anomaly.code, ...[...anomaly.layerIds].sort()].join(':');
+      note(key, { code: anomaly.code, evidence: 'geometry', frame, timeMs: sample!.shotTimeMs,
+        layerIds: [...anomaly.layerIds], message: anomaly.message, firstCertainInRange: geometryComplete });
+    }
+    const rule = rules.fixedSupport;
+    if (!rule || frame < rule.startFrame || frame > rule.endFrame) continue;
+    const exception = rules.intentionalSlide;
+    if (exception && exception.layerId === rule.layerId && frame >= exception.startFrame && frame <= exception.endFrame) {
+      // A following intentional slide can establish a new plant, never compare
+      // the next segment against its pre-slide coordinate.
+      anchor = undefined;
+      continue;
+    }
+    if (!sample?.support) { supportCertain = false; uncheckedSupport.push(frame); continue; }
+    anchor ??= sample.support;
+    const distance = Math.hypot(sample.support.x - anchor.x, sample.support.y - anchor.y);
+    if (distance > (rule.tolerance ?? 2)) note('support:' + rule.layerId, {
+      code: 'support-drift', evidence: 'world-support', frame, timeMs: sample.shotTimeMs,
+      layerIds: [rule.layerId], message: 'Fixed ground check: the selected bone moved in stage-world space.',
+      firstCertainInRange: supportCertain && rule.startFrame >= startFrame, distance,
+    });
+  }
+  const clock = audioClock?.kind === 'checked' ? audioClock : undefined;
+  const soundClock = !rules.contactSound ? 'not-requested' : !clock ? 'unavailable'
+    : clock.frame < startFrame || clock.frame > endFrame ? 'out-of-range' : 'checked';
+  if (clock && soundClock === 'checked' && Math.abs(clock.actualOffsetMs - clock.expectedOffsetMs) > clock.toleranceMs) {
+    note('clock:' + clock.clipId, { code: 'contact-sound-clock', evidence: 'authored-clock', frame: clock.frame, timeMs: clock.timeMs,
+      clipId: clock.clipId, layerIds: clock.layerIds, message: 'Authored sound start differs from the requested contact offset; not a listening result.',
+      firstCertainInRange: true, actualOffsetMs: clock.actualOffsetMs, expectedOffsetMs: clock.expectedOffsetMs });
+  }
+  const all = [...found.values()].sort((a, b) => a.frame - b.frame);
+  return { shotId, requested: { startFrame, endFrame },
+    outsideSelection: [...(startFrame > 0 ? [{ startFrame: 0, endFrame: startFrame - 1 }] : []),
+      ...(endFrame < finalShotFrame ? [{ startFrame: endFrame + 1, endFrame: finalShotFrame }] : [])],
+    retainedFrames: rehearsalAuditRanges(requestedFrames.filter(frame => received.has(frame))),
+    missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
+    geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
+    supportUnchecked: rehearsalAuditRanges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
+    findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),
+    authoredNotes: (rules.notes ?? []).map(note => {
+      const sample = received.get(note.frame);
+      return { ...note, retainedFrame: !!sample, ...(sample ? { timeMs: sample.shotTimeMs } : {}),
+        ...(note.source ? { sourceStatus: sample && noteSources?.has(auditNoteSourceKey(note.frame, note.source, note.layerId))
+          ? 'resolved' as const : 'unavailable' as const } : {}) };
+    }),
+  };
+}
+
+/** Shared source identity, not coincident wording or a nearest-frame guess.
+ * Unbound human notes stay separate, as do unproved pairwise causes. */
+export function groupRehearsalAuditSources(
+  rows: readonly { id: string; label: string; audit?: RehearsalAuditReport }[],
+  rules: RehearsalObservationAudit,
+) {
+  const groups = new Map<string, RehearsalAuditGroup>();
+  for (const { id: candidateId, label, audit } of rows) {
+    if (!audit) continue;
+    const coverage = { outsideSelection: audit.outsideSelection, missingFrames: audit.missingFrames, supportUnchecked: audit.supportUnchecked };
+    const append = (key: string, metadata: Pick<RehearsalAuditGroup, 'kind' | 'boneId' | 'clipId'>,
+      entry: RehearsalAuditGroup['entries'][number]) => {
+      const id = audit.shotId + ':' + key;
+      const group: RehearsalAuditGroup = groups.get(id) ?? { id, shotId: audit.shotId, ...metadata, entries: [] };
+      group.entries.push(entry);
+      groups.set(id, group);
+    };
+    for (const finding of audit.findings) {
+      const { frame, timeMs, layerIds, clipId, message, code } = finding;
+      const fixed = code === 'support-drift' && layerIds[0] === rules.fixedSupport?.layerId ? rules.fixedSupport : undefined;
+      const sound = clipId && clipId === rules.contactSound?.clipId ? rules.contactSound : undefined;
+      const key = fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
+        : sound ? 'sound:' + sound.cueId + ':' + sound.clipId
+        : layerIds.length ? 'layer:' + code + ':' + [...layerIds].sort().join(':')
+        : 'unknown:' + candidateId + ':' + code + ':' + frame;
+      append(key, { kind: fixed ? 'support' : sound ? 'sound' : 'layer', boneId: fixed?.boneId, clipId: sound?.clipId },
+        { candidateId, label, frame, timeMs, layerIds, retained: audit.retainedFrames.some(range =>
+          frame >= range.startFrame && frame <= range.endFrame), ...coverage, message });
+    }
+    for (const [index, note] of audit.authoredNotes.entries()) {
+      const layerIds = note.layerId ? [note.layerId] : [];
+      // A category and object (even at the same beat) do not prove a shared cause.
+      append('note:' + candidateId + ':' + index,
+        { kind: 'note' }, { candidateId, label, timeMs: note.timeMs, frame: note.frame, layerIds,
+          retained: note.retainedFrame && (!note.source || note.sourceStatus === 'resolved'),
+          ...(note.source && note.sourceStatus === 'resolved' && { source: note.source }), ...coverage, message: note.text });
+    }
+  }
+  return [...groups.values()].sort((left, right) => right.entries.length - left.entries.length ||
+    Math.min(...left.entries.map(row => row.frame)) - Math.min(...right.entries.map(row => row.frame)));
+}
+
+export const auditNoteSourceKey = (frame: number, source: AuthoredReviewSource, layerId?: string) => JSON.stringify([frame, source.kind, source.id, layerId]);
+
+/** Source locations are exact candidate-native objects, never selected by
+ * display names or a nearest position. Zero-length markers are exact points. */
+export function matchesAuditNoteSource(shot: Shot, timeMs: number, source: AuthoredReviewSource, layerId?: string): boolean {
+  if (timeMs >= shot.durationMs || layerId && !shot.layers.some(row => row.id === layerId)) return false;
+  const active = (row: { startMs: number; endMs: number }) =>
+    row.startMs === row.endMs ? timeMs === row.startMs : row.startMs <= timeMs && timeMs < row.endMs;
+  switch (source.kind) {
+    case 'dialogue': return shot.dialogues.some(row => row.id === source.id && active(row) &&
+      (!layerId || row.speakerLayerId === layerId));
+    case 'audio-clip': return shot.audioClips.some(row => row.id === source.id && active(row) &&
+      (!layerId || shot.effectCues?.some(cue => cue.audioClipIds.includes(row.id) && cue.sourceLayerId === layerId)));
+    case 'timeline-event': return shot.timelineEvents.some(row => row.id === source.id && active(row) &&
+      (!layerId || row.layerId === layerId));
+    case 'marker': return !!shot.timelineMarkers?.some(row => row.id === source.id && row.timeMs === timeMs &&
+      (!layerId || row.footContact?.layerId === layerId));
+  }
+}

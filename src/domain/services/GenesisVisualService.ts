@@ -1,10 +1,11 @@
+import { stageLocalProp } from './LocalPropService';
 import type { GenesisVisualArt, GenesisVisualEdit } from '../../shared/genesis-visual-api';
 import { GENESIS_BACKGROUNDS } from '../scene/genesisSceneNeeds';
 import { ProjectSchema, type Project } from '../models/project';
 import type { ImageAsset } from '../models/asset';
 import type { Layer } from '../models/layer';
 import { defaultLayerVisualEffects } from '../models/layerVisualEffects';
-import { LayerService } from './LayerService';
+import { LayerService, isReservedLayerExpressionAsset } from './LayerService';
 
 export const genesisVisualNames: Record<GenesisVisualArt['style'], string> = {
   '排练室': '排练室', '草地': '草地', '夜色': '夜色', '圆凳': '圆凳', '方箱': '方箱',
@@ -28,10 +29,15 @@ function generatedGlow(art: GenesisVisualArt, previous?: Layer['visualEffects'])
 }
 
 export function planGenesisVisual(
-  project: Project, edit: GenesisVisualEdit, image?: ImageAsset, id?: string,
+  project: Project, edit: GenesisVisualEdit, image?: ImageAsset, id?: string, repair?: ImageAsset,
 ): { project: Project; layer: Layer; note?: string } {
   const shot = project.shots.find(({ id }) => id === edit.shotId);
   if (!shot) throw new Error('镜头已不存在。');
+  if (edit.kind === 'prop-external-review') throw new Error('外制范围核对不写入工程。');
+  if (edit.kind === 'prop-cutout') {
+    if (!id || !image || !repair) throw new Error('缺少道具或修补底图。');
+    return stageLocalProp(project, edit, image, repair, id);
+  }
   const service = new LayerService(id ? { createId: () => id } : undefined);
   if (edit.kind === 'create') {
     if (!image || !project.assets.some(asset => asset.id === image.id)) throw new Error('生成来源不可用。');
@@ -51,6 +57,11 @@ export function planGenesisVisual(
   const layer = shot.layers.find(({ id }) => id === edit.layerId);
   if (!layer || layer.source.kind !== 'asset') throw new Error('请选择普通图片图层。');
   if (layer.locked) throw new Error('请先解锁图层。');
+  if (edit.kind === 'prop-placeholder') {
+    if (!layer.localProp || !image || image.width !== layer.localProp.crop.width || image.height !== layer.localProp.crop.height)
+      throw new Error('缺少对应原位登记的占位图。');
+    return replaceLayer(project, shot.id, { ...layer, source: { kind: 'asset', assetId: image.id }, visualPlaceholder: true });
+  }
   if (edit.kind === 'finish') {
     if (!layer.visualPlaceholder) throw new Error('此图层不是主动占位。');
     return replaceLayer(project, shot.id, { ...layer, visualPlaceholder: undefined });
@@ -60,8 +71,7 @@ export function planGenesisVisual(
   const newId = edit.kind === 'replace' ? edit.assetId : image?.id;
   const replacement = project.assets.find(asset => asset.id === newId);
   if (replacement?.kind !== 'image') throw new Error('请选择工程中可用的图片。');
-  if (project.characters.some(role => role.mode !== 'adaptive-parts' &&
-    role.expressions.some(expression => expression.assetId === replacement.id))) {
+  if (isReservedLayerExpressionAsset(project, replacement.id)) {
     throw new Error('此图片由角色表情使用，请选择普通视觉素材。');
   }
   // Mesh coordinates are authored in original image pixels. Never silently drop

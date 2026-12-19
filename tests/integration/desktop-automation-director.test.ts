@@ -93,7 +93,7 @@ it('uses an authenticated receipt to reverse one of three units after a native P
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir, appVersion: 'test',
-    frameObservation: { readReviewStill, reviewComparison: () => undefined, requestSaved: vi.fn(), has: () => false, request: vi.fn(), inspect: vi.fn(), whenSettled: () => undefined },
+    frameObservation: { readReviewStill, readSavedStill: async () => undefined, reviewComparison: () => undefined, requestSaved: vi.fn(), has: () => false, request: vi.fn(), inspect: vi.fn(), whenSettled: () => undefined },
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const root = path.join(dir, 'story.pandastage');

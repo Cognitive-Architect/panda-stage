@@ -1,3 +1,4 @@
+import { SeriesAudioBusSchema } from './series-audio-delivery';
 import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
 import type { Project } from '../domain';
@@ -424,6 +425,8 @@ export const ExportPreparationCandidateSchema = z
         targetIdentity: ExportOutputTargetIdentitySchema.nullable(),
       })
       .strict(),
+    mediaScope: z.literal('audio-only').optional(),
+    audioBus: SeriesAudioBusSchema.optional(),
     mediaManifest: z
       .array(ExportPreparationMediaManifestEntrySchema)
       .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries),

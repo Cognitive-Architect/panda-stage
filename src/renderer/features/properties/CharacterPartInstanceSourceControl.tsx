@@ -1,3 +1,4 @@
+import { PartSourceEvidenceDetails } from '../assets/PartSourceEvidenceDetails';
 import './character-part-attachment.css';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Replace, RotateCcw, Trash2 } from 'lucide-react';
@@ -154,6 +155,10 @@ export function CharacterPartInstanceSourceControl({
         <span title={sourceName}>当前：{sourceName}{currentPointId ? ' · 此帧有换件点' : activeKind === 'source' ? ' · 沿用换件' : ''}</span>
         {activeKind === 'source' && <span title={baseName}>基础：{baseName ?? '素材不可用'}</span>}
       </div>}
+      {activeKind === 'source' && baseName && (source.kind !== baseSource.kind ||
+        (source.kind === 'image' && baseSource.kind === 'image' && source.assetId !== baseSource.assetId) ||
+        (source.kind === 'fla-graphic' && baseSource.kind === 'fla-graphic' && source.animationId !== baseSource.animationId)) &&
+        baseSource.kind === 'image' && <PartSourceEvidenceDetails project={project} projectRoot={projectRoot} source={baseSource} />}
       <div className="fla-subtree-action-row">
         <label className="part-attachment-write-target">写入 <select aria-label="部件素材写入目标" value={writeTarget} disabled={disabled || busy}
           onChange={event => {

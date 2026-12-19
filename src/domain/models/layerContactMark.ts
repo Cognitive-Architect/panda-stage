@@ -8,7 +8,8 @@ export const LayerContactMarkSchema = z.strictObject({
   start: LayerContactPointSchema, end: LayerContactPointSchema.optional(),
 }).refine(mark => mark.kind === 'ground' || mark.kind === 'seat'
   ? !!mark.end && Math.hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) >= 1
-  : mark.end === undefined, 'Draw two distinct endpoints for a support line; hinges and grips use one point.');
+  : !mark.end || Math.hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) >= 1,
+'Two-point contact marks need distinct endpoints; ground and seat marks require a line.');
 export const LayerContactMarksSchema = z.array(LayerContactMarkSchema).max(32)
   .refine(marks => new Set(marks.map(mark => mark.id)).size === marks.length, 'Duplicate contact mark ID.');
 export type LayerContactMark = z.infer<typeof LayerContactMarkSchema>;

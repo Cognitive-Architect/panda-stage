@@ -139,9 +139,9 @@ export function decodePngBufferToRgba(buffer: Buffer): RgbaImageData {
     throw new Error(`Unsupported PNG color type ${colorType}.`);
   }
 
-  const inflated = inflateSync(Buffer.concat(idatChunks));
   const bpp = channels;
   const stride = width * bpp;
+  const inflated = inflateSync(Buffer.concat(idatChunks), { maxOutputLength: (stride + 1) * height });
   if (inflated.length < (stride + 1) * height) {
     throw new Error('Truncated PNG IDAT payload.');
   }

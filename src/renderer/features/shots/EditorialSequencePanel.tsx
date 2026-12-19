@@ -1,3 +1,6 @@
+import { VerticalCutPanel } from './VerticalCutPanel';
+import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
+import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
@@ -96,22 +99,35 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
                 const offset = Number(event.target.value);
                 if (offset !== (row.dialogueOffsetMs ?? 0)) change({ dialogueOffsetMs: offset });
               }} /></label>
-            <label>演法<select value={row.takeId ?? ''} onChange={event => change({ takeId: event.target.value || undefined })}>
+            <label>演法<select value={row.takeId ?? ''} onChange={event => change({ takeId: event.target.value || undefined, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined })}>
               <option value="">镜头当前演法</option>
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
             </select></label>
+            <details><summary>选版留档</summary>
+            <label>{row.takeId ? '选版理由' : '出镜说明（不绑定当前演法）'}<input maxLength={240} key={row.selectionReason ?? ''} defaultValue={row.selectionReason ?? ''}
+              onBlur={event => { const note = event.currentTarget.value.trim() || undefined; if (note !== row.selectionReason) change({ selectionReason: note, selectionReasonTakeId: note ? row.takeId : undefined }); }} /></label>
+            <label>排练留档编号<input disabled={!row.takeId} title={row.takeId ? undefined : '先指定演法再关联排练留档'} maxLength={36} key={row.rehearsalDraft?.draftId ?? ''} defaultValue={row.rehearsalDraft?.draftId ?? ''}
+              onBlur={event => {
+                const draftId = event.currentTarget.value.trim();
+                if (row.takeId && draftId !== (row.rehearsalDraft?.draftId ?? ''))
+                  change({ rehearsalDraft: draftId ? { draftId, takeId: row.takeId } : undefined });
+              }} /></label>
+            </details>
             <button type="button" disabled={index === 0} onClick={() => move(index - 1)}>前移</button>
             <button type="button" disabled={index + 1 === active.occurrences.length} onClick={() => move(index + 1)}>后移</button>
             <button type="button" onClick={() => catchEdit(model => replaceEditorialOccurrences(model, active.id,
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
+        <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}
           saveCaptions={cues => catchEdit(model => saveSequenceSubtitles(model, active.id, cues), '保存作品字幕')}
           saveProfile={profile => catchEdit(model => saveSequencePresentation(model, active.id, profile), '保存交付包装')} />
         <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
           save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
+        <EditorialRevealPanel key={`reveal:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <p>作品时长 {clock.durationMs}ms{active.range && ` · 选区 ${active.range.startMs}–${active.range.endMs}ms`}</p>
         <label>作品时间（毫秒）<input type="number" min={0} max={clock.durationMs} value={position} onChange={event => setPosition(event.target.value)} /></label>
         <button type="button" disabled={!active.occurrences.length} onClick={() => {

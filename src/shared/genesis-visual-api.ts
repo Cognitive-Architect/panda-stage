@@ -1,3 +1,5 @@
+import { CompositionCropSchema } from '../domain/models/compositionCrop';
+import { SourceVersionSchema } from '../domain/models/localProp';
 import { z } from 'zod';
 import { GENESIS_BACKGROUNDS, GENESIS_PROPS } from '../domain/scene/genesisSceneNeeds';
 import { ProjectSchema } from '../domain/models/project';
@@ -9,19 +11,46 @@ export const GenesisVisualArtSchema = z.strictObject({
   color: Color.optional(),
   size: z.number().int().min(16).max(512).optional(),
 });
+const CropSource = { backgroundLayerId: z.uuid(), sourceVersion: SourceVersionSchema, crop: CompositionCropSchema };
+const ExternalBounds = z.strictObject({ allowedCrop: CompositionCropSchema, currency: z.string().regex(/^[A-Z]{3}$/u),
+  maxCostMinor: z.int().nonnegative().max(1_000_000_000), maxAttempts: z.int().min(1).max(32) });
 const Scope = { shotId: z.uuid() };
 export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('create'), ...Scope, art: GenesisVisualArtSchema, placeholder: z.boolean() }),
   z.strictObject({ kind: z.literal('restyle'), ...Scope, layerId: z.uuid(), art: GenesisVisualArtSchema }),
   z.strictObject({ kind: z.literal('replace'), ...Scope, layerId: z.uuid(), assetId: z.uuid(), keepPlaceholder: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('finish'), ...Scope, layerId: z.uuid() }),
+  z.strictObject({ kind: z.literal('prop-cutout'), ...Scope, ...CropSource,
+    foreground: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('crop') }),
+      z.strictObject({ kind: z.literal('placeholder'), color: Color }),
+      z.strictObject({ kind: z.literal('imported'), assetId: z.uuid() }),
+    ]),
+    repair: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('color-fill'), color: Color }),
+      z.strictObject({ kind: z.literal('clean-plate'), assetId: z.uuid() }),
+    ]),
+  }),
+  z.strictObject({ kind: z.literal('prop-placeholder'), ...Scope, layerId: z.uuid(), color: Color }),
+  z.strictObject({ kind: z.literal('prop-external-review'), ...Scope, ...CropSource, propLayerId: z.uuid().optional(),
+    bounds: ExternalBounds.optional(),
+    requested: z.strictObject({ currency: z.string().regex(/^[A-Z]{3}$/u), costMinor: z.int().nonnegative().max(1_000_000_000),
+      attempts: z.int().min(1).max(32) }).optional() }),
 ]);
+export const PropExternalReviewSchema = z.strictObject({
+  status: z.enum(['permission-required', 'scope-exceeded', 'unavailable']), called: z.literal(false),
+  approvedRange: CompositionCropSchema.optional(),
+  requested: z.strictObject({ currency: z.string(), costMinor: z.int().nonnegative(), attempts: z.int().positive() }).optional(),
+  limits: ExternalBounds.optional(),
+  reason: z.string(),
+});
+export type PropExternalReview = z.infer<typeof PropExternalReviewSchema>;
 const Session = AssetImportProjectRequestSchema.extend({ openInstanceId: z.number().int().positive() });
 const Failure = z.strictObject({ ok: z.literal(false), message: z.string(), uncertain: z.boolean().optional() });
 export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisualEditSchema }).strict();
 export const GenesisVisualCommitRequestSchema = Session.extend({ token: z.uuid(), checkOnly: z.boolean().optional() }).strict();
 export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
-  ok: z.literal(true), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, note: z.string().optional(),
+  ok: z.literal(true), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),
 })]);
 export const GenesisVisualCommitResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
   ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(),

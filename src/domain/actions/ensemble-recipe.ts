@@ -1,3 +1,5 @@
+import { planEnsembleExchangeRun } from './ensemble-exchange';
+import { applyEnsemblePartnerTargets } from './ensemble-reference';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE, LAYER_ANCHOR } from '../constants';
 import { applyCharacterActionEventSourceMapping } from '../services/CharacterActionCopyService';
 import { applyUniversalMotionRetarget } from '../services/UniversalMotionService';
@@ -7,7 +9,7 @@ import { actionRecipeBindingOptions, applyActionRecipe } from './action-recipe';
 import { ACTION_PRESET_BY_ID } from './ActionPreset';
 import { applyPresetEvents } from './applyPresetEvents';
 import { createPresetEvents } from './createPresetEvents';
-import { EnsembleRecipeRunSchema, type EnsembleRecipe, type EnsembleRecipeRun, type EnsembleRecipeStep } from '../models/actionRecipe';
+import { EnsembleRecipeRunSchema, type EnsembleRecipe, type EnsembleRecipeRun, type EnsembleRecipeRunInput, type EnsembleRecipeStep } from '../models/actionRecipe';
 import type { EffectDriver } from '../models/effectCue';
 import type { Project } from '../models/project';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -72,7 +74,29 @@ export function ensembleRecipeTimeRange(ensemble: EnsembleRecipe, startMs: numbe
   };
 }
 
-export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
+export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRunInput) {
+  const run = EnsembleRecipeRunSchema.parse(raw);
+  const recipe = project.actionRecipes?.find(row => row.id === run.recipeId);
+  if (recipe?.ensemble?.exchange) {
+    const ensemble = recipe.ensemble;
+    if (!run.exchange) throw new Error('此配方需选择完整争抢或只借停顿与切镜。');
+    const result = planEnsembleExchangeRun(project, run, ensemble, () => {
+      const { exchange: ignored, ...generic } = ensemble;
+      void ignored;
+      return applyNativeEnsembleRecipe({
+        ...project, actionRecipes: project.actionRecipes?.map(row => row.id === recipe.id ? { ...row, ensemble: generic } : row),
+      }, run);
+    });
+    return { project: { ...result.project, actionRecipes: project.actionRecipes }, applied: 1,
+      slots: ensemble.roles.map(role => ({ ...role, layerId: run.slotBindings[role.id] ?? undefined,
+        layerName: project.shots.find(row => row.id === run.shotId)?.layers.find(layer => layer.id === run.slotBindings[role.id])?.name })),
+      steps: [], warnings: [], referenceTargets: undefined, exchangeReceipt: result.receipt };
+  }
+  if (run.exchange) throw new Error('此配方没有争抢节拍，不能把一般素材当成接触演法。');
+  return { ...applyNativeEnsembleRecipe(project, run), exchangeReceipt: undefined };
+}
+
+function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const options = EnsembleRecipeRunSchema.parse(raw);
   const { shotId, startMs, tempo, strength, spacing } = options;
   const shot = shots(project, shotId);
@@ -80,6 +104,7 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   if (!shot || !recipe?.ensemble || startMs >= shot.durationMs) throw new Error('请选择镜头内的多人配方和起点。');
   const ensemble = recipe.ensemble;
   const slots = ensemble.roles.map(role => {
+    if (ensemble.reference?.primarySlot && role.id !== ensemble.reference.primarySlot && role.kind === 'actor') return { ...role, layerId: undefined, layerName: undefined };
     const layer = shot.layers.find(row => row.id === options.slotBindings[role.id] && row.id !== shot.backgroundLayerId && !row.locked);
     const resolved = layer && (role.kind === 'actor' ? layer.source.kind === 'character' : layer.source.kind !== 'character' && layer.source.kind !== 'control')
       ? layer : undefined;
@@ -103,7 +128,8 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const retargetWarnings: string[] = [];
   const cameraKeysByStep = new Map<string, number[]>();
   const parentKeysByStep = new Map<string, Array<{ layerId: string; timeMs: number }>>();
-  const originLayerId = slots.find(row => row.kind === 'actor' && row.layerId)?.layerId;
+  const originSlot = slots.find(row => row.kind === 'actor' && row.layerId);
+  const originLayerId = originSlot?.layerId;
   const originating = evaluateShotAtTime(shot, startMs, project).layers.find(row => row.id === originLayerId);
   const origin = originating ? evaluatedLayerWorldMatrix(originating) : { tx: project.width / 2, ty: project.height / 2 };
   const layers = new LayerService();
@@ -129,8 +155,8 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
         case 'preset': {
           const parameters = { ...step.parameters };
           if (step.relativeTarget && step.presetId === 'move-to') {
-            parameters.targetX = origin.tx + ((slot.offset?.x ?? 0) + step.relativeTarget.x) * spacing;
-            parameters.targetY = origin.ty + ((slot.offset?.y ?? 0) + step.relativeTarget.y) * spacing;
+            parameters.targetX = origin.tx + ((slot.offset?.x ?? 0) - (originSlot?.offset?.x ?? 0) + step.relativeTarget.x) * spacing;
+            parameters.targetY = origin.ty + ((slot.offset?.y ?? 0) - (originSlot?.offset?.y ?? 0) + step.relativeTarget.y) * spacing;
           }
           if (parameters.amplitudeX !== undefined) parameters.amplitudeX *= strength;
           if (parameters.amplitudeY !== undefined) parameters.amplitudeY *= strength;
@@ -303,5 +329,10 @@ export function applyEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
       eventIds, audioClipIds, dialogueIds, cameraKeyTimes, parentKeys }).project; }
     catch (error) { warnings.push(`${marker.label}：${error instanceof Error ? error.message : '未绑定联动。'}`); }
   }
-  return { project: applied.length ? draft : project, slots, steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []), warnings, applied: applied.length };
+  const reference = ensemble.reference;
+  const partner = applied.length && reference?.primarySlot && applyEnsemblePartnerTargets(draft, shots(draft, shotId), reference, startMs, project.fps,
+    tempo, spacing, assigned.get(reference.primarySlot)?.layerId, new Map(ensemble.roles.filter(role => role.kind === 'actor').map(role => [role.id, role.label])));
+  return { project: applied.length ? (partner ? partner.project : draft) : project, slots,
+    steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []),
+    warnings: partner ? [...warnings, ...partner.warnings] : warnings, applied: applied.length, ...(partner ? { referenceTargets: partner.targets } : {}) };
 }

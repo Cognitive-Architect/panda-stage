@@ -90,6 +90,7 @@
     "@noble/hashes": "1.4.0",
     "@radix-ui/react-context-menu": "2.2.16",
     "@radix-ui/react-dropdown-menu": "2.1.16",
+    "ag-psd": "34.2.3",
     "dockview-react": "8.10.0",
     "earcut": "^3.2.4",
     "jszip": "3.10.1",

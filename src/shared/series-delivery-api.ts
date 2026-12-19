@@ -1,16 +1,30 @@
 import { z } from 'zod';
+import { SeriesAudioDeliveryActionSchema, SeriesAudioSpecSchema } from './series-audio-delivery';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
 
 const Id = z.uuid();
+const Revision = z.string().regex(/^[a-f0-9]{64}$/u);
 const Path = z.string().trim().min(1).max(4096);
+const Approval = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('rough-cut') }),
+  z.strictObject({ kind: z.literal('master'), approved: z.literal(true) }),
+]);
+const ReviewEvidence = z.strictObject({
+  status: z.enum(['known-gaps', 'unverified']),
+  silentDialogues: z.number().int().nonnegative(),
+  placeholderActors: z.number().int().nonnegative(),
+  // A scoped model inspection cannot certify appearance, sound quality or human approval.
+  audition: z.literal('unverified'),
+});
 export const SeriesDeliveryPresetSchema = z.strictObject({
   id: Id, label: z.string().trim().min(1).max(90),
   format: z.enum(['mp4', 'webm', 'gif']),
   output: ExportOutputConfigurationSchema,
-  profileId: Id.optional(),
+  profileId: Id.optional(), approval: Approval.optional(),
 });
 export const SeriesDeliverySourceSchema = z.strictObject({
   projectRoot: Path, projectId: Id, expectedUpdatedAt: z.string().min(1).max(80),
+  expectedSourceSignature: Revision.optional(),
   sequenceId: Id.optional(), selectedRange: z.boolean().optional(),
   presets: z.array(SeriesDeliveryPresetSchema).min(1).max(8)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length, '同一个源不能重复提交同一规格。'),
@@ -29,6 +43,8 @@ export const SeriesDeliveryTagSchema = z.strictObject({
   productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
   output: ExportOutputConfigurationSchema,
   libraryVersions: z.array(Id).max(256),
+  approval: Approval.optional(), review: ReviewEvidence.optional(),
+  audioStem: SeriesAudioSpecSchema.optional(),
   mediaFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 });
 export const SeriesRetargetSchema = z.strictObject({
@@ -38,10 +54,15 @@ export const SeriesRetargetSchema = z.strictObject({
 });
 export type SeriesRetarget = z.infer<typeof SeriesRetargetSchema>;
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
+  SeriesAudioDeliveryActionSchema,
   z.strictObject({ kind: z.literal('list-source'), root: Path }),
   z.strictObject({ kind: z.literal('preview'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
-  z.strictObject({ kind: z.literal('status'), batchId: Id }),
+  z.strictObject({ kind: z.literal('status'), batchId: Id, offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(100).optional() }),
+  z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id }),
+  z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
+  z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
   z.strictObject({ kind: z.literal('otio.bake'), jobId: Id, projectRoot: Path, projectId: Id,
     expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),

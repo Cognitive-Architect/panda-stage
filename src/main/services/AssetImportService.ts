@@ -37,6 +37,7 @@ import { ProjectService } from './ProjectService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FlaNativeVideoProbe } from './fla-native-video-probe';
 import type { AudioMetadataProbe } from './AssetMetadataService';
+import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 
 const IMPORT_AUDIO_PROBE_BUDGET_MS = 5_000;
 
@@ -83,6 +84,10 @@ export interface AssetImportCompletion {
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
   restoreAssetId?: string;
+  /** Internal derived media must establish its own identity, even for identical bytes. */
+  freshImageIds?: true;
+  /** One trusted source tuple per image selected via cross-project appearance. */
+  imageSourceOrigins?: readonly NonNullable<ReturnType<typeof imageSourceIdentity>>[];
   settleRecoveredSave(project: Project): boolean;
   apply(project: Project, results: readonly AssetImportResult[]): Project | Promise<Project>;
 }
@@ -287,12 +292,15 @@ export class AssetImportService {
                 throw new Error('该创建操作已写入项目，请重新打开项目核对。');
               }
             }
-            const duplicates = await this.indexExistingDuplicates(
+            const scopedImageIdentity = !!completion?.imageSourceOrigins;
+            const installed = scopedImageIdentity ? new Set(baseProject.libraryInstallations?.map(row => row.targetId)) : undefined;
+            const duplicates = completion?.freshImageIds ? new Map<string, Asset>() : await this.indexExistingDuplicates(
               transaction.projectRoot,
               completion
                 ? baseProject.assets.filter(asset => asset.kind === 'image' &&
-                    (!asset.sha256 || completion.imageHashes.has(asset.sha256)))
+                    (!asset.sha256 || completion.imageHashes.has(asset.sha256)) && !installed?.has(asset.id))
                 : baseProject.assets,
+              scopedImageIdentity ? baseProject.id : undefined,
             );
             const occupiedNames = new Set(
               (completion ? [...diskProject.assets, ...baseProject.assets] : baseProject.assets).map((asset) =>
@@ -302,7 +310,7 @@ export class AssetImportService {
             const results: AssetImportResult[] = [];
 
             let audioProbeSignal: AbortSignal | undefined;
-            for (const candidate of request.candidates) {
+            for (const [index, candidate] of request.candidates.entries()) {
               const sourceName = this.sourceName(candidate.sourcePath);
               const version = candidate.expectedSourceVersion;
               const referenceRange = candidate.referenceRange ?? request.referenceRange;
@@ -400,9 +408,15 @@ export class AssetImportService {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
               }
-              const duplicateKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
+              const origin = completion?.imageSourceOrigins?.[index];
+              if (scopedImageIdentity && (!origin || inspected.kind !== 'image' || origin.version !== sha256)) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
+                throw new Error('来源图片与已核对的工程来源不符，未换源。');
+              }
+              const rawKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
+              const duplicateKey = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
               const duplicate = duplicates.get(duplicateKey);
-              if (duplicate && !restoreTarget) {
+              if (duplicate && !restoreTarget && !(completion?.freshImageIds && inspected.kind === 'image')) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 results.push({
                   sourceName,
@@ -533,7 +547,7 @@ export class AssetImportService {
                   }
                 }
               }
-              const asset = this.createAsset(
+              const created = this.createAsset(
                 copiedMedia,
                 sourceName,
                 targetFileName,
@@ -542,6 +556,7 @@ export class AssetImportService {
                 derivedOriginFormat,
                 video,
               );
+              const asset: Asset = origin && created.kind === 'image' ? { ...created, importedImageOrigin: origin } : created;
               const resultIndex = results.length;
               results.push({
                 sourceName,
@@ -729,6 +744,7 @@ export class AssetImportService {
   private async indexExistingDuplicates(
     projectRoot: string,
     assets: Asset[],
+    sourceProjectId?: string,
   ): Promise<Map<string, Asset>> {
     const duplicates = new Map<string, Asset>();
     for (const asset of assets) {
@@ -745,8 +761,12 @@ export class AssetImportService {
         // Video timing (including the selected window) is pinned to the verified bytes.
         // Changed or missing copies must not reuse that timing or masquerade as duplicates.
         if (asset.kind === 'video' && asset.sha256 !== sha256) continue;
-        const key = assetDeduplicationKey(sha256, asset.kind,
+        const rawKey = assetDeduplicationKey(sha256, asset.kind,
           asset.kind === 'video' ? asset.videoTiming.referenceRange : undefined);
+        const origin = sourceProjectId && asset.kind === 'image' && asset.sha256 === sha256
+          ? imageSourceIdentity(sourceProjectId, asset, sha256) : undefined;
+        if (sourceProjectId && !origin) continue;
+        const key = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
         if (asset.kind !== 'video' || !duplicates.has(key)) duplicates.set(key, asset);
       } catch {
         // A broken existing reference must not be treated as a duplicate.

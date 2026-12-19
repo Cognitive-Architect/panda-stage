@@ -323,6 +323,9 @@ function visitAssetReferences(project: Project, register: RegisterReference, onl
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
+    if (layer.localProp) add(layer.localProp.sourceAssetId, {
+      kind: 'shot-layer', path: `${layerPath}.localProp.sourceAssetId`, label: `${label}的独立道具原图“${layer.name}”`,
+    });
     if (layer.particleEmitter?.appearance?.kind === 'sequence') add(layer.particleEmitter.appearance.assetIds, {
       kind: 'shot-layer', path: `${layerPath}.particleEmitter.appearance.assetIds`, label: `${label}的粒子发射器“${layer.name}”`,
     });

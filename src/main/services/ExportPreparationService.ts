@@ -1,5 +1,6 @@
+import type { SeriesAudioBus } from '../../shared/series-audio-delivery';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
-import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
+import { selectEditorialAudioBus, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
 import { createHash, randomUUID } from 'node:crypto';
@@ -14,7 +15,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, type ExportVideoFormat } from '../../shared/export-output-profile';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, freezeVideoOutputProfile, withPresentationViewport, type ExportVideoFormat } from '../../shared/export-output-profile';
 import {
   ProjectSchema,
   type Asset,
@@ -514,7 +515,9 @@ export class ExportPreparationService {
 
   async prepare(
     rawRequest: unknown,
+    { audioBus }: { audioBus?: SeriesAudioBus } = {},
   ): Promise<ExportPreparationResponse> {
+    const audioOnly = audioBus !== undefined;
     const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
@@ -693,8 +696,7 @@ export class ExportPreparationService {
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
-      const output = presentation ? { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output,
-        width: presentation.profile.width, height: presentation.profile.height, fit: presentation.profile.fit === 'cover' ? 'crop' as const : 'fit' as const }
+      const output = presentation ? withPresentationViewport({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output }, presentation.profile)
         : request.output ?? (projection ? {
         ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
         width: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.width / 2) * 2) : sourceProject.width,
@@ -707,26 +709,27 @@ export class ExportPreparationService {
         ? configureFormalOutput(output, pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
         : pngSequence ? EXPORT_PREPARATION_RENDER_SETTINGS
           : freezeVideoOutputProfile(selection.videoFormat ?? 'mp4', request.videoOutput, request.gifLoop ?? project.exportPreferences?.gifLoop);
-      if (scope) formalFrameCount(scope.durationMs, renderSettings.fps, scope.sampleDurationMs);
-      if (output && !pngSequence) {
+      if (scope && !audioOnly) formalFrameCount(scope.durationMs, renderSettings.fps, scope.sampleDurationMs);
+      if (output && !pngSequence && !audioOnly) {
         await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', output);
         this.throwIfCancelled(active);
       }
       const sequence = pngSequence ? planPngSequenceFrames(project, pngSequence, requestedScope, renderSettings.fps) : undefined;
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
-      const imagesOnly = Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false;
-      const audioGroups = imagesOnly ? [] : selectExportAudioGroups(project, scope || undefined);
+      const imagesOnly = !audioOnly && (Boolean(pngSequence) || selection.videoFormat === 'gif' || output?.audio === false);
+      const audioGroups = imagesOnly ? [] : selectEditorialAudioBus(selectExportAudioGroups(project, scope || undefined), audioBus);
       const visualProject = { ...project, shots: selectedShots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
-        { imagesOnly, workbench: output !== undefined, audioGroups });
+        { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly });
       const advisory = new Map<string, ExportMediaAdvisory>();
-      const media = collectExportPreparationMedia(visualProject, sequence?.selectedLayer?.id, request.checkProduction
+      const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
+        sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
       const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0 && (scope?.startMs ?? Infinity) < span.startMs + span.transitionMs && (scope?.endMs ?? 0) > span.startMs
         ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
-      if (overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video'))
+      if (!audioOnly && overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video'))
         return this.block(request.attemptId, [{ code: 'INVALID_PROJECT', location: '作品过渡',
           problem: '当前过渡叠加了视频源，无法同时验证两个视频取帧。',
           nextStep: '仅将这一处过渡改为硬切，或先渲染该视频组合，再重新准备。' }], 'video in overlapping editorial transition');
@@ -815,7 +818,7 @@ export class ExportPreparationService {
       }
 
       let preflight: ProductionCheck | undefined;
-      if (request.checkProduction) {
+      if (request.checkProduction && !audioOnly) {
         const range = scope ?? resolveExportScope(project, pngSequence
           ? { kind: 'shot', shotId: pngSequence.shotId } : { kind: 'project' });
         const local = !scope ? pngSequence?.range : undefined;
@@ -983,6 +986,7 @@ export class ExportPreparationService {
           overwriteApproved: selection.overwriteApproved,
           targetIdentity: selection.targetIdentity,
         },
+        ...(audioBus !== undefined ? { mediaScope: 'audio-only', audioBus } : {}),
         mediaManifest,
         totalMediaBytes: mediaManifest.reduce((total, entry) => total + entry.byteLength, 0),
       }) as ExportPreparationCandidate;

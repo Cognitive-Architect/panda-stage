@@ -1,3 +1,4 @@
+import { pendingLayeredPsdOperation, runLayeredPsdImport } from '../features/assets/layeredPsdImportFlow';
 import {
   applyAutoRigPlan,
   applyUniversalMotionRetarget,
@@ -21,6 +22,7 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 const bitmapSkinService = new CharacterBitmapSkinService();
 
 const AUTORIG_COMMANDS = [
+  'character.autorig.import.psd',
   'character.autorig.prepare',
   'character.autorig.inspect',
   'character.autorig.edit',
@@ -185,6 +187,23 @@ export async function runDesktopAutoRigCommand(
           universalMotionMappings: char.universalMotionMappings ?? [],
         },
       };
+    }
+
+    if (command.name === 'character.autorig.import.psd') {
+      const openInstanceId = editorProjectStore.getProjectInstanceId();
+      if (!projectRoot || openInstanceId !== command.session.instanceId) return fail('UNAVAILABLE', 'Current project instance is unavailable.');
+      if (current.revision !== command.expectedRevision && pendingLayeredPsdOperation(openInstanceId) !== command.operationId) {
+        return fail('REVISION_CONFLICT', '工程已变更，请重新读取最新修订。');
+      }
+      const answer = await runLayeredPsdImport(window.pandaStage.autorig.importLayeredPsd, { projectRoot, project: current.project,
+        baseRevision: current.revision, openInstanceId, operationId: command.operationId,
+        shotId: command.shotId, sourcePath: command.sourcePath, ...(command.characterName ? { name: command.characterName } : {}),
+      });
+      if (!answer) return fail('COMMAND_FAILED', 'PSD import was canceled.');
+      if (!answer.ok) return { ok: false, code: 'COMMAND_FAILED', message: answer.message,
+        ...(answer.uncertain ? { outcomeUnknown: true } : {}) };
+      return outcome(current.revision, { operationId: answer.operationId, characterId: answer.characterId, layerId: answer.layerId,
+        matchedSlots: answer.matchedSlots, skinPartIds: answer.skinPartIds, warnings: answer.warnings, omitted: answer.omitted });
     }
 
     if (command.name === 'character.autorig.prepare') {

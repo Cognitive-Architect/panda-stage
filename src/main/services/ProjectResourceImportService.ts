@@ -1,3 +1,4 @@
+import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import type { ResourceLibraryMode, ResourceLibraryResourceKind } from '../../domain/models/importProvenance';
@@ -151,7 +152,13 @@ interface SelectionSession {
   library?: { entryId: string; versionId: string; characterId: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
-function canShareAssetIdentity(project: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+function canShareAssetIdentity(project: Project, sourceProject: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
+  // Image provenance is part of its identity even before any owner notes
+  // exist. Identical pixels do not identify the same original work.
+  if (source.kind === 'image' && target.kind === 'image') {
+    const origin = imageSourceIdentity(sourceProject.id, source), copied = imageSourceIdentity(project.id, target);
+    if (!origin || !copied || origin.projectId !== copied.projectId || origin.assetId !== copied.assetId || origin.version !== copied.version) return false;
+  }
   const installed = project.libraryInstallations?.find(row => row.targetId === target.id && row.kind === target.kind);
   const direct = publication?.resource?.id === source.id &&
     (publication.resource.kind === 'audio' || publication.resource.kind === 'image');
@@ -354,6 +361,33 @@ export class ProjectResourceImportService {
     });
   }
 
+  /** Opens only the current saved project or a previously approved source-root selection. */
+  async readSavedCameraBorrowSource(projectRoot: string, sourceToken?: string, videoAssetId?: string): Promise<Project> {
+    const root = this.pathService.resolve(projectRoot);
+    if (!sourceToken) {
+      const source = (await this.projectService.openReadOnly(root)).project;
+      if (videoAssetId) {
+        const video = source.assets.find(row => row.kind === 'video' && row.id === videoAssetId);
+        const path = video && await resolveProjectAssetPath(root, video.relativePath);
+        if (!path || !video?.sha256 || (await this.hashService.hashFile(path)).hex !== video.sha256) {
+          throw new Error('参考片已缺失或换版，请重新导入核对后再借用。');
+        }
+      }
+      return source;
+    }
+    const session = this.getSelection(sourceToken);
+    if (!session || session.appearanceImages || session.library || !this.pathService.same(session.targetRoot, root)) {
+      throw new Error('摄影来源选择已失效，请重新选择原工程。');
+    }
+    this.assertTargetSnapshot(root, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    const source = (await this.projectService.openReadOnly(session.sourceRoot)).project;
+    if (source.id !== session.sourceProject.id || this.getSelection(sourceToken) !== session) {
+      throw new Error('原工程身份已变更，请重新选择。');
+    }
+    this.assertTargetSnapshot(root, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    return source;
+  }
+
   async readResourceVisual(request: ProjectResourceImportVisualRequest): Promise<ProjectResourceImportVisualResponse> {
     const target = this.pathService.resolve(request.projectRoot);
     const session = this.getSelection(request.sourceToken);
@@ -511,6 +545,11 @@ export class ProjectResourceImportService {
             if (files.some((file, index) => file.sha256 !== selected[index]?.original.sha256)) {
               throw new Error('来源图片已变化，请重新选择。');
             }
+            const imageSourceOrigins = selected.map(({ original }) => {
+              const origin = imageSourceIdentity(session.sourceProject.id, original);
+              if (!origin) throw new Error('来源图片缺少可核实的版本，未换源。');
+              return origin;
+            });
             // Existing project choices and target hashes are verified before staging.
             const local = new Set([...request.input.choices.map(({ assetId }) => assetId),
               ...Object.values(request.input.legacyFaceChoices ?? {}).filter(id => id !== 'default')]);
@@ -529,13 +568,14 @@ export class ProjectResourceImportService {
               candidates: files.map((file, index) => ({ sourcePath: file.sourcePath, declaredMimeType: selected[index]!.original.mimeType })),
             }, {
               openInstanceId: request.openInstanceId, operationId: request.operationId,
-              imageHashes: new Set(files.map(file => file.sha256)), hasCommitted: hasCommit, settleRecoveredSave,
+              imageHashes: new Set(files.map(file => file.sha256)), imageSourceOrigins, hasCommitted: hasCommit, settleRecoveredSave,
               apply: (project, imports) => {
                 const remap = new Map<string, string>();
                 selected.forEach(({ preview, original }, index) => {
                   const result = imports[index];
                   if ((result?.status !== 'imported' && result?.status !== 'duplicate') || result.asset?.kind !== 'image' ||
-                      result.asset.sha256 !== original.sha256 || result.asset.width !== original.width || result.asset.height !== original.height) {
+                      result.asset.sha256 !== original.sha256 || result.asset.width !== original.width || result.asset.height !== original.height ||
+                      !canShareAssetIdentity(project, session.sourceProject, undefined, original, result.asset)) {
                     throw new Error('来源图片的实际内容与预演不符，未换源。');
                   }
                   remap.set(preview.id, result.asset.id);
@@ -594,7 +634,7 @@ export class ProjectResourceImportService {
       request.resources,
       request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
-      (source, candidate) => canShareAssetIdentity(target.project, session.library, source, candidate),
+      (source, candidate) => canShareAssetIdentity(target.project, session.sourceProject, session.library, source, candidate),
       !session.library && request.resources.length === 1 && request.resources[0]?.kind === 'character-action',
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
@@ -823,7 +863,7 @@ export class ProjectResourceImportService {
                 item.sha256,
               );
               for (const candidateAsset of candidates) {
-                if (!canShareAssetIdentity(current.project, session.library, item.sourceAsset, candidateAsset)) continue;
+                if (!canShareAssetIdentity(current.project, session.sourceProject, session.library, item.sourceAsset, candidateAsset)) continue;
                 const verified = await this.verifyReusableTargetAsset(
                   transaction.projectRoot,
                   candidateAsset,

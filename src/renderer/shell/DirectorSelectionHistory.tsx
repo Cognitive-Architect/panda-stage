@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { z } from 'zod';
-import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 import { Button } from '../ui';
 import { directorReceiptEditKey, directorReceiptScope, type DirectorReceiptChecks, type DirectorReviewEdit } from './directorReceiptChecks';
 
 type Command = z.infer<typeof DesktopDirectorCommandSchema>;
 type Selection = DirectorSelection & { label?: string };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
-type Preview = { selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[] };
+type Preview = { groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
 type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks };
@@ -39,6 +39,10 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const nextReviewId = page?.scope === scope ? page.nextReviewId : undefined;
   const preview = savedPreview?.scope === scope && reviews.some(row => row.reviewId === savedPreview.review.reviewId)
     ? savedPreview : undefined;
+
+  const currentShotGroups = preview?.action.kind === 'reverse' && !preview.action.selection && !preview.action.groups &&
+    (preview.result.groups?.length ?? 0) > 1 ? preview.result.groups?.filter(group =>
+      group.shotId === shotId && group.kind !== 'shared') ?? [] : [];
 
   useLayoutEffect(() => {
     previewEpoch.current += 1;
@@ -110,7 +114,9 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
       if (action.preview) {
         const requestedSelection = action.kind === 'reverse' ? action.selection : undefined;
         const returnedSelection = data.selection as DirectorSelection | undefined;
-        if (review && data.status === 'preview' && data.reviewId === review.reviewId && data.revision === expectedRevision &&
+        const requestedGroups = action.kind === 'reverse' ? action.groups : undefined;
+        const returnedGroups = (data.groups as Preview['groups'])?.map(({ shotId, kind }) => ({ shotId, kind }));
+        if (review && (!requestedGroups || JSON.stringify(requestedGroups) === JSON.stringify(returnedGroups)) && data.status === 'preview' && data.reviewId === review.reviewId && data.revision === expectedRevision &&
           (returnedSelection && directorSelectionKey(returnedSelection)) === (requestedSelection && directorSelectionKey(requestedSelection))) {
           setPreview({ review, scope, action, result: data as unknown as Preview });
         } else setNotice('预览已过期，请重试。');
@@ -153,6 +159,11 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
       {nextReviewId && <Button variant="secondary" onClick={() => navigate(nextReviewId)}>下一页</Button>}
       {preview && !unsettled && <div>
         <p>{preview.review.title || '当前采纳记录'}</p>
+        {currentShotGroups.some(group => group.status === 'available') &&
+          <Button variant="secondary" disabled={blocked || pending} onClick={() => run(preview.review, {
+            kind: 'reverse', reviewId: preview.review.reviewId, preview: true,
+            groups: currentShotGroups.filter(group => group.status === 'available').map(({ shotId, kind }) => ({ shotId, kind })),
+          })}>只预览撤回本镜</Button>}
         {preview.action.kind === 'reverse' && preview.result.selections.length > 0 && <div className="rehearsal-workbench-row">
           <label>选择要撤回的项 <select value={preview.action.selection ? directorSelectionKey(preview.action.selection) : ''}
           disabled={blocked || pending} onChange={event => {
@@ -172,7 +183,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
           <Button variant="secondary" disabled={blocked || pending} onClick={() =>
             preview.action.kind === 'reverse' && run(preview.review, { ...preview.action, preserveConflicts: true })}>预演保留冲突</Button>}
         {preview.result.wouldChange && !preview.result.conflicts.length &&
-          (preview.action.kind === 'restore' || preview.result.selections.length === 0 || preview.action.selection) &&
+          (preview.action.kind === 'restore' || preview.action.groups || (preview.result.selections.length === 0 && !currentShotGroups.length) || preview.action.selection) &&
           <Button variant="secondary" disabled={blocked || pending} onClick={() =>
             run(preview.review, { ...preview.action, preview: false, operationId: crypto.randomUUID() })}>
             {preview.action.kind === 'restore' ? '确认恢复' : '确认撤回'}

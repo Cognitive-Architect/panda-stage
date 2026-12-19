@@ -1,7 +1,6 @@
-import { rangeGainEnvelope, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
-import { reachableCompositionShots, resolveCompositionAudioClips } from '../../domain/composition-playback';
-import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
-import type { Project } from '../../domain/models/project';
+import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
+import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
+import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
 import type { ExportReuseEstimate } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
@@ -117,6 +116,7 @@ export interface FullProbeMediaAdapter {
     signal?: AbortSignal,
   ): Promise<unknown>;
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
+  renderAlignedSoundtrack?: FFmpegAdapter['renderAlignedSoundtrack'];
   encodePngStream?(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number;
   }, input: Readable, signal?: AbortSignal): Promise<void>;
@@ -176,11 +176,13 @@ export interface ExportJobRecord {
     visualReuseFrames: number;
     checkpointFrames: number;
     encodedReuseFrames: number;
+    encodedSegmentsReused?: number;
     repeatedSegmentFrames: number;
     encoderInputFrames: number;
     encoderInputBytes: number;
     route: 'edition' | 'track' | 'segments' | 'pipe' | 'sequence';
     soundtrack?: 'reused' | 'mixed';
+    avMux: 'performed' | 'unchanged-edition' | 'not-needed';
     checkpoint: string;
     fallbacks: string[];
   };
@@ -280,17 +282,6 @@ export class ExportJobError extends Error {
 }
 
 type JobListener = (update: ExportJobUpdate) => void;
-
-/** Cache routing only needs potential sound sources. Do not expand looping
- * compositions or build a mix just to decide whether to reuse picture data.
- * A conservative hit is safe: the actual encoded checkpoint is verified. */
-function hasAuthoredExportAudio(project: Project, shots: Project['shots']) {
-  const sequence = editorialSequence(project);
-  if (sequence?.audioMix?.clips?.length || shots.some(shot => shot.audioClips.length)) return true;
-  const roots = sequence ? [...new Set([...shots, ...editorialClock(project).spans.map(span => span.shot)])] : shots;
-  return roots.some(shot => shot.audioClips.length) ||
-    reachableCompositionShots(project, roots).some(shot => shot.audioClips.length);
-}
 
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
@@ -407,7 +398,7 @@ export class ExportService {
     const root = path.dirname(directory);
     const parent = await lstat(root).catch(() => undefined);
     if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return { status: 'unavailable', reason: 'checkpoint-storage' };
-    if ('audio' in settings && hasAuthoredExportAudio(project, shots)) {
+    {
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       const key = frameCheckpointIdentity(candidate, visual, renderer, raw ? 'rgba' : 'png', solidClear);
       if (await encodedTrack(directory, key, encoder).available()) {
@@ -640,6 +631,7 @@ export class ExportService {
     input: FrozenExportInput,
     assertOutputTargetUnchanged: () => Promise<void>,
   ): FullProbeExportHandle {
+    if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作正式画面导出。');
     if (!this.mediaAdapter) {
       throw new Error('Formal export requires an FFmpeg adapter.');
     }
@@ -686,6 +678,7 @@ export class ExportService {
     jobId: string;
     completion: Promise<{ outputPath: string }>;
   } {
+    if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作图像序列。');
     const settings = input.candidate.pngSequence;
     if (!settings || !this.renderer.loadFormal) throw new Error('PNG export requires a frozen Shot and the formal renderer.');
     const normal = planPngSequenceFrames(input.candidate.project, settings, input.candidate.scope, input.candidate.renderSettings.fps);
@@ -1547,8 +1540,7 @@ export class ExportService {
       // normal fresh export preserves parallel renderer/staging startup.
       const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'audio' in settings &&
-        hasAuthoredExportAudio(project, range?.shots ?? project.shots)
+        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4'
         ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
         : undefined;
       const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
@@ -1649,15 +1641,16 @@ export class ExportService {
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
       const publishesPicture = silentVideoPath === finalOutputStagingPath;
-      const encoderIdentity = checkpoint && !h264Encoder && !webmAlpha &&
-        (audioMixPlan || ('format' in settings && settings.format === 'mp4' && 'audio' in settings &&
-          (idle || !settings.audio) && hasAuthoredExportAudio(project, range?.shots ?? project.shots)))
+      // The independently verified MP4 track is picture-only. Removing
+      // the last sound or adding the first one must not evict that picture.
+      const encoderIdentity = checkpoint && !h264Encoder && 'format' in settings && settings.format === 'mp4'
         ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
         : undefined;
       const getEncodedCheckpoint = () => encoderIdentity && renderPathStable && this.visualIntermediate?.active &&
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
+      const fallbacks: string[] = [];
       let restoredVideo = false;
       let restoredProbe: VideoProbeResult | undefined;
       const picture = checkpoint;
@@ -1682,6 +1675,7 @@ export class ExportService {
         } catch {
           await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
           this.throwIfCancelled(active);
+          fallbacks.push('edition-verification');
         }
       }
       if (!restoredVideo && await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
@@ -1698,6 +1692,7 @@ export class ExportService {
           mark('restoreEncodedVideoMs');
         } catch {
           await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
+          fallbacks.push('picture-track-verification');
         }
       }
       this.throwIfCancelled(active);
@@ -1758,7 +1753,6 @@ export class ExportService {
       let renderedFrames = 0;
       let discardedCaptures = 0;
       let encoderInputFrames = 0;
-      const fallbacks: string[] = [];
       const discardAttempt = (reason: string) => {
         fallbacks.push(reason);
         discardedCaptures += renderedFrames;
@@ -2070,6 +2064,8 @@ export class ExportService {
       const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
       record.exportStats = {
         ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
+        avMux: restoredEdition ? 'unchanged-edition' : audioMixPlan ? 'performed' : 'not-needed',
+        ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
         elapsedMs, intervals, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
@@ -2208,17 +2204,51 @@ export class ExportService {
     }
   }
 
+  async renderSeriesAudio(input: FrozenExportInput, outputPath: string, bus: SeriesAudioBus, signal: AbortSignal,
+    publishing: () => void): Promise<{ outputPath: string; media: SeriesAudioFile }> {
+    const adapter = this.mediaAdapter;
+    if (input.candidate.mediaScope !== 'audio-only' || input.candidate.audioBus !== bus) throw new Error('缺少正式的音频冻结稿。');
+    if (!adapter?.renderAlignedSoundtrack || !adapter.probeAudioFile || path.extname(outputPath).toLowerCase() !== '.wav')
+      throw new Error('当前媒体工具不支持可核对的本机 WAV 分轨。');
+    const destination = await this.fileSystem.prepareFinalOutput(outputPath, false);
+    const nonce = randomUUID();
+    const staging = this.fileSystem.createFinalOutputStagingPath(nonce, destination).replace(/\.mp4$/iu, '.wav');
+    const directory = await this.fileSystem.createJobDirectory(nonce);
+    try {
+      const project = input.candidate.project;
+      const selection = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : undefined;
+      const durationMs = selection?.durationMs ?? projectDurationMs(project);
+      const plan = await this.prepareFormalAudioMixPlan(input, directory, adapter, signal, bus) ??
+        { durationMs, clips: [], preserveSilentTail: true };
+      signal.throwIfAborted();
+      await adapter.renderAlignedSoundtrack(plan, staging, signal);
+      const probe = await adapter.probeAudioFile(staging, signal);
+      if (probe.codecName !== 'pcm_s16le' || probe.sampleRate !== 48000 || probe.channels !== 2 ||
+        !Number.isFinite(probe.durationSeconds) || Math.round(probe.durationSeconds * 48000) !== durationMs * 48)
+        throw new Error('分轨的实际采样规格或时长不符合保存版。');
+      signal.throwIfAborted();
+      publishing();
+      await this.fileSystem.commitFormalOutputNoReplace(staging, destination);
+      return { outputPath: destination, media: { bus, originMs: selection?.startMs ?? 0, durationMs, sampleRate: 48000, channels: 2,
+        codec: 'pcm_s16le', silence: !plan.clips.length } };
+    } finally {
+      await this.fileSystem.cleanupFinalOutputStaging(staging);
+      await this.fileSystem.cleanupJobDirectory(directory);
+    }
+  }
+
   private async prepareFormalAudioMixPlan(
     input: FrozenExportInput,
     jobDirectory: string,
     adapter: FullProbeMediaAdapter,
     signal: AbortSignal,
+    stem?: SeriesAudioBus,
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
     const durationMs = range?.durationMs ?? projectDurationMs(project);
     const selectionStart = range?.startMs ?? 0;
-    const voices = selectExportAudioGroups(project, range ?? undefined);
+    const voices = selectEditorialAudioBus(selectExportAudioGroups(project, range ?? undefined), stem);
     if (!voices.some(group => group.clips.length > 0)) return null;
     if (!adapter.probeAudioFile || !adapter.muxAudioMix) {
       throw new Error('Formal export requires audio preflight and mixing.');

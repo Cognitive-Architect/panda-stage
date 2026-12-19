@@ -1,20 +1,31 @@
+import { blankSeriesBrief, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
+import { seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
+import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useState } from 'react';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
-import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing } from '../../shared/series-production-api';
+import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
 
 export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   template: ProjectTemplateSummary; directory: string;
   defaults: Pick<SeriesEpisodeOptions, 'resourceMode' | 'bindings' | 'storyNote'>;
-  onOpen: (root: string) => void;
+  onOpen: (root: string, focus?: { projectId: string; shotId: string; layerId?: string }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
-  const [rows, setRows] = useState(() => Array.from({ length: 5 }, (_, i) => ({
+  const [rows, storeRows] = useState(() => Array.from({ length: 12 }, (_, i) => ({
     episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: `第 ${i + 1} 集`, script: '', start: i, end: i + 1,
     bindings: {} as NonNullable<SeriesEpisodeOptions['bindings']>,
   })));
+  const [count, setCount] = useState(5);
+  const [brief, setBrief] = useState(blankSeriesBrief);
+  const [previewPlan, setPreviewPlan] = useState<{ input: string; plan: SeriesProductionPlan }>();
+  const [savedPlan, setSavedPlan] = useState<SeriesProductionPlan>();
+  const setRows = (next: typeof rows) => { storeRows(next); setPreviewPlan(undefined); };
+  const [reviewSaved, setReviewSaved] = useState(false);
+  const [savedBrief, setSavedBrief] = useState(blankSeriesBrief);
+  const visible = rows.slice(0, count);
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
   const [script, setScript] = useState('');
@@ -23,11 +34,25 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   const [recording, setRecording] = useState('');
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
+  const draftPlanInput = JSON.stringify([count, visible, brief, directory, defaults, template.templateRoot, template.series?.spec.versionId]);
+  const [continuation, setContinuation] = useState<{ value: Extract<SeriesBatchAction, { kind: 'continue' }>['value'];
+    result: SeriesContinuePreview; draftKey: string }>();
   async function invoke(action: SeriesBatchAction) {
     setBusy(true); setIssue('');
     try {
       const response = await window.pandaStage.project.seriesProduction(action);
-      if (response.ok) { setReceipt(response.value); return response.value; }
+      if (response.ok) {
+        if (action.kind === 'plan') {
+          if (response.value.planning) setPreviewPlan({ input: draftPlanInput, plan: response.value.planning });
+        } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
+        else {
+          if (action.kind === 'submit' || action.kind === 'status' && receipt?.batchId !== action.batchId) {
+            setPreviewPlan(undefined); setSavedPlan(undefined);
+          }
+          setReceipt(response.value);
+        }
+        return response.value;
+      }
       setIssue(response.message);
     } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
@@ -41,30 +66,46 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   const selectedEpisode = receipt?.episodes.find(row => row.episodeId === editing?.episodeId);
   const selectedShot = editing?.shots.find(row => row.id === shotId);
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
-  async function selectEpisode(episodeId: string) {
+  const currentPlan = visibleSeriesPlan({ draftPlanInput, savedPlan, receipt });
+  const draftPreview = visibleSeriesPlan({ draftPlanInput, previewPlan });
+  const visibleResults = currentPlan ? [...receipt?.episodes ?? []].sort((a, b) =>
+    currentPlan.episodes.findIndex(row => row.episodeId === a.episodeId) -
+    currentPlan.episodes.findIndex(row => row.episodeId === b.episodeId)) : receipt?.episodes;
+  const draftKey = JSON.stringify([receipt?.batchId, editing?.savedAt, editing?.episodeId, shotId, dialogueId, recording, script]);
+  async function selectEpisode(episodeId: string, gap?: SeriesCutGap) {
     if (!receipt) return;
     setEditing(undefined);
     const model = (await invoke({ kind: 'inspect-episode', batchId: receipt.batchId, episodeId }))?.editing;
     if (!model || model.episodeId !== episodeId) return;
-    setEditing(model); setShotId(''); setDialogueId(''); setRecording(''); setScript('');
+    const focus = seriesPlanFocus(currentPlan, receipt.episodes.find(row => row.episodeId === episodeId));
+    const shot = model.shots.find(item => item.id === (gap?.shotId ?? focus?.shotId));
+    const line = shot?.dialogues.find(item => item.id === gap?.dialogueId);
+    setEditing(model); setContinuation(undefined); setShotId(shot?.id ?? ''); setDialogueId(line?.id ?? '');
+    setRecording(''); setScript('');
   }
-  const request = () => {
+  const request = (preview: boolean) => {
     const versionId = template.series?.spec.versionId;
     if (!versionId) return;
-    void invoke({ kind: 'submit', value: { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
-      episodes: rows.map((row, order) => ({ name: row.name,
+    const value = { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
+      episodes: visible.map((row, order) => ({ name: row.name,
         episode: { ...defaults, episodeId: row.episodeId, operationId: row.operationId, templateVersionId: versionId,
           bindings: { ...defaults.bindings, ...row.bindings },
           productionOrder: order + 1, storyStart: row.start, storyEnd: row.end },
         input: { script: row.script, allowPartial: true },
-      })) } });
+      })) };
+    if (preview) void invoke({ kind: 'plan', value: { ...value, brief } });
+    else void invoke({ kind: 'submit', value: { ...value, brief: brief.goal.trim() ? brief : undefined } });
   };
+  const canRequest = !!directory && visible.every(row => row.name.trim() && row.script.trim());
   return <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary>批量生产五个独立分集</summary>
+    <summary>分集制作</summary>
     {expanded && <>
       <fieldset disabled={busy || !!running}>
         <legend>每集脚本和剧情范围</legend>
-        {rows.map((row, i) => <fieldset key={row.episodeId}>
+        <label>分集数<select value={count} onChange={event => { setCount(Number(event.target.value)); setPreviewPlan(undefined); }}>
+          {rows.map((_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+        </select></label>
+        {visible.map((row, i) => <fieldset key={row.episodeId}>
           <legend>制作顺序 {i + 1}</legend>
           <label>工程名<input value={row.name} onChange={event => setRows(rows.map(value =>
             value === row ? { ...value, name: event.target.value } : value))} /></label>
@@ -91,7 +132,15 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             </label>)}
           </details>}
         </fieldset>)}
-        <button type="button" disabled={!directory || rows.some(row => !row.name.trim() || !row.script.trim())} onClick={request}>提交五集</button>
+        <details>
+          <summary>先拟可编辑的制作计划</summary>
+          <SeriesProductionBrief value={brief} episodes={visible} saved={false}
+            change={next => { setBrief(next); setPreviewPlan(undefined); }} />
+          <button type="button" disabled={!canRequest || !brief.goal.trim() || brief.source !== 'authorized-text'}
+            onClick={() => request(true)}>核对计划</button>
+        </details>
+        <button type="button" disabled={!canRequest || !!brief.goal.trim() && brief.source !== 'authorized-text'}
+          onClick={() => request(false)}>提交 {count} 集本地制作</button>
       </fieldset>
       <fieldset disabled={busy}>
         <legend>查询与恢复</legend>
@@ -99,14 +148,29 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
         <button type="button" onClick={() => void invoke({ kind: 'status', batchId })}>查询批次</button>
         <button type="button" onClick={() => void invoke({ kind: 'recover', batchId })}>恢复待运行分集</button>
       </fieldset>
-      {receipt && <ul>{receipt.episodes.map(row => <li key={row.episodeId}>{row.name} · {({
+      {receipt?.episodes.some(row => row.projectId) && <details onToggle={event => setReviewSaved(event.currentTarget.open)}>
+        <summary>基于已保存分集重排计划</summary>
+        {reviewSaved && <SeriesProductionBrief value={savedBrief} episodes={receipt.episodes} saved
+          change={next => { setSavedBrief(next); setSavedPlan(undefined); }} />}
+        <button type="button" disabled={busy || !!running || !savedBrief.goal.trim()}
+          onClick={() => void invoke({ kind: 'plan-existing', batchId: receipt.batchId,
+            brief: { ...savedBrief, source: 'saved-episodes' } })}>核对现有粗剪与续作顺序</button>
+      </details>}
+      {draftPreview && <SeriesProductionPlanSummary plan={draftPreview} />}
+      {currentPlan && !draftPreview && <SeriesProductionPlanSummary plan={currentPlan} />}
+      {visibleResults && <ul>{visibleResults.map(row => {
+        const focus = seriesPlanFocus(currentPlan, row);
+        return <li key={row.episodeId}>{row.name} · {({
         pending: '待开始', running: '正在生产', uncertain: '保存待核对', partial: '部分完成', completed: '完成', failed: '有缺项',
       })[row.state]}
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
+        {focus && <button type="button" disabled={busy || !!running} onClick={() => onOpen(focus.projectRoot, focus)}>先看优先镜头</button>}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}
         {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running}
           onClick={() => void selectEpisode(row.episodeId)}>局部续作</button>}
-      </li>)}</ul>}
+      </li>})}</ul>}
+      {receipt && <SeriesRoughCutReviewPanel key={receipt.batchId} batchId={receipt.batchId} episodes={receipt.episodes}
+        busy={busy} invoke={invoke} onOpen={onOpen} onContinue={(episodeId, gap) => void selectEpisode(episodeId, gap)} />}
       {selectedEpisode && editing && <fieldset disabled={busy || !!running}>
         <legend>续作 {selectedEpisode.name}</legend>
         {editing.sourceId && <>
@@ -122,6 +186,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             <option value="">选择本次修改的一句对白</option>
             {selectedShot.dialogues.map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
           </select></label>}
+          {selectedDialogue?.recordingIssue && <p>{selectedDialogue.recordingIssue}</p>}
           {selectedDialogue && !selectedDialogue.hasRecording && <label>补录音频<select value={recording}
             onChange={event => setRecording(event.target.value)}>
             <option value="">不附录音</option>
@@ -135,10 +200,26 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
             blocks: { '1': selectedShot.id }, dialogues: { '1': selectedDialogue.id },
             scope: { shotIds: [selectedShot.id], dialogueIds: [selectedDialogue.id], properties: ['dialogue' as const], operationId },
           } : undefined;
-          void invoke({ kind: 'continue', value: { batchId: receipt!.batchId, episodeId: selectedEpisode.episodeId,
-            operationId, expectedProjectUpdatedAt: editing.savedAt, input: { script, update, allowPartial: true,
-              ...(recording ? { audioByOrdinal: { '1': { audioAssetId: recording } } } : {}) } } });
-        }}>只续作这一集</button>
+          const value = { batchId: receipt!.batchId, episodeId: selectedEpisode.episodeId,
+            operationId, expectedProjectUpdatedAt: editing.savedAt, input: { script, update, allowPartial: false,
+              ...(recording ? { audioByOrdinal: { '1': { audioAssetId: recording } } } : {}) } };
+          setContinuation(undefined);
+          if (!update) { void invoke({ kind: 'continue', value }); return; }
+          void invoke({ kind: 'preview-continue', value }).then(result => {
+            if (result?.continuation) setContinuation({ value, result: result.continuation, draftKey });
+          });
+        }}>{editing.sourceId ? '预览这句局部回填' : '只续作这一集'}</button>
+        {continuation?.draftKey === draftKey && <>
+          <ul>{continuation.result.rows.filter(row => row.status !== 'noop').map((row, index) => <li key={index}>
+            {row.label} {row.details?.join('；')}
+          </li>)}</ul>
+          {continuation.result.hasConflicts && <p>原手调内容已保留。先处理冲突，再重新预览。</p>}
+          <button type="button" disabled={!continuation.result.changed || continuation.result.hasConflicts} onClick={() => {
+            const value = continuation.value;
+            setContinuation(undefined);
+            void invoke({ kind: 'continue', value });
+          }}>保存本次回填</button>
+        </>}
       </fieldset>}
       {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel
         roots={receipt.episodes.flatMap(row => row.state === 'completed' && row.projectRoot ? [row.projectRoot] : [])} />}

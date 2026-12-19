@@ -1,3 +1,5 @@
+import { DeliveryProvenanceArchiveSchema, type DeliveryProvenanceArchive } from '../../shared/delivery-provenance';
+import type { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -20,6 +22,7 @@ import {
 const envelope = z.strictObject({ version: z.literal(1), sealed: z.string().min(1) });
 const manifestLimit = 128 * 1024 * 1024;
 const indexLimit = 8 * 1024 * 1024;
+const provenanceLimit = 16 * 1024 * 1024;
 type Protection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync'>;
 export class QueuePreparationError extends Error {}
 
@@ -60,7 +63,8 @@ function verifiedReader(input: FrozenExportInput): ExportPreparationMediaReader 
  * file nor a command can supply a persisted path, credential or frozen handle. */
 export class ExportQueueStore {
   constructor(private readonly root: string, private readonly protection: Protection,
-    private readonly preparation: ExportPreparationServiceOptions) {}
+    private readonly preparation: ExportPreparationServiceOptions,
+    private readonly rehearsals?: Pick<ReturnType<typeof createRehearsalDraftStore>, 'get'>) {}
 
   private async ensureRoot() {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -97,18 +101,50 @@ export class ExportQueueStore {
     await this.write(path.join(this.root, 'queue.json'), QueueIndexSchema.parse(index), indexLimit);
   }
 
+  private provenanceFile(jobId: string) { return path.join(this.root, 'review-' + z.uuid().parse(jobId) + '.json'); }
+
+  async saveDeliveryProvenance(archive: DeliveryProvenanceArchive) {
+    await this.ensureRoot();
+    await this.write(this.provenanceFile(archive.jobId), DeliveryProvenanceArchiveSchema.parse(archive), provenanceLimit);
+  }
+
+  async readDeliveryProvenance(jobId: string) {
+    await directory(this.root);
+    const data = await this.read(this.provenanceFile(jobId), provenanceLimit);
+    if (data === undefined) return;
+    const archive = DeliveryProvenanceArchiveSchema.parse(data);
+    if (archive.jobId !== jobId) throw new Error('QUEUE_ARCHIVE_MISMATCH');
+    return archive;
+  }
+
+  async locateDeliveryRehearsal(archive: DeliveryProvenanceArchive, shotId: string, draftId: string) {
+    const draft = await this.rehearsals?.get(archive.projectId, archive.projectRoot, draftId).catch(() => undefined);
+    return !!draft?.shotIds.includes(shotId);
+  }
+
+  async removeDeliveryProvenance(jobId: string) {
+    await directory(this.root);
+    const file = this.provenanceFile(jobId);
+    if (await checkFile(file)) await unlink(file);
+  }
+
   /** Bounded reuse for a single bulk submission. All the requests have the
    * same authorized root and source revision. Nothing survives the batch. */
   batchReader(frozen?: FrozenExportInput): ExportPreparationMediaReader {
     const source = frozen ? verifiedReader(frozen) : this.preparation.mediaReader ?? new MainProjectAssetReader();
     const cache = new Map<string, Awaited<ReturnType<ExportPreparationMediaReader['read']>>>();
     let bytes = 0;
+    const digests = new Map<string, string>();
     return {
       getByteLength: async (root, asset) => cache.get(asset.id)?.bytes.byteLength ?? source.getByteLength(root, asset),
       read: async (root, project, asset) => {
         const prior = cache.get(asset.id);
         if (prior) return prior;
         const data = await source.read(root, project, asset);
+        const identity = createHash('sha256').update(data.bytes).digest('hex');
+        const seen = digests.get(asset.id);
+        if (seen !== undefined && seen !== identity) throw new QueuePreparationError('FROZEN_MEDIA_CHANGED');
+        digests.set(asset.id, identity);
         if (bytes + data.bytes.byteLength <= EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES) {
           cache.set(asset.id, data);
           bytes += data.bytes.byteLength;
@@ -148,14 +184,18 @@ export class ExportQueueStore {
       const selected = await service.selectOutput({ ...context, projectName: project.name,
         ...(images ? { pngSequence: { ...target.options,
           ...(target.format === 'sprite-sheet' ? { spriteSheet: true as const } : {}) } } : { videoFormat: target.format }),
-      }, request.outputPath, !images && target.overwrite ? async () => true : undefined, true);
+      // Reuse the formal range/snapshot preflight. Audio jobs never publish
+      // the candidate's video target; that capture slot stays private.
+      }, request.series?.audioStem ? path.join(this.root, 'audio-capture-' + request.jobId + '.mp4') : request.outputPath,
+      !images && target.overwrite ? async () => true : undefined, true);
       if (selected.status !== 'selected') {
         throw new QueuePreparationError(selected.status === 'blocked' ? selected.issue.code : 'SELECTION_CANCELLED');
       }
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
         project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
-        ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) });
+            ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
+      { audioBus: request.series?.audioStem?.bus });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
       }

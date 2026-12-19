@@ -170,6 +170,7 @@ describe('IPC channel registry', () => {
       'desktop-automation:response',
       'desktop-automation:import',
       'autorig:runtime-status',
+      'autorig:import-layered-psd',
       'autorig:prepare-image',
       'autorig:start-image-job',
       'autorig:retry-job',

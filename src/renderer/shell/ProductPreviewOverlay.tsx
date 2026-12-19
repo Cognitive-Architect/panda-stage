@@ -1,3 +1,6 @@
+import { loadSceneCutComparison, locateSceneCut, sceneCutPreviewAngles, SCENE_ANGLE_LABELS } from '../../domain/services/EditorialCameraCutService';
+import type { SceneAngle, SceneCutEdit } from '../../domain/models/editorialCameraCut';
+import { editorialView } from '../../domain/selectors/editorialClock';
 import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
@@ -13,9 +16,8 @@ import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-sub
  *   - Reuses the **formal** evaluator (`evaluateShotAtTime`) and the **formal**
  *     renderer (`CanvasStage` -> `StageRenderer` -> `buildStageRenderModel`).
  *     No preview-only evaluation or drawing code exists here.
- *   - Strictly read-only. The overlay never writes the project, the revision,
- *     the dirty flag, the selection or the history. It receives the already
- *     loaded project as a prop and only *reads* it.
+ *   - The overlay reads a frozen Project. Only an explicitly enabled command
+ *     on a saved editorial comparison can request a formal camera-cut edit.
  *   - It owns its playback clock (`timeMs`, `playing`), first-frame
  *     data/handoff readiness gates, and bounded asset URLs. The optional
  *     Camera mode is owned by EditorShell across Preview mounts.
@@ -129,6 +131,7 @@ export interface ProductPreviewOverlayProps {
   outputLayerId?: string;
   previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number };
   onPosition?(timeMs: number): void;
+  onSceneCut?(edit: SceneCutEdit): string;
 }
 
 type ProductPreviewInitialReadiness = 'preparing' | 'ready' | 'error';
@@ -155,8 +158,30 @@ export function ProductPreviewOverlay({
   previewGeometry,
   outputLayerId,
   onPosition,
+  onSceneCut,
 }: ProductPreviewOverlayProps): React.JSX.Element {
-  const project = draftProject ?? formalProject;
+  const original = draftProject ?? formalProject;
+  const compared = useMemo(() => {
+    const id = original.activeEditorialSequenceId;
+    if (!draftProject || embedded || outputLayerId || !id || !original.editorialSequences?.some(row => row.id === id && row.cameraCut)) return;
+    try { return { comparison: loadSceneCutComparison(original, id) }; }
+    catch (error) { return { error: error instanceof Error ? error.message : '摄影试剪不能共享原钟。' }; }
+  }, [original, draftProject, embedded, outputLayerId]);
+  const [cutVersion, setCutVersion] = useState<string>();
+  const [cutAngle, setCutAngle] = useState<SceneAngle>('wide');
+  const [cutNotice, setCutNotice] = useState('');
+  const [compareAngles, setCompareAngles] = useState(false);
+  const [angleComparisonError, setAngleComparisonError] = useState(false);
+  const comparison = compared?.comparison;
+  const currentVersion = comparison?.variants.find(row => row.id === cutVersion)?.id ?? original.activeEditorialSequenceId;
+  const lenses = useMemo(() => {
+    if (!comparison || !original.activeEditorialSequenceId) return [];
+    try { return sceneCutPreviewAngles(original, original.activeEditorialSequenceId); } catch { return []; }
+  }, [comparison, original]);
+  const project = useMemo(() => comparison && currentVersion ? editorialView(original, currentVersion) : original,
+    [comparison, original, currentVersion]);
+  // Visual version switches never replace or re-seek the original sound transport.
+  const listeningProject = useMemo(() => comparison ? editorialView(original, comparison.sourceSequenceId) : original, [comparison, original]);
   const [previewDirtyRectsEnabled] = useState(() => typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY) === '1');
   const incrementalPreview = previewDirtyRectsEnabled && !draftProject && !embedded && !outputLayerId && !previewClip;
@@ -165,6 +190,7 @@ export function ProductPreviewOverlay({
     () => resolveProductPreviewShot(project, shotId),
     [project, shotId],
   );
+  const listeningCurrentShot = useMemo(() => resolveProductPreviewShot(listeningProject, shotId), [listeningProject, shotId]);
   const [range, setRange] = useState<ProductPreviewRange>(initialRange);
   const rangeShotRef = useRef(currentShot?.id);
   // Playback position and transport flag: the ONLY temporal state in the app
@@ -240,6 +266,16 @@ export function ProductPreviewOverlay({
         ? project.shots.findIndex((candidate) => candidate.id === shot.id)
         : null;
   const transition = range === 'project' && !outputLayerId ? projectPosition.transition : undefined;
+  const compareCurrentOccurrence = compareAngles && !angleComparisonError && !actualSize && range === 'project' && !transition &&
+    lenses.length > 1 && projectPosition.occurrenceId === comparison?.occurrenceId;
+  const writeCut = (angle: SceneAngle) => {
+    if (!onSceneCut || !currentVersion) return;
+    const now = readMasterSnapshot(performance.now()).projectTimeMs;
+    if (now === null) return;
+    const location = locateSceneCut(project, currentVersion, now);
+    if (!location.editable || !location.occurrenceId) { setCutNotice('当前帧不是这个引用的可编辑画格。'); return; }
+    setCutNotice(onSceneCut({ sequenceId: currentVersion, occurrenceId: location.occurrenceId, atMs: now, angle }));
+  };
   const outgoingShot = transition?.outgoingShot;
   const transitionWeights = transition ? editorialTransitionWeights(transition.kind, transition.progress) : undefined;
   const assetIds = useMemo(
@@ -278,17 +314,17 @@ export function ProductPreviewOverlay({
         ? resolveProductPreviewClockTime(anchor, sampledAtMs, durationMs)
         : { timeMs: clampProductPreviewTime(timeMsRef.current, durationMs), ended: false };
       const liveProjectPosition = range === 'project'
-        ? mapProjectTime(project, masterStep.timeMs)
+        ? mapProjectTime(listeningProject, masterStep.timeMs)
         : null;
       const liveShot = range === 'project'
         ? liveProjectPosition?.shot ?? null
-        : currentShot;
+        : listeningCurrentShot;
       const shotLocalTimeMs = range === 'project'
         ? liveProjectPosition?.shotLocalTimeMs ?? 0
         : clampProductPreviewTime(masterStep.timeMs, liveShot?.durationMs ?? 0);
       return {
         projectRoot,
-        projectId: project.id,
+        projectId: listeningProject.id,
         range,
         shotId: liveShot?.id ?? null,
         timeMs: shotLocalTimeMs,
@@ -300,13 +336,15 @@ export function ProductPreviewOverlay({
         volume: audioVolumeRef.current,
       };
     },
-    [currentShot, durationMs, project, projectRoot, range],
+    [listeningCurrentShot, durationMs, listeningProject, projectRoot, range],
   );
   const audioSyncTick = Math.floor(displayedTimeMs / PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS);
   const listeningVolume = muted ? 0 : volume;
+  const listeningShot = useMemo(() => range === 'project' ? mapProjectTime(listeningProject, displayedTimeMs).shot : listeningCurrentShot,
+    [listeningProject, displayedTimeMs, range, listeningCurrentShot]);
   const audioInput = useMemo(
-    () => ({ projectRoot, project, shot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume }),
-    [audioSyncTick, playing, project, projectRoot, range, readMasterSnapshot, seekRevision, shot, listeningVolume],
+    () => ({ projectRoot, project: listeningProject, shot: listeningShot, range, playing, seekRevision, syncTick: audioSyncTick, readMasterSnapshot, listeningVolume }),
+    [audioSyncTick, playing, listeningProject, projectRoot, range, readMasterSnapshot, seekRevision, listeningShot, listeningVolume],
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
@@ -995,6 +1033,8 @@ export function ProductPreviewOverlay({
         : previewDegraded
           ? 'degraded'
           : assets.status;
+  const showAngleGrid = compareCurrentOccurrence && !initialReadinessError &&
+    assets.status === 'ready' && !!renderedShot && !previewDegraded;
   const atEnd = durationMs > 0 && displayedTimeMs >= durationMs;
   const sourceRatio = project.width / project.height;
   const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
@@ -1096,6 +1136,28 @@ export function ProductPreviewOverlay({
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
+                {compared?.error && <span role="status">{compared.error}</span>}
+                {comparison && range === 'project' && <div className="product-preview-header-actions" aria-label="同一表演的三版摄影">
+                  <SegmentedTabs aria-label="共享播放头的三版" options={comparison.variants.map(row => ({ value: row.id, label: row.label }))}
+                    value={currentVersion ?? ''} onChange={value => { setCutVersion(value); setCutNotice(''); }} />
+                  <span>原时长 {comparison.durationMs} ms · 同一录音</span>
+                  {lenses.length > 1 && <button type="button" aria-pressed={compareAngles} disabled={actualSize || initialReadiness !== 'ready'}
+                    onClick={() => { setAngleComparisonError(false); setCompareAngles(value => !value); }}>
+                    机位并看
+                  </button>}
+                  {compareAngles && !compareCurrentOccurrence && <span role="status">{angleComparisonError
+                    ? '并看无法显示，已回到成片。' : '所选出镜的非转场部分可并看。'}</span>}
+                  {onSceneCut && !compareCurrentOccurrence && <><select aria-label="要记录的机位" value={cutAngle}
+                    onChange={event => setCutAngle(event.target.value as SceneAngle)}>
+                    {Object.entries(SCENE_ANGLE_LABELS).map(([key, label]) => {
+                      const available = comparison.variants.find(row => row.id === currentVersion)?.angles.includes(key as SceneAngle);
+                      return <option key={key} value={key} disabled={!available}>{label}{!available ? '（缺机位）' : ''}</option>;
+                    })}
+                  </select><button type="button" disabled={!currentVersion || !comparison.variants.find(row => row.id === currentVersion)?.angles.includes(cutAngle) ||
+                    projectPosition.occurrenceId !== comparison.occurrenceId || !!transition}
+                    onClick={() => writeCut(cutAngle)}>写入当前帧机位</button></>}
+                  {cutNotice && <span role="status">{cutNotice}</span>}
+                </div>}
                 <SegmentedTabs
                   aria-label="预览范围"
                   className="product-preview-range-control"
@@ -1134,7 +1196,8 @@ export function ProductPreviewOverlay({
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
-                style={transition ? { ...displayGeometry, position: 'relative' } : displayGeometry}
+                style={showAngleGrid ? undefined : transition ? { ...displayGeometry, position: 'relative' } : displayGeometry}
+                data-angle-comparison={showAngleGrid || undefined}
                 data-output-fit={previewGeometry?.fit}
                 data-output-transparent={previewGeometry?.transparent}
                 data-manual-camera={shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid' ? 'true' : undefined}
@@ -1161,7 +1224,19 @@ export function ProductPreviewOverlay({
                     </div>
                   )
                 ) : assets.status === 'ready' && renderedShot && !previewDegraded ? (
-                  <>
+                  showAngleGrid ? <div className="product-preview-angle-grid" aria-label="同一画格的可用机位"
+                    style={{ gridTemplateColumns: `repeat(${lenses.length}, minmax(0, 1fr))` }}>
+                    {lenses.map(({ angle, cameraAt }) => <section key={angle} aria-label={SCENE_ANGLE_LABELS[angle]}>
+                      <div className="product-preview-angle-stage">
+                        <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}
+                          caption={caption} captionStyle={captionStyle} captions={editorialCaptions ?? captions}
+                          project={project} onError={() => setAngleComparisonError(true)}
+                          onImageResourceFailure={handleImageResourceFailure} />
+                      </div>
+                      {onSceneCut ? <button type="button" onClick={() => writeCut(angle)}>切到{SCENE_ANGLE_LABELS[angle]}</button>
+                        : <span>{SCENE_ANGLE_LABELS[angle]}</span>}
+                    </section>)}
+                  </div> : <>
                     {outgoing && transitionWeights && <div style={{ position: 'absolute', inset: 0,
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>

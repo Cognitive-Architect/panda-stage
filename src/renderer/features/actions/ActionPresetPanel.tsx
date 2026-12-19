@@ -46,7 +46,7 @@ const presetIcons = {
 } satisfies Record<ActionPresetId, typeof Eye>;
 
 export function ActionPresetPanel({ onPreview, compact = false, query = '', nameDescending = false, contentRef, onScroll }: {
-  onPreview?: (project: Project, startMs?: number) => void;
+  onPreview?: (project: Project, startMs?: number, fullProject?: boolean) => void;
   compact?: boolean;
   query?: string;
   nameDescending?: boolean;

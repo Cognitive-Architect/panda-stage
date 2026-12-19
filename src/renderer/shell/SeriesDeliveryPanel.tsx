@@ -1,10 +1,11 @@
+import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
 import { useRef, useState } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
-import type { SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
+import type { SeriesArtifactInspection, SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
 
 type Target = { root: SeriesDeliverySourceInfo; sequenceId: string; landscapeId: string; portraitId: string;
   portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean };
@@ -33,9 +34,16 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [previewed, setPreviewed] = useState(false);
+  const [landscape, setLandscape] = useState(true);
+  const [portrait, setPortrait] = useState(true);
+  const [masters, setMasters] = useState<ReadonlySet<string>>(() => new Set());
+  const [inspection, setInspection] = useState<SeriesArtifactInspection>();
+  const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
+  const retargetMaster = results.some(row => retargetable(row, batchId)?.jobId === retargetJob &&
+    retargetable(row, batchId)?.series?.approval?.kind === 'master');
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
   function clearRetarget() {
@@ -43,10 +51,10 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     retargetAttempt.current = null;
   }
   function replaceResults(rows: SeriesDeliveryResultRow[]) {
-    clearRetarget(); setResults(rows);
+    clearRetarget(); setResults(rows); setInspection(undefined); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
-    setPaths(next); setTargets([]); replaceResults([]); setPreviewed(false);
+    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false);
   }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
@@ -59,17 +67,44 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     catch (failure) { setIssue(failure instanceof Error ? failure.message : String(failure)); }
     finally { setBusy(false); }
   }
+  function presetFor(target: Target, orientation: 'landscape' | 'portrait') {
+    const horizontal = orientation === 'landscape';
+    return { id: horizontal ? target.landscapeId : target.portraitId,
+      label: horizontal ? '横版' : '竖版', format, profileId: horizontal ? target.landscapeProfile : target.portraitProfile,
+      output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: horizontal ? 1920 : 1080,
+        height: horizontal ? 1080 : 1920, fit: horizontal ? 'fit' as const : 'crop' as const, fps } };
+  }
+  function approvalKey(target: Target, preset: ReturnType<typeof presetFor>) {
+    return target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
+      target.root.updatedAt, target.sequenceId, target.selectedRange ?? false, preset]) : undefined;
+  }
+  function approvedPreset(target: Target, orientation: 'landscape' | 'portrait') {
+    const preset = presetFor(target, orientation);
+    const key = approvalKey(target, preset);
+    const approval = key && masters.has(key)
+      ? { kind: 'master' as const, approved: true as const } : { kind: 'rough-cut' as const };
+    return { ...preset, approval };
+  }
   function targetFor(kind: 'preview' | 'submit'): SeriesDeliveryAction {
     return { kind, batch: { batchId, directory, pattern, startPaused, sources: targets.map(target => ({
       projectRoot: target.root.root, projectId: target.root.projectId, expectedUpdatedAt: target.root.updatedAt,
+      expectedSourceSignature: target.root.sourceSignature,
       sequenceId: target.sequenceId || undefined, selectedRange: target.selectedRange || undefined,
       presets: [
-        { id: target.landscapeId, label: '横版', format, profileId: target.landscapeProfile,
-          output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1920, height: 1080, fit: 'fit', fps } },
-        { id: target.portraitId, label: '竖版', format, profileId: target.portraitProfile,
-          output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1080, height: 1920, fit: 'crop', fps } },
+        ...(landscape ? [approvedPreset(target, 'landscape')] : []),
+        ...(portrait ? [approvedPreset(target, 'portrait')] : []),
       ],
     })) } };
+  }
+  async function refreshBatch(offset = 0) {
+    const value = await run(offset ? { kind: 'status', batchId, offset } : { kind: 'status', batchId });
+    if (!('items' in value)) throw new Error('没有收到队列状态。');
+    const refreshed = value.items.find(row => row.jobId === retargetJob);
+    const attempt = retargetAttempt.current;
+    const log = attempt && refreshed?.retargets?.find(item => item.operationId === attempt.operationId);
+    if (!refreshed || !retargetable(refreshed, batchId) || log?.state === 'applied') clearRetarget();
+    else if (log?.state === 'failed') retargetAttempt.current = null;
+    setResults(value.items); setPage({ offset: value.offset, total: value.total }); setInspection(undefined);
   }
   return <details>
     <summary>跨工程批量交付横版和竖版</summary>
@@ -84,7 +119,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           if (!loaded.some(target => target.root.root === model.root))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
-        setTargets(loaded); replaceResults([]); setPreviewed(false);
+        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
         const used = new Set(targets.filter(item => item !== target && item.root.root === target.root.root).map(item => item.sequenceId));
@@ -115,6 +150,22 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
               <option value="">默认画幅和取景</option>
               {profileOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.name} · {opt.width}×{opt.height}</option>)}
             </select></label>)}
+          {(['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
+            .map(orientation => {
+              const preset = presetFor(target, orientation);
+              const key = approvalKey(target, preset);
+              return <label key={preset.id}><input type="checkbox" disabled={!key} checked={!!key && masters.has(key)}
+                onChange={event => {
+                  if (!key) return;
+                  const checked = event.target.checked;
+                  setMasters(previous => {
+                    const next = new Set(previous);
+                    if (checked) next.add(key); else next.delete(key);
+                    return next;
+                  });
+                  setPreviewed(false);
+                }} />确认{preset.label}为本机母版（未确认是粗剪）</label>;
+            })}
         </fieldset>;
       })}
       <label>输出目录<input value={directory} onChange={event => { setDirectory(event.target.value); setPreviewed(false); }} /></label>
@@ -124,7 +175,9 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <label>帧率<select value={fps} onChange={event => { setFps(Number(event.target.value) as typeof fps); setPreviewed(false); }}>
         {[24, 25, 30, 50, 60].map(option => <option key={option} value={option}>{option}</option>)}</select></label>
       <label><input type="checkbox" checked={startPaused} onChange={event => { setPaused(event.target.checked); setPreviewed(false); }} />入队后先暂停</label>
-      <button type="button" disabled={!directory || !targets.length} onClick={() => void operate(async () => {
+      <label><input type="checkbox" checked={landscape} onChange={event => { setLandscape(event.target.checked); setPreviewed(false); }} />输出横版</label>
+      <label><input type="checkbox" checked={portrait} onChange={event => { setPortrait(event.target.checked); setPreviewed(false); }} />输出竖版</label>
+      <button type="button" disabled={!directory || !targets.length || !landscape && !portrait} onClick={() => void operate(async () => {
         const value = await run(targetFor('preview'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
         replaceResults(value.results); setPreviewed(true);
@@ -135,17 +188,13 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         replaceResults(value.results);
       })}>冻结并提交</button>
       <label>交付批次 ID<input value={batchId} onChange={event => { setBatchId(event.target.value); replaceResults([]); setPreviewed(false); }} /></label>
-      <button type="button" onClick={() => void operate(async () => {
-        const value = await run({ kind: 'status', batchId });
-        if (!('items' in value)) throw new Error('没有收到队列状态。');
-        const refreshed = value.items.find(row => row.jobId === retargetJob);
-        const attempt = retargetAttempt.current;
-        const log = attempt && refreshed?.retargets?.find(item => item.operationId === attempt.operationId);
-        if (!refreshed || !retargetable(refreshed, batchId) || log?.state === 'applied') clearRetarget();
-        else if (log?.state === 'failed') retargetAttempt.current = null;
-        setResults(value.items);
-      })}>查看批次</button>
+      <button type="button" onClick={() => void operate(() => refreshBatch())}>查看批次</button>
+      {page.offset > 0 && <button type="button" onClick={() => void operate(() => refreshBatch(Math.max(0, page.offset - 100)))}>上一页</button>}
+      {page.offset + 100 < page.total && <button type="button" onClick={() => void operate(() => refreshBatch(page.offset + 100))}>下一页</button>}
     </fieldset>
+    {targets.filter(target => target.sequenceId).map(target => <SeriesAudioDeliveryPanel
+      key={[target.landscapeId, target.sequenceId, target.root.sourceSignature, directory, target.selectedRange].join(':')}
+      source={target.root} sequenceId={target.sequenceId} directory={directory} selectedRange={target.selectedRange} />)}
     {!!results.length && <ol>{results.map(row => {
       const queue = 'queue' in row ? row.queue : undefined;
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
@@ -162,6 +211,29 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
           'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
+        {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
+        {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
+        {receipt?.state === 'completed' && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId });
+          if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
+          setInspection(value);
+        })}>核对实际成片</button>}
+        {receipt && ['failed', 'attention', 'preparing', 'queued', 'paused', 'running'].includes(receipt.state) &&
+          <button type="button" disabled={busy} onClick={() => void operate(async () => {
+            const value = await run({ kind: 'cancel-item', jobId: receipt.jobId, batchId });
+            if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('任务已变化，请重新核对。');
+            setResults(results.map(item => item.jobId === value.jobId ? value : item));
+          })}>取消这一份</button>}
+        {receipt?.snapshotId && ['failed', 'attention'].includes(receipt.state) &&
+          <button type="button" disabled={busy} onClick={() => void operate(async () => {
+            const value = await run({ kind: 'retry-item', jobId: receipt.jobId, batchId });
+            if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到重试回执。');
+            setResults(results.map(item => item.jobId === value.jobId ? value : item));
+          })}>只重试这一份冻结稿</button>}
+        {inspection?.jobId === row.jobId && <p>{inspection.verification === 'verified' && inspection.media
+          ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
+          : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
+            : inspection.verification === 'not-completed' ? '此项尚未完成。' : '没有足够的实际媒体证据。'}</p>}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
         {'diagnosticCode' in row && row.diagnosticCode && <details>
@@ -177,7 +249,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <legend>更换这一份的输出目标</legend>
       <label>新路径<input value={nextPath} onChange={event => setNextPath(event.target.value)} /></label>
       <label>使用源版本<select value={retryMode} onChange={event => setRetryMode(event.target.value === 'reprepare' ? 'reprepare' : 'frozen')}>
-        <option value="frozen">沿用冻结稿</option><option value="reprepare">重新准备我指定的保存版本</option></select></label>
+        <option value="frozen">沿用冻结稿</option>{!retargetMaster && <option value="reprepare">重新准备我指定的保存版本</option>}</select></label>
       {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
       <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
         const selected = results.find(item => item.jobId === retargetJob);
@@ -191,7 +263,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         if (retargetAttempt.current?.key !== key) retargetAttempt.current = { key, operationId: crypto.randomUUID() };
         const attempt = retargetAttempt.current;
         const row = await run({ kind: 'retarget', request: { ...request, operationId: attempt.operationId } });
-        if (!('state' in row) || row.jobId !== retargetJob) throw new Error('没有收到这份任务的换目标回执。');
+        if (!('capturedAt' in row) || row.jobId !== retargetJob) throw new Error('没有收到这份任务的换目标回执。');
         setResults(results.map(item => item.jobId === retargetJob ? row : item));
         const log = row.retargets?.find(item => item.operationId === attempt.operationId);
         if (log?.state === 'applied') clearRetarget();

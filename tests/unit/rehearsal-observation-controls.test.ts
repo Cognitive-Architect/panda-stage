@@ -2,7 +2,21 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
+
+const preload = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  api: undefined as Window['pandaStage'] | undefined,
+}));
+vi.mock('electron', () => ({
+  contextBridge: { exposeInMainWorld: (name: string, api: Window['pandaStage']) => {
+    if (name === 'pandaStage') preload.api = api;
+  } },
+  ipcRenderer: { invoke: preload.invoke },
+  webUtils: {},
+}));
+await import('../../src/preload/index');
 
 it('uses the Timeline F20–F38 range and the same missing F23 in the workbench and Agent request', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -45,6 +59,68 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
     await render(5);
     expect(host.textContent).not.toContain('缺 F23');
     expect(host.textContent).not.toContain('播放对照');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('shows a first retained audit hint and sends exact original and candidate identities for their separate jumps', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), layerId = crypto.randomUUID(), boneId = crypto.randomUUID();
+  const candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  preload.invoke.mockResolvedValue({ ok: true, data: { status: 'previewed' } });
+  const jumpToAudit = vi.fn<NonNullable<Parameters<typeof RehearsalObservationControls>[0]['jumpToAudit']>>();
+  const location = { timeMs: 1333, layerIds: [layerId], clipId: crypto.randomUUID() };
+  const audit = {
+    shotId, requested: { startFrame: 20, endFrame: 38 }, outsideSelection: [{ startFrame: 39, endFrame: 70 }],
+    retainedFrames: [{ startFrame: 20, endFrame: 38 }], missingFrames: [], geometryLayerIds: [layerId],
+    geometryIncomplete: false, supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured',
+    soundClock: 'not-requested', findings: [{
+      code: 'contact-sound-clock', evidence: 'authored-clock', actualOffsetMs: 120, expectedOffsetMs: 0, frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
+    }], omittedFindings: 0, authoredNotes: [],
+  };
+  const submit = vi.fn(async () => ({
+    ok: true as const, data: { revision: 5, status: 'completed', playbackAvailable: true,
+      candidates: [{ id: setId, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
+        { id: candidateId, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit }] },
+  }));
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 5, session, candidates: [{ id: candidateId, label: '候选' }], currentFrame: 20,
+      frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }], submit, jumpToAudit,
+    })));
+    const select = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('本段固定骨点'))!.querySelector('select')!;
+    await act(async () => {
+      select.value = layerId + ':' + boneId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '取帧并查疑点')!;
+    await act(async () => button.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({ audit: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 } } }),
+    }));
+    expect(host.textContent).toContain('成像、遮挡和听感未自动检查');
+    expect(host.textContent).toContain('窗口以外未查：F39–F70');
+    const jumps = [...host.querySelectorAll('button')].filter(row => row.textContent === '回跳');
+    expect(jumps).toHaveLength(2);
+    await act(async () => jumps[0]!.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId);
+    await act(async () => jumps[1]!.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId);
+    const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
+    await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
+      action: { kind: 'preview', setId, candidateId: selected, shotId,
+        auditLocation: { ...locator, revision: observedRevision } },
+    })).resolves.toMatchObject({ ok: true });
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, {
+      name: 'rehearsal', session, action: { kind: 'preview', setId, candidateId, shotId, auditLocation: { ...location, revision: 5 } },
+    });
   } finally {
     await act(async () => root.unmount());
     host.remove();

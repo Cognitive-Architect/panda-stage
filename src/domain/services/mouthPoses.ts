@@ -1,6 +1,6 @@
 import type { MouthPoseCategory, MouthPoseEvent, Project, Shot, TimelineEvent } from '../models';
 import { ProjectSchema } from '../models';
-import { resolveDialogueVoice, resolveDialogueVoiceClip } from '../selectors/dialogue-voice';
+import { resolveDialogueVoiceParts, resolveDialogueVoiceClip } from '../selectors/dialogue-voice';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { exportFrameTimeMs, firstExportFrameTimeAtOrAfter } from '../timeline/frame-grid';
 
@@ -33,7 +33,12 @@ export function selectMouthPoseGeneration(project: Project, selection: MouthPose
   if (dialogue && resolveDialogueSpeakerLayer(shot, dialogue)?.id !== selection.layerId) {
     throw new Error('请先在对白属性中绑定具体说话实例。');
   }
-  const voice = dialogue && resolveDialogueVoice(shot, dialogue, (id) => project.assets.find((item) => item.id === id));
+  const editable = dialogue?.voiceSplice ? intersectMouthPoseWindow(selection, dialogue) : selection;
+  if (!editable) throw new Error('这段替录不在可编辑台词时间内，不能宣称已经对嘴。');
+  const voices = dialogue ? resolveDialogueVoiceParts(shot, dialogue, id => project.assets.find(item => item.id === id)) : [];
+  const picked = voices.filter(part => intersectMouthPoseWindow(editable, part));
+  if (picked.length > 1) throw new Error('请逐段分析局部换录的实际录音。');
+  const voice = picked[0];
   if (!dialogue || !voice || voice.asset.durationMs === undefined || !voice.asset.sha256) {
     throw new Error('请先为这段对白绑定可读的配音。');
   }
@@ -41,7 +46,7 @@ export function selectMouthPoseGeneration(project: Project, selection: MouthPose
       selection.startMs < 0 || selection.endMs > shot.durationMs ||
       selection.startMs >= selection.endMs) throw new Error('请选择镜头内的有效时间范围。');
   const { clip, asset } = voice;
-  const audio = intersectMouthPoseWindow(selection, voice);
+  const audio = intersectMouthPoseWindow(editable, voice);
   if (!audio || audio.endMs - audio.startMs > 120_000) throw new Error('所选范围须包含配音，单次最多分析 120 秒。');
   return {
     shot, layer, dialogue, poseSet: character.mouthPoseSet, asset, sha256: voice.asset.sha256, audio,
@@ -97,6 +102,8 @@ export function applyMouthPoseDraft(
     event.type === 'mouth-pose' && event.origin === 'manual' && event.layerId === selection.layerId)
     .sort((a, b) => a.startMs - b.startMs);
   const retained = shot.timelineEvents.flatMap((event): TimelineEvent[] => {
+    if (selection.dialogueId && shot.dialogues.find(line => line.id === selection.dialogueId)
+      ?.voiceSplice?.beforeGeneratedMouthPoses?.includes(event.id)) return [event];
     if (event.type !== 'mouth-pose' || event.origin !== 'generated' ||
         event.layerId !== selection.layerId || event.dialogueId !== selection.dialogueId ||
         !intersectMouthPoseWindow(event, selection)) return [event];
@@ -191,6 +198,8 @@ export function reconcileDialogueMouthPoses(
     const oldDialogue = before.dialogues.find((item) => item.id === event.dialogueId);
     const dialogue = after.dialogues.find((item) => item.id === event.dialogueId);
     if (!dialogue) return [];
+    if (dialogue.voiceSplice && event.origin === 'generated' && oldDialogue?.characterId === dialogue.characterId &&
+      oldDialogue?.speakerLayerId === dialogue.speakerLayerId) return [event];
     if (oldDialogue && oldDialogue.characterId !== dialogue.characterId) {
       if (event.origin !== 'manual') return [];
       const detached = { ...event };

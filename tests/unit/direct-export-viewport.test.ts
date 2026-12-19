@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { composeCapturedExportOutput, ExportOutputSurfaces } from '../../src/export-renderer/stage-capture';
-import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, withPresentationViewport } from '../../src/shared/export-output-profile';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { resolveDirectExportViewport } from '../../src/shared/stage/direct-export-viewport';
 import { buildProject, IDS } from './domain/testProject';
@@ -54,4 +54,16 @@ describe('formal direct output viewport', () => {
       authorWidth: 1920, authorHeight: 1080, settings: request.renderSettings, directOutput,
     })).toThrow(/1280x720/);
   });
+});
+
+it('uses a presentation viewport temporarily and never carries an off-center portrait crop into another profile', () => {
+  const editable = { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fit: 'crop' as const, cropPosition: .27 };
+  expect(withPresentationViewport(editable, { width: 1080, height: 1920, fit: 'cover', cropPosition: .86 })).toMatchObject({
+    width: 1080, height: 1920, fit: 'crop', cropPosition: .86,
+  });
+  expect(withPresentationViewport(editable, { width: 1920, height: 1080, fit: 'contain' })).toMatchObject({
+    width: 1920, height: 1080, fit: 'fit', cropPosition: .5,
+  });
+  expect(withPresentationViewport(editable)).toBe(editable);
+  expect(editable.cropPosition).toBe(.27);
 });

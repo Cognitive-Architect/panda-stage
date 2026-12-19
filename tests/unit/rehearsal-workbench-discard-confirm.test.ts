@@ -42,7 +42,7 @@ it('uses shared confirmation and removes only the originally reviewed retention 
   root = createRoot(container);
   const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const render = (revision: number) => act(async () => root!.render(createElement(RehearsalWorkbench, {
-    receiptChecks, projectId: project.id, characters: project.characters, shots: project.shots, shot: project.shots[0]!,
+    receiptChecks, projectId: project.id, characters: project.characters, assets: project.assets, shots: project.shots, shot: project.shots[0]!,
     revision, visible: true, onClose: vi.fn(),
   })));
   const opener = () => [...container!.querySelectorAll('button')].find(button => button.textContent === '移除')!;
@@ -124,7 +124,7 @@ it.each(['pending', 'no-record', 'late-recorded'] as const)(
     activeSession = other ? otherSession : session;
     root!.render(shot ? createElement(RehearsalWorkbench, {
       key: `${activeSession.instanceId}:${shot.id}`, receiptChecks: other ? otherReceipts : receiptChecks,
-      projectId: project.id, characters: project.characters, shots: [firstShot, secondShot], shot,
+      projectId: project.id, characters: project.characters, assets: project.assets, shots: [firstShot, secondShot], shot,
       revision, visible: true, onClose: () => root!.render(null),
     }) : null);
   });

@@ -1,3 +1,7 @@
+import { EditorialRevealSchema } from './editorialReveal';
+import { CameraBorrowReceiptSchema } from './cameraBorrow';
+import { VerticalCutReceiptSchema } from './verticalCut';
+import { SceneCutReceiptSchema } from './editorialCameraCut';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from './editorialPresentation';
 import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
@@ -21,6 +25,9 @@ export const EditorialOccurrenceSchema = z.strictObject({
   transitionIn: EditorialTransitionSchema.optional(),
   exchange: z.strictObject({ gap: z.boolean().optional(), targetUrl: z.string().max(4096).optional() }).optional(),
   dialogueOffsetMs: z.number().int().min(-20_000).max(20_000).optional(),
+  selectionReason: z.string().trim().min(1).max(240).optional(),
+  selectionReasonTakeId: IdSchema.optional(),
+  rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,
   occurrenceId: IdSchema.optional(),
@@ -29,10 +36,14 @@ export const EditorialSequenceSchema = z.strictObject({
   id: IdSchema, name: NameSchema,
   occurrences: z.array(EditorialOccurrenceSchema).max(2048),
   markers: z.array(EditorialMarkerSchema).max(512).optional(),
+  reveals: z.array(EditorialRevealSchema).max(48).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
+  cameraBorrow: CameraBorrowReceiptSchema.optional(),
+  verticalCut: VerticalCutReceiptSchema.optional(),
+  cameraCut: SceneCutReceiptSchema.optional(),
   exchange: z.strictObject({ rate: z.number().finite().positive().max(1000), tracks: z.array(z.strictObject({
     id: z.string(), kind: z.enum(['Video', 'Audio']), name: NameSchema, primary: z.boolean(),
   })).max(128) }).optional(),

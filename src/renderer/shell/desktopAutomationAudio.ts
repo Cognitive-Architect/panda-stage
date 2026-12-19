@@ -10,12 +10,12 @@ const dialogues = new DialogueService();
 
 type SoundEditResult = { project: Project; label: string; value: Record<string, unknown> };
 
-function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioClip[]) {
+export function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioClip[]) {
   const voice = audioClips.find(clip => clip.id === dialogue.audioClipId);
   return {
     dialogueId: dialogue.id, speakerType: dialogue.speakerType ?? 'character', characterId: dialogue.characterId ?? null,
     speakerLayerId: dialogue.speakerLayerId ?? null, startMs: dialogue.startMs, endMs: dialogue.endMs,
-    audioClipId: dialogue.audioClipId ?? null, voice: voice ? audioReceipt(voice) : null,
+    audioClipId: dialogue.audioClipId ?? null, voiceSplice: dialogue.voiceSplice ?? null, voice: voice ? audioReceipt(voice) : null,
     preparedAudio: dialogue.preparedAudio ?? null, audioDurationMode: dialogue.audioDurationMode ?? null,
     subtitle: { hidden: dialogue.subtitleHidden ?? false, styleId: dialogue.subtitleStyleId,
       inheritsStyle: dialogue.subtitleStyleInherits ?? false, localStyle: dialogue.subtitleLocalStyle ?? null,
@@ -68,6 +68,9 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
       label = '精调对白配音';
       break;
     }
+    case 'voice.splice':
+    case 'voice.splice.restore':
+      throw new Error('请走本地素材核验入口，不从通用同步路径改写音轨。');
     case 'voice.fit':
       next = dialogues.fitDialogueToVoice(project, shotId, dialogueId);
       label = '按配音适配对白时长';

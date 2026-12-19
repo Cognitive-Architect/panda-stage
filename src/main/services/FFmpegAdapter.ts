@@ -734,8 +734,15 @@ export class FFmpegAdapter {
     await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
   }
 
+  /** Isolated editorial buses and full mix share a fixed PCM clock, including empty buses. */
+  async renderAlignedSoundtrack(rawPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+    const plan = ExportAudioMixPlanSchema.parse(rawPlan);
+    if (path.extname(outputPath).toLowerCase() !== '.wav') throw new Error('Aligned audio requires a WAV output.');
+    await this.renderAudioMix({ audioMixPlan: { ...plan, preserveSilentTail: true }, outputPath, overwrite: false }, undefined, signal, true);
+  }
+
   private async renderAudioMix(request: Omit<MuxAudioMixRequest, 'videoPath' | 'overwrite'> & { overwrite: boolean }, videoPath: string | undefined,
-    signal?: AbortSignal,
+    signal?: AbortSignal, exactStereo = false,
   ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
     const outputPath = path.resolve(request.outputPath);
     if (videoPath) await this.assertReadableInput(videoPath, 'video');
@@ -797,7 +804,7 @@ export class FFmpegAdapter {
       videoPath,
       audioInputs,
       durationMs: request.audioMixPlan.durationMs,
-      preserveSilentTail: request.audioMixPlan.preserveSilentTail === true,
+      preserveSilentTail: request.audioMixPlan.preserveSilentTail === true, exactStereo,
       outputPath: temporaryOutputPath,
       overwrite: request.overwrite,
     })];
@@ -1856,6 +1863,7 @@ export class FFmpegAdapter {
     }>;
     durationMs: number;
     preserveSilentTail: boolean;
+    exactStereo?: boolean;
     outputPath: string;
     overwrite: boolean;
   }): readonly string[] {
@@ -1871,6 +1879,10 @@ export class FFmpegAdapter {
       args.push('-i', input.sourcePath);
     }
 
+    if (request.audioInputs.length === 0 && request.exactStereo && !request.videoPath) {
+      return [...args, '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+        '-af', `atrim=end_sample=${request.durationMs * 48}`, '-c:a', 'pcm_s16le', request.outputPath];
+    }
     if (request.audioInputs.length === 0) {
       args.push(
         '-map',
@@ -1897,9 +1909,10 @@ export class FFmpegAdapter {
       const inputIndex = index + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const channelDelays = Array.from(
-        { length: channels },
+        { length: request.exactStereo ? 2 : channels },
         () => clip.startMs,
       ).join('|');
+      const stereo = request.exactStereo ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
       const points = clip.gainEnvelope;
       const gainExpression = points && points.length > 1 ? (() => {
         const decimal = (value: number) => Number(value.toFixed(6)).toString();
@@ -1924,9 +1937,9 @@ export class FFmpegAdapter {
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
-          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000,adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
     });
     const mixedInputs = request.audioInputs
       .map((_, index) => `[clip_${index}]`)
@@ -1935,7 +1948,7 @@ export class FFmpegAdapter {
     // alive through the selected mix end, then restore the linear sum after
     // amix's default N-way average.
     filters.push(
-      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}[mixed]`,
+      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}[mixed]`,
     );
     args.push(
       '-filter_complex',
@@ -1945,6 +1958,7 @@ export class FFmpegAdapter {
       '[mixed]',
       '-c:a',
       request.videoPath ? (webm ? 'libopus' : 'aac') : 'pcm_s16le',
+      ...(request.exactStereo ? ['-ar', '48000', '-ac', '2'] : []),
       ...(request.videoPath ? ['-b:a', '192k', ...(webm ? [] : ['-movflags', '+faststart'])] : []),
       request.outputPath,
     );

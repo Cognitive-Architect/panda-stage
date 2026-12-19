@@ -1,0 +1,228 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { ProjectSchema } from '../../../src/domain';
+import { occurrenceId } from '../../../src/domain/composition-audio-occurrences';
+import type { EditorialReveal } from '../../../src/domain/models/editorialReveal';
+import { editorialView } from '../../../src/domain/selectors/editorialClock';
+import { resolveEditorialAudioMix } from '../../../src/domain/selectors/editorialMix';
+import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../../src/domain/services/EditorialRevealService';
+import { replaceEditorialOccurrences, saveEditorialSequence } from '../../../src/domain/services/EditorialSequenceService';
+import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
+import { saveAndReopenProject } from '../../helpers/saveAndReopenProject';
+import { buildProject, IDS } from './testProject';
+
+function fixture() {
+  const source = buildProject();
+  const [sequenceId, assetId, clipId, actorId, first, chosen, markerId] = Array.from({ length: 7 }, randomUUID) as [string,string,string,string,string,string,string];
+  const sister = { ...source.shots[0]!.layers.find(row => row.id === IDS.layerChar)!, id: randomUUID(),
+    name: '妹妹 · 保留表演', source: { kind: 'character', characterId: actorId, expressionId: IDS.expressionNormal } };
+  const voiceId = randomUUID();
+  const project = ProjectSchema.parse({ ...source, voiceProfiles: [...source.voiceProfiles,
+    { ...source.voiceProfiles[0]!, id: voiceId, characterId: actorId }], characters: [...source.characters,
+    { ...source.characters[0]!, id: actorId, name: '妹妹', defaultVoiceProfileId: voiceId }],
+    assets: [...source.assets, { id: assetId, kind: 'audio', name: '手响', relativePath: 'assets/hand.wav',
+      mimeType: 'audio/wav', durationMs: 4000 }],
+    shots: [{ ...source.shots[0]!, durationMs: 4000, layers: [...source.shots[0]!.layers, sister], timelineMarkers: [{ id: markerId, name: '偷伸手', timeMs: 1000 }],
+      audioClips: [{ id: clipId, name: '手响', role: 'dialogue', assetId, startMs: 900, endMs: 1200, offsetMs: 0, volume: 1 }] }] });
+  const model = saveEditorialSequence(project, { id: sequenceId, name: '两次出镜', occurrences: [
+    { id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1400 },
+    { id: chosen, shotId: IDS.shot, sourceInMs: 500, sourceOutMs: 3600, dialogueOffsetMs: -80 },
+  ] });
+  const frame = (sourceTimeMs: number) => ({ kind: 'frame' as const, occurrenceId: chosen, shotId: IDS.shot, sourceTimeMs });
+  const clue: EditorialReveal = {
+    id: randomUUID(), name: '偷伸手', happens: frame(600), audienceTargetMs: 2100,
+    knowledge: [
+      { kind: 'character', characterId: actorId, state: 'saw', at: frame(1200), note: '妹妹发现，表情保留' },
+      { kind: 'character', characterId: IDS.character, state: 'misread', at: frame(1100), note: '以为是在拿纸' },
+      { kind: 'character', characterId: IDS.character, state: 'pretends', at: frame(1400), note: '已知且故意不表态' },
+      { kind: 'character', characterId: IDS.character, state: 'unaware', at: frame(750), note: '此处还没发现' },
+      { kind: 'narrator', at: frame(550), note: '叙述者独知' },
+    ],
+    evidence: [
+      { id: randomUUID(), at: frame(700), note: '刻意给观众提示', disposition: 'intentional-early' },
+      { id: randomUUID(), at: { kind: 'driver', shotId: IDS.shot, occurrenceId: chosen, driver: { kind: 'marker', id: markerId } },
+        note: '画面露出手', disposition: 'review' },
+      { id: randomUUID(), at: { kind: 'audio', shotId: IDS.shot, occurrenceId: chosen, clipId }, note: '手响泄底', disposition: 'review' },
+    ],
+    reactions: [{ id: randomUUID(), at: frame(1500), note: '只复看观众揭晓后的反应', characterId: actorId }],
+  };
+  return { model, clue, sequenceId, clipId, first, chosen };
+}
+
+it('separates earlier, simultaneous and 1s-later audience plans from role knowledge and authored reactions, and reopens', async () => {
+  const { model, clue, sequenceId, chosen } = fixture();
+  const saved = saveEditorialReveal(model, sequenceId, clue);
+  const earlier = moveEditorialReveal(saved, sequenceId, clue.id, 1390).project;
+  const simultaneous = moveEditorialReveal(earlier, sequenceId, clue.id, 2100).project;
+  const moved = moveEditorialReveal(simultaneous, sequenceId, clue.id, 3100);
+  const reports = [earlier, simultaneous, await saveAndReopenProject(moved.project)].map(project => inspectEditorialReveal(project, sequenceId, clue.id));
+  expect(reports.map(report => report.knowledge[0]?.audienceOrder)).toEqual(['audience-earlier', 'simultaneous', 'audience-later']);
+  expect(reports[2]).toMatchObject({ target: { atMs: 3100 }, earliest: { occurrenceId: chosen, atMs: 1720, basis: 'scheduled-audio' } });
+  expect(reports[2]!.knowledge.filter(row => row.audienceOrder === undefined)).toHaveLength(4);
+  expect(reports[2]?.evidence[0]?.finding).toBe('intentional-early');
+  expect(reports[0]?.earliest).toBeUndefined();
+  expect(moved.affected.map(row => row.id)).toEqual(clue.reactions.map(row => row.id));
+  expect(moved.project.shots).toEqual(saved.shots);
+  expect(resolveEditorialAudioMix(editorialView(moved.project, sequenceId))).toEqual(resolveEditorialAudioMix(editorialView(saved, sequenceId)));
+});
+
+it('reports a muted dialogue as unresolved rather than relocating it to a repeated occurrence, then flags the marked frame', () => {
+  const { model, clue, sequenceId, chosen, first, clipId } = fixture();
+  const saved = saveEditorialReveal(model, sequenceId, clue);
+  const sequence = saved.editorialSequences![0]!;
+  const muted = saveEditorialSequence(saved, { ...sequence, audioMix: { mutedNativeClipIds: [occurrenceId(chosen, [], clipId)] } });
+  expect(inspectEditorialReveal(muted, sequenceId, clue.id)).toMatchObject({ earliest: { atMs: 1900, occurrenceId: chosen },
+    evidence: [{}, {}, { resolution: { status: 'unresolved' } }] });
+  const removed = replaceEditorialOccurrences(saved, sequenceId, sequence.occurrences.filter(row => row.id === first));
+  expect(inspectEditorialReveal(removed, sequenceId, clue.id).happens.status).toBe('unresolved');
+  expect(inspectEditorialReveal(removed, sequenceId, clue.id).earliest).toBeUndefined();
+});
+
+it('uses the shared Agent command, native preview clock, and revision guard', () => {
+  const { model, clue, sequenceId } = fixture();
+  editorProjectStore.open('reveal.pandastage', model);
+  try {
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: model.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, expectedRevision = editorProjectStore.getSnapshot()!.revision) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'editorial.reveal', session, expectedRevision, sequenceId, action },
+    }), (project, _shot, mode, geometry) => mode === 'project' && project.activeEditorialSequenceId === sequenceId && geometry?.startTimeMs === 1120);
+    const rev = editorProjectStore.getSnapshot()!.revision;
+    expect(run({ kind: 'save', clue })).toMatchObject({ ok: true, data: { clueId: clue.id } });
+    expect(run({ kind: 'inspect', clueId: clue.id, audition: 'earliest' })).toMatchObject({ ok: true, data: { previewed: true, earliest: { atMs: 1720 } } });
+    expect(run({ kind: 'move', clueId: clue.id, audienceTargetMs: 3100 }, rev)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(run({ kind: 'move', clueId: clue.id, audienceTargetMs: 3100 })).toMatchObject({ ok: true, data: { affected: [{ id: clue.reactions[0]!.id }] } });
+  } finally { editorProjectStore.clear(); }
+});
+
+function standalone(project: Pick<ReturnType<typeof fixture>, 'model' | 'clue' | 'sequenceId'>) {
+  const { model, clue, sequenceId } = project;
+  const sequence = model.editorialSequences![0]!, id = randomUUID();
+  const audioMix = { clips: [{ id, assetId: model.assets.at(-1)!.id, name: '观众专属音效', bus: 'effects' as const,
+    startMs: 2100, endMs: 2400, offsetMs: 0, gain: 1 }] };
+  const live = saveEditorialSequence(model, { ...sequence, audioMix });
+  const at = { kind: 'mix-audio' as const, clipId: id };
+  return { id, at, saved: saveEditorialReveal(live, sequenceId, { ...clue, evidence: [...clue.evidence,
+    { id: randomUUID(), at, disposition: 'review', note: '观众专属音效' }] }) };
+}
+
+it('can move a standalone audience sound one second and refuses shared or unplayable cues', () => {
+  const example = fixture(), { clue, sequenceId } = example;
+  const { id, at, saved } = standalone(example);
+  const moved = moveEditorialRevealSound(saved, sequenceId, clue.id, id, 3100);
+  expect(moved.project.shots).toEqual(saved.shots);
+  expect(moved.project.editorialSequences![0]!.audioMix?.clips?.[0]).toMatchObject({ startMs: 3100, endMs: 3400 });
+  const result = inspectEditorialReveal(moved.project, sequenceId, clue.id);
+  expect(result.knowledge[0]).toMatchObject({ audienceOrder: 'audience-later', resolution: { location: { atMs: 2100 } } });
+  expect(result.evidence.at(-1)?.resolution).toMatchObject({ location: { atMs: 3100 }, basis: 'scheduled-audio' });
+  expect(result.earliest).toMatchObject({ atMs: 1720 }); // independent soundtrack leakage is not silently muted
+  const original = inspectEditorialReveal(saved, sequenceId, clue.id).clue;
+  const shared = saveEditorialReveal(saved, sequenceId, { ...original, knowledge: [...original.knowledge,
+    { kind: 'narrator', at }] });
+  expect(() => moveEditorialRevealSound(shared, sequenceId, clue.id, id, 3100)).toThrow('同时是其他事实');
+  expect(() => moveEditorialRevealSound(saved, sequenceId, clue.id, id, 4400)).toThrow('超出');
+});
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders real PCM before and after the located audio leak without shifting the performance', async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { buildFormalExportAudioMixPlan } = await import('../../../src/domain/export-audio-mix-plan');
+  const { FFmpegAdapter } = await import('../../../src/main/services/FFmpegAdapter');
+  const { model, clue, sequenceId } = fixture();
+  const saved = saveEditorialReveal(model, sequenceId, clue);
+  const later = moveEditorialReveal(saved, sequenceId, clue.id, 3100).project;
+  const independent = standalone({ model, clue, sequenceId });
+  const actuallyRetimed = moveEditorialRevealSound(independent.saved, sequenceId, clue.id, independent.id, 3100).project;
+  const endpoint = inspectEditorialReveal(later, sequenceId, clue.id).earliest!;
+  const run = promisify(execFile), folder = await mkdtemp(join(tmpdir(), 'muse-reveal-audition-'));
+  try {
+    const ffmpeg = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({ ffmpegPath: ffmpeg, ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const source = join(folder, 'hand.wav');
+    await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=730:duration=4:sample_rate=48000', source]);
+    async function audition(project: typeof model, filename: string) {
+      const clips = resolveEditorialAudioMix(editorialView(project, sequenceId))!.clips;
+      const target = join(folder, filename);
+      const plan = buildFormalExportAudioMixPlan(4500, clips.map(clip => ({ clipId: clip.id, sourcePath: source, assetId: clip.assetId, role: clip.role, startMs: clip.startMs,
+        endMs: clip.endMs, offsetMs: clip.offsetMs, volume: clip.volume, gainEnvelope: clip.gainEnvelope })));
+      await adapter.renderObservationSoundtrack(plan, target, new AbortController().signal);
+      return (await run(ffmpeg, ['-v', 'error', '-i', target, '-f', 'f32le', '-ac', '1', '-ar', '48000', '-'],
+        { encoding: 'buffer', maxBuffer: 1_000_000 })).stdout as Buffer;
+    }
+    const before = await audition(saved, 'original.wav'), after = await audition(later, 'later.wav');
+    const rms = (pcm: Buffer, ms: number) => {
+      let sum = 0;
+      for (let sample = ms * 48; sample < (ms + 25) * 48; sample++) sum += pcm.readFloatLE(sample * 4) ** 2;
+      return Math.sqrt(sum / 1200);
+    };
+    expect(endpoint.atMs).toBe(1720);
+    expect(rms(after, endpoint.atMs - 70)).toBeLessThan(0.001);
+    expect(rms(after, endpoint.atMs + 30)).toBeGreaterThan(0.03);
+    expect(after).toEqual(before);
+    const actualBefore = await audition(independent.saved, 'sound-before.wav'), actualAfter = await audition(actuallyRetimed, 'sound-after.wav');
+    expect(rms(actualBefore, 2180)).toBeGreaterThan(0.03);
+    expect(rms(actualAfter, 2180)).toBeLessThan(0.001);
+    expect(rms(actualAfter, 3180)).toBeGreaterThan(0.03);
+    expect(rms(actualBefore, 3180)).toBeLessThan(0.001);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+}, 30000);
+
+it('moves the actual native visual reveal one second on one occurrence without touching the sister reaction or mix', async () => {
+  const { model, clue, sequenceId, chosen, first } = fixture();
+  const eventId = randomUUID();
+  const evidenceId = randomUUID();
+  const propLayer = IDS.layerAsset;
+  const staged = ProjectSchema.parse({ ...model, shots: model.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === propLayer ? { ...layer, visible: false } : layer),
+    timelineEvents: [...shot.timelineEvents, { id: eventId, layerId: propLayer, type: 'visibility', visible: true, startMs: 1000, endMs: 1000 }],
+  })) });
+  const saved = saveEditorialReveal(staged, sequenceId, { ...clue,
+    evidence: [...clue.evidence, { id: evidenceId, disposition: 'review', note: '独立手部遮挡解除',
+      at: { kind: 'driver', occurrenceId: chosen, shotId: IDS.shot, driver: { kind: 'event', id: eventId, edge: 'start' } } }],
+  });
+  const { evaluateShotAtTime } = await import('../../../src/domain/evaluate-shot-at-time');
+  const { mapProjectTime } = await import('../../../src/domain/selectors/projectTime');
+  const { editorialClock } = await import('../../../src/domain/selectors/editorialClock');
+  const canSee = (project: typeof model, atMs: number) => {
+    const view = editorialView(project, sequenceId), position = mapProjectTime(view, atMs);
+    if (!position.shot) throw Error('Expected selected occurrence.');
+    return evaluateShotAtTime(position.shot, position.shotLocalTimeMs, view).layers.find(row => row.id === propLayer)?.visible;
+  };
+  const move = (project: typeof model, at: number) => moveEditorialRevealVisual(project, sequenceId, clue.id, evidenceId, at);
+  const baseline = move(saved, 1900);
+  const later = move(saved, 2900);
+  const reopened = await saveAndReopenProject(later.project);
+  expect(later.firstGateFrame - baseline.firstGateFrame).toBe(24);
+  expect(canSee(saved, baseline.firstGateFrameMs)).toBe(true);
+  expect(canSee(reopened, baseline.firstGateFrameMs)).toBe(false);
+  expect(canSee(reopened, 2899)).toBe(false);
+  expect(canSee(reopened, later.firstGateFrameMs)).toBe(true);
+  expect(canSee(reopened, 1100)).toBe(canSee(saved, 1100));
+  expect(reopened.shots).toEqual(saved.shots);
+  expect(reopened.editorialSequences![0]!.occurrences.find(row => row.id === first)).toEqual(saved.editorialSequences![0]!.occurrences.find(row => row.id === first));
+  expect(inspectEditorialReveal(reopened, sequenceId, clue.id).reactions).toEqual(inspectEditorialReveal(saved, sequenceId, clue.id).reactions);
+  expect(resolveEditorialAudioMix(editorialView(reopened, sequenceId))).toEqual(resolveEditorialAudioMix(editorialView(saved, sequenceId)));
+  expect(editorialClock(editorialView(reopened, sequenceId)).spans[1]?.shot.timelineEvents.find(row => row.id === eventId))
+    .toMatchObject({ startMs: 2000 });
+  const earlier = move(reopened, 1700);
+  expect(canSee(earlier.project, earlier.firstGateFrameMs)).toBe(true);
+  expect(canSee(earlier.project, 1699)).toBe(false);
+  const shared = saveEditorialReveal(saved, sequenceId, { ...clue, evidence: saved.editorialSequences![0]!.reveals![0]!.evidence,
+    knowledge: [...clue.knowledge, { kind: 'narrator', at: saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!.at }],
+  });
+  expect(() => move(shared, 2900)).toThrow('同时是其他事实');
+  const reusedId = saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!;
+  const copiedClue = saveEditorialReveal(saved, sequenceId, { ...clue, id: randomUUID(), name: '保留另一条刻意提前的线索',
+    evidence: [{ ...reusedId, disposition: 'intentional-early' }], reactions: [], knowledge: [] });
+  const originalClock = editorialView(copiedClue, sequenceId);
+  expect(() => move(copiedClue, 2900)).toThrow('同时是其他事实');
+  expect(canSee(copiedClue, baseline.firstGateFrameMs)).toBe(true);
+  expect(editorialView(copiedClue, sequenceId)).toEqual(originalClock);
+  expect(() => move(saved, 900)).toThrow('同一次');
+});

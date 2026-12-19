@@ -1,3 +1,4 @@
+import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
@@ -369,7 +370,11 @@ export class ProjectService {
 
   private createCopySnapshot(project: Project, name: string): Project {
     const timestamp = this.now().toISOString();
-    return ProjectSchema.parse({ ...project, id: this.createId(), name, createdAt: timestamp, updatedAt: timestamp });
+    const portable = { ...project };
+    delete portable.partSourceEvidence;
+    return ProjectSchema.parse({ ...portable, id: this.createId(), name, createdAt: timestamp, updatedAt: timestamp,
+      assets: project.assets.map(asset => asset.kind === 'image' && asset.sha256
+        ? { ...asset, importedImageOrigin: imageSourceIdentity(project.id, asset) } : asset) });
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,

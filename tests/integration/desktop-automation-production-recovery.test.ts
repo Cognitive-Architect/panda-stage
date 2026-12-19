@@ -1,0 +1,722 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it } from 'vitest';
+import { DialogueService } from '../../src/domain';
+import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
+import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { observeDirectorUnitTarget } from '../../src/domain/services/observeDirectorUnitTarget';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { createProductionRecoveryStore, productionCopyProof, productionRevisionBaseline, productionRoot, productionRestartState, recoveryAliasesExist,
+  verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { ProductionScriptSchema } from '../../src/shared/structured-script-input';
+import { DirectorUnitRevisionSchema } from '../../src/shared/desktop-automation-revision-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+async function openRecoveryWire(dir: string, projectId: string, hooks: {
+  beforeApply?: (goal: string) => boolean;
+  afterApply?: (apply: { goal: string; requestId: string }) => Promise<boolean>;
+  staleSnapshot?: () => boolean;
+  executeScript?: (command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>) => DesktopAutomationResult;
+  afterScript?: () => Promise<void>;
+  exportJobs?: ReturnType<typeof createDesktopExportJobs>;
+} = {}) {
+  const ipc = new EventEmitter() as EventEmitter & Pick<IpcMain, 'handle' | 'removeHandler'>;
+  ipc.handle = () => undefined;
+  ipc.removeHandler = () => undefined;
+  const senderFrame = { routingId: 3 };
+  const readSnapshot = () => ({ ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() });
+  let tracked = readSnapshot();
+  const sender = { id: 7, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const goal = request.command.name === 'director.unit.apply' ? request.command.revision.goal : undefined;
+    if (goal && hooks.beforeApply?.(goal) === false) return;
+    const result = request.command.name === 'script.apply' && hooks.executeScript
+      ? hooks.executeScript(request.command) : executeDesktopAutomation(request, () => false);
+    if (request.command.name === 'query' && result.ok) {
+      if (request.captureProductionBaseline && !hooks.staleSnapshot?.()) tracked = readSnapshot();
+      result.data.desktopAvailability = {
+        hasProject: true, dirty: editorProjectStore.getSnapshot()?.dirty === true, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+    }
+    const respond = () => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    if (goal && hooks.afterApply) {
+      void hooks.afterApply({ goal, requestId: request.requestId }).then(send => { if (send) respond(); });
+    } else if (request.command.name === 'script.apply' && hooks.afterScript) {
+      void hooks.afterScript().then(respond);
+    } else respond();
+  } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
+    userData: dir, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    exportJobs: hooks.exportJobs, readLiveProjectSnapshot: projectRoot => tracked.projectRoot === projectRoot ? tracked : null });
+  const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;
+  const run = await desktopAutomationSocket(path.join(dir, descriptor));
+  const { data } = await run('session.info');
+  const session = () => ({ sessionId: data.sessionId, projectId, instanceId: editorProjectStore.getProjectInstanceId() });
+  return { close, run, session };
+}
+const revisionUnit = (id: string, target: object, value: string | number, dependsOn?: string[]) => ({
+  id, dependsOn, revise: { goal: id, shotId: IDS.shot, target, select: 'first',
+    candidates: [{ id: 'first', value }], budget: { maxCandidates: 1, maxPlanningMs: 5000 } },
+});
+const rootXAt = (timeMs: number) => ({ kind: 'root-key', layerId: IDS.layerAsset, timeMs, property: 'transform.offsetX' });
+
+it('reopens only the proved outcomes and resumes a pending independent unit without replaying an uncertain write', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-restart-'));
+  const projects = new ProjectService();
+  const roots = await Promise.all(['original', 'different'].map(name => projects.create(path.join(dir, name + '.pandastage'), { name })));
+  const [original, second] = roots;
+  const root = original!.projectRoot;
+  const project = new DialogueService().create({ ...buildProject(), id: original!.project.id }, {
+    shotId: IDS.shot, speakerType: 'narrator', text: '原配音', pointTimeMs: 250,
+  });
+  const dialogueId = project.shots[0]!.dialogues[0]!.id;
+  await projects.save(root, project);
+  // Same-ID Project copy is not a match. The formal root must also agree.
+  await writeFile(path.join(second!.projectRoot, 'project.json'), JSON.stringify(project));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  let lostAck!: () => void;
+  const originalAckLost = new Promise<void>(resolve => { lostAck = resolve; });
+  const sent: Array<{ goal: string; requestId: string }> = [];
+  let withhold = true;
+  const openWire = () => openRecoveryWire(dir, project.id, {
+    afterApply: async ({ goal, requestId }) => {
+      sent.push({ goal, requestId });
+      // Persist through the native writer, then optionally lose the response.
+      await projects.save(root, editorProjectStore.getSnapshot()!.project);
+      if (goal !== 'lost' || !withhold) return true;
+      lostAck();
+      return false;
+    },
+  });
+  const unit = (id: string, target: object, value: string, dependsOn?: string[]) => ({
+    id, dependsOn, revise: { goal: id, shotId: IDS.shot, target, select: 'first',
+      candidates: [{ id: 'first', value }, { id: 'other', value: '备选' }], budget: { maxCandidates: 2, maxPlanningMs: 5000 } },
+  });
+  const operationId = randomUUID();
+  const script = { units: [
+    unit('settled', { kind: 'shot-title' }, '已保存'),
+    unit('lost', { kind: 'dialogue-text', dialogueId }, '未知回执已经写入', ['settled']),
+    unit('dependent', { kind: 'shot-title' }, '不能执行', ['lost']),
+    unit('independent', { kind: 'dialogue-text', dialogueId }, '不会再派发此条', ['settled']),
+  ] };
+  // The genuinely independent unit edits a second dialogue, preserving the
+  // original unknown unit and the owner's later Project changes.
+  const laterDialogue = new DialogueService().create(editorProjectStore.getSnapshot()!.project, {
+    shotId: IDS.shot, speakerType: 'narrator', text: '待续作', pointTimeMs: 800,
+  });
+  const withIndependentDialogue = new DialogueService().create(laterDialogue, {
+    shotId: IDS.shot, speakerType: 'narrator', text: '独立待续作', pointTimeMs: 1400,
+  });
+  const takeAProject = editShotTake(withIndependentDialogue, IDS.shot, { kind: 'fork', name: 'A' }, randomUUID);
+  await projects.save(root, takeAProject);
+  const takeAId = takeAProject.shotTakes![0]!.activeId;
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const laterId = laterDialogue.shots[0]!.dialogues.find(line => line.id !== dialogueId)!.id;
+  const independentId = withIndependentDialogue.shots[0]!.dialogues.find(line => line.id !== dialogueId && line.id !== laterId)!.id;
+  script.units[2] = unit('dependent', { kind: 'dialogue-text', dialogueId: independentId }, '不能执行', ['lost']);
+  script.units[3] = unit('changed', { kind: 'dialogue-text', dialogueId: laterId }, '旧候选不得覆盖人工修改', ['settled']);
+  script.units.push(unit('changed-dependent', { kind: 'dialogue-text', dialogueId: independentId }, '不能依附冲突继续', ['changed']),
+    unit('independent', { kind: 'dialogue-text', dialogueId: independentId }, '继续独立部分', ['settled']),
+    unit('second-title', { kind: 'shot-title' }, '二校', ['settled']),
+    unit('unrelated-title', { kind: 'shot-title' }, '没声明依赖不可用一校作基准'));
+
+  let wire = await openWire();
+  try {
+    const payload = { operationId, session: wire.session(), expectedRevision: 0, durable: true, script };
+    expect(await wire.run('production.submit', payload)).toMatchObject({ ok: true });
+    await originalAckLost;
+    // Sender disconnected after submission; the same live identity can still
+    // query its detached work using a fresh socket.
+    expect(await wire.run('production.status', { operationId, session: wire.session() }))
+      .toMatchObject({ data: { status: 'running' } });
+    wire.close();
+    const current = (await projects.openReadOnly(root)).project;
+    await projects.save(root, { ...current, name: '重启前人工修订', shots: current.shots.map(shot => ({ ...shot,
+      dialogues: shot.dialogues.map(line => line.id === laterId ? { ...line, text: '断线后人工修改' } : line),
+    })) });
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    withhold = false;
+    wire = await openWire();
+    const session = wire.session();
+    const prior = { operationId, session };
+    const savedA = (await projects.openReadOnly(root)).project;
+    const savedB = editShotTake(savedA, IDS.shot, { kind: 'fork', name: 'B' }, randomUUID);
+    await projects.save(root, savedB); // Same text, different actual native owner after reopening.
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    expect(await wire.run('production.reconcile', { operationId, session: wire.session() })).toMatchObject({ data: {
+      eligible: ['second-title'], units: expect.arrayContaining([
+        expect.objectContaining({ id: 'independent', state: 'unknown', conflict: 'target-changed' }),
+      ]),
+    } });
+    const switchedBack = editShotTake(savedB, IDS.shot, { kind: 'switch', takeId: takeAId }, randomUUID);
+    await projects.save(root, { ...switchedBack, shots: switchedBack.shots.map(shot => ({ ...shot, name: '手改镜头名' })) });
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    expect(await wire.run('production.reconcile', { operationId, session: wire.session() })).toMatchObject({ data: {
+      eligible: [], units: expect.arrayContaining([
+        expect.objectContaining({ id: 'second-title', state: 'unknown', conflict: 'target-changed' }),
+      ]),
+    } });
+    await projects.save(root, switchedBack);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    Object.assign(session, wire.session());
+    expect(await wire.run('production.reconcile', prior)).toMatchObject({ data: {
+      status: 'unknown', eligible: ['independent', 'second-title'], units: [
+        { id: 'settled', state: 'verified' },
+        { id: 'lost', state: 'unknown', original: { requestId: sent[1]!.requestId } },
+        { id: 'dependent', state: 'pending' },
+        { id: 'changed', state: 'unknown', conflict: 'target-changed' },
+        { id: 'changed-dependent', state: 'pending' },
+        { id: 'independent', state: 'pending' },
+        { id: 'second-title', state: 'pending' },
+        { id: 'unrelated-title', state: 'unknown', conflict: 'target-changed' },
+      ],
+    } });
+    await expect(wire.run('production.submit', { ...payload, ...prior, durable: undefined }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    await expect(wire.run('production.resume', { ...prior, expectedRevision: 99 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(await wire.run('production.resume', { ...prior, expectedRevision: 0 })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await wire.run('production.status', prior)).data.status).toBe('partial');
+    expect(sent.map(item => item.goal)).toEqual(['settled', 'lost', 'independent', 'second-title']);
+    const reopened = (await projects.openReadOnly(root)).project;
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, reopened);
+    wire = await openWire();
+    Object.assign(session, wire.session());
+    expect(await wire.run('production.reconcile', prior)).toMatchObject({ data: {
+      units: expect.arrayContaining([
+        expect.objectContaining({ id: 'settled', state: 'verified' }),
+        expect.objectContaining({ id: 'second-title', state: 'verified' }),
+      ]),
+    } });
+    expect(reopened.name).toBe('重启前人工修订');
+    expect(reopened.shots[0]!.name).toBe('二校');
+    expect(reopened.shots[0]!.dialogues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: dialogueId, text: '未知回执已经写入' }),
+      expect.objectContaining({ id: laterId, text: '断线后人工修改' }),
+      expect.objectContaining({ id: independentId, text: '继续独立部分' }),
+    ]));
+    expect(await wire.run('production.cancel', prior)).toMatchObject({ data: { status: 'cancelled', eligible: [] } });
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, reopened);
+    wire = await openWire();
+    const cancelled = { operationId, session: wire.session() };
+    expect(await wire.run('production.reconcile', cancelled)).toMatchObject({ data: { status: 'cancelled', eligible: [] } });
+    await expect(wire.run('production.resume', { ...cancelled, expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(sent).toHaveLength(4);
+    editorProjectStore.open(second!.projectRoot, (await projects.openReadOnly(second!.projectRoot)).project);
+    await expect(wire.run('production.reconcile', { operationId, session: wire.session() }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+  } finally {
+    wire.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.each([false, true])('binds the original unsaved take and never falls back to disk (stale snapshot: %s)', async staleSnapshot => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-live-baseline-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'live.pandastage'), { name: '演法' });
+    const root = doc.projectRoot;
+    const withDialogue = new DialogueService().create({ ...buildProject(), id: doc.project.id },
+      { shotId: IDS.shot, speakerType: 'narrator', text: '同词不同演法', pointTimeMs: 250 });
+    const savedA = editShotTake(withDialogue, IDS.shot, { kind: 'fork', name: 'A' }, randomUUID);
+    const dialogueId = savedA.shots[0]!.dialogues[0]!.id;
+    await projects.save(root, savedA);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    let unblock!: () => void;
+    const barrierReached = new Promise<void>(resolve => { unblock = resolve; });
+    const goals: string[] = [];
+    wire = await openRecoveryWire(dir, doc.project.id, {
+      staleSnapshot: () => staleSnapshot,
+      beforeApply(goal) {
+        goals.push(goal);
+        if (goal === 'barrier') { unblock(); return false; }
+        return true;
+      },
+    });
+    editorProjectStore.editProject(project => editShotTake(project, IDS.shot, { kind: 'fork', name: 'B' }, randomUUID), '换演法');
+    const unsavedB = editorProjectStore.getSnapshot()!;
+    expect(unsavedB.dirty).toBe(true);
+    expect(unsavedB.project.shotTakes![0]!.activeId).not.toBe(savedA.shotTakes![0]!.activeId);
+    const operationId = randomUUID();
+    const dialogue = revisionUnit('line', { kind: 'dialogue-text', dialogueId }, '只改 B');
+    const hold = revisionUnit('barrier', { kind: 'shot-title' }, '尚未执行');
+    const dependent = revisionUnit('dependent', { kind: 'shot-title' }, '依赖对白', ['line']);
+    const independent = revisionUnit('independent', { kind: 'shot-title' }, '独立的镜头改名');
+    const units = staleSnapshot ? [dialogue, dependent, independent] : [hold, dialogue, dependent];
+    await wire.run('production.submit', {
+      operationId, session: wire.session(), expectedRevision: unsavedB.revision, durable: true, script: { units },
+    });
+    if (staleSnapshot) {
+      // Every revision needs the exact original snapshot. No revision here
+      // can take the earlier tracked A (even the unrelated title).
+      await expect.poll(async () => (await wire!.run('production.status', { operationId, session: wire!.session() })).data.status).toBe('failed');
+      expect(goals).toEqual([]);
+      wire.close();
+      editorProjectStore.clear();
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      wire = await openRecoveryWire(dir, doc.project.id);
+      const result = await wire.run('production.reconcile', { operationId, session: wire.session() });
+      expect(result.data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+        { id: 'line', state: 'unknown', conflict: 'baseline-unavailable' },
+      ]) });
+      return;
+    }
+    await barrierReached;
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    wire = await openRecoveryWire(dir, doc.project.id, {
+      afterApply: async ({ goal }) => {
+        goals.push(goal);
+        await projects.save(root, editorProjectStore.getSnapshot()!.project);
+        return true;
+      },
+    });
+    const reconcile = () => wire!.run('production.reconcile', { operationId, session: wire!.session() });
+    const resume = () => wire!.run('production.resume', { operationId, session: wire!.session(), expectedRevision: 0 });
+    expect((await reconcile()).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      { id: 'line', state: 'unknown', conflict: 'target-changed' },
+    ]) });
+    await expect(resume()).rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect(goals).toEqual(['barrier']);
+    await projects.save(root, unsavedB.project);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    expect((await reconcile()).data.eligible).toEqual(['line', 'dependent']);
+    await resume();
+    await expect.poll(async () => (await wire!.run('production.status', { operationId, session: wire!.session() })).data.status).toBe('partial');
+    const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.shots[0]!.dialogues[0]!.text).toBe('只改 B');
+    expect(reopened.shots[0]!.name).toBe('依赖对白');
+    expect(goals).toEqual(['barrier', 'line', 'dependent']);
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('continues a pending same-track revision after a verified different-frame edit, but preserves a later hand edit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-motion-baseline-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'motion.pandastage'), { name: '道具' });
+    const root = doc.projectRoot;
+    const original = { ...buildProject(), id: doc.project.id };
+    original.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.depth = 0;
+    await projects.save(root, original);
+    const reopen = async () => {
+      editorProjectStore.clear();
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    };
+    await reopen();
+    let unblock!: () => void;
+    const barrierReached = new Promise<void>(resolve => { unblock = resolve; });
+    const persist = async () => {
+      await projects.save(root, editorProjectStore.getSnapshot()!.project);
+      return true;
+    };
+    wire = await openRecoveryWire(dir, doc.project.id, {
+      beforeApply(goal) {
+        if (goal === 'barrier') { unblock(); return false; }
+        return true;
+      },
+      afterApply: persist,
+    });
+    const operationId = randomUUID();
+    const units = [revisionUnit('early', rootXAt(250), 55), revisionUnit('vertical', { ...rootXAt(250), property: 'transform.offsetY' }, 78, ['early']),
+      revisionUnit('barrier', { kind: 'shot-title' }, '尚未执行'),
+      revisionUnit('late', rootXAt(500), 80, ['vertical']), revisionUnit('unrelated', rootXAt(750), 95)];
+    await wire.run('production.submit', { operationId, session: wire.session(), expectedRevision: 0, durable: true, script: { units } });
+    await barrierReached;
+    wire.close();
+    const afterEarly = (await projects.openReadOnly(root)).project;
+    await reopen();
+    wire = await openRecoveryWire(dir, doc.project.id, { afterApply: persist });
+    const reconcile = () => wire!.run('production.reconcile', { operationId, session: wire!.session() });
+    expect((await reconcile()).data).toMatchObject({ eligible: ['late'], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'early', state: 'verified' }),
+      expect.objectContaining({ id: 'vertical', state: 'verified' }),
+      { id: 'unrelated', state: 'unknown', conflict: 'target-changed' },
+    ]) });
+    const shot = afterEarly.shots[0]!;
+    const layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
+    const handEdited = { ...afterEarly, shots: afterEarly.shots.map(item => item.id !== shot.id ? item : { ...item, layers: item.layers.map(row =>
+      row.id !== layer.id ? row : { ...row, x: row.x + 123 }) }) };
+    await projects.save(root, handEdited);
+    await reopen();
+    expect((await reconcile()).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      { id: 'late', state: 'unknown', conflict: 'target-changed' },
+    ]) });
+    await expect(wire.run('production.resume', { operationId, session: wire.session(), expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    expect((await projects.openReadOnly(root)).project).toEqual(handEdited);
+    await projects.save(root, afterEarly);
+    await reopen();
+    await wire.run('production.resume', { operationId, session: wire.session(), expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', { operationId, session: wire!.session() })).data.status).toBe('partial');
+    const final = (await projects.openReadOnly(root)).project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+    expect(final.shotMotion?.tracks.find(track => track.property === 'transform.offsetY')?.keys)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 78 })]));
+    expect(final.shotMotion?.tracks.find(track => track.property === 'transform.offsetX')?.keys).toEqual(expect.arrayContaining([
+      expect.objectContaining({ timeMs: 250, value: 55 }), expect.objectContaining({ timeMs: 500, value: 80 }),
+    ]));
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('does not seed a changed delivery copy or changed native alias, and keeps partial receipts partial', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-output-proof-'));
+  const projects = new ProjectService();
+  try {
+    const doc = await projects.create(path.join(dir, 'copy.pandastage'), { name: '交付副本' });
+    const saved = { ...buildProject(), id: doc.project.id };
+    await projects.save(doc.projectRoot, saved);
+    const proof = await productionCopyProof(doc.projectRoot, saved.id, randomUUID());
+    const noDirector = async () => { throw Error('Unexpected Director lookup'); };
+    expect(await verifyProductionRecoveryProof(proof, saved, noDirector)).toBe(true);
+    await projects.save(doc.projectRoot, { ...saved, name: '改过但仍同一 UUID' });
+    expect(await verifyProductionRecoveryProof(proof, saved, noDirector)).toBe(false);
+
+    const layer = saved.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+    if (layer.source.kind !== 'asset') throw Error('Expected the fixture image source.');
+    const step = { id: 'prop', status: 'succeeded' as const,
+      slotAliases: { prop: { shotId: IDS.shot, layerId: IDS.layerAsset,
+        binding: { kind: 'image' as const, assetId: layer.source.assetId } } } };
+    expect(recoveryAliasesExist(step, saved)).toBe(true);
+    expect(recoveryAliasesExist(step, { ...saved, shots: saved.shots.map(shot => ({ ...shot, layers: shot.layers.map(row =>
+      row.id === layer.id ? { ...row, source: { kind: 'asset', assetId: randomUUID() } } : row) })) })).toBe(false);
+    expect(productionRestartState('stopped', [{ state: 'verified', step }], 0)).toBe('completed');
+    expect(productionRestartState('stopped', [{ state: 'verified', step: { ...step, status: 'partial' } }], 0)).toBe('partial');
+    expect(productionRestartState('stopped', [{ state: 'verified', step: { ...step, status: 'partial' } },
+      { state: 'pending' }], 0)).toBe('partial');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])('rechecks an acknowledged no-change prerequisite against the reopened title (saved=%s)', async (saveTitle) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-no-change-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const root = (await projects.create(path.join(dir, 'original.pandastage'), { name: '原件' })).projectRoot;
+    const original = (await projects.openReadOnly(root)).project;
+    const project = new DialogueService().create({ ...buildProject(), id: original.id }, {
+      shotId: IDS.shot, speakerType: 'narrator', text: '原对白', pointTimeMs: 250,
+    });
+    const dialogueId = project.shots[0]!.dialogues[0]!.id;
+    await projects.save(root, project);
+    editorProjectStore.open(root, project);
+    const desired = '已在编辑器改名';
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => ({ ...shot, name: desired })) }));
+    let interrupted!: () => void;
+    const paused = new Promise<void>(resolve => { interrupted = resolve; });
+    wire = await openRecoveryWire(dir, project.id, {
+      beforeApply: goal => { if (goal === 'interruption') { interrupted(); return false; } return true; },
+    });
+    const operationId = randomUUID();
+    const script = { units: [
+      revisionUnit('nochange', { kind: 'shot-title' }, desired),
+      revisionUnit('interruption', { kind: 'shot-title' }, '不可重发'),
+      revisionUnit('dialogue', { kind: 'dialogue-text', dialogueId }, '只有前置已存才修改', ['nochange']),
+      revisionUnit('independent', rootXAt(500), 70),
+    ] };
+    await wire.run('production.submit', { operationId, session: wire.session(), durable: true,
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, script });
+    await paused;
+    if (saveTitle) await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const dispatched: string[] = [];
+    wire = await openRecoveryWire(dir, project.id, { beforeApply: goal => { dispatched.push(goal); return true; } });
+    const parameters = { operationId, session: wire.session() };
+    const reconciled = await wire.run('production.reconcile', parameters);
+    expect(reconciled.data).toMatchObject({ eligible: saveTitle ? ['dialogue', 'independent'] : ['independent'],
+      units: expect.arrayContaining([expect.objectContaining({ id: 'nochange', state: saveTitle ? 'verified' : 'unknown' })]) });
+    await wire.run('production.resume', { ...parameters, expectedRevision: 0 });
+    await expect.poll(() => dispatched).toEqual(saveTitle ? ['dialogue', 'independent'] : ['independent']);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text)
+      .toBe(saveTitle ? '只有前置已存才修改' : '原对白');
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.each([false, true])('resumes only the listed consumers of an exact verified partial product (independent=%s)', async independent => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-partial-slots-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '续作' });
+    const original = { ...buildProject(), id: doc.project.id };
+    const slot = { kind: 'prop' as const, blockIndex: 1, index: 0 };
+    const otherSlot = { ...slot, index: 1 };
+    const script = '镜头：有产物的前置\n道具：原杯、缺件';
+    const image = original.assets.find(asset => asset.kind === 'image')!;
+    const binding = { kind: 'image' as const, assetId: image.id };
+    const formal = planScriptPerformance(original, script, { overrides: { scene: { '1': { props: { '0': binding } } } } });
+    const saved = captureGenesisScriptSource(formal);
+    if (!saved) throw new Error('Native source generation produced no candidate.');
+    const shotId = formal.createdShotIds[0]!;
+    const layerId = saved.shots.find(shot => shot.id === shotId)!.layers.find(layer =>
+      layer.source.kind === 'asset' && layer.source.assetId === image.id)!.id;
+    await projects.save(doc.projectRoot, saved);
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const operationId = randomUUID();
+    const prior = { id: 'prior', script, slotAliases: { cup: slot, missing: otherSlot } };
+    const consumer = (id: string, alias: string) => ({ id, dependsOn: ['prior'], script: `镜头：${id}\n道具：同一杯`,
+      slotReferences: [{ target: slot, unitId: 'prior', alias }] });
+    const separate = { id: 'independent', revise: DirectorUnitRevisionSchema.parse(revisionUnit('independent', rootXAt(500), 82).revise) };
+    const recoveryPlan = [{ ...prior }, consumer('proven', 'cup'), consumer('missing-consumer', 'missing'),
+      { id: 'plain', dependsOn: ['prior'], script: '镜头：不用已证产物' }, ...(independent ? [separate] : [])];
+    const plan = ProductionScriptSchema.parse({ units: recoveryPlan });
+    if (typeof plan === 'string') throw new Error('Expected an explicit recovered unit plan.');
+    // The fixture starts at a previously durable native partial result.
+    await createProductionRecoveryStore(dir).write({ version: 1, operationId, signature: 'native partial fixture',
+      root: await productionRoot(doc.projectRoot), projectId: saved.id, baseRevision: 0, status: 'stopped',
+      plan, units: [{
+        id: 'prior', state: 'settled', proof: { kind: 'shots', ids: [shotId] },
+        step: { id: 'prior', status: 'partial', shotIds: [shotId], slotAliases: { cup: { shotId, layerId, binding } } },
+      }, ...recoveryPlan.slice(1).map(unit => ({ id: unit.id, state: 'pending' as const,
+        ...(unit.id === 'independent' ? { takeOwner: null, baselineDigest: productionRevisionBaseline(saved, separate.revise) } : {}),
+      }))],
+    });
+    const dispatched: unknown[] = [];
+    const persist = async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); };
+    wire = await openRecoveryWire(dir, saved.id, {
+      executeScript: command => {
+        dispatched.push(command.script);
+        const nextPlan = planScriptPerformance(editorProjectStore.getSnapshot()!.project, command.script as string,
+          { overrides: { scene: command.scene } });
+        const next = captureGenesisScriptSource(nextPlan);
+        if (!next) return { ok: false, code: 'COMMAND_FAILED', message: 'Fixture native plan had no candidate.' };
+        editorProjectStore.updateProject(next, '续作');
+        return { ok: true, data: { revision: editorProjectStore.getSnapshot()!.revision,
+          changed: true, createdShotIds: nextPlan.createdShotIds } };
+      },
+      afterScript: persist,
+      beforeApply: goal => { dispatched.push(goal); return true; },
+      afterApply: async () => { await persist(); return true; },
+    });
+    const identity = { operationId, session: wire.session() };
+    expect((await wire.run('production.reconcile', identity)).data).toMatchObject({
+      eligible: independent ? ['proven', 'independent'] : ['proven'],
+    });
+    await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status).toBe('partial');
+    expect(dispatched).toEqual(independent ? ['镜头：proven\n道具：同一杯', 'independent'] : ['镜头：proven\n道具：同一杯']);
+    expect((await projects.openReadOnly(doc.projectRoot)).project.shots.find(shot => shot.name === 'proven')?.layers)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.each(['success', 'partial', 'missing'] as const)('reconciles a pending producer and conditionally continues its actual matching consumers (%s)', async variant => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-pending-slots-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '续作' });
+    const fixture = buildProject();
+    const original = { ...fixture, id: doc.project.id, assets: fixture.assets.map(asset => ({ ...asset, relativePath: `assets/${asset.relativePath}` })) };
+    await projects.save(doc.projectRoot, original);
+    await Promise.all(original.assets.map(asset => writeFile(path.join(doc.projectRoot, asset.relativePath), 'copy fixture')));
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const image = original.assets.find(asset => asset.kind === 'image')!;
+    const binding = { kind: 'image' as const, assetId: image.id };
+    const prop = { kind: 'prop' as const, blockIndex: 1, index: 0 };
+    const prior = { id: 'prior', script: '镜头：前置\n道具：原杯', slotAliases: { cup: prop } };
+    const follow = { id: 'follow', dependsOn: ['prior'], script: '镜头：续镜\n道具：复用杯',
+      slotReferences: [{ target: prop, unitId: 'prior', alias: 'cup' }] };
+    const deliver = { id: 'deliver', dependsOn: ['follow'], saveCopy: { parentDirectory: dir, projectName: '交付' } };
+    const independent = { id: 'independent', script: '镜头：独立' };
+    const units = [prior, follow, deliver, independent];
+    const operationId = randomUUID(), journal = createProductionRecoveryStore(dir);
+    await journal.write({ version: 1, operationId, signature: 'pending fixture', root: await productionRoot(doc.projectRoot),
+      projectId: original.id, baseRevision: 0, status: 'stopped', plan: { units },
+      units: units.map(({ id }) => ({ id, state: 'pending' })),
+    });
+    const unused = () => { throw Error('No media/export preparation expected for a native copy.'); };
+    const exportJobs = createDesktopExportJobs(
+      { selectOutput: unused, prepare: unused, cancel: unused, discard: unused, peekSnapshotRetryStatus: unused },
+      { getActiveJobId: () => null, getJob: () => null, cancelJob: unused, getCompletedOutputPath: unused },
+      unused, root => root === doc.projectRoot ? { ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() } : null,
+      projects,
+    );
+    const dispatched: string[] = [];
+    wire = await openRecoveryWire(dir, original.id, {
+      exportJobs,
+      executeScript: command => {
+        if (typeof command.script !== 'string') throw Error('Expected a fixture script.');
+        dispatched.push(command.script);
+        const producer = command.script === prior.script;
+        const nextPlan = planScriptPerformance(editorProjectStore.getSnapshot()!.project, command.script, {
+          overrides: { scene: producer && variant !== 'missing' ? { '1': { props: { '0': binding } } } : command.scene },
+        });
+        const next = captureGenesisScriptSource(nextPlan);
+        if (!next) throw Error('Expected native saved scene.');
+        editorProjectStore.updateProject(next, '续作');
+        const shotId = nextPlan.createdShotIds[0]!;
+        const layer = next.shots.find(shot => shot.id === shotId)?.layers.find(row =>
+          row.source.kind === 'asset' && row.source.assetId === image.id);
+        return { ok: true, data: { revision: editorProjectStore.getSnapshot()!.revision, changed: true, createdShotIds: [shotId],
+          hasIssues: producer && variant !== 'success',
+          ...(producer && variant !== 'missing' && layer ? { slotAliases: { cup: { shotId, layerId: layer.id, binding } } } : {}),
+        } };
+      },
+      afterScript: async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); },
+    });
+    const identity = { operationId, session: wire.session() };
+    expect((await wire.run('production.reconcile', identity)).data).toMatchObject({
+      eligible: ['prior', 'follow', 'deliver', 'independent'], conditional: ['follow', 'deliver'],
+    });
+    await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status)
+      .toBe(variant === 'success' ? 'completed' : 'partial');
+    expect(dispatched).toEqual(variant === 'missing' ? [prior.script, independent.script] : [prior.script, follow.script, independent.script]);
+    const durable = (await journal.read(operationId))!;
+    expect(durable.units.map(row => [row.id, row.state])).toEqual([
+      ['prior', 'settled'], ['follow', variant === 'missing' ? 'pending' : 'settled'],
+      ['deliver', variant === 'missing' ? 'pending' : 'settled'], ['independent', 'settled'],
+    ]);
+    if (variant === 'missing') {
+      expect(await readdir(dir)).not.toContain('交付.pandastage');
+    } else {
+      const delivered = (await projects.openReadOnly(path.join(dir, '交付.pandastage'))).project;
+      expect(delivered.shots.find(shot => shot.name === '续镜')?.layers)
+        .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
+    }
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('revalidates the actual native same-value X receipt after a saved same-frame Y write without trusting changes to X', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-same-root-key-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'project.pandastage'), { name: '同帧不同属性' });
+    const keyX = (project: ReturnType<typeof buildProject>, value: number) => applyDesktopLayerKeyframe(project, {
+      name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 250, values: { 'transform.offsetX': value } },
+    }).project;
+    const original = { ...buildProject(), id: doc.project.id };
+    original.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.depth = 0;
+    const authored = keyX(new DialogueService().create(original, {
+      shotId: IDS.shot, speakerType: 'narrator', text: '原对白', pointTimeMs: 500,
+    }), 55);
+    const dialogueId = authored.shots[0]!.dialogues[0]!.id;
+    await projects.save(doc.projectRoot, authored);
+    const reopen = async () => {
+      editorProjectStore.clear();
+      editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    };
+    await reopen();
+    let pause!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const observed: Array<{ id: string; revision: number }> = [];
+    wire = await openRecoveryWire(dir, authored.id, {
+      beforeApply: goal => { if (goal === 'interruption') { pause(); return false; } return true; },
+      afterApply: async ({ goal }) => {
+        observed.push({ id: goal, revision: editorProjectStore.getSnapshot()!.revision });
+        await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project);
+        return true;
+      },
+    });
+    const operationId = randomUUID();
+    const units = [revisionUnit('unchanged-x', rootXAt(250), 55),
+      revisionUnit('saved-y', { ...rootXAt(250), property: 'transform.offsetY' }, 104, ['unchanged-x']),
+      revisionUnit('interruption', { kind: 'shot-title' }, '未完成'),
+      revisionUnit('line', { kind: 'dialogue-text', dialogueId }, '续作对白', ['unchanged-x'])];
+    await wire.run('production.submit', { operationId, session: wire.session(), durable: true, expectedRevision: 0, script: { units } });
+    await paused;
+    expect(observed).toEqual([{ id: 'unchanged-x', revision: 0 }, { id: 'saved-y', revision: 1 }]);
+    expect((await createProductionRecoveryStore(dir).read(operationId))?.units[0])
+      .toMatchObject({ id: 'unchanged-x', state: 'settled', proof: { kind: 'director-root-no-change' } });
+    const saved = (await projects.openReadOnly(doc.projectRoot)).project;
+    wire.close();
+    await reopen();
+    wire = await openRecoveryWire(dir, authored.id, {
+      afterApply: async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); return true; },
+    });
+    const identity = () => ({ operationId, session: wire!.session() });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: ['line'], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'verified' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    // Read an older pose-only receipt unchanged, but never release its
+    // dependents: a coincidentally matching sampled frame proves no curve.
+    const journal = createProductionRecoveryStore(dir);
+    const currentProof = (await journal.read(operationId))!;
+    const rootRevision = DirectorUnitRevisionSchema.parse(units[0]!.revise);
+    const oldEvidence = createHash('sha256').update(JSON.stringify([observeDirectorUnitTarget(saved, rootRevision)])).digest('hex');
+    await journal.write({ ...currentProof, units: currentProof.units.map(row => row.id === 'unchanged-x'
+      ? { ...row, proof: { kind: 'director-no-change' as const, targetEvidence: oldEvidence } } : row) });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'unknown' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    await expect(wire.run('production.resume', { ...identity(), expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    await journal.write(currentProof);
+    await projects.save(doc.projectRoot, keyX(saved, 123));
+    await reopen();
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ eligible: [], units: expect.arrayContaining([
+      expect.objectContaining({ id: 'unchanged-x', state: 'unknown' }), expect.objectContaining({ id: 'saved-y', state: 'verified' }),
+    ]) });
+    await expect(wire.run('production.resume', { ...identity(), expectedRevision: 0 }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('UNAVAILABLE') });
+    await projects.save(doc.projectRoot, saved);
+    await reopen();
+    await wire.run('production.resume', { ...identity(), expectedRevision: 0 });
+    await expect.poll(async () => (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!.dialogues[0]!.text).toBe('续作对白');
+    const reopened = (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!;
+    expect(reopened.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 55 })]) }),
+        expect.objectContaining({ property: 'transform.offsetY', keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 104 })]) }),
+      ]));
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

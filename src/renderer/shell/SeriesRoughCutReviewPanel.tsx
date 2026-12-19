@@ -1,0 +1,93 @@
+import { useState } from 'react';
+import type { SeriesBatchAction, SeriesBatchReceipt, SeriesCutGap, SeriesCutReview } from '../../shared/series-production-api';
+
+const gapStatus: Record<SeriesCutGap['status'], string> = {
+  missing: '缺项', 'silent-draft': '无声对白占位', substitute: '替代物', decision: '待决', unchecked: '未核对',
+};
+
+export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onOpen, onContinue }: {
+  batchId: string; episodes: SeriesBatchReceipt['episodes']; busy: boolean;
+  invoke: (action: SeriesBatchAction) => Promise<SeriesBatchReceipt | undefined>;
+  onOpen: (root: string, focus?: { projectId: string; shotId: string; layerId?: string }) => void;
+  onContinue: (episodeId: string, gap?: SeriesCutGap) => void;
+}) {
+  const [review, setReview] = useState<SeriesCutReview>();
+  const [operationId, setOperationId] = useState('');
+  const [episodeId, setEpisodeId] = useState('');
+  const refresh = async () => {
+    setReview(undefined);
+    const result = await invoke({ kind: 'review-cuts', batchId,
+      operations: operationId.trim() && episodeId ? [{ episodeId, operationId: operationId.trim() }] : undefined });
+    if (result?.batchId === batchId) setReview(result.review);
+  };
+  return <details>
+    <summary>粗剪交接与待补项</summary>
+    <button type="button" disabled={busy} onClick={() => void refresh()}>核对最新已保存粗剪</button>
+    <details>
+      <summary>核对已有的 Agent 续作</summary>
+      <label>分集<select value={episodeId} onChange={event => setEpisodeId(event.target.value)}>
+        <option value="">选择原分集</option>
+        {episodes.map(row => <option key={row.episodeId} value={row.episodeId}>{row.name}</option>)}
+      </select></label>
+      <label>原制作操作编号<input value={operationId} onChange={event => setOperationId(event.target.value)} /></label>
+    </details>
+    {review && <>
+      <p>本地分集没有外部服务调用，其他开销未核对。</p>
+      <ul>{review.episodes.map(row => <li key={row.episodeId}>
+        {row.name} · {row.cut ? '已保存可编辑粗剪，不是母版' : '未核对到粗剪'}
+        {row.cut && <button type="button" onClick={() => onOpen(row.cut!.projectRoot)}>打开粗剪</button>}
+        {row.recovery === 'verify-first' && <p>上次保存待核对，不重复运行。</p>}
+        {row.recovery === 'resume-local' && <p>还有未开始的本地分集，可用原批次恢复。</p>}
+        {row.coverage === 'unverified' && <p>缺项未逐项核对。</p>}
+        {!!row.omittedGaps && <p>本次另有 {row.omittedGaps} 项已发现但未展示。</p>}
+        {!!row.historicalOmittedGaps && <p>旧清单另有 {row.historicalOmittedGaps} 项未记录位置，无法逐项核对。</p>}
+        <ul>{row.gaps.map((gap, index) => <li key={[gap.kind, gap.block, gap.item, gap.dialogueId, index].join(':')}>
+          {gapStatus[gap.status]} · {gap.label}{gap.detail ? ` · ${gap.detail}` : ''}
+          {row.cut && gap.shotId && <button type="button" onClick={() => onOpen(row.cut!.projectRoot, {
+            projectId: row.cut!.projectId, shotId: gap.shotId!, layerId: gap.layerId,
+          })}>在镜头中查看</button>}
+          {gap.kind === 'prop' && (gap.status === 'substitute' || gap.status === 'missing') &&
+            <SeriesPropRepair batchId={batchId} episode={row} gap={gap} busy={busy} invoke={invoke} refresh={refresh} />}
+          {gap.kind === 'voice' && (gap.status === 'missing' || gap.status === 'silent-draft') && gap.shotId && gap.dialogueId && <button type="button" disabled={busy}
+            onClick={() => onContinue(row.episodeId, gap)}>回填本句</button>}
+        </li>)}</ul>
+      </li>)}</ul>
+      {review.restart.map(row => <section key={row.operationId}>
+        <p>Agent 续作：{{ unverified: '来源未核对', unknown: '有不确定结果，不重发', interrupted: '有可安全续作单元',
+          completed: '已核对完成', partial: '仅部分核对通过', cancelled: '已取消' }[row.status]}</p>
+        {row.units.length > 0 && <ul>{row.units.map(unit => <li key={unit.id}>{unit.id} · {{
+          verified: '已核对', unknown: '待核对，不重发', pending: '未开始', failed: '失败', cancelled: '已取消',
+        }[unit.state]}{row.conditional?.includes(unit.id) ? ' · 前置产物到位后可续作' : row.eligible.includes(unit.id) ? ' · 可续作' : ''}</li>)}</ul>}
+      </section>)}
+    </>}
+  </details>;
+}
+
+function SeriesPropRepair({ batchId, episode, gap, busy, invoke, refresh }: {
+  batchId: string; episode: SeriesCutReview['episodes'][number]; gap: SeriesCutGap; busy: boolean;
+  invoke: (action: SeriesBatchAction) => Promise<SeriesBatchReceipt | undefined>; refresh: () => Promise<void>;
+}) {
+  const [assetId, setAssetId] = useState('');
+  const [preview, setPreview] = useState<SeriesBatchReceipt['propFill']>();
+  const choices = episode.localProps?.filter(asset => asset.name.trim().normalize('NFKC').toLocaleLowerCase() ===
+    gap.label.trim().normalize('NFKC').toLocaleLowerCase()) ?? [];
+  if (!episode.cut || !gap.shotId || !gap.block || gap.item === undefined || !choices.length) return null;
+  const value = { batchId, episodeId: episode.episodeId, expectedProjectUpdatedAt: episode.cut.savedAt,
+    shotId: gap.shotId, block: gap.block, item: gap.item, assetId };
+  return <>
+    <label>原道具图片<select value={assetId} onChange={event => { setPreview(undefined); setAssetId(event.target.value); }}>
+      <option value="">选择本地素材</option>
+      {choices.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+    </select></label>
+    <button type="button" disabled={busy || !assetId} onClick={() => {
+      setPreview(undefined);
+      void invoke({ kind: 'preview-prop', value }).then(result => setPreview(result?.propFill));
+    }}>预览原镜头回填</button>
+    {preview && <>
+      <span>{preview.placement === 'retain-transform' ? '只替换图片，保留手调位置、缩放与动画。' : '只向原镜头添这一件道具。'}</span>
+      <button type="button" disabled={busy || preview.assetId !== assetId} onClick={() => {
+        void invoke({ kind: 'fill-prop', value: { ...value, preview: preview.preview } }).then(result => { if (result?.propFill) void refresh(); });
+      }}>保存本次道具回填</button>
+    </>}
+  </>;
+}

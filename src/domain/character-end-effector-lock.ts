@@ -296,6 +296,8 @@ export function validateCharacterEndEffectorLock(
       return '末端锁定的生效区间必须落在镜头时长内。';
     }
   }
+  if (lock.targetSamples && (!range || lock.targetSamples[0]!.timeMs !== range.startMs ||
+    lock.targetSamples.at(-1)!.timeMs !== range.endMs)) return '末端路径必须完整覆盖生效区间。';
   const resolved = resolveCharacterEndEffectorLockChain(input.character, lock);
   if (!resolved.ok) return resolved.message;
   const tree = resolveCharacterBoneTree(input.character);
@@ -321,6 +323,17 @@ function currentEndEffectorDistance(input: {
   return Math.hypot(lock.target.x - stagePoint.x, lock.target.y - stagePoint.y);
 }
 
+function lockAtTime(lock: CharacterEndEffectorLock, timeMs?: number): CharacterEndEffectorLock {
+  const samples = lock.targetSamples;
+  if (timeMs === undefined || !samples?.length) return lock;
+  const i = samples.findIndex(sample => sample.timeMs >= timeMs);
+  const right = i < 0 ? samples.at(-1)! : samples[i]!;
+  const left = i <= 0 ? right : samples[i - 1]!;
+  const t = left === right ? 0 : (timeMs - left.timeMs) / (right.timeMs - left.timeMs);
+  return { ...lock, target: { x: left.point.x + (right.point.x - left.point.x) * t,
+    y: left.point.y + (right.point.y - left.point.y) * t } };
+}
+
 /** Active locks in solve order: deeper leaves first, then stable id tie-breaks. */
 function orderedActiveLocks(
   tree: ResolvedCharacterBoneTree,
@@ -329,7 +342,7 @@ function orderedActiveLocks(
 ): CharacterEndEffectorLock[] {
   return [...locks]
     .filter((lock) => timeMs === undefined || characterEndEffectorLockActiveAt(lock, timeMs))
-    .map((lock) => ({ lock, depth: boneDepth(tree, lock.boneId) }))
+    .map((lock) => ({ lock: lockAtTime(lock, timeMs), depth: boneDepth(tree, lock.boneId) }))
     .sort((left, right) =>
       right.depth - left.depth ||
       left.lock.id.localeCompare(right.lock.id) ||
@@ -795,7 +808,8 @@ export function resolveCharacterEndEffectorLockDiagnostics(
   input: ResolveCharacterEndEffectorLockDiagnosticsInput,
 ): CharacterEndEffectorLockDiagnostic[] {
   const residualByLockId = new Map((input.residuals ?? []).map((residual) => [residual.lockId, residual]));
-  return input.locks.map((lock): CharacterEndEffectorLockDiagnostic => {
+  return input.locks.map((authored): CharacterEndEffectorLockDiagnostic => {
+    const lock = lockAtTime(authored, input.timeMs);
     const active = input.timeMs === undefined || characterEndEffectorLockActiveAt(lock, input.timeMs);
     const leafPose = input.poses.get(lock.boneId);
     let actual: CharacterEndEffectorPoint | null = null;

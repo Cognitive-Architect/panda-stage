@@ -1,3 +1,13 @@
+import { VoiceAuditionControls } from './VoiceAuditionControls';
+import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { DirectorIntentControls } from './DirectorIntentControls';
+import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
+import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
+import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
+import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
+import { ReferencePhaseControls } from './ReferencePhaseControls';
+import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkControls';
+import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
@@ -23,7 +33,7 @@ import { footContactObservation } from '../../domain/services/FootContactAlignme
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
-type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; historicalOnly?: true; alreadyPresent?: true; sharedImpact?: { affectedShotIds: string[] } };
+type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
 const impactLabel = ({ label, beforeMs, afterMs }: ImpactItem) =>
   beforeMs !== undefined && afterMs !== undefined && beforeMs !== afterMs ? `${label} ${beforeMs} → ${afterMs} ms` : label;
 type PickDetail = {
@@ -59,8 +69,9 @@ type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, shots, revision, visible, onClose, receiptChecks }: {
-  projectId: string; shot: Shot; characters: Project['characters']; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks;
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview }: {
+  projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
+  impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const discardOpener = useRef<HTMLButtonElement | null>(null);
@@ -72,6 +83,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   const [unreadable, setUnreadable] = useState(0);
   const [setId, setSetId] = useState<string>();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
+    attempts: number; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
+  const [repairReadOnly, setRepairReadOnly] = useState(false);
+  const [groundLocalYOffset, setGroundLocalYOffset] = useState(0);
+  const [audition, setAudition] = useState<CastingAuditionReceipt>();
   const { currentTimeMs } = useTimelineUi();
   const parts = shot.layers.flatMap(layer => {
     if (layer.locked || layer.source.kind !== 'character') return [];
@@ -169,6 +185,45 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     return () => { active = false; };
   }, [revision, session, offset]);
 
+  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
+    const current = editorProjectStore.getEditingSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
+        current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
+      setError('工程或镜头已变更，请重新观察。'); return;
+    }
+    if (candidateId !== setId) {
+      if (!setId || !candidates.some(row => row.id === candidateId)) {
+        setError('已找不到该候选，请重新观察。'); return;
+      }
+      handle(async run => {
+        await run({ kind: 'preview', setId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision } });
+      });
+      return;
+    }
+    const target = current.project.shots.find(item => item.id === shotId);
+    if (!target || finding.timeMs >= target.durationMs || finding.layerIds.some(id => !target.layers.some(layer => layer.id === id)) ||
+        (finding.clipId && !target.audioClips.some(clip => clip.id === finding.clipId)) ||
+        (finding.source && !matchesAuditNoteSource(target, finding.timeMs, finding.source, finding.layerIds[0]))) {
+      setError('当前时间轴没有同一位置或对象。'); return;
+    }
+    selectionStore.clear();
+    audioClipSelectionStore.clear();
+    dialogueSelectionStore.clear();
+    if (finding.source?.kind === 'dialogue') dialogueSelectionStore.select(finding.source.id);
+    else if (finding.source?.kind === 'audio-clip') audioClipSelectionStore.select(finding.source.id);
+    else if (finding.source?.kind === 'timeline-event') {
+      const event = target.timelineEvents.find(row => row.id === finding.source?.id);
+      if (event) {
+        selectionStore.select(event.layerId);
+        if (event.type === 'character-action') selectionStore.selectCharacterAction(event.id);
+      }
+    }
+    else if (finding.clipId) audioClipSelectionStore.select(finding.clipId);
+    else if (finding.layerIds[0]) selectionStore.select(finding.layerIds[0]);
+    timelineUiStore.seek(finding.timeMs, target.durationMs);
+    onClose();
+  }
+
   function jumpToContact(target: ObservedContactTarget, jump: ContactJump, receiptRevision: number) {
     const current = editorProjectStore.getEditingSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== revision || receiptRevision !== revision ||
@@ -246,6 +301,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
     });
   }
 
+  const resumeDraft = (draftId: string) => handle(async run => {
+    const data = await run({ kind: 'resume', draftId, expectedRevision: revision });
+    if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
+    showCandidates(String(data.setId), [data.candidate as Candidate]);
+    setRepairReadOnly(data.repairReadOnly === true);
+    if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
+    reportCoverage(data);
+  });
+
   async function refresh(run: Run) {
     const data = await run({ kind: 'list-drafts', expectedRevision: revision, offset, limit: PAGE_SIZE });
     setDrafts(data.summaries as Draft[]);
@@ -273,9 +337,33 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
 
   function showCandidates(nextSetId: string, nextCandidates: SetStateAction<Candidate[]>) {
     clearComparison();
-    if (nextSetId !== setId) setPartialCandidateId(undefined);
+    if (nextSetId !== setId) {
+      setPartialCandidateId(undefined);
+      setRepair(undefined);
+      setRepairReadOnly(false);
+    }
     setSetId(nextSetId);
     setCandidates(nextCandidates);
+  }
+
+  function deriveRepairs(run: Run, reasons: RepairAttempt['cause'][]) {
+    return (async () => {
+      if (!repair || !setId) return;
+      const forCause = (cause: RepairAttempt['cause']): RepairAttempt => ({ ...repair.motion, cause,
+        ...(cause === 'ground' && groundLocalYOffset && { groundLocalYOffset }) });
+      const data: Record<string, unknown>[] = reasons.length === 1
+        ? [await run({ kind: 'repair-derive', setId, expectedRevision: revision, attempt: forCause(reasons[0]!) })]
+        : ((await run({ kind: 'repair-batch', expectedRevision: revision,
+          items: reasons.map(cause => ({ setId, attempt: forCause(cause) })) })).items as {
+            result: { ok: true; data: Record<string, unknown> } | { ok: false; message: string };
+          }[]).map(row => row.result.ok ? row.result.data : { message: row.result.message });
+      const additions = data.flatMap(row => row.status === 'repair-candidate' ? [row.candidate as Candidate] : []);
+      showCandidates(setId, previous => [...previous, ...additions]);
+      const status = data.at(-1);
+      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' });
+      if (status?.status === 'repair-stopped') setNotice('本处停止：' + String(status.reason) + '。已有候选与未查范围保留。');
+      else if (typeof status?.message === 'string') setNotice(status.message);
+    })();
   }
 
   function derive(run: Run, parent?: Candidate, sameBase = false) {
@@ -373,6 +461,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
   return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
+    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets} revision={revision}
+      blocked={!session || pending} dispatch={task => handle(task)} />
     <div className="rehearsal-workbench-edit">
       <label>试演对象 <select value={dialogueId} onChange={e => {
         setDialogueId(e.target.value);
@@ -388,8 +478,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         value={text} onChange={e => setText(e.target.value)} /></label>
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
-      <Button disabled={!session || pending || !validInput} onClick={() => handle(run => derive(run))}>试演新版本</Button>
-      {setId && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32}
+      <Button disabled={!session || pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+      {setId && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
     <FootContactRehearsalControls shot={shot} characters={characters} disabled={!session || pending}
@@ -401,8 +491,61 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           ] });
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations)) setNotice(proposal.limitations.join(''));
+      })} startRepair={(scope, operation) => handle(async run => {
+        const opened = await run({ kind: 'repair-start', expectedRevision: revision, scope });
+        showCandidates(String(opened.setId), opened.candidates as Candidate[]);
+        setRepair({ scope, motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames }, attempts: 0 });
+        if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />
-    {candidates.length > 0 && <section aria-label="当前候选"><h3>当前候选</h3>
+    {repair && <section aria-label="单次脚部复查">
+      <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>
+      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修。未自动判断听感或观感，未查范围不计为通过。</p>
+      {!repair.stopped && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
+        <label>{repair.scope.ground ? '地面局部 Y 偏移' : '舞台 Y 偏移'} <input type="number" min={-32} max={32} value={groundLocalYOffset}
+          onChange={event => setGroundLocalYOffset(Number(event.target.value))} /></label>
+        <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+          onClick={() => handle(run => deriveRepairs(run, ['ground']))}>试校地面</Button>
+        {repair.scope.alternate && <Button variant="secondary" disabled={pending}
+          onClick={() => handle(run => deriveRepairs(run, ['alternate-support']))}>试换支点</Button>}
+        {repair.scope.alternate && repair.scope.tier === 'continuous' && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+          onClick={() => handle(run => deriveRepairs(run, ['ground', 'alternate-support']))}>同时试修两种原因</Button>}
+      </div>}
+    </section>}
+    <ReferencePhaseControls shot={shot} shots={shots} characters={characters} disabled={!session || pending || !visible}
+      submit={picks => handle(async run => {
+        const proposal = await run({ kind: 'combine-reference-phases', expectedRevision: revision, label: '多段参考 · 合版', picks });
+        showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
+        if (Array.isArray(proposal.limitations) && proposal.limitations.length) setNotice(proposal.limitations.join(' '));
+      })} />
+    <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
+      receipt={candidates[0]?.castingOnly ? audition : undefined}
+      submit={(input, requestId) => handle(async run => {
+        const proposal = await run({ kind: 'casting-audition', input, expectedRevision: revision });
+        setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
+        showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
+      })} />
+    <VoiceAuditionControls key={shot.id + ':' + revision} shot={shot} shots={shots}
+      projectRoot={editorProjectStore.getSnapshot()?.projectRoot} disabled={!session || pending || !visible}
+      search={(search, receive) => handle(async run => {
+        const data = await run({ kind: 'voice-sample-search', expectedRevision: revision, search });
+        if (data.status === 'voice-samples') receive(data as ReturnType<typeof findVoiceSamples>);
+      })}
+      start={(input, receive, previous) => handle(async run => {
+        const data = await run({ kind: 'voice-audition', expectedRevision: revision, input });
+        if (data.status !== 'voice-audition-ready') throw Error('未创建试听组合。');
+        receive({ id: String(data.setId), candidates: data.candidates as { id: string; label: string }[] });
+        if (previous) await run({ kind: 'release', setId: previous });
+      })}
+      preview={(setId, candidateId, done) => handle(async run => {
+        const data = await run({ kind: 'preview', shotId: shot.id, setId, candidateId });
+        if (data.status === 'previewed') done();
+      })}
+      reveal={(setId, candidateId, done) => handle(async run => {
+        const data = await run({ kind: 'voice-audition-reveal', setId, candidateId });
+        if (data.status === 'voice-audition-revealed') done(data.evidence as ReturnType<typeof buildVoiceAudition>[number]['evidence']);
+      })} />
+    {candidates.length > 0 && <section aria-label={candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}>
+      <h3>{candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
         {!!candidate.followingEffects?.length && <details>
@@ -411,20 +554,41 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           <div>联动：{candidate.followingEffects.map(impactLabel).join('；')}</div>
         </details>}
         <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
-          await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
+          const preview = await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
+          if (repair && preview.status === 'previewed' && preview.version === candidate.version && preview.revision === revision) {
+            setRepair({ ...repair, previewed: new Map(repair.previewed).set(candidate.id, { version: candidate.version, revision }) });
+          }
         })}>预览</Button>
-        <Button variant="secondary" disabled={pending || !validInput} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
+        {!candidate.castingOnly && <><Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
         <Button variant="secondary" disabled={pending || !candidate.changed} onClick={() => handle(async run => {
           reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
           await refresh(run);
         })}>留存</Button>
         {candidate.sharedImpact && <span>角色动作库会变化，需确认 {candidate.sharedImpact.affectedShotIds.length} 个镜头的引用范围。</span>}
+        {repair && candidate.changed > 0 && !repair.stopped &&
+          <label>看片判断<select aria-label={'判断 ' + candidate.label}
+            value={repair.reviewed === candidate.id ? 'improved' : ''} disabled={pending} onChange={event => {
+              const verdict = event.target.value as 'improved' | 'no-gain' | 'worse' | 'uncertain';
+              if (!verdict) return;
+              handle(async run => {
+                const outcome = await run({ kind: 'repair-review', setId: setId!, candidateId: candidate.id, expectedRevision: revision, verdict });
+                setRepair({ ...repair, reviewed: outcome.status === 'repair-reviewed' ? candidate.id : repair.reviewed,
+                  stopped: outcome.status === 'repair-stopped' });
+                setNotice(outcome.status === 'repair-stopped' ? '本处停止，保留已试版本与未查范围。' : '已记导演判断；尚未改正式工程。');
+              });
+            }}><option value="">未判定</option><option value="improved" disabled={repair.previewed?.get(candidate.id)?.version !== candidate.version ||
+              repair.previewed?.get(candidate.id)?.revision !== revision}>有改善（须先预览）</option><option value="no-gain">无改善</option>
+              <option value="worse">变差</option><option value="uncertain">难分</option></select></label>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
-        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent} onClick={() => handle(async run => {
+        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly ||
+          (!!repair && (repair.stopped || repair.reviewed !== candidate.id || !['local', 'continuous'].includes(repair.scope.tier)))} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
+            ...(repair && { repairApproval: true as const }),
             ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
+          if (confirmed.status === 'repair-authorization-required') { setNotice(String(confirmed.message)); return; }
+          if (repair && confirmed.changed) setRepair({ ...repair, stopped: true });
           if (confirmed.status === 'retention-incomplete') {
             setPartialCandidateId(candidate.id);
             reportCoverage(confirmed);
@@ -434,9 +598,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
           setPartialCandidateId(undefined);
           setNotice(confirmed.changed ? '已采纳；原候选可从留存中找回。' : '这版没有需要修改的内容。');
           reportCoverage(confirmed);
-        })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button>
+        })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button></>}
       </div>)}
-      {candidates.length > 1 && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
+      {!repair && !repairReadOnly && candidates.length > 1 && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}
       {comparison && comparison.setId === setId && <section aria-label="合版选择">
         {comparison.revision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}
@@ -472,6 +636,19 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         output={{ width: 960, height: 540 }} followTargets={followTargets}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
+        soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
+          const clip = shot.audioClips.find(item => item.id === clipId && !item.muted && item.volume > 0);
+          return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
+        })).slice(0, 128)}
+        auditLayers={shot.layers.map(layer => ({ id: layer.id, label: layer.name }))}
+        auditSources={[
+          ...shot.dialogues.slice(0, 50).map(row => ({ kind: 'dialogue' as const, id: row.id, label: '对白 · ' + row.text.slice(0, 45) })),
+          ...shot.audioClips.slice(0, 50).map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),
+          ...shot.timelineEvents.slice(0, 50).map(row => ({ kind: 'timeline-event' as const, id: row.id,
+            label: row.type + ' · ' + (shot.layers.find(layer => layer.id === row.layerId)?.name ?? '') + ' · ' + row.startMs + ' ms' })),
+          ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
+        ]}
+        jumpToAudit={jumpToAudit}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {
@@ -482,16 +659,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         }} />
     </>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>
+      {deliveryDraftId && <Button variant="secondary" disabled={pending || !session || !visible}
+        onClick={() => resumeDraft(deliveryDraftId)}>找回成片关联的排练</Button>}
       {!drafts.length && <p>暂无留存。</p>}
       {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>
         <span>{draft.label}{draft.retainedForConfirmation ? ' · 采纳前留存' : ''}</span>
-        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => handle(async run => {
-          const data = await run({ kind: 'resume', draftId: draft.id, expectedRevision: revision });
-          if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
-          showCandidates(String(data.setId), [data.candidate as Candidate]);
-          if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
-          reportCoverage(data);
-        })}>找回</Button>
+        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => resumeDraft(draft.id)}>找回</Button>
+        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
+          onClick={() => void navigator.clipboard.writeText(draft.id).then(() => setNotice('已复制留档编号。'),
+            () => setError('无法复制留档编号。'))}>复制编号</Button>
         <Button variant="secondary" disabled={pending} onClick={event => {
           const opener = event.currentTarget;
           handle(run => discard(run, draft, opener));
@@ -504,6 +680,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, shots, revisio
         <Button variant="secondary" disabled={pending || offset + PAGE_SIZE >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>下一页</Button>
       </div>}
     </section>
+    {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
+    {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
+      assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;

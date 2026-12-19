@@ -30,6 +30,7 @@ interface CharacterBodyPoseControlProps {
   layer: Layer;
   taskActive?: boolean;
   embedded?: boolean;
+  onKneePoseArrival?: () => void;
 }
 
 export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): React.JSX.Element | null {
@@ -40,7 +41,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
     : null;
 }
 
-function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterBodyPoseControlProps & {
+function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false, onKneePoseArrival }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs, characterMotionAutoKey, actionReferenceDraft } = useTimelineUi();
@@ -52,6 +53,8 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const ownedCanvasDraft = useRef<CanvasPropertyPreview | null>(null);
   const onDraft = useContext(AnimationCurveDraftDispatch);
   const draftActive = useRef(false);
+  const poseDetails = useRef<HTMLDetailsElement>(null);
+  const posePanel = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [name, setName] = useState('');
   const [activePoseId, setActivePoseId] = useState('');
@@ -137,6 +140,17 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     };
   }, [assemblingArm, characterMotionAutoKey, currentLayerId, instance, layer.id, onDraft, scope, selectedItems, setCanvasDraft,
     shot.id, snapshot.revision, timeMs, taskActive, mirrorX, axes, onlySelection, destination, selectedEventId, selectedParts, selectedBones]);
+
+  useLayoutEffect(() => {
+    if (!onKneePoseArrival) return;
+    setDestination('key');
+    if (poseDetails.current) {
+      poseDetails.current.open = true;
+      setExpanded(true);
+      poseDetails.current.querySelector('summary')?.focus();
+    } else posePanel.current?.focus();
+    onKneePoseArrival();
+  }, [onKneePoseArrival]);
 
   function cancelPreview(): void {
     const prior = ownedCanvasDraft.current;
@@ -377,9 +391,9 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     {error ? <p role="alert">{error}</p> : null}
   </>;
   if (embedded) {
-    return <div className="animation-key-selection" data-testid="character-body-pose">{body}</div>;
+    return <div ref={posePanel} tabIndex={-1} className="animation-key-selection" data-testid="character-body-pose">{body}</div>;
   }
-  return <details className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
+  return <details ref={poseDetails} className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
     const open = event.currentTarget.open;
     setExpanded(open);
     if (!open) cancelPreview();

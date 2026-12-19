@@ -1,3 +1,5 @@
+import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
+import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalWorkbench } from './RehearsalWorkbench';
@@ -125,7 +127,7 @@ import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDi
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
 import type { EditorDelivery } from '../../shared/export-delivery';
-import { ExportQueueDialog } from './ExportQueueDialog';
+import { ExportQueueDialog, type DeliveryDraftLocator } from './ExportQueueDialog';
 import { ExportOptionsDialog } from './ExportOptionsDialog';
 import {
   ExportTaskSurface,
@@ -431,12 +433,11 @@ export class EditorShellSession {
       this.pendingAdoptedRecovery?.snapshot === snapshot
         ? this.pendingAdoptedRecovery
         : null;
-    if (
-      snapshot === this.lastQueuedAutosaveSnapshot ||
-      (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null)
-    ) {
+    if (snapshot === this.lastQueuedAutosaveSnapshot) {
+      await this.autosaveUpdateQueue;
       return null;
     }
+    if (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null) return null;
     this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
     const request = {
@@ -1092,6 +1093,8 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [deliveryDraft, setDeliveryDraft] = useState<(DeliveryDraftLocator & { instanceId: number })>();
+  const [impactEntry, setImpactEntry] = useState<(ImpactReworkEntry & { instanceId: number })>();
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
@@ -1123,8 +1126,10 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
+  const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
+  const draftPreviewPaused = useRef(false);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
-  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover' } | undefined>(undefined);
+  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
@@ -2638,11 +2643,17 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(true);
   };
 
-  const openDraftPreview = (draft: Project, startMs = 0): void => {
+  const openDraftPreview = (draft: Project, startMs = 0, fullProject = false, paused = false): void => {
+    const shotId = shotStore.getCurrentShotId();
+    if (fullProject && shotId) {
+      openGenesisPreview.current(draft, shotId, 'project');
+      return;
+    }
     if (productPreviewOpenRef.current) return;
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;
     draftPreviewTime.current = startMs;
+    draftPreviewPaused.current = paused;
     draftPreviewRange.current = 'shot';
     draftPreviewGeometry.current = undefined;
     setProductPreviewDraft({ ...draft, shots: [activeShot] });
@@ -2658,7 +2669,10 @@ export function EditorShell(): React.JSX.Element {
       if (productPreviewOpenerRef.current) productPreviewOpenerRef.current.sessionId = sessionId;
       setProductPreviewSurfaceActive(false);
     }
-    draftPreviewTime.current = 0;
+    draftPreviewTime.current = geometry?.startTimeMs ?? 0;
+    draftSceneCutEditor.current = geometry?.sceneCutEdits === 'saved-version'
+      ? createPreviewSceneCutEditor(editorProjectStore, draft) : undefined;
+    draftPreviewPaused.current = false;
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;
@@ -3953,9 +3967,15 @@ export function EditorShell(): React.JSX.Element {
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
+      if (range === 'shot') {
+        if (productPreviewOpenRef.current || !openGenesisPreview.current(project, shotId, 'shot', geometry)) return false;
+        draftPreviewPaused.current = geometry?.startPaused === true;
+        setRetainedRehearsalPreview(retained);
+        return true;
+      }
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       setRetainedRehearsalPreview(retained);
-      openDraftPreview(project);
+      openDraftPreview(project, geometry?.startTimeMs, false, geometry?.startPaused);
       return true;
     },
   });
@@ -4241,7 +4261,7 @@ export function EditorShell(): React.JSX.Element {
                                   if (ids.length) selectionStore.setSelectedLayerIds(ids, ids[0]);
                                   closeCreativeDraft();
                                 }} />
-                            : <RightInspector layerListDocked
+                            : <RightInspector layerListDocked onPreviewDraft={openDraftPreview}
                               editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
@@ -4268,19 +4288,24 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
-              receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} shots={projectSnapshot.project.shots}
+              receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} assets={projectSnapshot.project.assets} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
-              onClose={() => setRehearsalOpen(false)} />
+              deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
+              impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
+              onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
+              onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
-              autoPlay={productPreviewDraft !== null}
+              autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
               autoCameraEnabled={autoCameraEnabled}
               initialRange={productPreviewDraft ? draftPreviewRange.current : "shot"}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
+              onSceneCut={productPreviewDraft && draftPreviewRange.current === 'project' && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
+                productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? draftSceneCutEditor.current : undefined}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
@@ -4432,14 +4457,47 @@ export function EditorShell(): React.JSX.Element {
               </select></label>)}
           </fieldset>
           <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
-            onOpen={root => { cancelNewProject(); void switchToProject(root); }} /></> : undefined}
+            onOpen={(root, focus) => {
+              cancelNewProject();
+              if (!focus) { void switchToProject(root); return; }
+              void switchToRecentProject(root, focus.projectId).then(result => {
+                const opened = editorProjectStore.getSnapshot();
+                if (result.status !== 'opened' || opened?.projectRoot !== root || opened.project.id !== focus.projectId) return;
+                const shot = opened.project.shots.find(item => item.id === focus.shotId);
+                if (!shot) { setStatus('原镜头已不在该工程，请重新核对粗剪。'); return; }
+                shotStore.select(shot.id);
+                if (focus.layerId && shot.layers.some(layer => layer.id === focus.layerId)) selectionStore.select(focus.layerId);
+                else if (focus.layerId) setStatus('原替代物已变化，请查看本镜头后重新核对。');
+              }).catch(error => setStatus(projectOpenErrorMessage(error)));
+            }} /></> : undefined}
         />
       ) : null}
       {performanceNotesOpen && projectSnapshot && page === 'editor' && <PerformanceNotesDialog
         key={projectSnapshot.projectRoot} snapshot={projectSnapshot} shotId={currentShotId}
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
-      {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)} />}
+      {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
+        currentProjectId={projectSnapshot?.project.id} openImpact={entry => {
+          const current = editorProjectStore.getEditingSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||
+            !current.project.shots.some(shot => shot.id === entry.locator.shotId)) return;
+          shotStore.select(entry.locator.shotId);
+          setDeliveryDraft(undefined);
+          setImpactEntry({ ...entry, instanceId });
+          setExportQueueOpen(false);
+          setRehearsalOpen(true);
+        }} openDraft={locator => {
+          const current = editorProjectStore.getEditingSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== locator.projectId ||
+            !current.project.shots.some(shot => shot.id === locator.shotId)) return;
+          shotStore.select(locator.shotId);
+          setImpactEntry(undefined);
+          setDeliveryDraft({ ...locator, instanceId });
+          setExportQueueOpen(false);
+          setRehearsalOpen(true);
+        }} />}
     </main>
   );
   return (

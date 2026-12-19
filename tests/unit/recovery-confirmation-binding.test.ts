@@ -264,6 +264,9 @@ function createWindowMock(options: {
   return { pandaStage, restore, discard, autosaveUpdate, detect };
 }
 
+// Full EditorShell mounting and repeated dock layout changes can exceed 5 s under Windows CI contention.
+const FULL_SHELL_FLOW_TIMEOUT_MS = 15_000;
+
 describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -358,7 +361,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
     expect(editorProjectStore.getSnapshot()).toBeNull();
     expect(byTestId('close-confirm-dialog')).toBeNull();
     expect(byTestId('project-center-current-project')).toBeNull();
-  });
+  }, FULL_SHELL_FLOW_TIMEOUT_MS);
 
   it('auto-invalidates dirty overwrite confirmation on edit or candidate switch in real EditorShell and executes only for stable target', async () => {
     const candidateA1 = makeCandidate(
@@ -499,7 +502,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
         adoptedRecoveryToken: adoptionToken,
       }),
     );
-  });
+  }, FULL_SHELL_FLOW_TIMEOUT_MS);
 
   it('auto-invalidates stale discard confirmation when candidate changes in real EditorShell and deletes only the explicitly confirmed target', async () => {
     const staleA1 = makeCandidate(

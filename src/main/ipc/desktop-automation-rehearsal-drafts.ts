@@ -8,7 +8,7 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import type { Asset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, type RehearsalDraft, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 export function createRehearsalDraftStore(userData: string) {
   const projects = new ProjectService();
@@ -90,6 +90,16 @@ export function createRehearsalDraftStore(userData: string) {
   }
 
   const store = {
+    async assertLiveArtwork(projectId: string, root: string, versions: readonly ShotArtworkVersions['before'][] = []): Promise<void> {
+      if (!versions.length) return;
+      const { project } = await projects.openReadOnly(root);
+      if (project.id !== projectId) throw new Error('The artwork Project changed.');
+      for (const { id, sha256 } of new Map(versions.map(version => [version.id + '/' + version.sha256, version])).values()) {
+        const asset = project.assets.find(row => row.kind === 'image' && row.id === id);
+        if (!asset || asset.sha256 !== sha256) throw new Error('The artwork registration changed.');
+        await reader.read(root, project, asset);
+      }
+    },
     async retain(projectId: string, root: string, value: RehearsalDraft): Promise<'stored' | 'existing' | 'collision'> {
       let draft = RehearsalDraftSchema.parse(value);
       if (draft.projectId !== projectId) throw new Error('Draft does not belong to this Project.');

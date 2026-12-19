@@ -1,4 +1,6 @@
+import { SeriesAudioFileSchema } from './series-audio-delivery';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
+import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from './delivery-provenance';
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
@@ -40,11 +42,18 @@ export const QueueItemSchema = z.strictObject({
   })).max(32).optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
-  sourceIdentity: ExportOutputTargetIdentitySchema.optional(), media: DeliveryMediaSchema.optional(),
+  sourceIdentity: ExportOutputTargetIdentitySchema.optional(), stemMedia: SeriesAudioFileSchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
-    encodedReuseFrames: z.number(), route: z.string() }).optional(),
+    encodedReuseFrames: z.number(), route: z.string(),
+    visualReuseFrames: z.number().int().nonnegative().optional(), checkpointFrames: z.number().int().nonnegative().optional(),
+    encodedSegmentsReused: z.number().int().nonnegative().optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
+    discardedCaptures: z.number().int().nonnegative().optional(), encoderInputBytes: z.number().nonnegative().optional(),
+    soundtrack: z.enum(['reused', 'mixed']).optional(),
+    avMux: z.enum(['performed', 'unchanged-edition', 'not-needed']).optional(),
+    checkpoint: z.string().optional(), fallbacks: z.array(z.string()).optional(),
+  }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
 export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
@@ -55,14 +64,14 @@ export const QueuePageSchema = z.strictObject({
   offset: z.number().int().nonnegative(), items: z.array(QueueReceiptSchema),
 });
 export type QueuePage = z.infer<typeof QueuePageSchema>;
-export const QueueControlSchema = z.union([QueueActionSchema,
+export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenanceActionSchema,
   z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
     copies: z.array(DeliveryCopySchema).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema]) }),
+  z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema, DeliveryProvenanceResultSchema]) }),
   z.strictObject({ ok: z.literal(false), problem: z.string().max(120) }),
 ]);
 export const QueueIndexSchema = z.strictObject({

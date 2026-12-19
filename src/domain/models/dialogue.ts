@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AudioClipSchema } from './audio';
 import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   IdSchema,
@@ -141,6 +142,20 @@ function refineDialogueSpeaker(
  * the legacy Character dialogue contract (characterId + voiceProfileId are
  * required and still validated by `refineDialogueSpeaker`).
  */
+const SpliceTimingSchema = z.strictObject({ startMs: MillisecondsSchema, endMs: MillisecondsSchema,
+  mode: z.enum(['auto', 'manual']).optional() });
+export const DialogueVoiceSpliceSchema = z.strictObject({
+  mode: z.enum(['fixed', 'ripple']), label: z.string().trim().min(1).max(128),
+  sourceHash: z.string().regex(/^[a-f0-9]{64}$/u), replacementHash: z.string().regex(/^[a-f0-9]{64}$/u),
+  original: AudioClipSchema, originalTiming: SpliceTimingSchema, appliedTiming: SpliceTimingSchema,
+  clips: z.array(AudioClipSchema).min(2).max(3).refine(clips =>
+    new Set(clips.map(clip => clip.id)).size === clips.length &&
+    clips.every((clip, index) => clip.role === 'dialogue' && clip.endMs > clip.startMs &&
+      (index === 0 || clips[index - 1]!.endMs <= clip.startMs))),
+  changedStartMs: MillisecondsSchema, changedEndMs: MillisecondsSchema,
+  replacementClipId: IdSchema, beforeGeneratedMouthPoses: z.array(IdSchema).max(500).optional(),
+});
+
 export const DialogueV22Schema = z
   .object({
     ...dialogueBaseShape,
@@ -155,6 +170,7 @@ export const DialogueV22Schema = z
     subtitleAnchorY: z.number().finite().min(0).max(1).optional(),
     autoSpeechDisabled: z.boolean().optional(),
     preparedAudio: PreparedDialogueAudioSchema.optional(),
+    voiceSplice: DialogueVoiceSpliceSchema.optional(),
     audioDurationMode: z.enum(['auto', 'manual']).optional(),
     subtitleWindow: z.object({ startMs: MillisecondsSchema, endMs: MillisecondsSchema }).strict()
       .refine(({ startMs, endMs }) => endMs > startMs, 'Subtitle window must have positive duration.').optional(),
@@ -163,6 +179,12 @@ export const DialogueV22Schema = z
   .superRefine(refineDialogueSpeaker)
   .superRefine(refineDialogueDuration)
   .superRefine((dialogue, context) => {
+    if (dialogue.voiceSplice && (dialogue.audioClipId !== dialogue.voiceSplice.clips[0]?.id ||
+      !dialogue.voiceSplice.clips.some(clip => clip.id === dialogue.voiceSplice?.replacementClipId) ||
+      dialogue.voiceSplice.original.role !== 'dialogue' ||
+      dialogue.voiceSplice.changedEndMs <= dialogue.voiceSplice.changedStartMs)) {
+      context.addIssue({ code: 'custom', path: ['voiceSplice'], message: 'Invalid native dialogue splice ownership.' });
+    }
     if (dialogue.preparedAudio && (dialogue.audioClipId || dialogue.startMs !== dialogue.endMs)) {
       context.addIssue({ code: 'custom', path: ['preparedAudio'],
         message: 'Prepared voice belongs only to an untimed dialogue without a playback clip.' });

@@ -57,5 +57,5 @@ export function rebindEditorialOccurrence(project: Project, sequenceId: string, 
   if (!sequence || !occurrence || !shot) throw new Error('找不到此引用或新的源镜头。');
   const start = Math.min(occurrence.sourceInMs, shot.durationMs - 1);
   return replaceEditorialOccurrences(project, sequenceId, sequence.occurrences.map(row => row !== occurrence ? row :
-    { ...row, shotId, takeId: undefined, sourceInMs: start, sourceOutMs: Math.max(start + 1, Math.min(shot.durationMs, row.sourceOutMs)) }));
+    { ...row, shotId, takeId: undefined, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined, sourceInMs: start, sourceOutMs: Math.max(start + 1, Math.min(shot.durationMs, row.sourceOutMs)) }));
 }

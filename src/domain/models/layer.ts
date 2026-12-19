@@ -1,3 +1,5 @@
+import { DoorGripReceiptSchema } from './doorGrip';
+import { LocalPropProvenanceSchema } from './localProp';
 import { LayerContactMarksSchema } from './layerContactMark';
 import { CompositionCropSchema } from './compositionCrop';
 import { LayerProceduralControllersSchema } from './layerProceduralMotion';
@@ -9,6 +11,7 @@ import { CompositionParameterOverridesSchema } from './compositionParameters';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
+import { PropHandoffTimingSchema } from './propHandoff';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
 import { FlaInstanceColorSchema } from '../../shared/fla-instance-color';
@@ -303,6 +306,10 @@ export const CharacterEndEffectorLockSchema = z
     boneId: IdSchema,
     space: z.enum(CHARACTER_END_EFFECTOR_LOCK_SPACES),
     target: CharacterEndEffectorLockTargetSchema,
+    /** Optional editable Shot-time contact trajectory in the lock's own space. */
+    targetSamples: z.array(z.strictObject({
+      timeMs: MillisecondsSchema, point: CharacterEndEffectorLockTargetSchema,
+    })).min(2).max(145).refine(samples => samples.every((sample, i) => !i || sample.timeMs > samples[i - 1]!.timeMs)).optional(),
     /** Optional held foot direction; degrees counter-clockwise from +X in the lock's own space. */
     footRotationDeg: FiniteNumberSchema.min(-360).max(360).optional(),
     /** Solver authority in (0, 1]; missing means a full lock (1). */
@@ -322,6 +329,29 @@ export const CharacterEndEffectorLocksSchema = z
   );
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;
+
+const HandoffLinkSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('editorial'), sequenceId: IdSchema, leftOccurrenceId: IdSchema,
+    rightOccurrenceId: IdSchema, rightShotId: IdSchema, rightPropId: IdSchema, frame: z.int().nonnegative(),
+    cutSequenceTime: MillisecondsSchema, actorPairs: z.array(z.strictObject({ left: IdSchema, right: IdSchema })).length(2) }),
+  z.strictObject({ kind: z.literal('adjacent'), rightShotId: IdSchema, rightPropId: IdSchema, frame: z.int().nonnegative(),
+    carriedPosition: z.strictObject({ before: z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema }),
+      after: z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema }) }).optional() }),
+]);
+export type HandoffLink = z.infer<typeof HandoffLinkSchema>;
+
+const ContactPassSchema = z.strictObject({
+  kind: z.enum(['seat', 'handoff']), shotId: IdSchema, layerId: IdSchema, startMs: MillisecondsSchema, endMs: MillisecondsSchema,
+  parents: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: LayerParentKeySchema.optional(),
+    after: LayerParentKeySchema.optional() })).max(256),
+  positions: z.array(z.strictObject({ property: z.enum(['transform.offsetX', 'transform.offsetY']),
+    keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
+      after: AnimationKeySchema.optional() })).max(256) })).max(2),
+  locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
+  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(),
+  handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
+});
+export type ContactPass = z.infer<typeof ContactPassSchema>;
 
 export const CharacterPartInstanceAdjustmentSchema = z.strictObject({
   offsetX: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
@@ -404,6 +434,7 @@ export const LayerSchema = z
     compositionCrop: CompositionCropSchema.optional(),
     compositionVolume: z.number().finite().min(0).max(2).optional(),
     /** Explicit unfinished visual, independent of file availability. */
+    localProp: LocalPropProvenanceSchema.optional(),
     visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
     anchor: z.literal(LAYER_ANCHOR),
@@ -466,6 +497,8 @@ export const LayerSchema = z
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
     contactMarks: LayerContactMarksSchema.optional(),
+    doorGrip: DoorGripReceiptSchema.optional(),
+    contactPasses: z.array(ContactPassSchema).max(24).optional(),
     proceduralMotion: LayerProceduralControllersSchema.optional(),
     /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
     characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),

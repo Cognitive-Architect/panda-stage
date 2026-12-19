@@ -1,0 +1,184 @@
+import { contactHandBones } from '../../../domain/character-semantic-slots';
+import { useState } from 'react';
+import type { Layer, Project, Shot } from '../../../domain';
+import type { PropHandoff } from '../../../domain/models/propHandoff';
+import { editorialView } from '../../../domain/selectors/editorialClock';
+import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
+import { resolveLayerParentBindingAtTime } from '../../../domain/layer-parent-space';
+import { planPropHandoff, readHandoffTiming } from '../../../domain/services/PropHandoffService';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
+import { Button } from '../../ui';
+import { NumericField } from '../../ui/NumericField';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+
+export function activeHandoffEdit(layer: Layer, shotId: string, timeMs: number) {
+  const matches = layer.contactPasses?.filter(pass => pass.kind === 'handoff' && pass.shotId === shotId &&
+    pass.layerId === layer.id && pass.startMs <= timeMs && timeMs < pass.endMs) ?? [];
+  if (matches.length > 1) return { kind: 'ambiguous' as const };
+  if (matches[0]?.handoffSource) return { kind: 'counterpart' as const };
+  if (matches[0]?.handoffLink) return { kind: 'linked' as const, pass: matches[0], cut: matches[0].handoffLink };
+  if (matches[0]?.startMs === timeMs) return { kind: 'ordinary' as const, pass: matches[0] };
+  return { kind: 'unbound' as const };
+}
+
+type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean;
+  onPreview?: (project: Project, startMs: number, fullProject?: boolean) => void };
+
+type ActiveEdit = ReturnType<typeof activeHandoffEdit>;
+const activeAtTime = (layer: Layer, shotId: string, timeMs: number) =>
+  activeHandoffEdit(layer, shotId, frameTimeMs(frameIndexForTimeMs(timeMs)));
+const targetKey = (selected: ActiveEdit) => selected.kind === 'linked' || selected.kind === 'ordinary'
+  ? JSON.stringify([selected.kind, selected.pass.startMs, selected.pass.endMs, selected.pass.handoffLink, selected.pass.handoffTiming])
+  : selected.kind;
+
+export function PropHandoffControl(props: Props) {
+  const { currentTimeMs } = useTimelineUi();
+  const active = activeAtTime(props.layer, props.shot.id, currentTimeMs);
+  return <HandoffDraft key={targetKey(active)} {...props} active={active} currentTimeMs={currentTimeMs} />;
+}
+
+type SavedTiming = NonNullable<ReturnType<typeof readHandoffTiming>>;
+const handKey = (value: PropHandoff['first']) => value.actorId + ':' + value.handId;
+
+function handoffDraftTiming(at: number, last: number, release: number[], switchLead: boolean, newAdjacent: boolean, saved?: SavedTiming) {
+  return {
+    graspFrames: saved ? [saved.first.graspFrame, saved.second.graspFrame] : [at, at + 1],
+    ...(switchLead && { leadSwitchFrame: saved?.leadSwitchFrame ?? at + 2 }),
+    flightEndFrame: newAdjacent ? last : saved?.flightEndFrame ?? Math.min(last, at + Math.max(...release) + 4),
+  };
+}
+
+function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, currentTimeMs }: Props & {
+  active: ActiveEdit; currentTimeMs: number;
+}) {
+  const old = active.kind === 'linked' || active.kind === 'ordinary' ? active.pass : undefined;
+  const saved = old ? readHandoffTiming(snapshot.project, shot, layer, old) : undefined;
+  const originalStart = old && frameIndexForTimeMs(old.startMs);
+  const [settings, setSettings] = useState(() => ({
+    hands: saved ? [handKey(saved.first), handKey(saved.second)] : ['', ''],
+    marks: saved ? [saved.first.markId, saved.second.markId] : ['', ''],
+    release: saved && originalStart !== undefined ? [saved.first.releaseFrame - originalStart, saved.second.releaseFrame - originalStart] : [7, 10],
+    inherit: saved?.depthMode === 'inherit', switchLead: saved?.leadSwitchFrame !== undefined,
+    cut: false, split: false, carry: false, push: saved ? saved.releasePush ?? { x: 0, y: 0 } : { x: 8, y: -3 },
+  }));
+  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; layerId: string; instance: ReturnType<typeof editorProjectStore.getProjectInstanceId>; start: number; target: string; result: ReturnType<typeof planPropHandoff> }>();
+  const [error, setError] = useState('');
+  const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
+  const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
+  if (!assetId || layer.locked || marks.length < 2 || layer.id === shot.backgroundLayerId) return null;
+  const choices = shot.layers.flatMap(actor => {
+    if (actor.locked || actor.source.kind !== 'character') return [];
+    const definitionId = actor.source.characterId;
+    const character = snapshot.project.characters.find(row => row.id === definitionId);
+    if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) return [];
+    return contactHandBones(resolveEffectiveRig(character, actor)).map(bone =>
+      ({ actorId: actor.id, handId: bone.id, key: actor.id + ':' + bone.id, name: actor.name + ' · ' + (bone.name ?? '手') }));
+  });
+  if (new Set(choices.map(row => row.actorId)).size < 2) return null;
+  const instance = editorProjectStore.getProjectInstanceId();
+  const atFrame = (time: number) => frameTimeMs(frameIndexForTimeMs(time));
+  const lockedCut = active.kind === 'linked' ? active.cut : undefined;
+  const canPrepare = active.kind !== 'ambiguous' && active.kind !== 'counterpart' && (!old || !!saved);
+  const exactFocus = () => {
+    const now = timelineUiStore.getSnapshot().currentTimeMs;
+    return atFrame(now) === atFrame(currentTimeMs) && targetKey(activeAtTime(layer, shot.id, now)) === targetKey(active);
+  };
+  const live = () => !suspended && shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
+    editorProjectStore.getProjectInstanceId() === instance && editorProjectStore.getEditingSnapshot() === snapshot && exactFocus();
+  const change = (patch: Partial<typeof settings>) => { setSettings(value => ({ ...value, ...patch })); setPlan(undefined); setError(''); };
+  const prepare = () => {
+    if (!live() || !canPrepare) return;
+    setError(''); setPlan(undefined);
+    const first = choices.find(row => row.key === settings.hands[0]), second = choices.find(row => row.key === settings.hands[1]);
+    if (!first || !second) { setError('请选择两人的手。'); return; }
+    const playhead = frameIndexForTimeMs(currentTimeMs);
+    const at = originalStart ?? playhead;
+    const newAdjacent = !lockedCut && settings.cut;
+    // Adjacent cuts use the last visible frame, not a frame exactly at the exclusive end.
+    const end = newAdjacent ? shot.durationMs - 1 : shot.durationMs;
+    const last = frameIndexForTimeMs(lastValidFrameTime(end));
+    const next = snapshot.project.shots[snapshot.project.shots.findIndex(row => row.id === shot.id) + 1];
+    const copies = next?.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId && row.id !== next.backgroundLayerId);
+    const copy = copies?.length === 1 ? copies[0] : undefined;
+    if (!lockedCut && settings.cut && (!next || !copy)) { setError('下一镜需有唯一同素材道具。'); return; }
+    const boundCopy = lockedCut?.kind === 'adjacent'
+      ? next?.id === lockedCut.rightShotId && next.layers.find(row => row.id === lockedCut.rightPropId) : undefined;
+    if (lockedCut?.kind === 'adjacent' && (!next || !boundCopy)) { setError('原切镜的接续道具已改变。'); return; }
+    const cut = lockedCut?.kind === 'adjacent' && next && boundCopy ? {
+      shotId: next.id, propId: boundCopy.id, afterFrame: lockedCut.frame,
+      ownerId: resolveLayerParentBindingAtTime(boundCopy, 0).parentLayerId ?? null,
+      ...(lockedCut.carriedPosition && { carry: true as const }),
+    } : !lockedCut && settings.cut && next && copy ? { shotId: next.id, propId: copy.id, afterFrame: last,
+      ownerId: resolveLayerParentBindingAtTime(copy, 0).parentLayerId ?? null, ...(settings.carry && { carry: true as const }) } : undefined;
+    const timing = handoffDraftTiming(at, last, settings.release, settings.switchLead, newAdjacent, saved);
+    const grip = (hand: typeof first, i: number) => ({ actorId: hand.actorId, handId: hand.handId,
+      markId: settings.marks[i] || marks[i]!.id, graspFrame: timing.graspFrames[i]!, releaseFrame: at + settings.release[i]! });
+    const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);
+    const occurrences = sequence?.occurrences.filter(row => row.shotId === shot.id);
+    if (!lockedCut && settings.split && (!sequence || occurrences?.length !== 1)) { setError('请在作品序列里选择本镜头的唯一出镜。'); return; }
+    const editorialCut = lockedCut?.kind === 'editorial' ? { sequenceId: lockedCut.sequenceId,
+      occurrenceId: lockedCut.leftOccurrenceId, frame: lockedCut.frame }
+      : !lockedCut && settings.split && sequence && occurrences?.[0] ? { sequenceId: sequence.id,
+      occurrenceId: occurrences[0].id, frame: timing.leadSwitchFrame ?? at + Math.min(...settings.release) } : undefined;
+    const input: PropHandoff = {
+      propId: layer.id, first: grip(first, 0), second: grip(second, 1), ...(cut && { cut }), ...(editorialCut && { editorialCut }),
+      leadSwitchFrame: timing.leadSwitchFrame, flightEndFrame: timing.flightEndFrame,
+      releasePush: settings.push, depthMode: settings.inherit ? 'inherit' : 'preserve',
+    };
+    try { setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active), result: planPropHandoff(snapshot.project, shot.id, input) }); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备交接。'); }
+  };
+  const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
+  const result = plan?.snapshot === snapshot && plan.shotId === shot.id && plan.layerId === layer.id &&
+    plan.instance === instance && plan.start === atFrame(currentTimeMs) && plan.target === targetKey(active) ? plan : undefined;
+  return <details className="animation-curve-fields">
+    <summary>双人道具争抢与交接</summary>
+    <fieldset disabled={suspended}>
+      {settings.hands.map((value, index) => <div key={index}>
+        <label>{index ? '接手人物' : '起手人物'}<select value={value} onChange={event => {
+          const picked = event.currentTarget.value;
+          change({ hands: settings.hands.map((item, i) => index === i ? picked : item) });
+        }}><option value="">选择手</option>{choices.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}</select></label>
+        <label>{index ? '接手握点' : '起手握点'}<select value={settings.marks[index] || marks[index]!.id} onChange={event => {
+          const picked = event.currentTarget.value;
+          change({ marks: settings.marks.map((item, i) => index === i ? picked : item) });
+        }}>{marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}</select></label>
+        <NumericField label={index ? '接手者松手间隔帧' : '起手者松手间隔帧'}
+          scrubLabel={index ? '拖动调节接手者松手间隔帧' : '拖动调节起手者松手间隔帧'} scope={controlScope + ':release:' + index} value={String(settings.release[index])}
+          min={2} max={120} step={1} onCommit={value => change({ release: settings.release.map((item, i) => i === index ? Math.round(value) : item) })} />
+      </div>)}
+      {old && !saved && <p role="status">旧编排参数无法核实；未准备替换。请按原始参数从自动化入口重排。</p>}
+      {lockedCut && <p>重排已采用的交接，沿用原切点 F{lockedCut.frame}；松手间隔从原起拍算起。
+        {lockedCut.kind === 'adjacent' && (lockedCut.carriedPosition ? '采纳时会重算下一镜原有接续键。' : '下一镜只核对，不写入。')}</p>}
+      {([['switchLead', '争抢中由接手者主导'], ['inherit', '随主导者改变前后关系'], ['cut', '核对下一镜飞出衔接'], ['split', '在交接处新建独立镜头切点']] as const).filter(([key]) => !lockedCut || key !== 'cut' && key !== 'split').map(([key, label]) =>
+        <label key={key}><input type="checkbox" checked={settings[key]} onChange={event => change({ [key]: event.currentTarget.checked })} />{label}</label>)}
+      {!lockedCut && settings.cut && <label><input type="checkbox" checked={settings.carry}
+        onChange={event => change({ carry: event.currentTarget.checked })} />在下一镜未编排的同道具写入飞出接续</label>}
+      {(['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'}
+        scrubLabel={axis === 'x' ? '拖动调节横向推出' : '拖动调节纵向推出'} scope={controlScope + ':push:' + axis} value={String(settings.push[axis])}
+        min={-100} max={100} step={1} onCommit={value => change({ push: { ...settings.push, [axis]: value } })} />)}
+      {active.kind === 'ambiguous' && <p role="alert">播放头同时命中多段交接，未选择或覆盖任何旧段。</p>}
+      {active.kind === 'counterpart' && <p role="status">这里是接续镜头；请从原镜头的交接道具重排。</p>}
+      <Button variant="secondary" disabled={!canPrepare} onClick={prepare}>从播放头检查握持与脱手</Button>
+      {result && <>
+        <output>{result.result.changes.map(row => row.frame + ' 帧 ' + row.name).join(' → ')}
+          {result.result.transfer && ' · 下一镜衔接已核对'}
+          {result.result.split && ' · 作品序列已排入独立接续镜头'}</output>
+        {onPreview && <Button variant="secondary" onClick={() => {
+          if (!live()) return;
+          const { project, split, transfer } = result.result;
+          onPreview(split ? editorialView(project, split.sequenceId) : project, result.start, Boolean(split || transfer));
+        }}>预览</Button>}
+        <Button onClick={() => {
+          if (!live()) return;
+          try { editorProjectStore.updateProject(result.result.project, '采纳双人道具交接'); setPlan(undefined); }
+          catch (cause) { setError(cause instanceof Error ? cause.message : '未采纳。'); }
+        }}>采纳交接</Button>
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </fieldset>
+  </details>;
+}

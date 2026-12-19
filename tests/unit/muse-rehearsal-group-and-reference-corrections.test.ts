@@ -63,7 +63,7 @@ it('drops old merge picks when a new heel-rehearsal group replaces their candida
   vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
   const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const render = (visible: boolean) => act(async () => root.render(createElement(RehearsalWorkbench, {
-    receiptChecks, projectId: project.id, characters: project.characters, shots: project.shots, shot: project.shots[0]!,
+    receiptChecks, projectId: project.id, characters: project.characters, assets: project.assets, shots: project.shots, shot: project.shots[0]!,
     revision: 7, visible, onClose: vi.fn(),
   })));
   await render(true);

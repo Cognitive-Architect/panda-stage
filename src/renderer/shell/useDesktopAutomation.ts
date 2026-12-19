@@ -1,3 +1,7 @@
+import { executeKneeAuditionApply } from './KneeAuditionAutomation';
+import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './desktopAutomationDialogueSplice';
+import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
+import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
@@ -35,7 +39,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover' }, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; startTimeMs?: number; startPaused?: boolean }, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -75,7 +79,11 @@ export function useDesktopAutomation(state: EditorState): void {
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
         const { genesisScript, lifecycle, canNavigate, syncAssetImport } = latest.current;
-        if (request.productionOperationId && (!genesisScript || request.command.name !== 'script.apply')) {
+        // Main can dispatch native revise units or Genesis scripts under a
+        // production operation. Only scripts depend on the Genesis controller;
+        // the synchronous director executor checks the live session and revision.
+        const name = request.command.name;
+        if (request.productionOperationId && name !== 'director.unit.apply' && (name !== 'script.apply' || !genesisScript)) {
           bridge?.respond({ requestId: request.requestId, result: { ok: false,
             code: 'UNAVAILABLE', message: 'Formal Genesis production is not available.' } });
           continue;
@@ -85,7 +93,6 @@ export function useDesktopAutomation(state: EditorState): void {
             result: { ok: false, code: 'UNAVAILABLE', message: 'Close the current preview or stop playback before navigating.' } });
           continue;
         }
-        const name = request.command.name;
         // Main freezes the committed revision for observeAfter. Publish the editor
         // snapshot before replying, without turning a sync failure into a failed edit.
         const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
@@ -98,6 +105,14 @@ export function useDesktopAutomation(state: EditorState): void {
               }
               return result;
             })()
+          : request.command.name === 'dialogue.voice.splice.preview' || request.command.name === 'dialogue.edit' &&
+            (request.command.edit.kind === 'voice.splice' || request.command.edit.kind === 'voice.splice.restore')
+          ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, latest.current.previewDraft)
+          : request.command.name === 'dialogue.voice.splice.analyze'
+          ? analyzeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit)
+          : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'voice-audition'
+          ? prepareDesktopVoiceAudition(request, request.command, request.command.action, window.pandaStage.assets, canCommit,
+            calibrated => executeDesktopAutomation(calibrated, latest.current.previewDraft, undefined, undefined, true))
           : request.command.name === 'asset.import' && syncAssetImport
           ? executeDesktopAssetImport(request, request.command, bridge!, syncAssetImport, canCommit)
           : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
@@ -128,6 +143,8 @@ export function useDesktopAutomation(state: EditorState): void {
           : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
           ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, () =>
             !disposed && !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration())
+          : name === 'character.knee-audition.apply'
+          ? executeKneeAuditionApply(request, canCommit)
           : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
@@ -191,6 +208,12 @@ export function useDesktopAutomation(state: EditorState): void {
         else unavailable();
         return;
       }
+      if (request.command.name === 'resource.part-source') {
+        void readDesktopPartSource(request, request.command, window.pandaStage.assets).then(result => {
+          if (!disposed) bridge.respond({ requestId: request.requestId, result });
+        });
+        return;
+      }
       if (request.command.name === 'asset.image.read' || request.command.name === 'animation.frame.read' || request.command.name === 'character.appearance.read') {
         const read = request.command.name === 'asset.image.read' ? readDesktopAssetImage(request, request.command, window.pandaStage.assets)
           : request.command.name === 'character.appearance.read' ? readDesktopCharacterAppearance(request, request.command, window.pandaStage.assets)
@@ -228,11 +251,20 @@ export function useDesktopAutomation(state: EditorState): void {
           };
           const transport = state.readTransport?.();
           const shotId = snapshot ? shotStore.getCurrentShotId() : null;
-          bridge.respond({ requestId: request.requestId, result: { ok: true, data: { ...result.data, desktopAvailability,
+          const projectResult = { ok: true as const, data: { ...result.data, desktopAvailability,
             ...(transport ? { editor: { playback: transport.playback, previewOpen: transport.previewOpen,
               save: snapshot ? transport.save : null, shotId,
               playheadMs: shotId ? timelineUiStore.getSnapshot().currentTimeMs : null } } : {}),
-          } } });
+          } };
+          const respond = () => {
+            if (!disposed) bridge.respond({ requestId: request.requestId, result: projectResult });
+          };
+          // For an accepted durable submit, publish this exact editor revision
+          // to Main before acknowledging the scope query. This does not save it.
+          if (request.captureProductionBaseline && snapshot && state.syncAssetImport &&
+              !desktopAvailability.busy && !desktopAvailability.paused) {
+            void state.syncAssetImport(snapshot).then(respond, respond);
+          } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });
         }

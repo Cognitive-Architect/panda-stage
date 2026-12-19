@@ -1,3 +1,4 @@
+import { artworkReturnShotBlock } from '../../domain/services/ShotArtworkReturnService';
 import type { Project } from '../../domain/models/project';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
 import { effectDriverTime } from '../../domain/models/effectCue';
@@ -301,9 +302,16 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   if (blocked.length && !preserveConflicts) return { project: current, conflicts: blocked.map(change => change.path), keptConflicts: [] };
   let changes = selection ? requested.filter(change => !blocked.includes(change)) : selected
     ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt)))) : receipt.changes;
-  const apply = (items: readonly Change[]) => applyRehearsalChanges(current, invertRehearsalChanges(items), {
-    requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,
-  });
+  const apply = (items: readonly Change[]) => {
+    const protectedPaths = receipt.artworkVersions?.length ? items.flatMap(change => {
+      const owner = current.shots.find(shot => shot.id === idOf(change.path[1]));
+      return owner && artworkReturnShotBlock(current, owner) ? [change.path] : [];
+    }) : [];
+    if (protectedPaths.length) return { project: current, conflicts: protectedPaths, applied: [] };
+    return applyRehearsalChanges(current, invertRehearsalChanges(items), {
+      requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,
+    });
+  };
   let result = apply(changes);
   const keptConflicts = blocked.map(change => change.path);
   if (preserveConflicts && result.conflicts.length) {

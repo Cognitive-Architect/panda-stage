@@ -1,10 +1,13 @@
+import type { SeriesAudioBus } from '../../shared/series-audio-delivery';
 import { occurrenceId, trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../composition-audio-occurrences';
 import { MAX_AUDIO_GAIN_POINTS, type AudioGainPoint, type EditorialAudioBus, type EditorialAudioMix } from '../models/editorialAudioMix';
 import type { Project } from '../models/project';
 import { editorialAudioForSpan } from './editorialAudio';
 import { editorialClock, editorialSequence, type EditorialSpan } from './editorialClock';
 
-export type EditorialMixClip = CompositionAudioOccurrence & { gainEnvelope?: AudioGainPoint[] };
+export type EditorialMixClip = CompositionAudioOccurrence & { gainEnvelope?: AudioGainPoint[]; bus?: Exclude<EditorialAudioBus, 'master'>;
+  /** The original frozen mix ID when gain automation divides a single voice. */
+  mixSourceClipId?: string };
 
 export function gainEnvelopeAt(points: readonly AudioGainPoint[] | undefined, time: number): number {
   if (!points?.length) return 1;
@@ -29,7 +32,7 @@ export function rangeGainEnvelope(points: AudioGainPoint[] | undefined, start: n
 const cache = new WeakMap<Project, { clips: readonly EditorialMixClip[]; mutedNativeClipIds: readonly string[] }>();
 const buses: EditorialAudioBus[] = ['dialogue', 'music', 'effects', 'ambience'];
 
-type Voice = { clip: EditorialMixClip; bus: EditorialAudioBus; native?: true; fade?: { inMs: number; outMs: number } };
+type Voice = { clip: EditorialMixClip; bus: Exclude<EditorialAudioBus, 'master'>; native?: true; fade?: { inMs: number; outMs: number } };
 function mergeSpeech(voices: readonly Voice[]) {
   const intervals: { startMs: number; endMs: number }[] = [];
   for (const { clip } of voices.filter(item => item.bus === 'dialogue').sort((a, b) => a.clip.startMs - b.clip.startMs)) {
@@ -85,6 +88,18 @@ export function resolveEditorialAudioMix(project: Project) {
   const found = cache.get(project);
   if (found) return found;
   const clock = editorialClock(project), mix = sequence.audioMix;
+  const requestedMute = new Set(mix?.mutedNativeClipIds);
+  if (requestedMute.size) for (const span of clock.spans) {
+    const occurrence = span.occurrence;
+    if (!occurrence) continue;
+    for (const { voiceSplice } of span.shot.dialogues) {
+      if (!voiceSplice || !requestedMute.has(occurrenceId(occurrence.id, [], voiceSplice.original.id))) continue;
+      // The pre-splice silence belongs to this appearance, not the source
+      // Shot or other appearances sharing the recording. Derive all owned
+      // segment IDs on the resolved take; undo naturally removes the aliases.
+      for (const clip of voiceSplice.clips) requestedMute.add(occurrenceId(occurrence.id, [], clip.id));
+    }
+  }
   const voices: Voice[] = clock.spans.flatMap(span => editorialAudioForSpan(project, span).flatMap(clip => {
     const shift = span.startMs + (clip.role === 'dialogue' ? span.occurrence?.dialogueOffsetMs ?? 0 : 0);
     const absolute = { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
@@ -99,7 +114,6 @@ export function resolveEditorialAudioMix(project: Project) {
     voices.push({ clip, bus: row.bus, fade: { inMs: row.fadeInMs ?? 0, outMs: row.fadeOutMs ?? 0 } });
   }
   const solo = buses.some(bus => mix?.buses?.[bus]?.solo);
-  const requestedMute = new Set(mix?.mutedNativeClipIds);
   const mutedNativeClipIds = new Set<string>();
   const filtered = voices.filter(row => {
     const included = !mix?.buses?.master?.mute && !mix?.buses?.[row.bus]?.mute &&
@@ -109,14 +123,14 @@ export function resolveEditorialAudioMix(project: Project) {
   });
   const speech = mergeSpeech(filtered);
   const result = filtered.flatMap(row => {
-    if (!mix) return [row.clip];
+    if (!mix) return [{ ...row.clip, bus: row.bus }];
     const gains = modelGains(mix, row, speech);
     if (gains.every(key => key.gain === 0)) {
       if (row.native) mutedNativeClipIds.add(row.clip.id);
       return [];
     }
-    if (gains.every(key => key.gain === gains[0]?.gain)) return [{ ...row.clip, volume: gains[0]!.gain }];
-    if (gains.length <= MAX_AUDIO_GAIN_POINTS) return [{ ...row.clip, volume: 1, gainEnvelope: gains }];
+    if (gains.every(key => key.gain === gains[0]?.gain)) return [{ ...row.clip, bus: row.bus, volume: gains[0]!.gain }];
+    if (gains.length <= MAX_AUDIO_GAIN_POINTS) return [{ ...row.clip, bus: row.bus, volume: 1, gainEnvelope: gains }];
     // Adjacent half-open segments share a boundary for interpolation, not
     // an audible sample. No authored mute or duck boundary is discarded.
     const portions: EditorialMixClip[] = [];
@@ -124,7 +138,7 @@ export function resolveEditorialAudioMix(project: Project) {
       const keys = gains.slice(index, index + MAX_AUDIO_GAIN_POINTS);
       const start = keys[0]!.timeMs, end = keys.at(-1)!.timeMs;
       portions.push({ ...trimCompositionAudioOccurrence(row.clip, start, end),
-        id: occurrenceId(row.clip.id, [], `gain-envelope:${start}`), volume: 1, gainEnvelope: keys });
+        id: occurrenceId(row.clip.id, [], `gain-envelope:${start}`), mixSourceClipId: row.clip.id, bus: row.bus, volume: 1, gainEnvelope: keys });
     }
     return portions;
   }).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
@@ -162,4 +176,11 @@ export function selectExportAudioGroups(project: Project,
       ...(input.gainEnvelope ? { gainEnvelope: input.gainEnvelope } : {}),
     }];
   }) }));
+}
+
+/** Select after resolving the entire mix so the music stem keeps the same dialogue-driven ducking. */
+export function selectEditorialAudioBus(groups: ExportAudioGroup[], bus?: SeriesAudioBus): ExportAudioGroup[] {
+  if (bus === undefined || bus === 'mix') return groups;
+  return groups.map(group => ({ ...group, clips: group.clips.filter(clip => (clip.bus ?? (clip.role === 'dialogue' ? 'dialogue' :
+    clip.role === 'bgm' ? 'music' : 'effects')) === bus) }));
 }

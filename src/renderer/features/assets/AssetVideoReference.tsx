@@ -19,14 +19,16 @@ function selectReference(projectRoot: string, selection: ActionReferenceSelectio
   timelineUiStore.setActionReferenceDraft({ projectInstanceId, selection, hashes });
 }
 
-export function AssetVideoReference({ asset, projectRoot, range, region, canSelect, onPickPoint }: {
+export function AssetVideoReference({ asset, projectRoot, range, region, canSelect, onPickPoint, onPickRegion, onSample, onPickNormalizedPoint }: {
   asset: Video; projectRoot: string; range?: readonly [number, number]; region?: ActionReferenceRegion; canSelect?: boolean; onPickPoint?: PickReferencePoint;
+  onPickRegion?(region: ActionReferenceRegion): void; onSample?(sampleIndex: number): void; onPickNormalizedPoint?: PickReferencePoint;
 }) {
   const [sampleIndex, setSampleIndex] = useState(range?.[0] ?? 0);
   const frame = resolveVideoReferenceFrame(asset.videoTiming, { sampleIndex });
   if (!asset.sha256 || !frame) return <p role="status">当前素材没有可读取的参考帧。</p>;
   return <AssetReferenceFrame projectRoot={projectRoot} assetKey={flaVideoFrameAssetKey(asset.id, sampleIndex)}
-    sha={asset.sha256} frame={frame} range={range} onFrame={setSampleIndex} region={region} onPickPoint={onPickPoint}
+    sha={asset.sha256} frame={frame} range={range} onFrame={index => { setSampleIndex(index); onSample?.(index); }} region={region} onPickPoint={onPickPoint}
+    onPickRegion={onPickRegion} onPickNormalizedPoint={onPickNormalizedPoint}
     onSelect={canSelect ? region => selectReference(projectRoot,
       { kind: 'video', assetId: asset.id, startMs: frame.sourceTimeMs, sampleIndex: frame.sampleIndex, region }, [asset]) : undefined} />;
 }
@@ -53,10 +55,19 @@ export function AssetSequenceReference({ assets, projectRoot, readback }: {
   </details>;
 }
 
-function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint }: {
+export function AssetReferenceRegionPicker({ asset, projectRoot, region, onPickRegion }: {
+  asset: Image; projectRoot: string; region?: ActionReferenceRegion; onPickRegion(region: ActionReferenceRegion): void;
+}) {
+  return asset.sha256 ? <AssetReferenceFrame projectRoot={projectRoot} assetKey={asset.id} sha={asset.sha256}
+    frame={{ sampleIndex: 0, frameCount: 1, sourceTimeMs: 0 }} onFrame={() => {}} still region={region} onPickRegion={onPickRegion} />
+    : <p role="status">当前原图没有可核对的文件版本。</p>;
+}
+
+function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint, onPickRegion, onPickNormalizedPoint, still }: {
   projectRoot: string; assetKey: string; sha: string;
   frame: { sampleIndex: number; frameCount: number; sourceTimeMs: number }; onFrame(index: number): void;
   range?: readonly [number, number]; region?: ActionReferenceRegion; onSelect?(region?: ActionReferenceRegion): void; onPickPoint?: PickReferencePoint;
+  onPickRegion?(region: ActionReferenceRegion): void; onPickNormalizedPoint?: PickReferencePoint; still?: boolean;
 }) {
   const key = JSON.stringify([projectRoot, assetKey, sha]);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
@@ -85,12 +96,13 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
     {image?.key === key && failedKey !== key ? <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%' }}>
       <img src={image.url} alt="参考原帧" draggable={false} style={{ display: 'block', maxWidth: '100%', maxHeight: 250 }}
         onClick={event => {
-          if (!onPickPoint) return;
+          if (!onPickPoint && !onPickNormalizedPoint) return;
           const uv = point(event.currentTarget, event.clientX, event.clientY);
-          onPickPoint(frame.sampleIndex, { x: uv.x * (event.currentTarget.naturalWidth - 1), y: uv.y * (event.currentTarget.naturalHeight - 1) });
+          onPickNormalizedPoint?.(frame.sampleIndex, uv);
+          onPickPoint?.(frame.sampleIndex, { x: uv.x * (event.currentTarget.naturalWidth - 1), y: uv.y * (event.currentTarget.naturalHeight - 1) });
         }}
         onPointerDown={event => {
-          if (!onSelect || event.button !== 0) return;
+          if ((!onSelect && !onPickRegion) || event.button !== 0) return;
           start.current = { key, pointerId: event.pointerId, ...point(event.currentTarget, event.clientX, event.clientY) };
           event.currentTarget.setPointerCapture(event.pointerId);
         }}
@@ -102,7 +114,9 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
           const last = point(event.currentTarget, event.clientX, event.clientY);
           const width = Math.abs(last.x - first.x), height = Math.abs(last.y - first.y);
           if (width > 0.01 && height > 0.01) {
-            setDrawn({ key, region: { x: Math.min(first.x, last.x), y: Math.min(first.y, last.y), width, height } });
+            const region = { x: Math.min(first.x, last.x), y: Math.min(first.y, last.y), width, height };
+            setDrawn({ key, region });
+            onPickRegion?.(region);
           }
         }} />
       {selected && <div aria-hidden="true" style={{ position: 'absolute', pointerEvents: 'none',
@@ -110,9 +124,9 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
         width: `${selected.width * 100}%`, height: `${selected.height * 100}%` }} />}
     </div> : null}
     {failedKey === key ? <p role="status">当前参考帧无法读取。</p> : null}
-    <label>参考原帧 <input type="range" min={range?.[0] ?? 0} max={range?.[1] ?? frame.frameCount - 1}
+    {!still && <><label>参考原帧 <input type="range" min={range?.[0] ?? 0} max={range?.[1] ?? frame.frameCount - 1}
       value={frame.sampleIndex} onChange={event => onFrame(event.currentTarget.valueAsNumber)} /></label>
-    <output>第 {frame.sampleIndex + 1} 帧 · {(frame.sourceTimeMs / 1000).toFixed(3)} 秒</output>
+    <output>第 {frame.sampleIndex + 1} 帧 · {(frame.sourceTimeMs / 1000).toFixed(3)} 秒</output></>}
     {onSelect && <button type="button" disabled={image?.key !== key || failedKey === key}
       onClick={() => onSelect(selected)}>{selected ? '将框选区域用作参考' : '用此帧作动作参考'}</button>}
   </div>;

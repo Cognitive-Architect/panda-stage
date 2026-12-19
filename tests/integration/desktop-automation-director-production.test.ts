@@ -88,6 +88,11 @@ it('executes three selected native director units, with scoped formal evidence a
     expect(final.project.shots[1]).toEqual(untouched);
     expect(final.project.assets).toEqual(original.project.assets);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
+    await expect(run('production.submit', { ...submitted, durable: true, expectedRevision: final.revision,
+      script: { units: [unit('repeat', '同号再次派发', { kind: 'shot-title' }, '不能覆盖', '备选')] } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    expect(await run('production.status', { operationId, session })).toEqual(status);
+    expect(editorProjectStore.getSnapshot()).toBe(final);
     const reviewId = status.data.steps[1].directorReviewId;
     expect(await run('director.review', { session, expectedRevision: final.revision, action: { kind: 'detail', reviewId } }))
       .toMatchObject({ ok: true });

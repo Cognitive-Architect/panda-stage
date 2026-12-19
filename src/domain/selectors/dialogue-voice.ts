@@ -21,3 +21,15 @@ export function resolveDialogueVoice(
   const endMs = Math.min(clip.endMs, clip.startMs + (asset.durationMs ?? Infinity) - clip.offsetMs);
   return clip.startMs < endMs ? { clip, asset, startMs: clip.startMs, endMs } : undefined;
 }
+
+/** Return true native source-time spans, not an envelope covering intentional gaps. */
+export function resolveDialogueVoiceParts(
+  shot: Pick<Shot, 'audioClips'>, dialogue: Pick<Dialogue, 'audioClipId' | 'voiceSplice'>,
+  getAsset: (id: string) => Asset | undefined,
+) {
+  const ids = dialogue.voiceSplice ? dialogue.voiceSplice.clips.map(clip => clip.id) : [dialogue.audioClipId];
+  return ids.flatMap(audioClipId => {
+    const voice = resolveDialogueVoice(shot, { audioClipId }, getAsset);
+    return voice ? [voice] : [];
+  });
+}

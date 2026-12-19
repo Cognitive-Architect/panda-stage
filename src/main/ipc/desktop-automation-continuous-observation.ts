@@ -1,3 +1,4 @@
+import { AuthoredReviewIssueLabels, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { open } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
@@ -38,7 +39,7 @@ type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readon
   region?: { x: number; y: number; width: number; height: number } };
 
 export async function writeContinuousComparison(directory: string, fps: number,
-  candidates: readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment }[],
+  candidates: readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[],
   register: (file: string, identity: BigIntStats) => void,
   retryId?: string,
   reference?: ReferenceLane,
@@ -46,7 +47,7 @@ export async function writeContinuousComparison(directory: string, fps: number,
   const relative = (file: string | null | undefined) =>
     file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
   const data = JSON.stringify(candidates.map(candidate => ({
-    label: candidate.label, alignment: candidate.alignment, audioSrc: relative(candidate.audioPath), audioError: candidate.audioError,
+    label: candidate.label, alignment: candidate.alignment, audioSrc: relative(candidate.audioPath), audioError: candidate.audioError, audit: candidate.audit,
     frames: candidate.frames.map(frame => ({
       frameIndex: frame.frameIndex,
       src: relative(frame.path),
@@ -75,7 +76,7 @@ button,select,input{font:inherit}h1,h2{font-size:1em}
 <label>位置 <input id="seek" type="range" min="0" value="0"></label><output id="frame"></output>
 <label><input type="checkbox" id="full">只看原景</label></header><main id="lanes"></main>
 <script>
-const candidates=${data}, fps=${fps}, reference=${referenceData};
+const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
 const byId=id=>document.getElementById(id);
 const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full');
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
@@ -96,6 +97,39 @@ const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
   title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','脚部');
   section.append(title,overall,foot,status); lanes.append(section);
+  if(candidate.audit){
+    const audit=create('details'), heading=create('summary');
+    heading.textContent='审片疑点 · 成像与听感仍需人工核对';audit.append(heading);
+    const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','contact-sound-clock':'接触声时序偏移'};
+    for(const item of candidate.audit.findings){
+      const line=create('p'), button=create('button');
+      const target=candidate.frames.findIndex(frame=>frame.frameIndex===item.frame&&frame.src);
+      button.type='button';button.disabled=target<0;button.textContent='F'+item.frame+' · '+labels[item.code];
+      button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
+      line.append(button);audit.append(line);
+    }
+    const picture=candidate.audit.pictureEvidence;
+    if(picture){
+      const status=create('p'), frameRanges=rows=>rows.map(row=>'F'+row.startFrame+(row.endFrame===row.startFrame?'':'–F'+row.endFrame)).join('、');
+      status.textContent='像素证据（非自动穿帮）：'+(frameRanges(picture.compared)||'无')+'；未查：'+(frameRanges(picture.unexamined)||'无');
+      audit.append(status);
+      for(const change of picture.changes){
+        const n=candidate.frames.findIndex(frame=>frame.frameIndex===change.frame&&frame.src), button=create('button');
+        button.type='button';button.disabled=n<0;
+        button.textContent='F'+change.frame+' · 像素差 '+change.changedPixels;
+        button.onclick=()=>{viewClock.value='real';move(n);syncAudio();};audit.append(button);
+      }
+    }
+    for(const note of candidate.audit.authoredNotes){
+      const line=create('p'), button=create('button'), description=create('span');
+      const target=candidate.frames.findIndex(frame=>frame.frameIndex===note.frame&&frame.src);
+      button.type='button';button.disabled=target<0;button.textContent='人工 · F'+note.frame+' · '+authoredLabels[note.category];
+      button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
+      description.textContent=' '+note.text+(note.possibleCause?' · 人工推测：'+note.possibleCause:'')+
+        (note.sourceStatus==='unavailable'?' · 未核到源位置':'');line.append(button,description);audit.append(line);
+    }
+    section.append(audit);
+  }
   return {overall,foot,status,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
     const image=row.src ? new Image() : null;
     return {...row,image};

@@ -1,6 +1,6 @@
 import { compareSubtitleCuePriority } from '../../shared/preview/subtitle-engine';
 import type { Dialogue, Project, Shot } from '../models';
-import { resolveDialogueVoice } from './dialogue-voice';
+import { resolveDialogueVoice, resolveDialogueVoiceParts } from './dialogue-voice';
 
 /** Speech and speaker focus do not depend on the caption visibility. */
 export function selectActiveDialogue(dialogues: readonly Dialogue[], timeMs: number): Dialogue | undefined {
@@ -54,7 +54,8 @@ export function selectDialoguePerformanceBySpeakerLayer(
   const speakers = new Map<string, DialoguePerformance>();
   for (const line of shot.dialogues) {
     if (explicitId !== undefined && line.id !== explicitId) continue;
-    const voice = resolveDialogueVoice(shot, line, (id) => project.assets.find((asset) => asset.id === id));
+    const voice = resolveDialogueVoiceParts(shot, line, id => project.assets.find(asset => asset.id === id))
+      .find(part => part.startMs <= timeMs && timeMs < part.endMs && (!line.voiceSplice || !part.clip.muted && part.clip.volume > 0));
     if (line.audioClipId && !voice) continue;
     const { startMs, endMs } = voice ?? line;
     if (timeMs < startMs || timeMs >= endMs) continue;

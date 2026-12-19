@@ -24,11 +24,11 @@ export function LayerContactControls({ shotId, layer, onPick, onClose, suspended
   const line = kind === 'ground' || kind === 'seat';
   useLayoutEffect(() => { serial.current++; return () => { serial.current++; }; }, [draft, kind, suspended]);
   if (suspended) return null;
-  const pick = () => {
+  const pick = (complete = line && !!drawing) => {
     const expected = scope(), request = ++serial.current;
     onPick(layer.id, hit => {
       if (expected !== scope() || request !== serial.current || shotStore.getCurrentShotId() !== shotId) return;
-      setDraft(line && drawing ? { ...drawing, end: hit.point } : { scope: expected, start: hit.point });
+      setDraft(complete && drawing ? { ...drawing, end: hit.point } : { scope: expected, start: hit.point });
       setNotice('');
     });
   };
@@ -45,9 +45,12 @@ export function LayerContactControls({ shotId, layer, onPick, onClose, suspended
     }}>{Object.entries(CONTACT_MARK_NAMES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
     <input aria-label="接触标记名称" placeholder={CONTACT_MARK_NAMES[kind]} value={name} maxLength={120}
       onChange={event => setName(event.target.value)} />
-    <button type="button" className="timeline-selection-btn" onClick={pick}>
+    <button type="button" className="timeline-selection-btn" onClick={() => pick()}>
       {line ? drawing ? '点另一端' : '点一端' : '在画布点选'}
     </button>
+    {!line && drawing && <button type="button" className="timeline-selection-btn" onClick={() => pick(true)}>
+      {drawing.end ? '重选线末端' : '加线末端'}
+    </button>}
     <button type="button" className="timeline-selection-btn" disabled={!drawing || (line && !drawing.end)} onClick={() => {
       if (!drawing || drawing.scope !== scope()) return;
       run({ kind: 'contact.mark', timeMs: timelineUiStore.getSnapshot().currentTimeMs,

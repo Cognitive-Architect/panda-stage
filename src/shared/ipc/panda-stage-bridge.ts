@@ -200,6 +200,7 @@ export interface PandaStageBridge {
   };
   readonly autorig: {
     runtimeStatus(): Promise<ContractResponse<typeof autorigInvoke.runtimeStatus>>;
+    importLayeredPsd: ContractInvoke<typeof autorigInvoke.importLayeredPsd>;
     prepareImage: ContractInvoke<typeof autorigInvoke.prepareImage>;
     startImageJob: ContractInvoke<typeof autorigInvoke.startImageJob>;
     retryJob: ContractInvoke<typeof autorigInvoke.retryJob>;

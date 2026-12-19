@@ -1,0 +1,111 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
+import { ProjectSchema } from '../../src/domain/models/project';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { planPropHandoff } from '../../src/domain/services/PropHandoffService';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { PropHandoffControl } from '../../src/renderer/features/properties/PropHandoffControl';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { handoffFixture } from '../helpers/propHandoffFixture';
+
+it.each([false, true])('keeps F4 ownership while rearranging releases after project round-trip (legacy ledger: %s)', async (legacy) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = handoffFixture();
+    const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID();
+    const duration = project.shots.find(row => row.id === shotId)!.durationMs;
+    const plan = planPropHandoff({ ...project, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+      id: sequenceId, name: '先争抢后接续', occurrences: [{ id: occurrenceId, shotId, sourceInMs: 0, sourceOutMs: duration }],
+    }] }, shotId, { ...input, editorialCut: { sequenceId, occurrenceId, frame: 8 } });
+    const stored = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project, (key, value) =>
+      legacy && key === 'handoffTiming' ? undefined : value)));
+    editor.open('/workbench-test.pandastage', stored);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(5), duration);
+    const snapshot = editor.getEditingSnapshot()!;
+    const shot = snapshot.project.shots.find(row => row.id === shotId)!;
+    const prop = shot.layers.find(row => row.id === input.propId)!;
+    await act(async () => root.render(createElement(PropHandoffControl, { snapshot, shot, layer: prop, suspended: false })));
+    container.querySelector('details')!.open = true;
+    const button = (label: string) => [...container.querySelectorAll('button')].find(row => row.textContent === label)!;
+    const first = container.querySelector<HTMLInputElement>('input[aria-label="起手者松手间隔帧"]')!;
+    const second = container.querySelector<HTMLInputElement>('input[aria-label="接手者松手间隔帧"]')!;
+    expect([first.value, second.value]).toEqual(['6', '9']);
+    const replace = async (field: HTMLInputElement, value: string) => {
+      await act(async () => field.focus());
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    };
+    await replace(first, '9');
+    await replace(second, '6');
+    await act(async () => button('从播放头检查握持与脱手').click());
+    expect(container.querySelector('output')?.textContent).toContain('4 帧');
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    await act(async () => button('采纳交接').click());
+    const updated = editor.getEditingSnapshot()!.project.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)!;
+    const actorAt = (frame: number) => resolveLayerParentBindingAtTime(updated, frameTimeMs(frame)).parentLayerId;
+    expect([actorAt(3), actorAt(4), actorAt(7)]).toEqual([input.first.actorId, input.second.actorId, input.first.actorId]);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+    editor.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([[800, 19], [625, 14]])('extends only the new adjacent continuation to the last visible frame at %i ms', async (durationMs, last) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = handoffFixture();
+    const bounded = new ShotService().setDuration(project, shotId, durationMs);
+    const staged = new ShotService().duplicate(bounded, shotId);
+    const right = staged.shots[staged.shots.findIndex(row => row.id === shotId) + 1]!;
+    const ordinary = planPropHandoff(staged, shotId, input);
+    editor.open('/adjacent-handoff.pandastage', ProjectSchema.parse(JSON.parse(JSON.stringify(ordinary.project))));
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(1), durationMs);
+    const snapshot = editor.getEditingSnapshot()!;
+    const shot = snapshot.project.shots.find(row => row.id === shotId)!;
+    const layer = shot.layers.find(row => row.id === input.propId)!;
+    await act(() => root.render(createElement(PropHandoffControl, { snapshot, shot, layer, suspended: false })));
+    const button = (label: string) => [...container.querySelectorAll('button')].find(row => row.textContent === label)!;
+    const check = async (label: string) => {
+      const item = [...container.querySelectorAll('label')].find(row => row.textContent?.includes(label))!;
+      await act(() => item.querySelector('input')!.click());
+    };
+    await check('核对下一镜飞出衔接');
+    await check('在下一镜未编排的同道具写入飞出接续');
+    await act(() => button('从播放头检查握持与脱手').click());
+    expect(container.querySelector('output')?.textContent, container.querySelector('[role=alert]')?.textContent).toContain('下一镜衔接已核对');
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    await act(() => button('采纳交接').click());
+    const after = editor.getEditingSnapshot()!.project;
+    const updated = after.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)!;
+    expect(updated.contactPasses).toEqual(expect.arrayContaining([expect.objectContaining({
+      handoffLink: expect.objectContaining({ kind: 'adjacent', frame: last, rightShotId: right.id }),
+      handoffTiming: expect.objectContaining({ flightEndFrame: last, leadSwitchFrame: 4, first: input.first, second: input.second }),
+    })]));
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(() => root.unmount());
+    editor.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

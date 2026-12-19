@@ -1,3 +1,6 @@
+import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
+import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
+import { EnsembleReferenceEvidence, EnsembleReferencePanel, prepareEnsembleReferenceDraft, type EnsembleReferenceDraft } from './EnsembleReferencePanel';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../../domain/actions/extract-ensemble-recipe';
 import { useState } from 'react';
 import { actionRecipeBindingOptions, saveActionRecipe } from '../../../domain/actions/action-recipe';
@@ -27,6 +30,8 @@ function parcelTemplate(): EnsembleRecipe {
 function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; shot: Shot; onSaved: (id: string) => void }) {
   const { currentTimeMs } = useTimelineUi();
   const [picked, setPicked] = useState<string[]>([]);
+  const [reference, setReference] = useState<EnsembleReferenceDraft>();
+  const capturedRoot = editorProjectStore.getEditingSnapshot()?.projectRoot;
   const [sounds, setSounds] = useState<string[]>([]);
   const [name, setName] = useState('可复用多人表演');
   const [start, setStart] = useState(Math.min(shot.durationMs - 1, Math.max(0, Math.round(currentTimeMs))));
@@ -34,11 +39,12 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
   const [report, setReport] = useState<ReturnType<typeof planEnsembleExtraction>>();
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
-  const input = { shotId: shot.id, name, layerIds: picked, audioClipIds: sounds, startMs: start, endMs: end };
   const action = (save: boolean) => {
     try {
       const live = editorProjectStore.getEditingSnapshot();
       if (!live || live.project !== project) throw new Error('此工程已变更，请重新预览。');
+      const input = { shotId: shot.id, name, layerIds: picked, audioClipIds: sounds, startMs: start, endMs: end,
+        ...(reference ? { reference: prepareEnsembleReferenceDraft(project, picked, reference) } : {}) };
       if (!save) setReport(planEnsembleExtraction(project, input));
       else {
         const change = editorProjectStore.editProjectWithResult(current => {
@@ -68,6 +74,8 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
         <input type="checkbox" checked={sounds.includes(clip.id)} onChange={event => {
           setSounds(event.target.checked ? [...sounds, clip.id] : sounds.filter(id => id !== clip.id)); setReport(undefined);
         }} />声音：{clip.name}</label>)}
+      {capturedRoot && <EnsembleReferencePanel project={project} projectRoot={capturedRoot} shot={shot} picked={picked}
+        draft={reference} setDraft={draft => { setReference(draft); setReport(undefined); }} />}
       <Button type="submit" disabled={picked.length < 2 || !name.trim()}>预览提取</Button>
       {report && <>
         <Button variant="secondary" type="button" onClick={() => { setReport(undefined); setStatus(''); }}>取消预览</Button>
@@ -79,6 +87,8 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
         {role.offset ? ` · 相对站位 ${Math.round(role.offset.x)}, ${Math.round(role.offset.y)}` : ''}</li>)}</ul>
       <ul>{report.ensemble.steps.map(step => <li key={step.id}>{step.slot} · {step.kind} · {step.offsetMs} ms
         {step.syncId ? ` · 同步点 ${step.syncId}` : ''}</li>)}</ul>
+      {report.ensemble.reference && <small>原帧 {report.ensemble.reference.source.firstFrame + 1}–{report.ensemble.reference.source.lastFrame + 1}
+        {report.ensemble.reference.handoffFrames.length > 0 && ` · 交接 ${report.ensemble.reference.handoffFrames.map(frame => frame + 1).join('、')}`}</small>}
       {report.dependencies.length > 0 && <small>素材依赖：{report.dependencies.map(asset => asset.name ?? asset.assetId).join('、')}</small>}
       {report.warnings.map(warning => <p key={warning}>{warning}</p>)}
     </>}
@@ -88,7 +98,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
 }
 
 export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipeId }: {
-  project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number) => void; initialRecipeId?: string;
+  project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number, fullProject?: boolean) => void; initialRecipeId?: string;
 }) {
   const { currentTimeMs } = useTimelineUi();
   const recipes = (project.actionRecipes ?? []).filter(recipe => recipe.ensemble);
@@ -101,6 +111,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   const [tempo, setTempo] = useState(1);
   const [strength, setStrength] = useState(1);
   const [spacing, setSpacing] = useState(1);
+  const [exchange, setExchange] = useState<EnsembleExchangeRun>();
   const [report, setReport] = useState<Omit<ReturnType<typeof applyEnsembleRecipe>, 'project'>>();
   const [error, setError] = useState('');
   const run = (apply: boolean) => {
@@ -109,24 +120,26 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
       const live = editorProjectStore.getEditingSnapshot();
       if (!live || live.project !== project) throw new Error('工程已变化，请刷新配方预演。');
       const { project: next, ...result } = applyEnsembleRecipe(project, { shotId: shot.id, recipeId: current.id,
-        startMs: Math.round(currentTimeMs), slotBindings: slots, stepBindings: actions, strength, tempo, spacing });
+        startMs: Math.round(currentTimeMs), slotBindings: slots, stepBindings: actions, strength, tempo, spacing, ...(exchange && { exchange }) });
       setReport(result); setError('');
       if (!result.applied) return;
       if (apply) editorProjectStore.editProject(() => next, '应用多人表演配方');
-      else onPreview?.(next, currentTimeMs);
+      else onPreview?.(next, currentTimeMs, result.exchangeReceipt?.kind === 'timing' && !!result.exchangeReceipt.cutShotId);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '多人表演预演失败。'); }
   };
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
     <EnsembleExtractPanel project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
+    <EnsembleExchangeCaptureControl project={project} shot={shot}
+      onSaved={id => { setChoice(id); setSlots({}); setActions({}); setExchange(undefined); setReport(undefined); }} />
     <div className="animation-curve-fields">
       <label>多人配方<select value={choice} onChange={event => {
-        setChoice(event.target.value); setSlots({}); setActions({}); setReport(undefined); setDraft('');
+        setChoice(event.target.value); setSlots({}); setActions({}); setReport(undefined); setExchange(undefined); setDraft('');
       }}><option value="">选择配方</option>
         {recipes.map(recipe => <option value={recipe.id} key={recipe.id}>{recipe.name}</option>)}
       </select></label>
       <Button type="button" variant="secondary" onClick={() => {
-        setChoice(''); setName('递包裹'); setDraft(JSON.stringify(parcelTemplate(), null, 2)); setReport(undefined); setSlots({}); setActions({});
+        setChoice(''); setExchange(undefined); setName('递包裹'); setDraft(JSON.stringify(parcelTemplate(), null, 2)); setReport(undefined); setSlots({}); setActions({});
       }}>以递包裹样例新建</Button>
       {current?.ensemble && <Button type="button" variant="secondary" onClick={() => {
         setName(current.name); setDraft(JSON.stringify(current.ensemble, null, 2));
@@ -151,10 +164,16 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
       <Button type="button" variant="secondary" onClick={() => setDraft('')}>取消</Button>
     </form>}
     {current?.ensemble && <>
+      {current.ensemble.reference && <EnsembleReferenceEvidence key={current.id} reference={current.ensemble.reference}
+        project={project} projectRoot={editorProjectStore.getEditingSnapshot()?.projectRoot}
+        names={new Map(current.ensemble.roles.map(role => [role.id, role.label]))} />}
       <div className="animation-curve-fields">
-        {current.ensemble.roles.map(role => <label key={role.id}>{role.label}
+        {current.ensemble.roles.map(role => current.ensemble?.reference?.primarySlot &&
+          role.kind === 'actor' && role.id !== current.ensemble.reference.primarySlot
+          ? <span key={role.id}>{role.label} · 只保留参考目标</span> : <label key={role.id}>{role.label}
           <select value={slots[role.id] ?? ''} onChange={event => {
             setSlots({ ...slots, [role.id]: event.target.value || null });
+            setExchange(undefined);
             const changedSteps = new Set(current.ensemble?.steps.filter(step => step.slot === role.id).map(step => step.id));
             setActions(Object.fromEntries(Object.entries(actions).filter(([step]) => !changedSteps.has(step))));
             setReport(undefined);
@@ -186,10 +205,17 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
           </label>;
         })}
       </details>
+      {current.ensemble.exchange && <EnsembleExchangeDestination key={current.id + ':' + JSON.stringify(slots)}
+        project={project} shot={shot} slots={slots} value={exchange} set={setExchange} />}
       <Button type="button" variant="secondary" onClick={() => run(false)}>预演多人表演</Button>
       <Button type="button" onClick={() => run(true)}>一次应用到镜头</Button>
     </>}
+    {report?.exchangeReceipt?.kind === 'full' && <output>脱手 {report.exchangeReceipt.releaseFrame} 帧 ·
+      碰桌 {report.exchangeReceipt.contactFrame} 帧 · 落盘 {report.exchangeReceipt.landingFrame} 帧 · 一个声画联动</output>}
+    {report?.exchangeReceipt?.kind === 'timing' && <output>停顿 {report.exchangeReceipt.pauseFrames} 帧
+      {report.exchangeReceipt.cutShotId && ' · 已建立原生切镜'}</output>}
     {report && <details open><summary>{report.applied} 步可用，其他步骤见下方</summary>
+      {report.referenceTargets?.length ? <p>保留 {report.referenceTargets.length} 段可编辑参考目标。</p> : null}
       <ul>{report.steps.map(step => <li key={step.stepId}>{step.slot} · {step.timeMs} ms · {step.kind}：{step.reason ?? '可用'}</li>)}</ul>
       {report.warnings.map(warning => <p key={warning}>{warning}</p>)}
     </details>}
