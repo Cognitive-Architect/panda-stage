@@ -1,0 +1,69 @@
+import { z } from 'zod';
+
+const key = z.string().trim().min(1).max(120);
+const note = z.string().trim().min(1).max(500);
+const ordinal = z.number().int().positive().max(1_000_000);
+const located = z.strictObject({
+  volume: key.optional(), chapter: key, scene: key.optional(),
+  start: ordinal, end: ordinal,
+}).refine(row => row.start <= row.end, 'Source location is reversed.');
+const excerpt = z.strictObject({ key, at: located, text: z.string().min(1).max(5_000) });
+const unique = (items: readonly string[]) => new Set(items).size === items.length;
+
+export const MuseExcerptSchema = excerpt;
+export const MuseChannelSchema = z.enum(['picture', 'dialogue', 'narration', 'subtitle', 'sound']);
+const claim = z.strictObject({
+  key, kind: z.enum(['fact', 'testimony', 'inference', 'adaptation', 'alias']), text: note,
+  speaker: key.optional(), subject: key.optional(), sourceKeys: z.array(key).min(1).max(8),
+}).refine(row => row.kind !== 'testimony' || !!row.speaker, 'Record who gave the testimony.');
+const beat = z.number().int().nonnegative().max(86_400_000);
+const clue = z.strictObject({
+  key, text: note, claimKeys: z.array(key).min(1).max(12),
+  occurred: ordinal, sourceReveal: ordinal, adaptationRevealMs: beat,
+  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  cues: z.array(z.strictObject({ channel: MuseChannelSchema, atMs: beat, reference: note,
+    disposition: z.enum(['check', 'intentional-early']) })).max(24),
+}).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
+const intent = z.enum(['faithful', 'compressed', 'free']);
+const link = z.strictObject({
+  block: ordinal, dialogueOrdinal: ordinal.optional(), sourceKeys: z.array(key).min(1).max(8),
+  clueKeys: z.array(key).max(8).optional(), action: z.enum(['keep', 'adapt', 'omit']), reason: note,
+});
+
+export const MuseAdaptationSchema = z.strictObject({
+  workId: z.uuid(), version: key, title: key, readThrough: located, mode: intent,
+  excerpts: z.array(excerpt).min(1).max(24), claims: z.array(claim).max(32).default([]),
+  clues: z.array(clue).max(16).default([]), links: z.array(link).max(40).default([]),
+}).superRefine((row, ctx) => {
+  const invalid = (message: string) => ctx.addIssue({ code: 'custom', message });
+  const sourceIds = new Set(row.excerpts.map(item => item.key));
+  const claimIds = new Set(row.claims.map(item => item.key));
+  const clueIds = new Set(row.clues.map(item => item.key));
+  if (sourceIds.size !== row.excerpts.length || claimIds.size !== row.claims.length || clueIds.size !== row.clues.length)
+    invalid('Source evidence identifiers must be unique.');
+  if (row.excerpts.some(item => item.at.end > row.readThrough.end)) invalid('Excerpt falls beyond the declared reading boundary.');
+  if (row.claims.some(item => !item.sourceKeys.every(id => sourceIds.has(id)))) invalid('Claim references a missing excerpt.');
+  if (row.clues.some(item => !item.claimKeys.every(id => claimIds.has(id)) || item.sourceReveal > row.readThrough.end))
+    invalid('Clue references missing or unread source evidence.');
+  if (!unique(row.links.map(item => item.block + '/' + (item.dialogueOrdinal ?? '') + '/' + item.action)))
+    invalid('Duplicate adaptation links.');
+  if (row.links.some(item => !item.sourceKeys.every(id => sourceIds.has(id)) ||
+      item.clueKeys?.some(id => !clueIds.has(id)) || item.action === 'omit' && item.dialogueOrdinal !== undefined))
+    invalid('Adaptation links must use known evidence; describe omitted action at Shot level.');
+  if (new TextEncoder().encode(JSON.stringify(row)).byteLength > 75_000) invalid('Selected adaptation evidence exceeds the payload limit.');
+});
+export type MuseAdaptation = z.infer<typeof MuseAdaptationSchema>;
+export const MuseSavedBindingsSchema = z.array(z.strictObject({
+  index: z.number().int().nonnegative().max(39), shotId: z.uuid(), dialogueId: z.uuid().optional(),
+})).max(40);
+export const MuseSourceRevisionSchema = z.strictObject({
+    workId: z.uuid(), version: key, replacements: z.array(excerpt).max(24),
+    removedKeys: z.array(key).max(24).default([]),
+}).refine(row => unique([...row.replacements.map(item => item.key), ...row.removedKeys]),
+  'Each changed excerpt must have exactly one operation.');
+export const MuseAdaptationReportQuerySchema = z.strictObject({
+  kind: z.literal('script-source'), sourceId: z.uuid(),
+  text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
+  compare: MuseSourceRevisionSchema.optional(),
+}).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.');
+export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;

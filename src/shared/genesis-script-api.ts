@@ -1,3 +1,4 @@
+import { MuseAdaptationSchema, MuseSourceRevisionSchema } from '../domain/models/museAdaptation';
 import { ScriptReworkScopeSchema } from '../domain/models/scriptRework';
 import { ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { z } from 'zod';
@@ -19,7 +20,11 @@ export const GenesisScriptUpdateRequestSchema = z.strictObject({
   reestimateDialogueTiming: z.boolean().optional(),
   scope: ScriptReworkScopeSchema.optional(),
 });
-export type GenesisScriptUpdateSelection = z.infer<typeof GenesisScriptUpdateRequestSchema>;
+export const GenesisAdaptationUpdateRequestSchema = GenesisScriptUpdateRequestSchema.extend({
+  sourceRevision: MuseSourceRevisionSchema.optional(),
+}).refine(row => !row.sourceRevision || !row.scope && !row.removals?.length && !row.reestimateDialogueTiming,
+'Source revision supplies its own text-only scope; preview unrelated edits separately.');
+export type GenesisScriptUpdateSelection = z.infer<typeof GenesisAdaptationUpdateRequestSchema>;
 const Name = z.string().max(160);
 const RowIndex = z.string().regex(/^\d{1,6}$/u);
 const SceneBackground = z.discriminatedUnion('kind', [
@@ -94,7 +99,8 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   excludedDirectiveIds: z.array(RowId).max(1024).optional(),
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
   previousDialogueRowsAreMapped: z.boolean().optional(),
-  update: GenesisScriptUpdateRequestSchema.optional(),
+  adaptation: MuseAdaptationSchema.optional(),
+  update: GenesisAdaptationUpdateRequestSchema.optional(),
   sharedBackground: GenesisSharedBackgroundSchema.optional(),
 }).strict().transform(request => request.retainInvalidHeaderDrafts
   // Quick draft bindings address actual source lines, including leading blanks.

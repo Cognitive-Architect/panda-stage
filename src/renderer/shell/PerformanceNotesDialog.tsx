@@ -1,11 +1,13 @@
 import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
+import type { FeedbackDraftState } from './ProductionFeedbackDraft';
 import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { DesktopSeriesCommand, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -29,11 +31,53 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
   return result.data;
 }
 
+function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled }: {
+  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; disabled: boolean;
+}) {
+  const [output, setOutput] = useState('');
+  const [incoming, setIncoming] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function request(preview: boolean) {
+    setBusy(true); setNotice('');
+    try {
+      const base = { name: 'series.continuity' as const, seriesId, episodeId };
+      if (preview) {
+        const packet = SeriesPerformanceHandoffPacketSchema.parse(JSON.parse(incoming));
+        const result = await send(editor, { ...base, action: 'preview-performance-handoff', packet });
+        const labels: Record<string, string> = { 'mapping-ready': '身份及版本已核对，可走正式跨工程借入',
+          'missing-media': '缺少素材', 'damaged-media': '素材损坏或版本不符', 'unverified-media': '素材未能核对',
+          'missing-source': '本机缺原工程', 'missing-target': '目标角色未绑定', 'ambiguous-source': '原工程或场记不唯一',
+          'ambiguous-target': '目标身份不唯一', 'stale-or-not-approved': '版本不符或不再获准' };
+        const rows = result.rows as { status: string; mediaIssues?: { assetId: string; health: string }[] }[];
+        const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
+        setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
+          (mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
+      } else if (selectedId) {
+        const result = await send(editor, { ...base, action: 'prepare-performance-handoff',
+          resourceRecordIds: [selectedId], shareMetadata: true });
+        setOutput(result.packet ? JSON.stringify(result.packet) : '');
+        if (!result.packet) setNotice('此片段尚未拥有可核验的系列认可和角色身份。');
+      }
+    } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+  return <details><summary>跨设备表演交接清单</summary>
+    <p>只传可核对的版本和身份，不包含素材、路径、理由文字或凭据。预览不会导入或改项目。</p>
+    <Button variant="secondary" disabled={disabled || busy || !selectedId} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
+    {output && <label>可复制的交接清单<textarea readOnly value={output}/></label>}
+    <label>粘贴交接清单<textarea maxLength={12000} value={incoming} onChange={e => setIncoming(e.target.value)}/></label>
+    <Button variant="secondary" disabled={disabled || busy || !incoming.trim()} onClick={() => void request(true)}>检查接收方的身份与缺件</Button>
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}
+
 export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClose }: {
   snapshot: EditorProjectSnapshot; shotId: string | null; openInstanceId: number; onClose(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const [draftState, setDraftState] = useState<FeedbackDraftState>('clean');
   const [links, setLinks] = useState<Selection[]>();
   const [linkIndex, selectLink] = useState(0);
   const [eventId, selectEvent] = useState('');
@@ -47,9 +91,12 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
   const [scope, setScope] = useState<'series' | 'work' | 'style'>('series');
   const [style, setStyle] = useState('');
+  const [stylePurpose, setStylePurpose] = useState('');
+  const [styleMotive, setStyleMotive] = useState<'' | 'intentional' | 'constraint'>('');
+  const [styleException, setStyleException] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
   const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; selectionKey?: string }>();
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; selectionKey?: string }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
@@ -120,7 +167,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       if (!live) return;
       setRecords({ current, selectionKey,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
-        excludedRecommendations: data.excludedRecommendations as Recommendation[] });
+        excludedRecommendations: data.excludedRecommendations as Recommendation[],
+        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[] });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
   }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId]);
@@ -169,7 +217,10 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
           expectedPerformanceHash: reviewed.performanceHash, approval: { director: director.trim(), note: reason.trim(),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
-            performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim() },
+            performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
+              ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
+                ...(stylePurpose.trim() ? { purpose: stylePurpose.trim() } : {}),
+                ...(styleException.trim() ? { exception: styleException.trim() } : {}) } } : {}) },
           } });
       }
       if (operation === 'withdraw') await invoke({ ...base, action: 'withdraw-approval', resourceRecordId,
@@ -194,14 +245,27 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       setIssue(error instanceof Error ? error.message : String(error));
     } finally { setBusy(false); }
   }
+  async function closeNotes() {
+    const notes = dialog.current;
+    if (busy || draftState === 'busy' || !notes?.open) return;
+    if (draftState === 'dirty') {
+      notes.close();
+      const discard = await requestConfirm({ title: '放弃未保存的回访私稿？', danger: true,
+        description: '关闭后会丢失这次改动，已保存的私稿不受影响。', confirmLabel: '放弃并关闭', cancelLabel: '继续编辑' });
+      if (!notes.isConnected || dialog.current !== notes) return;
+      if (!discard) { notes.showModal(); return; }
+    }
+    onClose();
+  }
   const ready = !!link && !!event && valid && !!records && records.selectionKey === selectionKey && !busy && !snapshot.dirty;
   const named = ready && !!director.trim();
   const current = currentRecord;
   return <><dialog ref={dialog} className="performance-notes-dialog" aria-labelledby="performance-notes-title"
-    onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
-    <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy} onClick={onClose}>关闭</Button></header>
+    onCancel={e => { e.preventDefault(); void closeNotes(); }}>
+    <header><h2 id="performance-notes-title">表演场记</h2><Button variant="secondary" disabled={busy || draftState === 'busy'} onClick={() => void closeNotes()}>关闭</Button></header>
     {issue && <p role="alert">{issue}</p>}
-    <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId} />
+    <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId}
+      onDraftState={setDraftState} />
     {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
@@ -212,6 +276,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesVoicePanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
+      <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision])}
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id} disabled={busy || snapshot.dirty} />
       <label>本集查找的风格（选填）<input maxLength={256} value={receivingStyle}
         onChange={e => setReceivingStyle(e.target.value)} /></label>
       <h3>当前镜头 · {shot?.name}</h3>
@@ -244,7 +310,16 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>范围<select value={scope} onChange={e => setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series')}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option>
             </select></label>
-            {scope === 'style' && <label>风格<input maxLength={256} value={style} onChange={e => setStyle(e.target.value)}/></label>}
+            {scope === 'style' && <>
+              <label>风格<input maxLength={256} value={style} onChange={e => setStyle(e.target.value)}/></label>
+              <label>本次选择<input maxLength={256} placeholder="这次要达到的目的（选填）" value={stylePurpose}
+                onChange={e => setStylePurpose(e.target.value)}/></label>
+              <label>选择依据<select value={styleMotive} onChange={e => setStyleMotive(e.target.value === 'intentional' ? 'intentional' :
+                e.target.value === 'constraint' ? 'constraint' : '')}>
+                <option value="">未分类</option><option value="intentional">有意采用</option><option value="constraint">受时间或素材限制</option>
+              </select></label>
+              {styleMotive && <label>例外<input maxLength={256} value={styleException} onChange={e => setStyleException(e.target.value)}/></label>}
+            </>}
             <Button variant="secondary" disabled={!named} onClick={() => void operate('review')}>确认评审此已保存片段</Button>
             <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag)}
               onClick={() => void operate('approve')}>认可本段</Button>
@@ -267,6 +342,18 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         {removal && <p>将清理 {removal.approvalCount} 条历史认可，保留 {removal.actualUseCount} 条正式使用记录，不改旧工程。
           <Button variant="secondary" disabled={!ready || !removal.canClear} onClick={() => void operate('clear')}>清理历史</Button></p>}
       </>}
+      {records && records.styleSuggestions.length > 0 && <section aria-label="待确认的风格建议">
+        <h3>待确认的风格建议</h3>
+        <p>来自重复的明确选择。不会更改本集或长期默认。</p>
+        {records.styleSuggestions.map(suggestion => <details key={JSON.stringify([suggestion.style, suggestion.purpose, suggestion.conditions])}>
+          <summary>{suggestion.purpose} · {suggestion.conditions}</summary>
+          {([['正例', suggestion.examples], ['反例', suggestion.counterexamples], ['受限选择', suggestion.constraints]] as const)
+            .map(([title, evidence]) => evidence.length > 0 && <div key={title}><strong>{title}</strong><ul>
+              {evidence.map(row => <li key={row.resourceRecordId}>{row.reason}（{row.reasonAuthor}）{
+                row.exception ? ' · 例外：' + row.exception : ''}</li>)}
+            </ul></div>)}
+        </details>)}
+      </section>}
       {records && <section aria-label="可借演法">
         {([['可借演法', records.recommendations], ['反例', records.counterexamples],
           ['已停荐', records.excludedRecommendations]] as const).map(([title, rows]) =>

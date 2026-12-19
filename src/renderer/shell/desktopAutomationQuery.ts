@@ -1,3 +1,4 @@
+import { readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
@@ -225,6 +226,9 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget, guar
       return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected Project snapshot has changed.' };
     }
   }
+  if (target.kind === 'script-source' && !guard) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Choose the active Project snapshot explicitly before reading source excerpts.' };
+  }
   if (!snapshot || instanceId === null) {
     return target.kind === 'project' ? { ok: true, data: { sessionId, project: null, paused: isDesktopAutomationPaused() } }
       : { ok: false, code: 'NO_PROJECT', message: 'Open a Project before querying its contents.' };
@@ -237,6 +241,14 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'script-source': {
+      try {
+        const source = readMuseAdaptation(project, target);
+        return source ? ok(source) : { ok: false, code: 'NOT_FOUND', message: 'No retained adaptation evidence for that Script.' };
+      } catch (error) {
+        return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : 'Could not compare source evidence.' };
+      }
+    }
     case 'production-check': {
       const shot = target.shotId ? project.shots.find(item => item.id === target.shotId) : undefined;
       if (target.shotId && !shot) return { ok: false, code: 'NOT_FOUND', message: 'Shot not found.' };

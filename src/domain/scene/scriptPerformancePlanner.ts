@@ -238,6 +238,7 @@ export interface ScriptPerformanceStaleCheckToken {
 }
 
 export interface ScriptPerformancePlan {
+  readonly adaptationPreview?: ReturnType<typeof import('./museAdaptation').resolveMuseAdaptation>;
   readonly baseProject: Project;
   readonly rawInput: string;
   readonly parsed: ParseScriptPerformanceResult;

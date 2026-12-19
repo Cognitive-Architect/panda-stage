@@ -38,7 +38,7 @@ import {
   type FlaGraphicInternalTimeline,
 } from './models/flaGraphicTimeline';
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
-import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
+import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime, resolveExportFrameAuthoringTime } from './timeline/frame-grid';
 import {
   compareTimelineEventOrder,
   evaluateLayerMotionAtTime,
@@ -616,7 +616,12 @@ export interface LayerEvaluationIndex {
 const localPoseByPreparation =
   new WeakMap<LocalLayerActivity, { boundary: number; pose: EvaluatedLayer }>();
 
-function localPoseBoundary(boundaries: readonly number[], timeMs: number): number {
+function discreteSwitchTime(timeMs: number, graphicFrameTimeMs: number | undefined, durationMs: number) {
+  return graphicFrameTimeMs !== undefined && graphicFrameTimeMs !== timeMs &&
+    graphicFrameTimeMs === resolveExportFrameAuthoringTime(timeMs, durationMs) ? graphicFrameTimeMs : timeMs;
+}
+
+function localPoseBoundary(boundaries: readonly number[], timeMs: number, switchTimeMs: number): number | undefined {
   let lo = 0;
   let hi = boundaries.length;
   while (lo < hi) {
@@ -624,7 +629,9 @@ function localPoseBoundary(boundaries: readonly number[], timeMs: number): numbe
     if (boundaries[mid]! <= timeMs) lo = mid + 1;
     else hi = mid;
   }
-  return lo;
+  // A switch across the next boundary can coexist with motion sampled just
+  // before it. Neither adjacent interval owns that mixed sample.
+  return switchTimeMs > timeMs && boundaries[lo] === switchTimeMs ? undefined : lo;
 }
 
 export interface ShotEvaluationOptions {
@@ -681,6 +688,9 @@ export function evaluateLayerPreTrackState(
   const graphicTimeMs = animation && isFlaGraphicDefinition(animation)
     ? graphicFrameTimeMs ?? timeMs
     : timeMs;
+  // A floor-rounded export sample can be 1 ms before its authored frame.
+  // Only explicit frame cues opt in. A millisecond edit can land at the same timestamp.
+  const switchTimeMs = discreteSwitchTime(graphicTimeMs, graphicFrameTimeMs, shot.durationMs);
   const resolvedTimeLink = animationSource
     ? resolveLayerAnimationTimeLink(shot, layer)
     : { status: 'none' as const };
@@ -747,7 +757,7 @@ export function evaluateLayerPreTrackState(
       continue;
     }
     if (event.type === 'visibility') {
-      if (graphicTimeMs >= event.startMs) visible = event.visible;
+      if ((event.switchClock === 'frame' ? switchTimeMs : graphicTimeMs) >= event.startMs) visible = event.visible;
       continue;
     }
     // Future events (timeMs before the event starts) must not participate
@@ -755,7 +765,8 @@ export function evaluateLayerPreTrackState(
     // (or the state produced by earlier events) instead of overwriting it
     // with `from`. Events whose start has passed keep contributing — for
     // timeMs > endMs `rawProgress` resolves to 1, applying the final state.
-    if (graphicTimeMs < event.startMs) {
+    const eventTimeMs = event.type === 'expression' && event.switchClock === 'frame' ? switchTimeMs : graphicTimeMs;
+    if (eventTimeMs < event.startMs) {
       continue;
     }
     const span = Math.max(1, event.endMs - event.startMs);
@@ -781,7 +792,7 @@ export function evaluateLayerPreTrackState(
         break;
       }
       case 'expression': {
-        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, graphicTimeMs)) {
+        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, eventTimeMs)) {
           const resolved = resolveExpressionState(
             project,
             layer,
@@ -1082,6 +1093,7 @@ function evaluatePreparedShot(
 ): EvaluatedShot {
   const { project, shot, lookups } = prepared;
   const timeMs = normalizeShotTimeMs(requestedTimeMs, prepared.durationMs);
+  const switchTimeMs = discreteSwitchTime(timeMs, options?.graphicFrameTimeMs, prepared.durationMs);
   const mayScope = queriedLayer !== undefined && !prepared.hasEndEffectorLocks;
   const lockScope = queriedLayer && prepared.hasEndEffectorLocks && prepared.hasLayerWorldSpace &&
       prepared.layersById.size === prepared.layers.length
@@ -1098,7 +1110,7 @@ function evaluatePreparedShot(
 
   const evaluateLocalLayer = (layer: Layer): EvaluatedLayer => {
     const activity = prepared.localActivityByLayerId.get(layer.id);
-    const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+    const boundary = activity && Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs, switchTimeMs) : undefined;
     const held = boundary !== undefined && !activity!.continuous[boundary] && !options?.observeActionMix && !layer.proceduralMotion?.some(row => row.enabled);
     const cached = held ? localPoseByPreparation.get(activity!) : undefined;
     if (cached && cached.boundary === boundary) return { ...cached.pose };
@@ -1453,7 +1465,11 @@ function evaluatePreparedShot(
       ...(characterBonePose?.length ? { characterBonePose } : {}),
       assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
       currentExpressionId:
-        layerEvents.some((event) => event.type === 'expression' && event.startMs <= timeMs && activeExpressionBake(event, layer, timeMs))
+        layerEvents.some((event) => {
+          if (event.type !== 'expression') return false;
+          const at = event.switchClock === 'frame' ? switchTimeMs : timeMs;
+          return event.startMs <= at && activeExpressionBake(event, layer, at);
+        })
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
@@ -1537,7 +1553,7 @@ function evaluatePreparedShot(
       const inputs = members.map(member => {
         const activity = prepared.localActivityByLayerId.get(member.id);
         const boundary = activity && !member.endEffectorLocks?.length && !member.depthKeys?.length && !member.proceduralMotion?.some(row => row.enabled) &&
-          Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs) : undefined;
+          Number.isFinite(timeMs) ? localPoseBoundary(activity.boundaries, timeMs, switchTimeMs) : undefined;
         return {
           layer: member,
           events: preparedLayerEvents(prepared, member.id),

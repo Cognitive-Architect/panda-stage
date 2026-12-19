@@ -54,6 +54,7 @@ type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
+  liveComicCue?: true;
   explicitBatchArtwork?: true;
   castingOnly?: true;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
@@ -64,7 +65,7 @@ type Set = {
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
   batch?: { rows: BatchRow[]; signature: string; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
-  intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera'; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -390,6 +391,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
     ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue'))
+      throw new Error('喜剧节拍请从当前镜头另开现场排练。');
     const explicitArtwork = set.batch || set.explicitBatchArtwork;
     if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
       throw new Error('轻量批次换源只支持明确指定的普通图片图层。');
@@ -475,13 +478,37 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       sets.set(set.id, set);
       return result({ status: 'voice-audition-ready', setId: set.id, revision, candidates, readOnly: true });
     }
-    if (action.kind === 'intent-start') {
+    if (action.kind === 'intent-start' || action.kind === 'style-camera-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
       const base = editor.current.project;
-      const draft = planDirectorIntentTrials(base, action);
-      const set: Set = { id: crypto.randomUUID(), goal: '导演意图排练', base, revision: editor.current.revision,
+      const style = action.kind === 'style-camera-start';
+      let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
+      if (style) {
+        const shot = base.shots.find(row => row.id === action.shotId);
+        const camera = shot?.camera;
+        const key = camera?.keys.find(row => row.timeMs === action.timeMs);
+        if (!shot || camera?.mode !== 'manual' || camera.overrides?.length || shot.sharedSceneLink ||
+            !key || key.dialogueAnchorId || key.zoom === action.inheritedZoom || key.zoom === action.exceptionZoom) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '请选择无覆盖及对白锚定的现有手动机位关键帧；原镜、继承和破例的倍率须不同。' };
+        }
+        const trial = (title: string, zoom: number) => {
+          const project = editor.edit(base, { name: 'camera.edit', shotId: shot.id, edit: { kind: 'key.set', timeMs: key.timeMs, changes: { zoom } } });
+          // Existing native planner can decline unsafe camera edits. Do not
+          // turn a no-op or a change to dialogue, timing or another key into a blind reading.
+          const changes = rehearsalChanges(base, project, [shot.id]);
+          const candidate = project.shots.find(row => row.id === shot.id);
+          const desired = { ...camera, keys: camera.keys.map(row => row === key ? { ...row, zoom } : row) };
+          if (!changes.length || changes.some(row => JSON.stringify(row.path.slice(0, 3)) !==
+              JSON.stringify([{ field: 'shots' }, { id: shot.id }, { field: 'camera' }])) ||
+              JSON.stringify(candidate?.camera) !== JSON.stringify(desired)) throw new Error('无法只改当前机位的一个倍率。');
+          return { title, project };
+        };
+        draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial('继承 · 本次指定倍率', action.inheritedZoom),
+          trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
+      } else draft = planDirectorIntentTrials(base, action);
+      const set: Set = { id: crypto.randomUUID(), goal: style ? '机位风格盲比' : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
-          revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
+          ...(style ? { mode: 'style-camera' as const } : {}), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
       const candidates = order.map(({ row }, index) => {
@@ -606,14 +633,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length || action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Declare existing unique Shots.' };
       }
+      const comicCue = action.variants.some(variant => variant.operations.some(op => op.name === 'shot.comic-cue'));
+      if (comicCue && (action.shotIds.length !== 1 || action.variants.some(variant =>
+          variant.operations.length !== 1 || variant.operations[0]?.name !== 'shot.comic-cue')))
+        return { ok: false, code: 'INVALID_REQUEST', message: '同组喜剧节拍只比较同一镜头的独立完整演法。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map() };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }) };
       const limitations: string[] = [];
-      const hasLocalSteps = action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
+      const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
       for (const variant of action.variants) {
         try {
@@ -700,6 +731,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     if (action.kind === 'resume') {
       const draft = editor.verifiedDraft;
+      if (draft?.liveComicCue)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '喜剧节拍依赖原现场对白与音轨；请用当前版本重新试演。' };
       if (!draft || draft.id !== action.draftId || draft.projectId !== session.projectId) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'The desktop has not verified this draft for the active Project.' };
       }
@@ -917,13 +950,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.kind === 'intent-note') {
         const entry = set.candidates.get(action.candidateId);
         if (blind.revealed || action.expectedRevision !== set.revision || !entry || blind.viewed.get(entry.id) !== entry.version)
-          return { ok: false, code: 'INVALID_REQUEST', message: '请先打开同一匿名候选的静音预览，再填写观察。' };
+          return { ok: false, code: 'INVALID_REQUEST', message: '请先打开同一匿名候选的预览，再填写观察。' };
         blind.notes.set(entry.id, { saw: action.saw, unclear: action.unclear, version: entry.version });
         return result({ noted: true, notedCount: blind.notes.size, requiredCount: set.candidates.size });
       }
       if (action.kind === 'intent-reveal') {
         if (action.expectedRevision !== set.revision || ![...set.candidates.values()].every(reviewed))
-          return { ok: false, code: 'INVALID_REQUEST', message: '每个匿名候选都须先记录看出谁在装、哪里不清楚，再揭示。' };
+          return { ok: false, code: 'INVALID_REQUEST', message: blind.mode === 'style-camera' ? '每个匿名候选都须先留下观察，再揭示。' : '每个匿名候选都须先记录看出谁在装、哪里不清楚，再揭示。' };
         blind.revealed = true;
         return result({ candidates: [...set.candidates.values()].map((row, index) => ({
           ...summary(row, set.base), blindLabel: '盲看 ' + String(index + 1), observation: blind.notes.get(row.id),
@@ -933,12 +966,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (action.auditLocation)
           return { ok: false, code: 'INVALID_REQUEST', message: '请先完成匿名盲看并揭示意图，再跳转到观察位置。' };
         const entry = set.candidates.get(action.candidateId);
-        if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silentIntentPreview(entry.project), action.shotId))
+        const silent = blind.mode !== 'style-camera';
+        if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silent ? silentIntentPreview(entry.project) : entry.project, action.shotId))
           return { ok: false, code: 'INVALID_REQUEST', message: '只可播放这个盲看集合内的候选。请先关闭其他预览。' };
         blind.viewed.set(entry.id, entry.version);
         return result({ status: 'previewed', candidateId: entry.id, version: entry.version, revision: set.revision,
-          silent: true, subtitlesHidden: true, artisticApproval: false });
+          silent, subtitlesHidden: silent, artisticApproval: false });
       }
+      if (action.kind === 'retain' && blind.mode === 'style-camera')
+        return { ok: false, code: 'INVALID_REQUEST', message: '机位盲比不另存可绕过原评审的草稿；可直接写下理由后采纳。' };
       if (action.kind === 'confirm' || action.kind === 'retain') {
         const entry = set.candidates.get(action.candidateId);
         if (!entry || !reviewed(entry) || (action.kind === 'confirm' && !action.directorNote))
@@ -1058,9 +1094,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(allImages.length > 128 ? { omittedImageCount: allImages.length - images.length } : {}),
         ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
-        ...(set.repair || set.repairReadOnly ? { repairReadOnly: true } : {}),
+        ...(set.liveComicCue ? { liveComicCue: true } : {}),
+        ...(set.repair || set.repairReadOnly || set.intent?.mode === 'style-camera' ? { repairReadOnly: true } : {}),
       });
     };
+    if (set.liveComicCue && (action.kind === 'combine' || action.kind === 'derive' || action.kind === 'retain' ||
+        action.kind === 'confirm' && action.directorNote))
+      return { ok: false, code: 'INVALID_REQUEST', message: '喜剧节拍须整段在当前工程采纳；不拆开切入／恢复，也不生成跨版本草稿或分项导演回执。' };
+    if (set.liveComicCue && set.revision !== editor.current.revision && action.kind !== 'release')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '原现场已改动，请重新核对对白和音效后再试演。' };
     switch (action.kind) {
       case 'repair-derive': {
         if (!repair || !repairPermits(repair.scope.tier, 'trial'))

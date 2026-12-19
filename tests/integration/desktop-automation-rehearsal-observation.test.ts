@@ -755,6 +755,61 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(resizedRow.frames[2].region).toBeNull();
     expect(renderedTimes).toHaveLength(beforeResize);
 
+    if (!testAudio) {
+      const methodSource = { ...tracked, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 3), continuous: {
+        startFrame: 20, endFrame: 22, alignFootContactLayerId: IDS.layerChar,
+        follow: { width: 2, height: 2, targets: [{ layerId: IDS.layerChar }] },
+      } };
+      expect((await run('rehearsal', { session, action: methodSource })).ok).toBe(true);
+      await observation.whenSettled(methodSource.jobId);
+      const method = (await run('job.status', { jobId: methodSource.jobId })).data.reusableFollowMethod;
+      expect(method).toEqual({ version: 1, kind: 'three-view-foot-follow', widthRatio: 1, heightRatio: 1 });
+
+      // A manual track can provide crops for every frame without proving
+      // the automatic follow is bound to the actor used for alignment.
+      const unmatchedActor = { ...methodSource, jobId: randomUUID(), continuous: { ...methodSource.continuous,
+        follow: { width: 2, height: 2, targets: [{ layerId: randomUUID() }],
+          tracks: methodSource.candidateIds.map((candidateId: string) => ({ candidateId, frames: [20, 21, 22].map(frameIndex =>
+            ({ frameIndex, points: [{ x: 1, y: 1 }] })) })) } } };
+      expect((await run('rehearsal', { session, action: unmatchedActor })).ok).toBe(true);
+      await observation.whenSettled(unmatchedActor.jobId);
+      expect((await run('job.status', { jobId: unmatchedActor.jobId })).data).not.toHaveProperty('reusableFollowMethod');
+      const noLanding = { ...methodSource, jobId: randomUUID(), continuous: { ...methodSource.continuous, startFrame: 21 } };
+      expect((await run('rehearsal', { session, action: noLanding })).ok).toBe(true);
+      await observation.whenSettled(noLanding.jobId);
+      expect((await run('job.status', { jobId: noLanding.jobId })).data).not.toHaveProperty('reusableFollowMethod');
+
+      await expect(run('rehearsal', { session, action: { ...methodSource, jobId: randomUUID(), continuous: {
+        startFrame: 20, endFrame: 22, methodTrial: { method: { ...method, oldActor: IDS.layerChar } },
+      } } })).rejects.toThrow();
+      await expect(run('rehearsal', { session, action: { ...methodSource, jobId: randomUUID(), continuous: {
+        startFrame: 20, endFrame: 22, methodTrial: { method, occludedFrames: [23] },
+      } } })).rejects.toThrow();
+
+      const trial = { ...methodSource, jobId: randomUUID(), continuous: { startFrame: 20, endFrame: 22,
+        methodTrial: { method, target: { layerId: IDS.layerChar }, occludedFrames: [21],
+          tracks: [{ candidateId: started.setId, frames: [{ frameIndex: 21, points: [{ x: 1, y: 1 }] }] }] } } };
+      expect((await run('rehearsal', { session, action: trial })).ok).toBe(true);
+      await observation.whenSettled(trial.jobId);
+      const trialResult = (await run('job.status', { jobId: trial.jobId })).data;
+      expect(trialResult).toMatchObject({ methodTrial: 'preview-only', benefit: 'not-measured', completedCandidates: 3 });
+      expect(trialResult.candidates[0].followFallbackFrames).toEqual([]);
+      expect(trialResult.candidates[0].frames[1].region).toMatchObject({ width: 2, height: 2 });
+      for (const lane of trialResult.candidates.slice(1)) {
+        expect(lane.followFallbackFrames).toEqual([21]);
+        expect(lane.frames[1].region).toBeNull();
+        expect(lane.frames[1].path).toEqual(expect.any(String));
+      }
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      const noActor = { ...trial, jobId: randomUUID(), continuous: { ...trial.continuous,
+        methodTrial: { method } } };
+      expect((await run('rehearsal', { session, action: noActor })).ok).toBe(true);
+      await observation.whenSettled(noActor.jobId);
+      const raw = (await run('job.status', { jobId: noActor.jobId })).data;
+      expect(raw).toMatchObject({ status: 'completed', completedCandidates: 3 });
+      for (const lane of raw.candidates) expect(lane.followFallbackFrames).toEqual([20, 21, 22]);
+    }
+
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;
     dropPriorityFrame = true;

@@ -1,3 +1,4 @@
+import { resolveMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { roughCutVoiceFileMissing } from './SeriesRoughCutEvidence';
 import { createHash, randomUUID } from 'node:crypto';
@@ -93,10 +94,14 @@ export class GenesisScriptService {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
     }
     try {
+      if (request.adaptation && request.update) throw new Error('改编证据只随新排演建立；已保存来源可先查版本影响，再按现有范围返工。');
       if (request.directorBaseline && (request.update || !request.direction?.keepTake ||
         request.direction.alternateStyleId && request.direction.alternateStyleId !== request.direction.styleId)) {
         throw new Error('无风格基准只适用于保留备选且未指定其他导演规则的新建镜头。');
       }
+      if (request.update?.sourceRevision && (Object.keys(request.audioByDraftRowId ?? {}).length || Object.keys(request.audioByOrdinal ?? {}).length ||
+          Object.keys(request.dialogueDurationByDraftRowId ?? {}).length || Object.keys(request.dialogueDurationByOrdinal ?? {}).length))
+        throw new Error('来源更新仅改关联对白文字；录音和时长请分别修改。');
       const arts = new Map<string, Art>();
       const sharedActorArt = new Map<string, ImageAsset>();
       // Updating matches authoritative formal IDs later; the creation planner must
@@ -188,6 +193,7 @@ export class GenesisScriptService {
           overrides: { ...baseOptions.overrides, audioByDraftRowId: audio, dialogueDurationByDraftRowId: duration },
         });
       }
+      if (request.adaptation) plan = { ...plan, adaptationPreview: resolveMuseAdaptation(plan, request.adaptation) };
       let sharedBackgroundShotIds: string[] | undefined;
       if (request.sharedBackground) {
         if (request.update || !plan.candidateProject) throw new Error('共享背景仅支持本次新建的镜头。');
@@ -204,7 +210,9 @@ export class GenesisScriptService {
       }
       const token = randomUUID();
       const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
-        ...request.update, revisionKey: createHash('sha256').update(request.recipeByName
+        ...request.update, revisionKey: createHash('sha256').update(request.update.sourceRevision
+          ? JSON.stringify([request.script, request.direction, request.recipeByName, request.update.sourceRevision])
+          : request.recipeByName
           ? JSON.stringify([request.script, request.direction, request.recipeByName])
           : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
       }, missingRecording) : undefined;

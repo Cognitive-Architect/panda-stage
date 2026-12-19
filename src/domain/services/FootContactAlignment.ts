@@ -87,6 +87,16 @@ export function mapFootContactClock<T>(first: readonly ContactTiming[], candidat
     unmatchedCandidate: candidate.filter(row => !matches.includes(row)) };
 }
 
+// Alignment array positions are reference frames. The mapped candidate
+// frame numbers may differ, but the actor and at least one anchor must agree.
+export function hasSharedFollowAnchor(lanes: readonly {
+  characterId?: string; alignedFrames?: readonly ({ frameIndex: number } | null)[];
+}[]): boolean {
+  const first = lanes[0];
+  return lanes.length === 3 && !!first?.characterId && lanes.every(row => row.characterId === first.characterId) &&
+    !!first.alignedFrames?.some((frame, index) => frame && lanes.every(row => row.alignedFrames?.[index]));
+}
+
 export function alignFootContacts(first: readonly ContactTiming[], candidate: readonly ContactTiming[],
   referenceTimes: readonly number[], candidateFrames: readonly number[], fps: number) {
   const frameSet = new Set(candidateFrames);

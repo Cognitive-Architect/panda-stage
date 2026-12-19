@@ -26,6 +26,10 @@ export const IntentRehearsalStart = z.strictObject({
     z.strictObject({ kind: z.literal('wait'), beat }),
   ]),
 });
+export const DirectorStyleCameraStart = z.strictObject({
+  kind: z.literal('style-camera-start'), expectedRevision: clock, shotId: Id, timeMs: clock,
+  inheritedZoom: z.number().finite().min(0.01).max(20), exceptionZoom: z.number().finite().min(0.01).max(20),
+}).refine(input => input.inheritedZoom !== input.exceptionZoom, 'Provide two distinct camera readings.');
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
   saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),
