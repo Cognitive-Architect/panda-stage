@@ -153,6 +153,5 @@ export function silentIntentPreview(project: Project): Project {
   const silent = deliveryProject(project, { hideSubtitles: true, mutedRoles: ['dialogue', 'bgm', 'sfx'] });
   return { ...silent, compositions: silent.compositions?.map(item => ({ ...item, content: {
     ...item.content, audioClips: item.content.audioClips.map(clip => ({ ...clip, volume: 0 })),
-    dialogues: item.content.dialogues.map(line => ({ ...line, subtitleHidden: true })),
   } })) };
 }
