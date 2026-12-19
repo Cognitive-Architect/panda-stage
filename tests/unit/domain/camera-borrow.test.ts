@@ -4,9 +4,10 @@ import { ProjectSchema } from '../../../src/domain';
 import { CameraBorrowSourceSchema } from '../../../src/domain/models/cameraBorrow';
 import { cameraBorrowCatalog, cameraBorrowReference, planCameraBorrow } from '../../../src/domain/services/CameraBorrowService';
 import { editShotTake } from '../../../src/domain/services/ShotTakeService';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
 import { evaluateManualCamera, prepareShotCamera, setShotCameraKey } from '../../../src/domain/shot-camera';
-import { frameIndexForTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveExportFrameAuthoringTime } from '../../../src/domain/timeline/frame-grid';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
@@ -252,13 +253,13 @@ it('keeps the bounded reference usable with eleven authored hybrid keys', () => 
   expect(take.camera!.keys.map(key => key.timeMs)).toEqual(expect.arrayContaining(frames.map(frame => frameTimeMs(frame))));
 });
 
-it('preserves the exact adjacent export frames of a hard cut in a retimed hybrid source', () => {
+it.each([900, 0])('preserves adjacent 4× export frames with a %s ms hybrid fade', blendInMs => {
   const { old, target, source, match } = cameraBorrowFixture();
   const sequence = old.editorialSequences![0]!;
   const from = ProjectSchema.parse({ ...old,
     editorialSequences: [{ ...sequence, occurrences: sequence.occurrences.map((item, i) => i ? item : { ...item, rate: 4 }) }],
     shots: old.shots.map((shot, i) => i ? shot : { ...shot, camera: { mode: 'hybrid',
-      overrides: [{ id: randomUUID(), startMs: 0, endMs: 1000, blendInMs: 900, blendOutMs: 0, easingIn: 'linear' }],
+      overrides: [{ id: randomUUID(), startMs: 0, endMs: 1000, blendInMs, blendOutMs: 0, easingIn: 'linear' }],
       keys: [
         { timeMs: 0, centerX: 720, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' },
         { timeMs: 667, centerX: 1060, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
@@ -278,9 +279,11 @@ it('preserves the exact adjacent export frames of a hard cut in a retimed hybrid
   destination.editorialSequences![0]!.occurrences[0]!.sourceInMs = 0;
   const plan = planCameraBorrow(destination, ref, { ...match, output: undefined, markerId: undefined, manualTargetMs: ref.anchorMs });
   if (plan.status !== 'planned') throw new Error(plan.reason);
-  const take = editorialClock(editorialView(plan.project, plan.sequenceId)).spans[0]!.shot;
-  expect(evaluateManualCamera(take, 208).centerX - evaluateManualCamera(take, 167).centerX)
-    .toBeCloseTo(native(832)!.centerX - native(664)!.centerX);
+  const view = editorialView(plan.project, plan.sequenceId);
+  const actual = visibleX(view, [125, 166, 208]);
+  const original = visibleX(editorialView(from, source.sequenceId), [125, 166, 208]);
+  for (const [i, x] of actual.entries()) expect(x - actual[0]!).toBeCloseTo(original[i]! - original[0]!);
+  if (!blendInMs) expect(actual.map(x => x - actual[0]!)).toEqual([0, 0, 340]);
 });
 
 it('does not reserve a target cut for a visually unchanged hybrid boundary', () => {
@@ -292,4 +295,67 @@ it('does not reserve a target cut for a visually unchanged hybrid boundary', () 
   const ref = cameraBorrowReference(from, source);
   expect(ref.segmentSamples[0].some(row => row.beforeHardCut || row.hardCut)).toBe(false);
   expect(planCameraBorrow(target, ref, match)).toMatchObject({ status: 'planned' });
+});
+
+function visibleX(project: ReturnType<typeof ProjectSchema.parse>, times: number[]) {
+  return times.map(time => {
+    const { shot, shotLocalTimeMs } = mapProjectTime(project, time);
+    if (!shot) throw new Error('expected a displayed camera shot');
+    const at = resolveExportFrameAuthoringTime(shotLocalTimeMs, shot.durationMs);
+    return prepareShotCamera(project, shot, 'static')(at)!.centerX;
+  });
+}
+
+it.each([1, 2])('lands the same displayed hybrid jump in a %s× target', rate => {
+  const { old, target, source, match } = cameraBorrowFixture();
+  const sourceSequence = old.editorialSequences![0]!;
+  const from = ProjectSchema.parse({ ...old, editorialSequences: [{ ...sourceSequence,
+    occurrences: sourceSequence.occurrences.map((item, i) => ({ ...item, sourceOutMs: i === 1 ? 1250 : 1000 })),
+  }], shots: old.shots.map((shot, i) => i === 1 ? { ...shot, durationMs: 1250 } : i ? shot : { ...shot,
+    camera: { mode: 'hybrid', overrides: [{ id: randomUUID(), startMs: 167, endMs: 1000, blendInMs: 0, blendOutMs: 0 }],
+      keys: [{ timeMs: 0, centerX: 1060, centerY: old.height / 2, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' }] },
+  }) });
+  const destination = structuredClone(target);
+  destination.shots[0]!.durationMs = 5000;
+  const occurrence = destination.editorialSequences![0]!.occurrences[0]!;
+  Object.assign(occurrence, { sourceInMs: 0, sourceOutMs: 2500 * rate, rate });
+  const ref = cameraBorrowReference(from, source);
+  const beforeProject = JSON.stringify(destination);
+  const settings = { ...match, output: undefined, markerId: undefined, manualTargetMs: 1500 * rate };
+  const plan = planCameraBorrow(destination, ref, settings);
+  if (plan.status !== 'planned') throw new Error(plan.reason);
+  expect(plan.targetCuts).toEqual([1000 * rate, 2250 * rate]);
+  const view = editorialView(plan.project, plan.sequenceId);
+  const times = [125, 166, 208];
+  for (const project of [editorialView(from, source.sequenceId), view]) {
+    const xs = visibleX(project, times);
+    expect(xs[1]! - xs[0]!).toBeCloseTo(100);
+    expect(xs[2]! - xs[0]!).toBeCloseTo(100);
+  }
+  if (rate === 2) {
+    const capturedShot = mapProjectTime(view, 166).shot!;
+    expect(capturedShot.camera?.keys.some(key => key.timeMs === 292)).toBe(true);
+    const active = editShotTake(plan.project, capturedShot.id, { kind: 'switch', takeId: plan.takeId });
+    editorProjectStore.open('retimed-camera-edit.pandastage', active);
+    const sessionId = randomUUID();
+    const run = (edit: Record<string, unknown>) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'camera.edit', shotId: capturedShot.id, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+        session: { sessionId, projectId: active.id, instanceId: editorProjectStore.getProjectInstanceId()! }, edit },
+    }), () => false);
+    try {
+      expect(run({ kind: 'key.set', timeMs: 292, changes: { centerX: 740 } })).toMatchObject({
+        ok: true, data: { timeMs: 292, evaluatedPose: { centerX: 740 } },
+      });
+      const edited = editorProjectStore.getSnapshot()!.project.shots[0]!;
+      expect(edited.camera?.keys.map(key => key.timeMs)).toEqual(capturedShot.camera!.keys.map(key => key.timeMs));
+      expect(prepareShotCamera(editorProjectStore.getSnapshot()!.project, edited, 'static')(332)?.centerX).toBe(740);
+      expect(run({ kind: 'key.remove', timeMs: 292 })).toMatchObject({ ok: true, data: { timeMs: 292 } });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.camera?.keys.some(key => key.timeMs === 292)).toBe(false);
+    } finally { editorProjectStore.clear(); }
+    expect(planCameraBorrow(destination, ref, { ...settings, manualTargetMs: 2500 })).toMatchObject({
+      status: 'unmatched', reason: expect.stringContaining('瞬切'),
+    });
+  }
+  expect(JSON.stringify(destination)).toBe(beforeProject);
 });

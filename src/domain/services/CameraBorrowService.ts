@@ -8,7 +8,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
-import { evaluateShotCameraOverrideWeight, fullManualCameraInterval, hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
+import { evaluateManualCamera, evaluateShotCameraOverrideWeight, fullManualCameraInterval, hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
 import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
 import { editorialSourceTime, editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
@@ -111,13 +111,13 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
         if (!override.blendInMs && within(override.startMs)) hardCuts.add(override.startMs);
         if (!override.blendOutMs && within(override.endMs)) hardCuts.add(override.endMs);
       }
-      for (const [index, key] of cameraKeys.entries()) {
-        const previous = cameraKeys[index - 1];
-        if (within(key.timeMs) && previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier &&
-          evaluateShotCameraOverrideWeight(authoredCamera.overrides, key.timeMs) > 0 &&
-          !hasFullManualCameraCoverage(authoredCamera, Math.max(span.sourceInMs, previous.timeMs), key.timeMs)) {
-          hardCuts.add(key.timeMs);
-        }
+    }
+    for (const [index, key] of cameraKeys.entries()) {
+      const previous = cameraKeys[index - 1];
+      const movesCamera = authoredCamera?.mode === 'manual' ||
+        authoredCamera?.mode === 'hybrid' && evaluateShotCameraOverrideWeight(authoredCamera.overrides, key.timeMs) > 0;
+      if (movesCamera && within(key.timeMs) && previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier) {
+        hardCuts.add(key.timeMs);
       }
     }
     const hardPairs = [...hardCuts].flatMap(sourceMs => {
@@ -239,35 +239,74 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
   let skippedSamples = 0;
   for (const [index, samples] of reference.segmentSamples.entries()) {
     const first = starts[index]!, stop = ends[index]!;
+    const span = { startMs: Math.round((first - sourceIn) / rate), endMs: Math.round((stop - sourceIn) / rate),
+      sourceInMs: first, sourceOutMs: stop, rate, reverse: false };
+    const sourceAtOutput = (timeMs: number) => resolveExportFrameAuthoringTime(editorialSourceTime(span, timeMs), original.durationMs);
     const poses = new Map<number, Sample>([[first, samples[0]!]]);
-    for (const sample of samples.slice(1)) {
+    const beforeKeys = new Map<number, number>();
+    const offGridCuts = new Map<number, number>();
+    for (const [sampleIndex, sample] of samples.entries()) {
+      const protectedFrame = sample.beforeHardCut || sample.hardCut;
+      if (!protectedFrame && sampleIndex === 0) continue;
       const clockMs = clock(sample.timeMs);
       let mapped = quantize(clockMs);
-      if ((sample.startsFullWeight || sample.hardCut) && mapped < clockMs) {
-        // A hard cut or end of fade cannot move to a display frame before the boundary.
+      if (protectedFrame) {
+        // A borrowed jump belongs to a displayed frame, not the nearest
+        // source key grid (at 2×, output 166ms reads source 332, not 333).
+        const expectedOutput = (clockMs - sourceIn) / rate;
+        const frame = frameIndexForTimeMs(expectedOutput, project.fps);
+        const timeMs = exportFrameTimeMs(frame, project.fps);
+        if (expectedOutput < 0 || timeMs < span.startMs || timeMs >= span.endMs)
+          return unmatched('目标段没有可以保留借用瞬切的帧，请调整锚点或目标段范围。');
+        const visibleSource = sourceAtOutput(timeMs);
+        const index = frameIndexForTimeMs(visibleSource, project.fps);
+        const nearest = frameTimeMs(index, project.fps);
+        mapped = nearest <= visibleSource ? nearest : frameTimeMs(index - 1, project.fps);
+        const previousOutput = exportFrameTimeMs(frame - 1, project.fps);
+        const previousVisible = frame > 0 && previousOutput >= span.startMs;
+        if ((previousVisible && mapped <= sourceAtOutput(previousOutput)) ||
+            (sample.hardCut && (!previousVisible || (beforeKeys.get(frame - 1) ?? Infinity) >= mapped)))
+          return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
+        if (sample.beforeHardCut) beforeKeys.set(frame, mapped);
+        if (sample.hardCut && mapped !== visibleSource) offGridCuts.set(mapped, visibleSource);
+      } else if (sample.startsFullWeight && mapped < clockMs) {
         mapped = frameTimeMs(frameIndexForTimeMs(mapped, project.fps) + 1, project.fps);
       }
-      if (mapped > first && mapped < stop) {
+      if ((mapped > first || protectedFrame && mapped === first) && mapped < stop) {
         const existing = poses.get(mapped);
-        if (existing) skippedSamples++;
-        if (existing?.hardCut || existing?.beforeHardCut) {
-          if (sample.hardCut || sample.beforeHardCut) return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
+        if (existing && existing !== sample) skippedSamples++;
+        if (existing !== sample && (existing?.hardCut || existing?.beforeHardCut)) {
+          if (protectedFrame) return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
           continue;
         }
         poses.set(mapped, sample);
       } else {
-        if (sample.hardCut) return unmatched('目标段没有可以保留借用瞬切的帧，请调整锚点或目标段范围。');
+        if (protectedFrame) return unmatched('目标段没有可以保留借用瞬切的帧，请调整锚点或目标段范围。');
         skippedSamples++;
       }
     }
     const segment = [...poses.entries()].sort(([a], [b]) => a - b);
-    for (const [i, [timeMs, sample]] of segment.entries()) {
-      keys.push({ timeMs, centerX: center.x + bounded((sample.u - relativeBase.u) * reference.size.width * commonScale, -project.width, project.width),
+    const segmentKeys: ShotCameraKey[] = segment.map(([timeMs, sample], i) => ({
+        timeMs, centerX: center.x + bounded((sample.u - relativeBase.u) * reference.size.width * commonScale, -project.width, project.width),
         centerY: center.y + bounded((sample.v - relativeBase.v) * reference.size.height * commonScale, -project.height, project.height),
         zoom: bounded(sample.zoom, .05, 20),
         rotationDeg: normalizedRotation((targetCamera?.rotationDeg ?? 0) + sample.rotationDeg - relativeBase.rotationDeg),
-        interpolationToNext: i === segment.length - 1 || sample.holdToNext ||
-          (sample.beforeHardCut && segment[i + 1]?.[1].hardCut) ? 'step' : 'linear' });
+        interpolationToNext: i === segment.length - 1 || sample.holdToNext || sample.beforeHardCut ? 'step' : 'linear',
+      }));
+    const regular: Shot = { ...performance, camera: { mode: 'manual', keys: segmentKeys } };
+    for (const [index, key] of segmentKeys.entries()) {
+      const visibleSource = offGridCuts.get(key.timeMs);
+      const next = segmentKeys[index + 1];
+      if (visibleSource === undefined || !next || key.interpolationToNext === 'step') { keys.push(key); continue; }
+      // Hold the exact cut pose for its first displayed frame. The next
+      // native key resumes the ordinary curve without keeping a long hold.
+      keys.push({ ...key, interpolationToNext: 'step' });
+      const resume = frameTimeMs(frameIndexForTimeMs(visibleSource, project.fps) + 1, project.fps);
+      const rounded = frameTimeMs(frameIndexForTimeMs(visibleSource, project.fps), project.fps);
+      const resumeTime = rounded > visibleSource ? rounded : resume;
+      if (resumeTime < next.timeMs) {
+        keys.push({ ...evaluateManualCamera(regular, resumeTime), timeMs: resumeTime, interpolationToNext: 'linear' });
+      }
     }
   }
   if (!keys.length) return unmatched('没有可写入的影像构图。');
