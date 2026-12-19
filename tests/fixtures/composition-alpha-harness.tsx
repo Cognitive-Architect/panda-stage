@@ -1,4 +1,4 @@
-import { resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
+import { captureExportStageCanvas, resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
@@ -26,7 +26,8 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { Group, Layer, Rect, Stage } from 'react-konva';
 import type Konva from 'konva';
-import { StageHistoryImages, StagePartImages } from '../../src/renderer/stage/StageRenderer';
+import { StageHistoryImages, StagePartImages, StageRenderer } from '../../src/renderer/stage/StageRenderer';
+import { flatSilhouetteProjection, planFlatSilhouette } from '../../src/domain/services/FlatSilhouetteObservation';
 import type { StageRenderPart } from '../../src/shared/stage/render-model';
 
 const output = document.querySelector('pre')!;
@@ -408,7 +409,31 @@ async function verify() {
       center: [...centered.getContext('2d')!.getImageData(4, 8, 1, 1).data] };
   };
   const verticalCut = [cropFrame('#11aa55'), cropFrame('#2876ba')];
-  output.textContent = JSON.stringify({ ...alpha, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  const pixel = document.createElement('canvas');
+  pixel.width = 24; pixel.height = 20;
+  const pixelContext = pixel.getContext('2d')!;
+  pixelContext.fillStyle = '#ff3939';
+  pixelContext.fillRect(0, 0, 24, 20);
+  const redPng = pixel.toDataURL('image/png');
+  const [tip, torso, front, background] = [80, 68, 80, 80].map((x, zIndex) => LayerSchema.parse({
+    id: crypto.randomUUID(), name: '同色图层 ' + zIndex, source: { kind: 'asset', assetId: mediaIds[0] },
+    x, y: 50, anchor: 'center', zIndex: [2, 1, 3, 0][zIndex], locked: true, flipX: false,
+  }));
+  const flat = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0], backgroundLayerId: background!.id,
+    layers: [background, tip, torso, front], timelineEvents: [{ id: crypto.randomUUID(), type: 'opacity',
+      layerId: front!.id, startMs: 0, endMs: 500, from: 1, to: 0.5, easing: 'linear' }] }] });
+  const masks = planFlatSilhouette(flat, flat.shots[0]!, { tipLayerId: tip!.id, torsoLayerId: torso!.id })!;
+  async function captureFlat(layerIds: Set<string>, time: number) {
+    const project = flatSilhouetteProjection(flat, shotId, layerIds);
+    const evaluatedShot = evaluateExportShotAtTime(project, project.shots[0]!, time);
+    return new Promise<string>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
+      project={project} evaluatedShot={evaluatedShot} caption={null} assetUrls={{ [mediaIds[0]!]: redPng }}
+      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={time + ':' + [...layerIds].join(',')}
+      onReady={ready => resolve(captureExportStageCanvas(ready).canvas.toDataURL('image/png'))} />)));
+  }
+  const silhouette = { tip: await captureFlat(masks[0], 0), torso: await captureFlat(masks[1], 0),
+    opaqueFront: await captureFlat(masks[2], 0), halfFront: await captureFlat(masks[2], 500) };
+  output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

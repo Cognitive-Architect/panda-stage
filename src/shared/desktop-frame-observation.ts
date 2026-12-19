@@ -35,6 +35,10 @@ export const ObservationReachProbeSchema = z.strictObject({
 });
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
+export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid() })
+  .refine(({ tipLayerId, torsoLayerId }) => tipLayerId !== torsoLayerId, 'Choose distinct ordinary image layers.');
+export type ObservationSilhouetteProbe = z.infer<typeof ObservationSilhouetteProbeSchema>;
+
 export const ObservationOutputSchema = z.strictObject({
   width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(), transparent: z.boolean().optional(),
 }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Observation output exceeds the pixel budget.');

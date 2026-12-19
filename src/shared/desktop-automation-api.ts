@@ -52,7 +52,7 @@ import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
@@ -405,9 +405,12 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
+  silhouetteProbe: ObservationSilhouetteProbeSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
-}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.');
+}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(command => !command.silhouetteProbe || !(command.output || command.region || command.compareToJobId ||
+    command.reachProbe || command.cameraMode || command.layerIds || command.delivery), 'Silhouette measurement uses the native transparent output grid.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
 export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.literal('rehearsal.frame.read'), ...GuardedScene, jobId: z.uuid(),
   candidateId: z.uuid(), frameIndex: TimeMsSchema, byteOffset: TimeMsSchema.optional(),

@@ -1,3 +1,5 @@
+import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
+import { measureSilhouetteAlpha } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -285,7 +287,16 @@ type Difference = {
 };
 type Soundtrack = { owner: Job; path: string };
 
+type FlatSilhouette = {
+  requestSignature: string;
+  probe: NonNullable<ObservationCommand['silhouetteProbe']>;
+  times: number[];
+  layers: NonNullable<ReturnType<typeof planFlatSilhouette>>;
+  samples?: Map<number, ReturnType<typeof measureSilhouetteAlpha>>;
+};
+
 type Batch = {
+  silhouette?: FlatSilhouette;
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
   playback?: { owner: Job; path: string };
@@ -645,6 +656,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       audioClock: continuous.auditAudio, soundtrack, noteSources: continuous.noteSources,
     });
   };
+  const describeSilhouette = (batch: Batch, silhouette: FlatSilhouette) => {
+    const { probe, times, samples } = silhouette;
+    const frameSamples = times.map(shotTimeMs => {
+      const read = samples?.get(shotTimeMs);
+      return { shotTimeMs, ...(read && batch.assessment.every(({ job }) => {
+        const frame = job?.frames?.find(row => row.shotTimeMs === shotTimeMs);
+        return job && frame && verifiedFrameReader(job)(frame.path);
+      }) ? { status: 'measured', ...read } : { status: 'unknown' }) };
+    });
+    const measuredSamples = frameSamples.filter(frame => frame.status === 'measured').length;
+    const status = batch.status === 'completed' || batch.status === 'partial'
+      ? measuredSamples === frameSamples.length ? 'completed' : measuredSamples ? 'partial' : 'failed'
+      : batch.status;
+    return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
+      ...(waiting.has(batch) && { queued: true }), temporary: true, retentionMs, ...probe,
+      basis: 'native-transparent-source-over', measuredSamples, frameSamples };
+  };
   const describeBatch = (batch: Batch, gui = false) => {
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
@@ -937,7 +965,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
     const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion]);
     const existing = jobs.get(cmd.jobId);
-    if (batches.has(cmd.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to a rehearsal observation.');
+    const batch = batches.get(cmd.jobId);
+    if (batch) return batch.silhouette?.requestSignature === signature ? ok(describeSilhouette(batch, batch.silhouette))
+      : fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
     if (existing) return existing.signature === signature ? ok(describe(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
@@ -966,6 +996,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         times = milestones.map(sample => sample.timeMs);
       } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
     } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
+    if (cmd.silhouetteProbe) {
+      if (saved || times.length > 4 || new Set(times).size !== times.length || snapshot.project.width * snapshot.project.height > 1920 * 1080 ||
+          cmd.delivery || cmd.output || cmd.region || cmd.compareToJobId || cmd.reachProbe || cmd.cameraMode || cmd.layerIds) {
+        return fail('INVALID_REQUEST', '轮廓观察使用当前工程的原生透明画面，每次最多四个不同的时刻。');
+      }
+      const layers = planFlatSilhouette(snapshot.project, shot, cmd.silhouetteProbe);
+      if (!layers) return ok({ jobId: cmd.jobId, kind: 'silhouette-observation', status: 'unknown', revision: snapshot.revision,
+        reason: '此镜头不能用独立普通图片的透明画面核对轮廓与遮挡。', measuredSamples: 0,
+        frameSamples: times.map(shotTimeMs => ({ shotTimeMs, status: 'unknown' })) });
+      const lanes = ['指尖', '躯干', '前景'].map(label => ({ id: randomUUID(), version: 1, label, changes: [] }));
+      return requestRehearsal({ kind: 'observe', setId: cmd.jobId, shotId: cmd.shotId, jobId: cmd.jobId,
+        expectedRevision: cmd.expectedRevision, candidateIds: lanes.map(lane => lane.id), samples: { kind: 'times', timesMs: times },
+        output: { width: snapshot.project.width, height: snapshot.project.height, transparent: true } }, cmd.session, projectRoot, lanes,
+        { requestSignature: signature, probe: cmd.silhouetteProbe, times, layers });
+    }
     const renderSettings = renderSettingsFor(cmd.output);
     if (cmd.region && (!ExportObservationRegionSchema.safeParse(cmd.region).success ||
       !observationRegionFits(cmd.region, renderSettings.width, renderSettings.height))) {
@@ -1015,7 +1060,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   function requestRehearsal(action: ObserveRehearsalAction, session: ObservationCommand['session'],
-    projectRoot: string, variants: readonly RehearsalObservationVariant[]): DesktopAutomationResult {
+    projectRoot: string, variants: readonly RehearsalObservationVariant[], silhouette?: FlatSilhouette): DesktopAutomationResult {
     if (jobs.has(action.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
     const signature = JSON.stringify([action, session, projectRoot]);
     const existing = batches.get(action.jobId);
@@ -1076,7 +1121,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
     const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes)),
+      silhouette, frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -1160,10 +1205,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // The batch's validated frozen media is still reused across both passes.
       const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
       const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
-      const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
-      if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
-      rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
-      const preview = ProjectSchema.parse(candidate.project);
+      let preview: Project;
+      if (silhouette) {
+        const included = silhouette.layers[action.candidateIds.indexOf(variant.id)];
+        if (!included) throw new Error('The planned silhouette lane is unavailable.');
+        preview = flatSilhouetteProjection(frozenBaseline.project, action.shotId, included);
+      } else {
+        const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
+        if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
+        rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
+        preview = ProjectSchema.parse(candidate.project);
+      }
       const target = preview.shots.find(shot => shot.id === action.shotId);
       if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
       const plan = per.get(variant.id);
@@ -1360,7 +1412,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               cameraMode: action.cameraMode, region: action.region, layerIds: action.layerIds };
             const job: Job = { id, signature: '', comparisonKey: '', projectId: session.projectId, instanceId: session.instanceId,
               revision: batch.revision, shotId: action.shotId, count: times.length, status: 'running', cancelling: false,
-              region: action.region, renderSettings, rehearsal: { baseline: frozenBaseline, project: preview } };
+              region: action.region, renderSettings, allowPartialFrames: Boolean(silhouette), rehearsal: { baseline: frozenBaseline, project: preview } };
             job.beatLabels = plan?.beatLabels;
             job.trajectory = action.includeTrajectory;
             if (geometryOnly) {
@@ -1381,7 +1433,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
           }
         }
-        if (!batch.cancelling && !batch.continuousRows) await summarizeBatch(batch, action, variants, session.projectId);
+        if (silhouette && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+          const samples = new Map<number, ReturnType<typeof measureSilhouetteAlpha>>();
+          for (const time of silhouette.times) {
+            if (batch.cancelling || !sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) break;
+            try {
+              const bytes = await Promise.all(batch.assessment.map(({ job }) => {
+                const frame = job?.frames?.find(row => row.shotTimeMs === time);
+                return job && frame ? readCapturedFrame(job, frame.path, batch) : undefined;
+              }));
+              const [tip, torso, front] = bytes;
+              if (tip && torso && front && !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+                samples.set(time, measureSilhouetteAlpha(renderSettings.width, renderSettings.height, tip, torso, front));
+              }
+            } catch { /* No pixel receipt for a missing or invalid frame. */ }
+          }
+          if (!batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) silhouette.samples = samples;
+        } else if (!batch.cancelling && !batch.continuousRows) await summarizeBatch(batch, action, variants, session.projectId);
         if (!batch.cancelling && batch.continuousRows && !invalidateStaleContinuous(batch)) {
           if (picture && frameIndexes) {
             const a = retainedContinuousFrames(batch, picture.referenceId);
@@ -1463,6 +1531,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const completed = counts.filter(count => count === (frameIndexes?.length ?? 1)).length;
         const hasResults = counts.some(count => count > 0);
         batch.status = batch.cancelling ? 'cancelled'
+          : silhouette ? silhouette.samples?.size === silhouette.times.length ? 'completed' : silhouette.samples?.size ? 'partial' : 'failed'
           : completed === variants.length && (!continuous || (batch.playback && !batch.sheetError)) ? 'completed' : hasResults ? 'partial' : 'failed';
         if (activeBatch === batch) activeBatch = undefined;
         batch.expiry = setTimeout(() => retireBatch(batch), retentionMs);
@@ -1553,7 +1622,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
 
-    return ok(describeBatch(batch));
+    return ok(silhouette ? describeSilhouette(batch, silhouette) : describeBatch(batch));
   }
 
   async function summarizeBatch(batch: Batch, action: ObserveRehearsalAction, variants: readonly RehearsalObservationVariant[], projectId: string) {
@@ -1932,10 +2001,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     inspect(cmd: JobCommand): DesktopAutomationResult {
       const batch = batches.get(cmd.jobId);
       if (batch) {
-        if (cmd.name === 'job.status') return ok(describeBatch(batch));
+        const describeResult = () => batch.silhouette ? describeSilhouette(batch, batch.silhouette) : describeBatch(batch);
+        if (cmd.name === 'job.status') return ok(describeResult());
         const accepted = batch.status === 'running' && !batch.cancelling;
         if (accepted && !cancelWaiting(batch)) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
-        return ok({ ...describeBatch(batch), accepted });
+        return ok({ ...describeResult(), accepted });
       }
       const job = jobs.get(cmd.jobId);
       if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
