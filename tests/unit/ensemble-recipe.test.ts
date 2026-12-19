@@ -175,6 +175,29 @@ it('keeps crossing identities and every original frame when borrowing just one p
     source: { sourceHashes: [sha256], firstFrame: 1, lastFrame: 5 } });
   expect(full.ensemble.markers).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'handoff-1', offsetMs: 43 })]));
 
+  // Replay the identical source with A alone, B alone, and both bound.
+  // The selected target actor is already at the replay origin; never add
+  // that actor's captured formation offset a second time.
+  for (const primaryLayerId of [IDS.layerChar, receiver, undefined]) {
+    const captured = extractEnsembleRecipe(project, { ...base, name: '分别借演员', reference: { ...base.reference, primaryLayerId } });
+    const clean = ProjectSchema.parse({ ...captured.project, shots: captured.project.shots.map(shot => ({
+      ...shot, timelineEvents: [], effectCues: [],
+    })) });
+    const replay = applyEnsembleRecipe(clean, { shotId: IDS.shot, recipeId: captured.recipeId, startMs: 1000,
+      tempo: 1, spacing: 1, strength: 1, slotBindings: {
+        ...(primaryLayerId !== receiver && { 'actor-1': IDS.layerChar }),
+        ...(primaryLayerId !== IDS.layerChar && { 'actor-2': receiver }),
+      } });
+    const read = (shotProject: typeof clean, layerId: string, at: number) =>
+      evaluatedLayerWorldMatrix(evaluateShotAtTime(shotProject.shots[0]!, at, shotProject)
+        .layers.find(row => row.id === layerId)!).tx;
+    for (const chosen of primaryLayerId ? [primaryLayerId] : [IDS.layerChar, receiver]) {
+      const starting = read(clean, chosen, 1000);
+      expect(read(replay.project, chosen, 1000)).toBeCloseTo(starting);
+      expect(read(replay.project, chosen, 1042)).toBeCloseTo(starting);
+    }
+  }
+
   const saved = extractEnsembleRecipe(project, { ...base, reference: { ...base.reference, primaryLayerId: IDS.layerChar } });
   expect(saved.project.shots).toEqual(project.shots);
   expect(saved.ensemble.steps.every(step => step.slot === 'actor-1')).toBe(true);

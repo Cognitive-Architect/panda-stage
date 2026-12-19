@@ -128,7 +128,8 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
   const retargetWarnings: string[] = [];
   const cameraKeysByStep = new Map<string, number[]>();
   const parentKeysByStep = new Map<string, Array<{ layerId: string; timeMs: number }>>();
-  const originLayerId = slots.find(row => row.kind === 'actor' && row.layerId)?.layerId;
+  const originSlot = slots.find(row => row.kind === 'actor' && row.layerId);
+  const originLayerId = originSlot?.layerId;
   const originating = evaluateShotAtTime(shot, startMs, project).layers.find(row => row.id === originLayerId);
   const origin = originating ? evaluatedLayerWorldMatrix(originating) : { tx: project.width / 2, ty: project.height / 2 };
   const layers = new LayerService();
@@ -154,8 +155,8 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
         case 'preset': {
           const parameters = { ...step.parameters };
           if (step.relativeTarget && step.presetId === 'move-to') {
-            parameters.targetX = origin.tx + ((slot.offset?.x ?? 0) + step.relativeTarget.x) * spacing;
-            parameters.targetY = origin.ty + ((slot.offset?.y ?? 0) + step.relativeTarget.y) * spacing;
+            parameters.targetX = origin.tx + ((slot.offset?.x ?? 0) - (originSlot?.offset?.x ?? 0) + step.relativeTarget.x) * spacing;
+            parameters.targetY = origin.ty + ((slot.offset?.y ?? 0) - (originSlot?.offset?.y ?? 0) + step.relativeTarget.y) * spacing;
           }
           if (parameters.amplitudeX !== undefined) parameters.amplitudeX *= strength;
           if (parameters.amplitudeY !== undefined) parameters.amplitudeY *= strength;
