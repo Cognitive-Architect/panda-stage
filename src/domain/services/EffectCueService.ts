@@ -177,6 +177,24 @@ export function bindEffectCue(project: Project, shotId: string, input: Omit<Effe
   return { cue, project: update(project, { ...shot, effectCues: [...cues, cue] }) };
 }
 
+/** Entry for explicit author-selected native keys; generated effects still own their existing planners. */
+export function bindAuthoredEffectCue(project: Project, shotId: string, input: Omit<EffectCue, 'id' | 'lastDriverMs'>) {
+  if (!input.parentKeys?.length && !input.cameraKeyTimes?.length) return bindEffectCue(project, shotId, input);
+  const shot = findShot(project, shotId);
+  const cues = shot.effectCues ?? [];
+  const requestedParents = input.parentKeys?.map(ref => `${ref.layerId}/${ref.timeMs}`);
+  const ownedCameraKeys = new Set(cues.flatMap(cue => cue.cameraKeyTimes ?? []));
+  if (requestedParents && (new Set(requestedParents).size !== requestedParents.length ||
+        input.parentKeys?.some(ref => shot.layers.find(layer => layer.id === ref.layerId)?.locked)) ||
+      input.cameraKeyTimes?.length && (shot.camera?.mode !== 'manual' ||
+        new Set(input.cameraKeyTimes).size !== input.cameraKeyTimes.length ||
+        input.cameraKeyTimes.some(time => time === 0 || ownedCameraKeys.has(time) ||
+          !shot.camera?.keys.some(key => key.timeMs === time && !key.dialogueAnchorId)))) {
+    throw new Error('交接键不能重复；运镜须选非起始、未绑定且无对白锚点的手动关键帧。');
+  }
+  return bindEffectCue(project, shotId, input);
+}
+
 export function unbindEffectCue(project: Project, shotId: string, cueId: string) {
   const shot = findShot(project, shotId);
   if (!shot.effectCues?.some(row => row.id === cueId)) throw new Error('找不到要解除的特效关联。');

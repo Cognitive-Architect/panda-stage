@@ -46,7 +46,7 @@ import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
-import { bindEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -1571,8 +1571,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const result = editorProjectStore.editProjectWithResult(project => {
         const changed = command.name === 'effects.burst.generate'
           ? generateLinkedBurst(project, command)
-          : bindEffectCue(project, command.shotId, { driver: command.driver, name: command.title, sourceLayerId: command.sourceLayerId,
-            layerIds: command.layerIds, eventIds: command.eventIds, audioClipIds: command.audioClipIds });
+          : bindAuthoredEffectCue(project, command.shotId, { driver: command.driver, name: command.title, sourceLayerId: command.sourceLayerId,
+            layerIds: command.layerIds, eventIds: command.eventIds, audioClipIds: command.audioClipIds,
+            parentKeys: command.parentKeys, cameraKeyTimes: command.cameraKeyTimes });
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });

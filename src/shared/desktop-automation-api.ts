@@ -822,6 +822,12 @@ const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shot
 const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
 const effectMarkerStep = z.strictObject({ name: z.literal('effects.marker.set'), shotId: z.uuid(),
   markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema });
+const effectBindStep = z.strictObject({ name: z.literal('effects.bind'), shotId: z.uuid(), driver: EffectDriverSchema,
+  title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
+  eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]),
+  parentKeys: z.array(z.strictObject({ layerId: z.uuid(), timeMs: TimeMsSchema })).max(128).optional(),
+  cameraKeyTimes: z.array(TimeMsSchema).max(128).optional(),
+});
 const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
   cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
@@ -976,9 +982,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
   effectMarkerStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
-  z.strictObject({ name: z.literal('effects.bind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, driver: EffectDriverSchema,
-    title: NameSchema, sourceLayerId: z.uuid().optional(), layerIds: z.array(z.uuid()).max(128).default([]),
-    eventIds: z.array(z.uuid()).max(2048).default([]), audioClipIds: z.array(z.uuid()).max(128).default([]) }),
+  effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,

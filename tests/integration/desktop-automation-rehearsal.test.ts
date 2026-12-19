@@ -8,6 +8,7 @@ import { LayerService, ProjectSchema, ShotService, type Project } from '../../sr
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { setShotCameraKey } from '../../src/domain/shot-camera';
 import { resolveProductPreviewAudios } from '../../src/renderer/shell/productPreviewAudio';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
@@ -617,6 +618,55 @@ it('previews a moved cue with one following sound and one locked sound, then com
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
   run({ kind: 'release', setId });
+});
+
+it('rehearses an explicitly bound camera move and prop handoff without claiming unrelated keys', () => {
+  const markerId = randomUUID(), at = frameTimeMs(12), shifted = frameTimeMs(14);
+  const base = buildProject();
+  base.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  base.shots[0]!.timelineMarkers = [{ id: markerId, name: '接住', timeMs: at }];
+  const withParent = new LayerService().setParentKey(base, IDS.shot, IDS.layerAsset, at, IDS.layerChar);
+  const project = setShotCameraKey(setShotCameraKey(withParent, IDS.shot, 0, { zoom: 1 }), IDS.shot, at, { zoom: 1.4 });
+  editorProjectStore.open('flash-cue-compose.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { session, ...command },
+  }), candidate => { shown = candidate; return true; });
+  const rehearse = (action: object) => run({ name: 'rehearsal', action });
+  const binding = { name: 'effects.bind', shotId: IDS.shot, title: '手接道具同时推镜', driver: { kind: 'marker', id: markerId },
+    cameraKeyTimes: [at], parentKeys: [{ layerId: IDS.layerAsset, timeMs: at }] };
+  expect(run({ ...binding, cameraKeyTimes: [0], expectedRevision: initial.revision })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ ...binding, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: { cue: {
+    cameraKeyTimes: [at], parentKeys: binding.parentKeys,
+  } } });
+  const saved = editorProjectStore.getSnapshot()!;
+  expect(run({ ...binding, expectedRevision: initial.revision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ ...binding, expectedRevision: saved.revision })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(saved);
+  const move = { name: 'effects.marker.set', shotId: IDS.shot, markerId, title: '接住', timeMs: shifted };
+  const trial = rehearse({ kind: 'start', expectedRevision: saved.revision, shotIds: [IDS.shot], goal: '联动已编辑的交接和运镜',
+    variants: [{ label: '接住推镜', operations: [move] }] });
+  if (!trial.ok) throw new Error(trial.message);
+  const { setId } = trial.data;
+  const [row] = trial.data.candidates as { id: string }[];
+  const address = { setId, candidateId: row!.id };
+  expect(rehearse({ kind: 'preview', ...address, shotId: IDS.shot }).ok).toBe(true);
+  expect(shown?.shots[0]?.effectCues?.[0]).toMatchObject({ cameraKeyTimes: [shifted],
+    parentKeys: [{ layerId: IDS.layerAsset, timeMs: shifted }] });
+  expect(editorProjectStore.getSnapshot()).toBe(saved);
+  expect(rehearse({ kind: 'confirm', ...address, expectedRevision: saved.revision })).toMatchObject({ ok: true, data: { changed: true } });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.camera?.keys.map(key => [key.timeMs, key.zoom])).toEqual([[0, 1], [shifted, 1.4]]);
+  expect(shot.layers.find(layer => layer.id === IDS.layerAsset)?.parentKeys).toMatchObject([{ timeMs: shifted, parentLayerId: IDS.layerChar }]);
+  expect(shot.effectCues?.[0]).toMatchObject({ cameraKeyTimes: [shifted],
+    parentKeys: [{ layerId: IDS.layerAsset, timeMs: shifted }] });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(saved.project);
+  rehearse({ kind: 'release', setId });
 });
 
 it('prepares 100 ordinary-image variations in one bounded set and resolves only requested rows', () => {
