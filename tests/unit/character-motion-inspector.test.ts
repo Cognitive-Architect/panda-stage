@@ -2,7 +2,7 @@
 import { act, createElement, Fragment, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { duplicateCharacterActionForInstance, ProjectSchema, upsertCharacterActionEvent } from '../../src/domain';
+import { duplicateCharacterActionForInstance, ProjectSchema, saveCharacterBodyPose, upsertCharacterActionEvent } from '../../src/domain';
 import { RightInspector, getRightInspectorLayerSummary, getRightInspectorSelection, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { LayerBackgroundControl, type LayerBackgroundControlProps } from '../../src/renderer/features/properties/LayerBackgroundControl';
 import { LayerTransformPanel, type LayerTransformPanelProps } from '../../src/renderer/features/properties/LayerTransformPanel';
@@ -14,7 +14,7 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { AnimationCurveDraftDispatch } from '../../src/renderer/features/timeline/AnimationCurveDraft';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
-import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
+import { addTestAnimation, characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { buildProject, IDS } from './domain/testProject';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -531,4 +531,58 @@ it('follows the formal Part and Bone targets and returns to the same Character',
     await act(async () => root.unmount());
     element.remove();
   }
+});
+
+
+it('hands a missing-leg check to the current-frame native pose tool without editing or moving the playhead', async () => {
+  const data = characterPartAnimationFixture();
+  const timeMs = 500;
+  const saved = saveCharacterBodyPose(addTestAnimation(data.project, data.layerId, data.imagePartId, 'transform.offsetX', 80),
+    { shotId: IDS.shot, layerId: data.layerId, timeMs }, '替代姿势', [data.imagePartId]);
+  const project = { ...data.project, characters: saved.characters };
+  editorProjectStore.open('D:/test-inspector-knee-pose', project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(data.layerId);
+  timelineUiStore.seek(timeMs, project.shots[0]!.durationMs);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const onPreview = vi.fn();
+  const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find(row => row.textContent === name)!;
+  try {
+    await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, {
+      value: onPreview, children: createElement(RightInspector, {}),
+    })));
+    const knee = [...host.querySelectorAll('details')].find(row => row.firstElementChild?.textContent === '屈膝试演与单处补图')!;
+    await act(async () => { knee.open = true; button('在播放头核对动作与补图').click(); });
+    expect(button('在该帧试用已存身体姿势')).toBeDefined();
+    await act(async () => timelineUiStore.seek(750, project.shots[0]!.durationMs));
+    await act(async () => button('在该帧试用已存身体姿势').click());
+    expect(knee.textContent).toContain('播放头或选区已变化');
+    const tools = host.querySelector('[data-testid="character-professional-tools"]')!;
+    expect(tools.getAttribute('data-active-task')).toBe('');
+    await act(async () => timelineUiStore.seek(timeMs, project.shots[0]!.durationMs));
+    await act(async () => button('在播放头核对动作与补图').click());
+    await act(async () => button('在该帧试用已存身体姿势').click());
+    expect(tools.getAttribute('data-active-task')).toBe('body-pose');
+    const controls = tools.querySelector('[data-testid="character-body-pose"]')!;
+    const location = [...controls.querySelectorAll('label')].find(label => label.textContent?.startsWith('写入位置'))!;
+    expect(location.querySelector('select')?.value).toBe('key');
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(timeMs);
+    expect(shotStore.getCurrentShotId()).toBe(IDS.shot);
+    expect(selectionStore.getSelectedLayerId()).toBe(data.layerId);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(controls);
+    await act(async () => [...controls.querySelectorAll('button')].find(row => row.textContent === '预览')!.click());
+    expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ shotId: IDS.shot, layerId: data.layerId, timeMs }));
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+    await act(async () => button('应用并落键').click());
+    const updated = editorProjectStore.getSnapshot()!.project;
+    expect(updated.characters).toEqual(project.characters);
+    expect(updated.shots[0]!.layers.find(row => row.id === data.layerId)?.shotMotion?.tracks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ timeMs, value: 40 })]) }),
+    ]));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { await act(async () => root.unmount()); host.remove(); }
 });

@@ -1,6 +1,6 @@
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
 import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
-import { KneeAuditionControl } from '../features/properties/KneeAuditionControl';
+import { KneeAuditionControl, type KneePoseHandoff } from '../features/properties/KneeAuditionControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
 import { DoorGripControl } from '../features/properties/DoorGripControl';
 import { PropHandoffControl } from '../features/properties/PropHandoffControl';
@@ -532,6 +532,8 @@ export function RightInspector({
   useLayoutEffect(() => {
     if (scrollContext && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[scrollContext];
   }, [scrollContext]);
+  const [kneePoseHandoff, setKneePoseHandoff] = useState<KneePoseHandoff>();
+  const consumeKneePoseHandoff = useCallback(() => setKneePoseHandoff(undefined), []);
   const [createControlError, setCreateControlError] = useState('');
   const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
   const [graphicStructureOpen, setGraphicStructureOpen] = useState(false);
@@ -934,7 +936,8 @@ export function RightInspector({
       {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <KneeAuditionControl key={"knee:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
-        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft}
+        onOpenAlternatePose={setKneePoseHandoff} />}
       {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
@@ -1010,7 +1013,8 @@ export function RightInspector({
       {((editingCharacterInstance && !nestedPartGraphicActive) || (!selectedBone && !dockedPart)) &&
         <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
           snapshot={snapshot} shot={currentShot} layer={selection.layer}
-          docked={dockedCharacter || editingCharacterInstance} scopedInstance={editingCharacterInstance} suspended={editingSuspended} />}
+          docked={dockedCharacter || editingCharacterInstance} scopedInstance={editingCharacterInstance} suspended={editingSuspended}
+          kneePoseHandoff={kneePoseHandoff} onConsumeKneePoseHandoff={consumeKneePoseHandoff} />}
     </>
   ) : null;
 

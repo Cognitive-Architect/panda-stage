@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { selectionStore } from '../../stores/selectionStore';
 import type { Layer, Project, Shot } from '../../../domain';
 import { planKneeAudition, planKneePlaceholder } from '../../../domain/services/KneeAuditionService';
+import { activeRiglessAppearance } from '../../../domain/selectors/layerCharacterAppearance';
 import type { KneeAudition } from '../../../domain/models/kneeAudition';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -11,9 +12,10 @@ import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
 
+export type KneePoseHandoff = { snapshot: EditorProjectSnapshot; instance: number | null; shotId: string; layerId: string; frame: number };
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean;
-  onPreview?: (project: Project, startMs: number) => void };
-export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
+  onPreview?: (project: Project, startMs: number) => void; onOpenAlternatePose?: (target: KneePoseHandoff) => void };
+export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPreview, onOpenAlternatePose }: Props) {
   const { currentTimeMs } = useTimelineUi();
   const [side, setSide] = useState<'L' | 'R'>('L');
   const [angle, setAngle] = useState(32);
@@ -37,7 +39,9 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
     return () => { generation.current++; releaseSelection(); releaseShot(); };
   }, [snapshot, shot.id, layer.id, instance, suspended]);
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
-  if (!snapshot.project.characters.some(row => row.id === characterId && row.mode === 'adaptive-parts')) return null;
+  const character = snapshot.project.characters.find(row => row.id === characterId);
+  if (character?.mode !== 'adaptive-parts') return null;
+  const alternatePoseAvailable = Boolean(onOpenAlternatePose && character.bodyPoses?.length && !activeRiglessAppearance(character, layer));
   const live = () => !suspended && details.current?.isConnected === true && details.current.open &&
     !details.current.closest('[inert], [hidden]') && editorProjectStore.getProjectInstanceId() === instance &&
     shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
@@ -69,6 +73,13 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
       <Button variant="secondary" onClick={prepare}>在播放头核对动作与补图</Button>
       {result?.status === 'approximate' && <>
         <p role="status">{result.reason} {result.fallback.join('；')}。</p>
+        {alternatePoseAvailable && <Button variant="secondary" onClick={() => {
+          if (!live() || !draft || frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs) !== draft.input.frame) {
+            setMessage('播放头或选区已变化，请重新核对这一帧。');
+            return;
+          }
+          onOpenAlternatePose?.({ snapshot, instance, shotId: shot.id, layerId: layer.id, frame: draft.input.frame });
+        }}>在该帧试用已存身体姿势</Button>}
         <label>单帧占位图片<select value={placeholder.assetId}
           onChange={event => setPlaceholder({ ...placeholder, assetId: event.currentTarget.value })}>
           <option value="">选择已有图片</option>
