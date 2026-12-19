@@ -136,3 +136,23 @@ it('refuses synthetic gaps, lost editorial sound overrides and a nonintegral spl
     status: 'unmatched', reason: expect.stringContaining('占位'),
   });
 });
+
+
+it('preserves an internal authored camera step when the before/cut samples share an output frame', () => {
+  const { old, target, source, match } = cameraBorrowFixture();
+  const withStep = ProjectSchema.parse({ ...old, shots: old.shots.map((shot, i) => i ? shot : { ...shot,
+    camera: { mode: 'manual', keys: [
+      { timeMs: 0, centerX: 640, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' },
+      { timeMs: 500, centerX: 860, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+    ] } }) });
+  const reference = cameraBorrowReference(withStep, source);
+  const plan = planCameraBorrow(target, reference, match);
+  if (plan.status !== 'planned') throw new Error(plan.reason);
+  const span = editorialClock(editorialView(plan.project, plan.sequenceId)).spans[0]!;
+  const cut = frameTimeMs(14);
+  const at = (timeMs: number) => evaluateManualCamera(span.shot, timeMs).centerX;
+  expect(at(span.sourceInMs)).toBe(at(542));
+  expect(at(cut - 1)).toBe(at(span.sourceInMs));
+  expect(at(cut)).toBeGreaterThan(at(cut - 1));
+  expect(at(cut + 1)).toBe(at(cut));
+});

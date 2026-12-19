@@ -9,6 +9,7 @@ import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
 import { prepareShotCamera } from '../shot-camera';
+import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
 import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { resolveTimelineFrameTime } from '../timeline/frame-grid';
@@ -75,7 +76,8 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
   if (!anchorSpan || !anchor || !inSource(anchorSpan, anchor.timeMs)) throw new Error('原标记不在选中三段的实际放映范围内。');
   const sampleSpan = (span: EditorialSpan): Sample[] => {
     const camera = prepareShotCamera(saved, span.shot, 'static');
-    const interior = (span.shot.camera?.keys ?? []).filter(key => key.timeMs > span.sourceInMs && key.timeMs < span.sourceOutMs - 1);
+    const cameraKeys = shotWithRetainedInterpolation(span.shot).camera?.keys ?? [];
+    const interior = cameraKeys.filter(key => key.timeMs > span.sourceInMs && key.timeMs < span.sourceOutMs - 1);
     if (interior.length > 20) throw new Error('这段运镜键过密。请选择更短的已剪区间，不会静默丢键。');
     const authored = new Set([span.sourceInMs, Math.floor((span.sourceInMs + span.sourceOutMs) / 2),
       ...interior.flatMap(key => [key.timeMs - 1, key.timeMs]), span.sourceOutMs - 1]);
@@ -85,9 +87,13 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
       const sample = camera(ms);
       const timeMs = Math.round(editorialTimeForSource(span, ms));
       if (timeMs >= span.endMs) continue;
+      // A pre-cut 1 ms sample can collapse into the cut's output frame.
+      // Carry the genuine hold on earlier samples so it cannot become a pan.
+      const left = span.shot.camera?.mode === 'manual' ? cameraKeys.slice().reverse().find(key => key.timeMs <= ms) : undefined;
+      const holdToNext = left?.interpolationToNext === 'step' && !left.curveToNext?.bezier;
       projected.set(timeMs, { timeMs, u: (sample?.centerX ?? saved.width / 2) / saved.width,
         v: (sample?.centerY ?? saved.height / 2) / saved.height, zoom: sample?.zoom ?? 1,
-        rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0) });
+        rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0), ...(holdToNext && { holdToNext: true }) });
     }
     return [...projected.values()];
   };
@@ -176,7 +182,7 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
         centerY: center.y + bounded((sample.v - relativeBase.v) * reference.size.height * commonScale, -project.height, project.height),
         zoom: bounded(sample.zoom, .05, 20),
         rotationDeg: normalizedRotation((targetCamera?.rotationDeg ?? 0) + sample.rotationDeg - relativeBase.rotationDeg),
-        interpolationToNext: i === segment.length - 1 ? 'step' : 'linear' });
+        interpolationToNext: i === segment.length - 1 || sample.holdToNext ? 'step' : 'linear' });
     }
   });
   if (!keys.length) return unmatched('没有可写入的影像构图。');

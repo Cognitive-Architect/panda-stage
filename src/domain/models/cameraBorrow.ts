@@ -6,7 +6,7 @@ const Time = z.int().nonnegative().max(86_400_000);
 const Size = z.strictObject({ width: z.int().positive().max(32_768), height: z.int().positive().max(32_768) });
 const Pair = z.tuple([Time, Time]).refine(([a, b]) => a < b, 'Two ordered cuts are required.');
 const Sample = z.strictObject({ timeMs: Time, u: z.number().min(-8).max(9), v: z.number().min(-8).max(9),
-  zoom: z.number().gt(0).max(32), rotationDeg: z.number().min(-360).max(360) });
+  zoom: z.number().gt(0).max(32), rotationDeg: z.number().min(-360).max(360), holdToNext: z.literal(true).optional() });
 export const SavedCameraSelectionSchema = z.strictObject({
   kind: z.literal('saved-camera'), sourceToken: IdSchema.optional(), sequenceId: IdSchema.optional(),
   firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema,
