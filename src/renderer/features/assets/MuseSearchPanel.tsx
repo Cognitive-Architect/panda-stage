@@ -227,7 +227,8 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
           row.locator.uses.map((use, index) =>
             <Button key={index} variant="secondary" disabled={working || !current} onClick={event =>
               void openLibraryUse(row.key, index, `${use.shotName} · ${use.frameMs ?? use.startMs} ms`, event.currentTarget)}>
-              {use.shotName} · {use.startMs}–{use.endMs} ms · 查看库中片段原帧
+              {use.shotName} · {row.kind === 'interaction' && use.frameMs !== undefined && use.frameMs < use.startMs
+                ? `末帧 ${use.frameMs}` : `${use.startMs}–${use.endMs}`} ms · 查看库中片段原帧
             </Button>)}
         {row.locator.scope === 'history' && <Button variant="secondary" disabled={working || !current} onClick={() => {
           if (row.locator.scope === 'history') void openHistoric(row.locator);

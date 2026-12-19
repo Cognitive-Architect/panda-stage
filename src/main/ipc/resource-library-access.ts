@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { verifyMuseLibraryUse, type createMuseResourceSearch } from './muse-resource-search';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
@@ -47,30 +48,39 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     const findUse = () => access.museSearch?.findLibraryUse(directory, snapshot, operation);
     const found = findUse();
     if (!found) throw new Error('使用位置已变化，请重新联查后查看原帧。');
+    const changed = new Error('库版本已变化，请重新联查后查看原帧。');
+    const unavailable = new Error('库中原帧暂不可用，请恢复库版本后重试。');
     try {
       const { row, use, sourceVersion } = found;
       const { entry, version, projectRoot } = await access.library.resolveVersion(directory, row.locator.entryId, row.locator.versionId);
-      const unavailable = () => new Error('库中原帧暂不可用，请恢复库版本后重试。');
       const file = path.join(projectRoot, 'project.json');
-      if (entry.retired || !await matchesSelectedSource(file, sourceVersion)) throw unavailable();
+      const assertSource = async () => {
+        if (await matchesSelectedSource(file, sourceVersion)) return;
+        if ((await lstat(file)).isFile()) throw changed;
+        throw unavailable;
+      };
+      if (entry.retired) throw unavailable;
+      await assertSource();
       const project = await access.readLibraryProject(projectRoot);
       const timeMs = project.id === version.id ? verifyMuseLibraryUse(project, row, use) : undefined;
-      if (timeMs === undefined) throw unavailable();
+      if (timeMs === undefined) throw changed;
       const assertCurrent = async () => {
         const activeEntry = (await access.library.list(directory)).find(item => item.id === entry.id);
         const packageCurrent = !!activeEntry && activeEntry.definitionId === entry.definitionId &&
-          activeEntry.kind === entry.kind && activeEntry.versions.some(item => item.id === version.id) &&
-          await matchesSelectedSource(file, sourceVersion);
+          activeEntry.kind === entry.kind && activeEntry.versions.some(item => item.id === version.id);
+        await assertSource();
         const current = access.readSnapshot(scope.projectRoot);
         const latest = findUse();
         if (!packageCurrent || current?.openInstanceId !== snapshot.openInstanceId ||
             current?.revision !== snapshot.revision || current?.project.id !== snapshot.project.id ||
-            latest?.row !== row || latest?.use !== use) throw unavailable();
+            latest?.row !== row || latest?.use !== use) throw unavailable;
       };
       await assertCurrent();
       const museFrame = await access.readMuseLibraryUse({ project, root: projectRoot, sourceVersion, shotId: use.shotId, timeMs }, assertCurrent);
       return { museFrame };
-    } catch { throw new Error('库中原帧暂不可用，请恢复库版本后重试。'); }
+    } catch (error) {
+      throw error === changed ? changed : unavailable;
+    }
   }
   if (operation.kind === 'muse-search') {
     if (!access.museSearch) throw new Error('当前环境不可联查素材。');

@@ -156,7 +156,10 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
       const timeMs = editorialTimeForSource(span, sourceMs);
       // A key inside a jump's display-frame gap would show the post-cut
       // framing early if snapped onto the preceding target frame.
-      if (!hardPairs.some(({ before, after }) => timeMs > before.timeMs && timeMs < after.timeMs)) {
+      // A displayed pair already samples its exact source poses. In particular
+      // export 166 ms and authoring 167 ms can be the same 24 fps frame.
+      if (!hardPairs.some(({ before, after }) => (timeMs > before.timeMs && timeMs < after.timeMs) ||
+        sourceMs === before.sourceMs || sourceMs === after.sourceMs)) {
         add(sourceMs, timeMs);
       }
     }
@@ -264,8 +267,19 @@ export function planCameraBorrow(project: Project, reference: CameraBorrowRefere
         mapped = nearest <= visibleSource ? nearest : frameTimeMs(index - 1, project.fps);
         const previousOutput = exportFrameTimeMs(frame - 1, project.fps);
         const previousVisible = frame > 0 && previousOutput >= span.startMs;
-        if ((previousVisible && mapped <= sourceAtOutput(previousOutput)) ||
-            (sample.hardCut && (!previousVisible || (beforeKeys.get(frame - 1) ?? Infinity) >= mapped)))
+        if (previousVisible && mapped <= sourceAtOutput(previousOutput)) {
+          // Slow motion may display the same held pose twice. Reuse the
+          // existing key only for the lead-in, never for the jump itself.
+          const prior = [...poses].reverse().find(([time]) => time <= mapped);
+          if (!sample.hardCut && prior && prior[1].u === sample.u && prior[1].v === sample.v &&
+              prior[1].zoom === sample.zoom && prior[1].rotationDeg === sample.rotationDeg) {
+            poses.set(prior[0], { ...prior[1], holdToNext: true });
+            beforeKeys.set(frame, prior[0]);
+            continue;
+          }
+          return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
+        }
+        if (sample.hardCut && (!previousVisible || (beforeKeys.get(frame - 1) ?? Infinity) >= mapped))
           return unmatched('目标帧无法区分借用的瞬切前后，请调整锚点或目标段范围。');
         if (sample.beforeHardCut) beforeKeys.set(frame, mapped);
         if (sample.hardCut && mapped !== visibleSource) offGridCuts.set(mapped, visibleSource);

@@ -7,7 +7,7 @@ import { editShotTake } from '../../../src/domain/services/ShotTakeService';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { editorialClock, editorialView } from '../../../src/domain/selectors/editorialClock';
 import { evaluateManualCamera, prepareShotCamera, setShotCameraKey } from '../../../src/domain/shot-camera';
-import { frameIndexForTimeMs, frameTimeMs, resolveExportFrameAuthoringTime } from '../../../src/domain/timeline/frame-grid';
+import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, resolveExportFrameAuthoringTime } from '../../../src/domain/timeline/frame-grid';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
@@ -305,6 +305,34 @@ function visibleX(project: ReturnType<typeof ProjectSchema.parse>, times: number
     return prepareShotCamera(project, shot, 'static')(at)!.centerX;
   });
 }
+
+it.each([
+  { rate: 0.5, frames: [0, 4] },
+  { rate: 1, frames: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20] },
+])('preserves every displayed manual step at $rate× within the reference budget', ({ rate, frames }) => {
+  const { old, source, target, match } = cameraBorrowFixture();
+  const sequence = old.editorialSequences![0]!;
+  const from = ProjectSchema.parse({ ...old, editorialSequences: [{ ...sequence,
+    occurrences: sequence.occurrences.map((item, i) => ({ ...item, sourceOutMs: i === 1 ? 1250 : 1000 })),
+  }], shots: old.shots.map((shot, i) => i === 1 ? { ...shot, durationMs: 1250 } : i ? shot : { ...shot,
+    camera: { mode: 'manual', keys: frames.map((frame, index) => ({
+      timeMs: frameTimeMs(frame), centerX: index % 2 ? 1060 : 720, centerY: 540, zoom: 1,
+      rotationDeg: 0, interpolationToNext: 'step',
+    })) },
+  }) });
+  Object.assign(target.editorialSequences![0]!.occurrences[0]!, { sourceInMs: 0, sourceOutMs: 2500 * rate, rate });
+  const ref = cameraBorrowReference(from, source);
+  expect(ref.segmentSamples[0].length).toBeLessThanOrEqual(24);
+  const plan = planCameraBorrow(target, ref, { ...match, output: undefined, markerId: undefined, manualTargetMs: 1500 * rate });
+  if (plan.status !== 'planned') throw new Error(plan.reason);
+  expect(plan.targetCuts).toEqual([1000 * rate, 2250 * rate]);
+  const times = Array.from({ length: 24 }, (_, i) => exportFrameTimeMs(i));
+  const delta = (xs: number[]) => xs.map(x => x - xs[0]!);
+  const view = editorialView(plan.project, plan.sequenceId);
+  expect(delta(visibleX(view, times))).toEqual(delta(visibleX(editorialView(from, source.sequenceId), times)));
+  if (rate === 1) expect(mapProjectTime(view, 0).shot!.camera!.keys.map(key => key.timeMs))
+    .toEqual(expect.arrayContaining(frames.map(frame => frameTimeMs(frame))));
+});
 
 it.each([1, 2])('lands the same displayed hybrid jump in a %s× target', rate => {
   const { old, target, source, match } = cameraBorrowFixture();

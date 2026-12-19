@@ -230,6 +230,7 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
     const partId = fixture.partIds[0]!;
     const actionId = randomUUID();
     const marks = [0, Math.round(23 * 1000 / fixture.project.fps)].map(timeMs => ({ id: randomUUID(), name: '触发记号', timeMs }));
+    const lastEventId = randomUUID();
     const sceneId = fixture.shotId;
     const originalScene = fixture.project.shots.find(shot => shot.id === sceneId)!;
     const portableSource = ProjectSchema.parse({
@@ -241,11 +242,14 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
           { partId, property: 'transform.offsetX', keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 1, interpolationToNext: 'linear' }] },
         ] }],
       }),
-      shots: [{ ...originalScene, name: '旧镜条目', timelineMarkers: marks, effectCues: marks.map(mark => ({
+      shots: [{ ...originalScene, durationMs: 1000, name: '旧镜条目', timelineMarkers: marks, effectCues: [...marks.map(mark => ({
         id: randomUUID(), name: '拍桌联动', driver: { kind: 'marker', id: mark.id }, lastDriverMs: mark.timeMs,
         anchorLayerId: fixture.layerId, layerIds: [fixture.layerId], eventIds: [], audioClipIds: [],
-      })), timelineEvents: Array.from({ length: 24 }, (_, index) => ({
-        id: randomUUID(), type: 'character-action', layerId: fixture.layerId, actionId,
+      })), {
+        id: randomUUID(), name: '片尾联动', driver: { kind: 'event', id: lastEventId, edge: 'end' }, lastDriverMs: 1000,
+        anchorLayerId: fixture.layerId, layerIds: [fixture.layerId], eventIds: [], audioClipIds: [],
+      }], timelineEvents: Array.from({ length: 24 }, (_, index) => ({
+        id: index === 23 ? lastEventId : randomUUID(), type: 'character-action', layerId: fixture.layerId, actionId,
         startMs: Math.round(index * 1000 / fixture.project.fps), endMs: Math.round((index + 1) * 1000 / fixture.project.fps),
       })) }],
     });
@@ -331,12 +335,17 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
       const interactionRows = interaction.rows.sort((a, b) => a.locator.scope === 'library' && b.locator.scope === 'library'
         ? a.locator.uses[0]!.startMs - b.locator.uses[0]!.startMs : 0);
       expect(interactionRows).toHaveLength(2);
+      const ending = await search(access, directory, current, { kind: 'start', basis: {},
+        filters: { ...filters, include: ['旧季授权', '片尾联动'] } });
+      expect(ending.rows).toMatchObject([{ kind: 'interaction', locator: { scope: 'library',
+        uses: [{ startMs: 1000, endMs: 1000, frameMs: 958 }] } }]);
       const partRow = restored.rows[0]!;
       if (partRow.locator.scope !== 'library') throw new Error('expected library part');
       for (const request of [
         operation(timed[0]!.key), operation(timed.at(-1)!.key),
         operation(partRow.key, restored.searchId), operation(partRow.key, restored.searchId, partRow.locator.uses.length - 1),
         operation(interactionRows[0]!.key, interaction.searchId), operation(interactionRows[1]!.key, interaction.searchId),
+        operation(ending.rows[0]!.key, ending.searchId),
       ]) {
         ResourceLibraryNativeRequestSchema.parse({ ...request, libraryToken: randomUUID(), scope });
         const agent = ResourceLibraryOperationSchema.parse(request);
@@ -346,7 +355,7 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
         }).success).toBe(true);
         await expect(runLibraryOperation(inspectAccess, directory, agent, scope)).resolves.toEqual({ museFrame: `data:image/png;base64,${pixel.toString('base64')}` });
       }
-      expect(observed).toEqual([0, marks[1]!.timeMs, 0, marks[1]!.timeMs, 0, marks[1]!.timeMs]);
+      expect(observed).toEqual([0, marks[1]!.timeMs, 0, marks[1]!.timeMs, 0, marks[1]!.timeMs, 958]);
       await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key, randomUUID()), scope))
         .rejects.toThrow('使用位置已变化');
       await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key, actionResult.searchId, 1), scope))
@@ -379,8 +388,8 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
       const before = JSON.parse(await readFile(packageFile, 'utf8')) as object;
       await writeFile(packageFile, JSON.stringify({ ...before, name: '同版本号的另一份原画' }));
       await expect(runLibraryOperation(inspectAccess, directory, operation(timed[0]!.key), scope))
-        .rejects.toThrow('库中原帧暂不可用');
-      expect(observed).toHaveLength(6);
+        .rejects.toThrow('库版本已变化，请重新联查');
+      expect(observed).toHaveLength(7);
       const refreshed = await search(access, directory, current, { kind: 'continue', searchId: actionResult.searchId,
         filters: { ...filters, include: ['旧季授权', '普通拍桌'] } });
       expect(refreshed.rows).toEqual(actionResult.rows);

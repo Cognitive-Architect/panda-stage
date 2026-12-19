@@ -6,6 +6,7 @@ import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { resolveCharacterPartVisualSource, type Project, type Shot } from '../../domain/models';
 import { resolveLayerVisualParts } from '../../domain/selectors/visualParts';
 import { effectDriverTime } from '../../domain/models/effectCue';
+import { lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { ActionReferenceRegion } from '../../domain/models/actionReference';
 import type { MuseHistorySelection, MuseSearchBasis, MuseSearchRequest, MuseSearchResult, MuseSearchRow } from '../../shared/muse-search-api';
 import type { ResourceLibraryAccess } from './resource-library-access';
@@ -41,6 +42,12 @@ function libraryPreviewRow(row: MuseSearchRow): row is LibraryRow {
     (row.kind === 'character-action' || row.kind === 'part' || row.kind === 'interaction');
 }
 
+// An end driver can sit on the exclusive Shot boundary. Keep its identity
+// while showing the last authorable frame inside the Shot.
+function interactionFrame(time: number, durationMs: number, fps: number) {
+  return time === durationMs ? lastValidFrameTime(durationMs - 1, fps) : time;
+}
+
 export function verifyMuseLibraryUse(project: Project, row: LibraryRow, use: Use): number | undefined {
   const shot = project.shots.find(shot => shot.id === use.shotId);
   const time = use.frameMs ?? use.startMs;
@@ -53,7 +60,8 @@ export function verifyMuseLibraryUse(project: Project, row: LibraryRow, use: Use
         event.startMs < event.endMs && event.endMs <= shot.durationMs) return event.startMs;
   } else if (row.kind === 'interaction') {
     const cue = shot.effectCues?.find(cue => cue.id === row.locator.subObjectId);
-    if (cue && cue.anchorLayerId === use.layerId && cue.lastDriverMs === time && effectDriverTime(shot, cue.driver) === time) return time;
+    if (cue && cue.anchorLayerId === use.layerId && cue.lastDriverMs === use.startMs &&
+        effectDriverTime(shot, cue.driver) === use.startMs && interactionFrame(use.startMs, shot.durationMs, project.fps) === time) return time;
   } else if (row.kind === 'part' && layer?.source.kind === 'character') {
     const actorId = layer.source.characterId;
     const view = evaluateShotAtTime(shot, time, project).layers.find(view => view.id === layer.id);
@@ -194,7 +202,8 @@ function collectCurrent(project: Project, root: string, filters: MuseSearchReque
       const time = cue.lastDriverMs;
       const subject = cue.anchorLayerId && layers.get(cue.anchorLayerId);
       add('interaction', cue.id, cue.name, [shot.name, subject ? subject.name : '场景联动'],
-        [{ shotId: shot.id, shotName: shot.name, layerId: subject ? subject.id : undefined, layerKind: subject ? subject.source.kind : undefined, startMs: time, endMs: time, frameMs: time }]);
+        [{ shotId: shot.id, shotName: shot.name, layerId: subject ? subject.id : undefined, layerKind: subject ? subject.source.kind : undefined,
+          startMs: time, endMs: time, frameMs: interactionFrame(time, shot.durationMs, project.fps) }]);
     }
     add('whole-shot', shot.id, shot.name, shot.layers.map(row => row.name),
       [{ shotId: shot.id, shotName: shot.name, startMs: 0, endMs: shot.durationMs }]);
