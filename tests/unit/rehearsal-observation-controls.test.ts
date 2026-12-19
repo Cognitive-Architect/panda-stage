@@ -127,3 +127,54 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     vi.unstubAllGlobals();
   }
 });
+
+
+it('takes another observation while the first is running and cancels only the selected receipt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = {
+    revision: 4, status: 'running', playbackAvailable: false,
+    candidates: [{ id: candidateId, label: '版本 A', completedFrames: 0, totalFrames: 19, missing: [] }],
+  };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, queued: true } });
+  preload.invoke.mockResolvedValue({ ok: true, data: { ...receipt, status: 'cancelled' } });
+  vi.stubGlobal('pandaStage', preload.api);
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '版本 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    expect(button('连续对照').disabled).toBe(false);
+    await act(async () => button('连续对照').click());
+    expect(host.textContent).toContain('已受理，等待取帧');
+    const [first, second] = submit.mock.calls;
+    expect(first![0].jobId).not.toBe(second![0].jobId);
+    const select = host.querySelector('select')!;
+    await act(async () => {
+      select.value = first![0].jobId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => button('停止取帧').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, expect.objectContaining({
+      jobId: first![0].jobId, operation: 'cancel',
+    }));
+    await act(async () => {
+      select.value = second![0].jobId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('已受理，等待取帧');
+    expect(button('停止取帧')).toBeDefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

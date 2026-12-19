@@ -133,7 +133,7 @@ describe('formal desktop frame observation', () => {
     }, false, false, () => !reservedByExport);
   });
 
-  it.each([false, true])('queues only one frozen foreground capture and supports cancellation (%s)', async cancel => {
+  it.each([false, true])('holds one renderer, isolates cancellation, and refuses a stale queued revision (%s)', async cancel => {
     let leased = true;
     let release!: () => void;
     let ready!: () => void;
@@ -143,10 +143,14 @@ describe('formal desktop frame observation', () => {
       expect(data(observation.request(request, root))).toMatchObject({ status: 'running' });
       await waiting;
       expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ waitingForRenderer: true });
-      expect(observation.request({ ...request, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(data(observation.request({ ...request, jobId: secondJobId }, root)))
+        .toMatchObject({ jobId: secondJobId, status: 'running', phase: 'queued' });
       expect(renders).toEqual([]);
       moveControl(400);
       if (cancel) {
+        expect(data(observation.inspect({ name: 'job.cancel', jobId: secondJobId })))
+          .toMatchObject({ accepted: true, status: 'cancelled' });
+        expect(await result(secondJobId)).toMatchObject({ status: 'cancelled' });
         expect(data(observation.inspect({ name: 'job.cancel', jobId }))).toMatchObject({ accepted: true });
         expect(await result()).toMatchObject({ status: 'cancelled' });
         expect(renders).toEqual([]);
@@ -155,6 +159,8 @@ describe('formal desktop frame observation', () => {
         release();
         expect(await result()).toMatchObject({ status: 'completed', revision: 8, completedFrames: 2 });
         expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
+        expect(await result(secondJobId)).toMatchObject({ status: 'failed', revision: 8,
+          error: expect.stringContaining('changed while queued') });
         expect(turnReleased).toHaveBeenCalledOnce();
       }
     }, false, false, () => !leased, signal => new Promise((resolve, reject) => {
@@ -164,6 +170,20 @@ describe('formal desktop frame observation', () => {
     }));
   });
 
+  it('queues a second request once, rejects job ID collisions and renders serially', async () => {
+    await fixture(async ({ request, root, observation, renders, result }) => {
+      expect(observation.request(request, root).ok).toBe(true);
+      const queued = { ...request, jobId: secondJobId };
+      expect(data(observation.request(queued, root))).toMatchObject({ jobId: secondJobId, phase: 'queued' });
+      expect(data(observation.request(queued, root))).toMatchObject({ jobId: secondJobId, phase: 'queued' });
+      expect(observation.request({ ...queued, samples: { kind: 'times', timesMs: [42] } }, root))
+        .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      await result();
+      expect((await result(secondJobId)).status).toBe('completed');
+      expect(renders).toHaveLength(4);
+    });
+  });
+
   it('loads one frozen formal renderer and publishes exact shot-local samples alongside projected state', async () => {
     await fixture(async ({ request, root, observation, renders, loads, releaseJob, result }) => {
       expect(DesktopAutomationSocketCommandSchema.safeParse(request).success).toBe(true);
@@ -171,7 +191,10 @@ describe('formal desktop frame observation', () => {
       expect(DesktopAutomationSocketCommandSchema.safeParse({ ...request, outputPath: '/arbitrary' }).success).toBe(false);
       expect(data(observation.request(request, root))).toMatchObject({ kind: 'frame-observation', status: 'running', totalFrames: 2 });
       expect(data(observation.request(request, root))).toMatchObject({ jobId });
-      expect(observation.request({ ...request, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(data(observation.request({ ...request, jobId: secondJobId }, root)))
+        .toMatchObject({ jobId: secondJobId, status: 'running', phase: 'queued' });
+      expect(data(observation.inspect({ name: 'job.cancel', jobId: secondJobId })))
+        .toMatchObject({ accepted: true, status: 'cancelled' });
       const final = await result();
       expect(final).toMatchObject({
         status: 'completed', revision: 8, snapshotId: expect.any(String), completedFrames: 2, temporary: true,
@@ -212,8 +235,8 @@ describe('formal desktop frame observation', () => {
       expect(observation.requestSaved({ ...verified, sourceVersion: 'saved-v2' })).toMatchObject({
         ok: false, code: 'INVALID_REQUEST',
       });
-      expect(observation.request({ ...request, expectedRevision: 9, jobId: secondJobId }, root))
-        .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+      expect(data(observation.request({ ...request, expectedRevision: 9, jobId: secondJobId }, root)))
+        .toMatchObject({ jobId: secondJobId, phase: 'queued' });
       const historical = await result();
       expect(historical.status, JSON.stringify(historical)).toBe('completed');
       expect(historical).not.toHaveProperty('instanceId');
@@ -225,7 +248,6 @@ describe('formal desktop frame observation', () => {
       });
       expect(renders).toHaveLength(1);
       expect(loads[0]?.project).toMatchObject({ name: 'Archived' });
-      expect(data(observation.request({ ...request, expectedRevision: 9, jobId: secondJobId }, root))).toMatchObject({ status: 'running' });
       expect(await result(secondJobId)).toMatchObject({ status: 'completed', revision: 9, instanceId: 1,
         frames: expect.arrayContaining([expect.objectContaining({
           state: expect.objectContaining({ layers: [expect.objectContaining({ layerId: controlId, x: 600 })] }),
@@ -430,7 +452,10 @@ describe('formal desktop frame observation', () => {
           await Promise.race([reached, observation.whenSettled(jobId)]);
           expect(cleanup).toHaveBeenCalledOnce();
           expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running', phase: 'committing' });
-          expect(observation.request({ ...request, jobId: secondJobId }, root)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+          expect(data(observation.request({ ...request, jobId: secondJobId }, root)))
+        .toMatchObject({ jobId: secondJobId, status: 'running', phase: 'queued' });
+      expect(data(observation.inspect({ name: 'job.cancel', jobId: secondJobId })))
+        .toMatchObject({ accepted: true, status: 'cancelled' });
         } finally {
           allowCleanup();
         }

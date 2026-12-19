@@ -417,6 +417,55 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const batches = new Map<string, Batch>();
   let active: Job | undefined;
   let activeBatch: Batch | undefined;
+  type RenderRequest = Job | Batch;
+  const waiting = new Map<RenderRequest, { start: () => Promise<void>; resolve: () => void }>();
+  let rendering = false;
+  let disposed = false;
+
+  function drainRenderQueue() {
+    if (rendering || disposed) return;
+    const item = waiting.entries().next();
+    if (item.done) return;
+    const [owner, entry] = item.value;
+    waiting.delete(owner);
+    rendering = true;
+    const execute = async () => {
+      try { await entry.start(); }
+      finally {
+        rendering = false;
+        entry.resolve();
+        drainRenderQueue();
+      }
+    };
+    void execute().catch(error => {
+      console.error('Unexpected observation queue failure:', error);
+    });
+  }
+
+  function enqueueRender(owner: RenderRequest, start: () => Promise<void>): Promise<void> {
+    return new Promise(resolve => {
+      waiting.set(owner, { start, resolve });
+      drainRenderQueue();
+    });
+  }
+
+  function cancelWaiting(owner: RenderRequest): boolean {
+    const queued = waiting.get(owner);
+    if (!queued) return false;
+    waiting.delete(owner);
+    owner.cancelling = true;
+    owner.status = 'cancelled';
+    if ('assessment' in owner) {
+      owner.frozenMedia.clear();
+      owner.expiry = setTimeout(() => retireBatch(owner), retentionMs);
+    } else {
+      delete owner.saved;
+      owner.expiry = setTimeout(() => retire(owner), retentionMs);
+    }
+    owner.expiry.unref();
+    queued.resolve();
+    return true;
+  }
 
   function makePreparation(residentBudget: number, reader?: ExportPreparationMediaReader,
     soundtrackScope?: { root: string; baseline: Snapshot; project: Project }) {
@@ -450,8 +499,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
-      phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
-      ...(job.waitingForRenderer ? { waitingForRenderer: true } : {}),
+      phase: job.status !== 'running' ? 'finished' : waiting.has(job) ? 'queued' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
+      ...(waiting.has(job) || job.waitingForRenderer ? { waitingForRenderer: true } : {}),
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
@@ -488,6 +537,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     })();
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
+    ...(waiting.has(batch) && { queued: true }),
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
       ? continuousCount(batch.continuousRows.get(row.id)?.jobs ?? []) === batch.continuousFrames?.length
       : row.job?.status === 'completed').length,
@@ -599,14 +649,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
   };
   const makeRoom = (needed = 1, prior?: Job, priorBatch?: Batch) => {
+    const fixed = [...jobs.values()].filter(job => job === prior || job.status === 'running').length
+      + [...batches.values()].reduce((sum, batch) => sum +
+        (batch === priorBatch || batch.status === 'running' ? batch.assessment.length : 0), 0);
+    if (fixed + needed > maxReceipts) return false;
     const used = () => jobs.size + [...batches.values()].reduce((sum, batch) => sum + batch.assessment.length, 0);
     while (used() + needed > maxReceipts) {
       const oldestBatch = [...batches.values()].find(batch => batch !== priorBatch && batch.status !== 'running');
       const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
       if (oldestBatch) retireBatch(oldestBatch);
       else if (oldest) retire(oldest);
-      else break;
+      else return false;
     }
+    return true;
   };
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
@@ -744,8 +799,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
-    if (!geometryOnly && (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
-      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
+      return fail('UNAVAILABLE', 'The formal renderer is unavailable in the current environment.');
     }
     const snapshot = saved?.snapshot ?? getSnapshot(projectRoot);
     if (!snapshot || snapshot.project.id !== cmd.session.projectId || snapshot.openInstanceId !== cmd.session.instanceId) {
@@ -778,7 +833,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
       return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
     }
-    makeRoom(1, prior);
+    if (!makeRoom(1, prior)) return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
@@ -794,8 +849,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.expiry.unref();
     } else {
       jobs.set(job.id, job);
-      active = job;
-      job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+      job.completion = enqueueRender(job, async () => {
+        if ((!saved && !sameSnapshot(getSnapshot(projectRoot), snapshot)) ||
+            (prior && jobs.get(prior.id) !== prior)) {
+          job.status = 'failed';
+          job.error = 'The observation source or referenced output changed while queued; request a fresh observation.';
+          job.expiry = setTimeout(() => retire(job), retentionMs);
+          job.expiry.unref();
+          return;
+        }
+        active = job;
+        await run(job, projectRoot, snapshot, cmd, times, prior);
+      });
     }
     return ok(describe(job));
   }
@@ -808,8 +873,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describeBatch(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different rehearsal observation.');
     const geometryOnly = action.delivery === 'geometry';
-    if (!geometryOnly && (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
-      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
+      return fail('UNAVAILABLE', 'The formal renderer is unavailable in the current environment.');
     }
     const baseline = getSnapshot(projectRoot);
     if (!baseline || baseline.project.id !== session.projectId || baseline.openInstanceId !== session.instanceId) {
@@ -886,6 +951,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       batch.frozenRequest = frozenRequest;
     }
+    if (!makeRoom(variants.length, undefined, retryBatch)) {
+      return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
+    }
     if (retryBatch) {
       batch.frozenMedia.matchFrozenSource(retryBatch.frozenMedia);
       batch.borrowedJobs = new Set();
@@ -902,14 +970,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (sound && batch.borrowedJobs.has(sound.owner) && verifiedFrameReader(sound.owner)(sound.path)) row.soundtrack = sound;
       }
     }
-    makeRoom(variants.length, undefined, retryBatch);
     batches.set(batch.id, batch);
-    if (!geometryOnly) activeBatch = batch;
-    const workspace = makePreparation(budget, batch.frozenMedia);
-    batch.cancelPreparation = id => { workspace.cancel(id); };
-    batch.completion = runCandidates(baseline);
+    batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {
+      activeBatch = batch;
+      await runCandidates(baseline);
+    });
 
     async function runCandidates(frozenBaseline: Snapshot) {
+      const workspace = makePreparation(budget, batch.frozenMedia);
+      batch.cancelPreparation = id => { workspace.cancel(id); };
       let releaseRendererReuse: (() => void) | undefined;
       try {
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
@@ -1300,8 +1369,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return before && after ? { shotId: job.shotId, shotTimeMs, before, after } : undefined;
     },
     has(jobId: string): boolean { return jobs.has(jobId) || batches.has(jobId); },
-    hasActiveCapture(): boolean { return active !== undefined || activeBatch !== undefined; },
-    cancelActiveCapture: cancelCapture,
+    hasActiveCapture(): boolean { return rendering; },
+    cancelActiveCapture() {
+      disposed = true;
+      for (const owner of waiting.keys()) cancelWaiting(owner);
+      cancelCapture();
+    },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? batches.get(jobId)?.completion; },
     request,
@@ -1334,7 +1407,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const playbackPath = batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path);
         return playbackPath ? ok({ playbackPath }) : fail('NOT_FOUND', '对照播放已不可用，请重新观察。');
       }
-      if (action === 'cancel' && batch.status === 'running' && !batch.cancelling) {
+      if (action === 'cancel' && batch.status === 'running' && !batch.cancelling && !cancelWaiting(batch)) {
         batch.cancelling = true;
         if (activeBatch === batch) cancelCapture();
       }
@@ -1345,12 +1418,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (batch) {
         if (cmd.name === 'job.status') return ok(describeBatch(batch));
         const accepted = batch.status === 'running' && !batch.cancelling;
-        if (accepted) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
+        if (accepted && !cancelWaiting(batch)) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
         return ok({ ...describeBatch(batch), accepted });
       }
       const job = jobs.get(cmd.jobId);
       if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
       if (cmd.name === 'job.status') return ok(describe(job));
+      if (cancelWaiting(job)) return ok({ ...describe(job), accepted: true });
       const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
       if (accepted) {
         job.cancelling = true;

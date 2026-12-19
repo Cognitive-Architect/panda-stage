@@ -37,6 +37,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 复制私有动作的分件姿态用 `action.source.edit` 的 key.copy。fromSourceTimeMs 和目标 sourceTimeMs 均按动作源时间填写，已有键默认保留。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 普通前景图片通过 `layer.place` 放上舞台后，可直接用 `layer.keyframe` 写首个原生根键，无需建角色或骨骼。使用镜头的正式帧格和相对变换值；旧式位置移动链沿用原编辑入口。
+观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
+
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
