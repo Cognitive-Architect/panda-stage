@@ -484,3 +484,57 @@ it('lets the director request a 720p observation with the exact 440×520 follow 
     vi.unstubAllGlobals();
   }
 });
+
+it('submits a named overlap exception for only the two chosen layers and current audit range', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: false, candidates: [] },
+  });
+  const field = (name: string) => [...host.querySelectorAll('label')].find(node => node.textContent?.startsWith(name))!;
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [], currentFrame: 20, frameCount: 72,
+      auditLayers: ids.map((id, i) => ({ id, label: '层' + i })), output: { width: 320, height: 240 }, submit,
+    })));
+    const button = [...host.querySelectorAll('button')].find(node => node.textContent === '取帧并查疑点')!;
+    const set = (index: number, id: string) => act(async () => {
+      const select = field('第 ' + (index + 1) + ' 层').querySelector('select')!;
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await set(0, ids[0]!);
+    await set(1, ids[0]!);
+    expect(button.disabled).toBe(true);
+    await set(1, ids[1]!);
+    expect(button.disabled).toBe(true);
+    await act(async () => {
+      const input = field('相叠理由').querySelector('input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '刻意挡脸');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ continuous: expect.objectContaining({
+      audit: { stagedOverlap: { layerIds: ids, startFrame: 20, endFrame: 38, reason: '刻意挡脸' } },
+    }) }));
+    const [, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(end, '39');
+      end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button.click());
+    expect(submit).toHaveBeenNthCalledWith(2, expect.objectContaining({ continuous: expect.objectContaining({
+      startFrame: 20, endFrame: 39, audit: {},
+    }) }));
+    expect(submit.mock.lastCall?.[0]).not.toMatchObject({ continuous: { audit: { stagedOverlap: expect.anything() } } });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

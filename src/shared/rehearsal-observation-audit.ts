@@ -25,6 +25,11 @@ export const RehearsalContactSoundSchema = z.strictObject({
   toleranceMs: z.int().nonnegative().max(2000).optional(),
 });
 
+const StagedOverlap = z.strictObject({
+  layerIds: z.tuple([z.uuid(), z.uuid()]),
+  ...Range.shape,
+  reason: z.string().trim().min(1).max(120),
+});
 export const RehearsalObservationAuditSchema = z.strictObject({
   // Explicit fixed ground contract. A moving prop or intentional slide is
   // not automatically treated as stationary, even when a contact is inferred.
@@ -33,6 +38,7 @@ export const RehearsalObservationAuditSchema = z.strictObject({
     tolerance: z.number().finite().positive().max(100).optional(),
   }).optional(),
   intentionalSlide: z.strictObject({ layerId: z.uuid(), ...Range.shape }).optional(),
+  stagedOverlap: StagedOverlap.refine(row => row.layerIds[0] !== row.layerIds[1] && row.startFrame <= row.endFrame).optional(),
   contactSound: RehearsalContactSoundSchema.optional(),
   notes: z.array(Note).max(16).optional(),
   pictureComparison: z.strictObject({ referenceId: z.uuid(), candidateId: z.uuid(),
@@ -66,6 +72,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
   supportUnchecked: z.array(Range).max(24), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),
   soundReview: z.enum(['available-not-listened', 'not-captured']),

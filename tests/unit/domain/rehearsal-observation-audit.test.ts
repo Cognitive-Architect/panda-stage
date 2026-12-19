@@ -117,3 +117,25 @@ it('groups actual support sources across captured candidates without turning uno
   expect(groups.slice(1).map(group => ({ frame: group.entries[0]!.frame, retained: group.entries[0]!.retained })))
     .toEqual([{ frame: 5, retained: true }, { frame: 7, retained: false }]);
 });
+
+it('exempts only the chosen pair and authored overlap frames without hiding unrelated or missing evidence', () => {
+  const pair = [IDS.layerChar, IDS.layerAsset] as [string, string];
+  const third = randomUUID();
+  const overlap = (layerIds: string[]) => ({ code: 'layer-overlap' as const, severity: 'info' as const, layerIds, message: '锚点接近' });
+  const samples: AuditSample[] = [
+    { frameIndex: 20, shotTimeMs: frameTimeMs(20), layerIds: [...pair, third], truncated: false,
+      anomalies: [overlap([...pair].reverse()), overlap([pair[0], third]),
+        { code: 'off-canvas', severity: 'info', layerIds: [pair[1]], message: '出画' }] },
+    { frameIndex: 22, shotTimeMs: frameTimeMs(22), layerIds: pair, truncated: false, anomalies: [overlap(pair)] },
+    { frameIndex: 23, shotTimeMs: frameTimeMs(23), layerIds: pair, truncated: false, anomalies: [overlap(pair)] },
+  ];
+  const rules = { stagedOverlap: { layerIds: pair, startFrame: 20, endFrame: 22, reason: '刻意把道具举到脸前' } };
+  expect(RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: IDS.shot, requestedFrames: [20, 21, 22, 23],
+    finalShotFrame: 23, samples, rules, soundtrack: false }))).toMatchObject({
+    stagedOverlap: { ...rules.stagedOverlap, excluded: [{ startFrame: 20, endFrame: 20 }, { startFrame: 22, endFrame: 22 }] },
+    missingFrames: [{ startFrame: 21, endFrame: 21 }],
+    findings: [{ code: 'layer-overlap', frame: 20, layerIds: [pair[0], third] },
+      { code: 'off-canvas', frame: 20 }, { code: 'layer-overlap', frame: 23, layerIds: pair, firstCertainInRange: false }],
+    pictureReview: 'not-inspected',
+  });
+});

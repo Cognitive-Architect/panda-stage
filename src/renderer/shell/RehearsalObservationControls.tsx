@@ -78,6 +78,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
     {report.geometryIncomplete && <p>部分求值缺帧或对象不全，首个疑点仅代表现有证据。</p>}
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
+    {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
+      {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
     {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，跳过固定支撑检查。</p>}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
@@ -151,6 +153,7 @@ export function RehearsalObservationControls({
   const [supportKey, setSupportKey] = useState('');
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
+  const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
   const [note, setNote] = useState('');
@@ -174,6 +177,11 @@ export function RehearsalObservationControls({
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const { sessionId, projectId, instanceId } = session;
   const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId]);
+  const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => row.id)]);
+  const overlap = overlapDraft.scope === overlapScope ? overlapDraft : { scope: overlapScope, first: '', second: '', reason: '' };
+  const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
+  const overlapValid = overlap.first !== overlap.second && Boolean(overlap.reason.trim()) &&
+    [overlap.first, overlap.second].every(id => auditLayers?.some(layer => layer.id === id));
   const entries = history?.scope === scope ? history.entries : [];
   const selected = entries.find(entry => entry.action.jobId === jobId);
   const expired = selected?.expired;
@@ -288,8 +296,10 @@ export function RehearsalObservationControls({
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from) return;
+    if (to < from || (audit && overlapRequested && !overlapValid)) return;
     const rules = audit ? {
+      ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
+        startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
         ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
@@ -434,6 +444,16 @@ export function RehearsalObservationControls({
         </select></label>}
       {support && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
         onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
+      {!!auditLayers && auditLayers.length > 1 && <details><summary>允许本段两层有意相叠</summary>
+        {(['first', 'second'] as const).map((key, index) => <label key={key}>第 {index + 1} 层
+          <select value={overlap[key]} disabled={busy} onChange={event => setOverlapDraft({ ...overlap, [key]: event.currentTarget.value })}>
+            <option value="">选择图层</option>
+            {auditLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
+          </select></label>)}
+        <label>相叠理由<input maxLength={120} value={overlap.reason} disabled={busy}
+          onChange={event => setOverlapDraft({ ...overlap, reason: event.currentTarget.value })} /></label>
+        {overlapRequested && !overlapValid && <p role="alert">须选择两个不同图层并填写理由。</p>}
+      </details>}
       {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
         onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
         {soundChecks.map(({ cueId, clipId, label }) =>
@@ -471,7 +491,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || (overlapRequested && !overlapValid) ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>

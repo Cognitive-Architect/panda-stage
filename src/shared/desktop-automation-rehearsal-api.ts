@@ -214,7 +214,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
-    [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&
+    [audit?.fixedSupport, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
     'Continuous observation requires up to two batches of consecutive frames.').optional(),

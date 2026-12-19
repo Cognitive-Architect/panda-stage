@@ -1189,6 +1189,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       (note.layerId && !shot.layers.some(layer => layer.id === note.layerId)))) {
       return fail('INVALID_REQUEST', '审片记录需要所选镜头内的对象和成像范围内的区域。');
     }
+    const overlap = action.continuous?.audit?.stagedOverlap;
+    if (overlap?.layerIds.some(id => !shot.layers.some(layer => layer.id === id))) {
+      return fail('INVALID_REQUEST', '有意相叠只接受当前镜头中明确指定的两个图层。');
+    }
     const picture = action.continuous?.audit?.pictureComparison;
     if (picture && (!action.candidateIds.includes(picture.referenceId) || !action.candidateIds.includes(picture.candidateId) ||
       picture.region && !observationRegionFits(picture.region, renderSettings.width, renderSettings.height) ||

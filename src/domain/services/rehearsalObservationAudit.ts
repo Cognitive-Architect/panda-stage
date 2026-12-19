@@ -72,10 +72,18 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   let supportCertain = true;
   let anchor: Points | undefined;
   const uncheckedSupport: number[] = [];
+  const expectedOverlap = rules.stagedOverlap;
+  const excludedOverlapFrames = new Set<number>();
   for (const frame of requestedFrames) {
     const sample = received.get(frame);
     if (!sample || sample.truncated) geometryComplete = false;
     for (const anomaly of sample?.anomalies ?? []) {
+      if (expectedOverlap && anomaly.code === 'layer-overlap' && anomaly.layerIds.length === 2 &&
+          frame >= expectedOverlap.startFrame && frame <= expectedOverlap.endFrame &&
+          expectedOverlap.layerIds.every(id => anomaly.layerIds.includes(id))) {
+        excludedOverlapFrames.add(frame);
+        continue;
+      }
       const key = [anomaly.code, ...[...anomaly.layerIds].sort()].join(':');
       note(key, { code: anomaly.code, evidence: 'geometry', frame, timeMs: sample!.shotTimeMs,
         layerIds: [...anomaly.layerIds], message: anomaly.message, firstCertainInRange: geometryComplete });
@@ -114,6 +122,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    ...(expectedOverlap && { stagedOverlap: { ...expectedOverlap, excluded: rehearsalAuditRanges([...excludedOverlapFrames]) } }),
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),
     authoredNotes: (rules.notes ?? []).map(note => {
