@@ -106,6 +106,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
               timelineUiStore.seek(row.sourceTimeMs, project.shots.find(item => item.id === comparison.shotId)?.durationMs ?? 0); }}>回到原画格</Button>
             {savedSound && <Button variant="secondary" disabled={!actions || activelyEdited || current.manualCameraChanged}
               onClick={() => guard(() => {
+                setReanchor(undefined);
                 const retimed = reanchorSceneCutToSound(project, { sequenceId: sequence.id, occurrenceId: comparison.occurrenceId,
                   cutSourceTimeMs: row.sourceTimeMs, soundAtMs: savedSound.atMs, intent: sound });
                 preview(retimed.project, sequence.id, savedSound.atMs);

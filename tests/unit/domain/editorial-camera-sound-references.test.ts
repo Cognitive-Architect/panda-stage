@@ -124,3 +124,40 @@ it('reports only the real clip entrance when the mixer internally splits a combi
   expect(editorialCameraSoundReferences(project, sequence.id, input.occurrenceId)
     .filter(ref => ref.label === '配乐入点')).toEqual([{ id, label: '配乐入点', atMs: 1000, sourceTimeMs: 1000 }]);
 });
+
+it('keeps a retimed reaction visible before the neighboring cut, or leaves the plan unchanged', async () => {
+  const { base, input } = sceneCameraCutFixture();
+  const sequence = base.editorialSequences![0]!;
+  const asset = base.assets.find(item => item.kind === 'audio')!;
+  const mixed = ProjectSchema.parse({ ...base, editorialSequences: [{ ...sequence,
+    occurrences: [{ ...sequence.occurrences[1], sourceInMs: 0, transitionIn: undefined, rate: 4 }], subtitleCues: [],
+    audioMix: { clips: [116, 218].map((startMs, i) => ({ id: randomUUID(), assetId: asset.id,
+      name: '敲击 ' + i, bus: 'effects', startMs, endMs: startMs + 100, offsetMs: 0, gain: 1 })) },
+  }] });
+  const recipes = structuredClone(input);
+  recipes.variants[0].cuts = [{ sourceTimeMs: 500, angle: 'reaction' }, { sourceTimeMs: 1000, angle: 'hand' }];
+  const planned = planSceneCuts(mixed, recipes);
+  const original = await saveAndReopenProject(planned.project);
+  const sequenceId = planned.sequenceIds[0];
+  const request = { sequenceId, occurrenceId: input.occurrenceId, cutSourceTimeMs: 500, intent: 'sound-first' as const };
+  const baseline = structuredClone(original);
+  const candidate = reanchorSceneCutToSound(original, { ...request, soundAtMs: 116 });
+  const rendered = await saveAndReopenProject(candidate.project);
+  const view = editorialView(rendered, sequenceId);
+  const centerX = (atMs: number) => {
+    const position = mapProjectTime(view, atMs);
+    const shot = position.shot!;
+    const camera = prepareShotCamera(view, shot, 'static')(
+      resolveExportFrameAuthoringTime(position.shotLocalTimeMs, shot.durationMs)
+    );
+    if (!camera) throw new Error('Expected a rendered camera for the output frame.');
+    return camera.centerX;
+  };
+  expect(centerX(83)).toBe(960);
+  expect(centerX(208)).toBe(940);
+  expect(centerX(250)).toBe(1100);
+  expect(loadSceneCutComparison(rendered, sequenceId).variants[0]!.cuts[1]).toMatchObject({ angle: 'hand', sourceTimeMs: 1000 });
+  expect(selectExportAudioGroups(view)).toEqual(selectExportAudioGroups(editorialView(original, sequenceId)));
+  expect(() => reanchorSceneCutToSound(original, { ...request, soundAtMs: 218 })).toThrow('原切点已保留');
+  expect(original).toEqual(baseline);
+});

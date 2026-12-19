@@ -32,12 +32,13 @@ export function editorialCameraSoundReferences(project: Project, sequenceId: str
 
 /** Convert a relative output-frame intent to a legal persisted source camera key. */
 export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: EditorialSpan,
-  intent: 'hold' | 'sound-first' | 'picture-first') {
+  intent: 'hold' | 'sound-first' | 'picture-first',
+  bounds?: { previousSourceTimeMs: number; nextSourceTimeMs: number }) {
   if (span.reverse || soundAtMs <= span.startMs || soundAtMs >= span.endMs) return;
   const anchor = frameIndexForTimeMs(soundAtMs, fps);
   const frame = anchor + (intent === 'sound-first' ? 2 : intent === 'picture-first' ? -2 : 0);
   const outputTime = exportFrameTimeMs(frame, fps);
-  if (frame < 0 || outputTime <= span.startMs || outputTime >= span.endMs) return;
+  if (!bounds && (frame < 0 || outputTime <= span.startMs || outputTime >= span.endMs)) return;
   const sourceAtOutput = (atMs: number) =>
     resolveExportFrameAuthoringTime(editorialSourceTime(span, atMs), span.shot.durationMs);
   const source = sourceAtOutput(outputTime);
@@ -48,6 +49,43 @@ export function cameraCutRelativeToSound(soundAtMs: number, fps: number, span: E
   const index = frameIndexForTimeMs(nearest, fps);
   const candidate = intent === 'sound-first' && (nearest < source || nearest <= previousSource) ? frameTimeMs(index + 1, fps)
     : intent === 'picture-first' && nearest > source ? frameTimeMs(index - 1, fps) : nearest;
+  if (bounds) {
+    const firstFrame = exportFrameIndexAtOrAfter(span.startMs, fps);
+    const lastFrame = exportFrameIndexAtOrAfter(span.endMs, fps) - 1;
+    const firstVisible = (keyTime: number) => {
+      let left = firstFrame, right = lastFrame + 1;
+      while (left < right) {
+        const middle = Math.floor((left + right) / 2);
+        if (sourceAtOutput(exportFrameTimeMs(middle, fps)) < keyTime) left = middle + 1;
+        else right = middle;
+      }
+      return left;
+    };
+    const visible = (keyTime: number) => {
+      if (keyTime <= bounds.previousSourceTimeMs || keyTime >= bounds.nextSourceTimeMs ||
+        keyTime <= span.sourceInMs || keyTime >= span.sourceOutMs || keyTime > span.shot.durationMs) return false;
+      const visibleFrame = firstVisible(keyTime);
+      if (visibleFrame > lastFrame || visibleFrame <= firstVisible(bounds.previousSourceTimeMs) ||
+        sourceAtOutput(exportFrameTimeMs(visibleFrame, fps)) >= bounds.nextSourceTimeMs) return false;
+      const visibleTime = exportFrameTimeMs(visibleFrame, fps);
+      return intent === 'sound-first' ? visibleTime > soundAtMs
+        : intent === 'picture-first' ? visibleTime < soundAtMs : visibleFrame === anchor;
+    };
+    if (visible(candidate)) return candidate;
+    // Preserve the requested order with a smaller offset if the preferred
+    // timing collides with a neighboring cut. Never cross that cut.
+    const distance = intent === 'hold' ? 0 : 2;
+    for (let step = 0; step <= distance; step++) {
+      const retryFrame = frame + (intent === 'picture-first' ? step : -step);
+      if (retryFrame < firstFrame || retryFrame > lastFrame) continue;
+      const retrySource = sourceAtOutput(exportFrameTimeMs(retryFrame, fps));
+      const nearestKey = frameIndexForTimeMs(Math.min(retrySource, bounds.nextSourceTimeMs - 1), fps);
+      const key = frameTimeMs(nearestKey, fps);
+      const atOrBefore = key <= retrySource && key < bounds.nextSourceTimeMs ? key : frameTimeMs(nearestKey - 1, fps);
+      if (visible(atOrBefore)) return atOrBefore;
+    }
+    return;
+  }
   if (candidate <= span.sourceInMs || candidate >= span.sourceOutMs || candidate > span.shot.durationMs) return;
 
   // The round-trip source key can land between output samples (especially
