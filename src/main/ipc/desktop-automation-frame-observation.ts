@@ -483,9 +483,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     });
   }
 
-  function enqueueRender(owner: RenderRequest, start: () => Promise<void>): Promise<void> {
+  function enqueueRender(owner: RenderRequest, start: () => Promise<void>, position = -1): Promise<void> {
     return new Promise(resolve => {
-      waiting.set(owner, { start, resolve });
+      if (position >= 0 && position < waiting.size) {
+        // A validated replacement inherits the old waiting position without
+        // interrupting an active renderer or overtaking earlier requests.
+        const entries = [...waiting];
+        entries.splice(position, 0, [owner, { start, resolve }]);
+        waiting.clear();
+        for (const [request, entry] of entries) waiting.set(request, entry);
+      } else waiting.set(owner, { start, resolve });
       drainRenderQueue();
     });
   }
@@ -1188,6 +1195,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
       }
     }
+    const replacementPosition = replaced ? [...waiting.keys()].indexOf(replaced) : -1;
     if (replaced && cancelWaiting(replaced)) {
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaced.id;
@@ -1196,7 +1204,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {
       activeBatch = batch;
       await runCandidates(baseline);
-    });
+    }, replacementPosition);
 
     async function runCandidates(frozenBaseline: Snapshot) {
       const workspace = makePreparation(budget, batch.frozenMedia);
