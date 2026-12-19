@@ -701,7 +701,8 @@ export function TimelineLayerTracks({
         } = model;
         const open = expandable && expandedSet.has(layer.id);
         const frame = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-        const canAddKey = !characterScope && !positionDraft && canInsertLayerMotionKeyAtTime(
+        const menuOpen = menu === layer.id;
+        const canAddKey = menuOpen && !characterScope && !positionDraft && canInsertLayerMotionKeyAtTime(
           snapshot.project,
           shot.id,
           layer.id,
@@ -856,7 +857,7 @@ export function TimelineLayerTracks({
                   ) : null}
                 </div>
                 <Menu.Root
-                  open={menu === layer.id}
+                  open={menuOpen}
                   onOpenChange={(value) => setMenu(value ? layer.id : null)}
                 >
                   <Menu.Trigger asChild>

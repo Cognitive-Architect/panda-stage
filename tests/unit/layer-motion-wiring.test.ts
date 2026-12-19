@@ -28,6 +28,7 @@ import {
   isLayerMotionTransformEditableAtTime,
   isSupportedLayerMotionLayer,
 } from '../../src/renderer/features/properties/layerTransformTemporalGuard';
+import * as layerTransformTemporalGuard from '../../src/renderer/features/properties/layerTransformTemporalGuard';
 import { positionAuthoringSessionStore } from '../../src/renderer/stores/positionAuthoringSessionStore';
 import { addLayerMotionKey } from '../../src/renderer/features/timeline/addLayerMotionKey';
 import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
@@ -181,6 +182,38 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     timelineUiStore.setLayerMotionAutoKey(false);
     timelineUiStore.seek(0, 3_000);
     vi.restoreAllMocks();
+  });
+
+  it('checks Add Key eligibility only for the open layer menu and still uses the live editing guard', async () => {
+    const { project, graphicLayerId, imageLayerId } = createStandaloneGraphicProject();
+    editorProjectStore.open('D:/test-timeline-layer-menu', project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(500, 3_000);
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    const eligible = vi.spyOn(layerTransformTemporalGuard, 'canInsertLayerMotionKeyAtTime');
+    const openMenu = async (layerId: string) => {
+      const label = container.querySelector(`[data-layer-id="${layerId}"] .timeline-lane-label`)!;
+      await act(async () => label.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    };
+    const addKey = () => [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(item => item.textContent === '添加关键帧');
+
+    await act(async () => root.render(createElement(TimelineHarness)));
+    await act(async () => timelineUiStore.seek(750, 3_000));
+    expect(eligible).not.toHaveBeenCalled();
+
+    await openMenu(imageLayerId);
+    expect(addKey()).toBeDefined();
+    expect(eligible.mock.calls.map(([, , layerId, timeMs]) => [layerId, timeMs])).toEqual([[imageLayerId, 750]]);
+    const before = editorProjectStore.getSnapshot()!;
+    await act(async () => addKey()!.click());
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+    expect(eligible.mock.calls.every(([, , layerId]) => layerId === imageLayerId)).toBe(true);
+
+    await act(async () => layerStore.setLocked(graphicLayerId, true));
+    await openMenu(graphicLayerId);
+    expect(addKey()).toBeUndefined();
+    expect(eligible.mock.calls.at(-1)?.[2]).toBe(graphicLayerId);
   });
 
   it('moves a parent handoff to the playhead through the inspector and records one undoable edit', async () => {
