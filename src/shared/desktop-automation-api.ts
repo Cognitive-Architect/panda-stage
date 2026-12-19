@@ -553,6 +553,14 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, values: layerKeyframeValues,
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
+    z.strictObject({ kind: z.literal('replace-authored'), keys: z.array(z.strictObject({
+      timeMs: TimeMsSchema, expectedValues: layerKeyframeValues, values: layerKeyframeValues,
+    }).refine(key => {
+      const updates = Object.keys(key.values);
+      return updates.length === Object.keys(key.expectedValues).length &&
+        updates.every(property => Object.hasOwn(key.expectedValues, property));
+    }, 'Expected and replacement values must name the same properties.')).min(1).max(100)
+      .refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique authored frames.') }),
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),

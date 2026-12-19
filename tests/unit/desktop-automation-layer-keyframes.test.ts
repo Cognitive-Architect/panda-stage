@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { DialogueService, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -356,4 +357,51 @@ it('edits 100 keys in one native Undo, keeps net zero, and refuses the entire in
   expect(view.snapshot().project).toEqual(before.project);
   expect(editorProjectStore.redo()).toBe(true);
   expect(view.snapshot().project).toEqual(after.project);
+});
+
+it('revises only a second shake on a plain staged image, protecting a manually edited key', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 7000 })) });
+  const view = workspace(project, { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const x = 'transform.offsetX';
+  const native = (frame: number, value: number) => ({ timeMs: frameTimeMs(frame), values: { [x]: value } });
+  const beats = [[110, -700], [114, -700], [118, -50], [120, 25], [122, 0], [125, 9], [126, -9],
+    [127, 0], [130, 8], [131, -8], [132, 0], [138, 0], [144, 800]]
+    .map(([frame, value]) => native(frame!, value!));
+  const initial = view.snapshot();
+  expect(view.keyframe({ kind: 'upsert-many', keys: beats })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(view.layer().source.kind).toBe('asset');
+  const easing = { x1: 0.15, y1: 0.8, x2: 0.3, y2: 1 };
+  expect(view.keyframe({ kind: 'easing', timeMs: frameTimeMs(130), property: x, curve: { kind: 'bezier', bezier: easing } }).ok).toBe(true);
+  expect(view.keyframe({ kind: 'upsert', ...native(131, -7) }).ok).toBe(true);
+  const handEdited = view.snapshot();
+  const replacement = (frame: number, expected: number, value: number) => ({ ...native(frame, value), expectedValues: { [x]: expected } });
+  expect(view.keyframe({ kind: 'replace-authored', keys: [replacement(130, 8, 18), replacement(131, -8, -18)] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(handEdited);
+  expect(view.keyframe({ kind: 'replace-authored', keys: [replacement(133, 0, 18)] }))
+    .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(handEdited);
+  expect(view.keyframe({ kind: 'replace-authored', keys: [replacement(130, 8, 18)] }))
+    .toMatchObject({ ok: true, data: { action: 'replace-authored', changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+  const reopen = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+  const reopenedShot = reopen.shots.find(shot => shot.id === IDS.shot)!;
+  const reopenedLayer = reopenedShot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  expect(reopenedLayer.shotMotion?.tracks.find(track => track.property === x)?.keys.find(key => key.timeMs === frameTimeMs(130)))
+    .toMatchObject({ value: 18, curveToNext: { bezier: easing } });
+  const pose = (frame: number) => evaluateShotAtTime(reopenedShot, frameTimeMs(frame), reopen).layers.find(row => row.id === IDS.layerAsset)!.x;
+  for (const [frame, value] of [[110, -700], [118, -50], [120, 25], [126, -9], [130, 18], [131, -7], [138, 0], [144, 800]]) {
+    expect(pose(frame!)).toBeCloseTo(reopenedLayer.x + value!, 5);
+  }
+  for (const frame of [120, 130, 131, 144]) {
+    const exportPose = evaluateExportShotAtTime(reopen, reopenedShot, frameTimeMs(frame)).layers.find(row => row.id === IDS.layerAsset);
+    expect(exportPose?.x).toBeCloseTo(pose(frame), 5);
+  }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(handEdited.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(view.snapshot().project).toEqual(reopen);
+  expect(view.snapshot().project.characters).toEqual(initial.project.characters);
 });

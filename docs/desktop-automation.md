@@ -50,6 +50,8 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 
 `observe.frames` 和 `rehearsal` 的 `observe` 可在 `delivery: "geometry"` 时附加 `reachProbe: {tip:{layerId,boneId?,x,y},torsoBox:{layerId,boneId?,x,y,width,height}}`。两个目标独立绑定图层或骨骼，坐标是各自的显式校准局部坐标。按正式求值与摄影机映射返回工程屏幕像素的外伸距离（框内或边上为 0）；不渲染、不回传图像。缺骨骼、对象或不可用变换时对应值为 null。回执区分已测采样、连续帧段与采样峰值，跨未取样的帧不连段。该框是手工校准范围，不是像素蒙皮轮廓；遮挡与可见比例仍是未知。
 
+普通前景图片可用 `layer.keyframe` 的 `upsert-many` 一次写入多段原生表演。局部返工用 `edit:{kind:"replace-authored",keys:[{timeMs,expectedValues,values}]}`：只替换列出的既有图层根键数值；新旧必须列出相同属性，任一所列原生数值与预期不符（包括键不存在）就拒绝整次写入。其他键和曲线参数保留，相邻区间的插值结果仍可能随数值改变。可在正式版本读取或核对后重新挑选要修改的键，不要改用普通 upsert 强行覆盖。一次修改对应一次 Undo。
+
 百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。工程修订变化后不会在另一版上继续生成；这是会话内的显式分批入口，不会自主后台续作。
 
 读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
