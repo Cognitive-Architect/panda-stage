@@ -282,7 +282,7 @@ it('hands a reopened durable receipt to a fresh CLI watcher without resuming it'
       if (row.done) throw Error('CLI closed before reporting the receipt.');
       return JSON.parse(row.value);
     };
-    const watch = (session: ReturnType<typeof wire.session>) =>
+    const watch = (session: typeof old) =>
       ({ name: 'watch', status: { name: 'production.status', session, operationId }, timeoutMs: 1000 });
     send('stale', watch(old));
     expect(await next()).toMatchObject({ id: 'stale', result: { ok: true } });
