@@ -250,27 +250,30 @@ it('resumes accepted pixels after a failed formal video, redraws a damaged entry
     ).stdout;
     expect(await decoded(resumed)).toEqual(await decoded(baseline));
 
-    // Real software encoder succeeds, but no user output is published when
-    // the mux fails. The next service restores the independently encoded track
-    // and mixes normally, rather than trusting a partial container.
-    // Invalidate the previous mixed copy or driver-c can simply borrow
-    // its audio without ever starting the muxer that we intend to interrupt.
+    // Both independently verified streams survive an interruption after
+    // mixing but before publishing. A new service only needs to attach them.
+    // Invalidate the previous edition so driver-c must produce an audio mix.
     const edition = path.join(cache, 'edition', 'silent.track');
     await writeFile(edition, 'unusable mix');
-    const originalMux = adapter.muxAudioMix.bind(adapter);
-    adapter.muxAudioMix = async () => { throw new Error('Simulated mux interruption'); };
+    const attach = vi.spyOn(adapter, 'attachVerifiedSoundtrack')
+      .mockRejectedValueOnce(new Error('Simulated mux interruption'));
     const muxFailed = path.join(root, 'mux-failed.mp4');
     await expect(makeService(undefined, 'driver-c').startFormalExport(input(muxFailed, 5), async () => {}).completion)
       .rejects.toThrow('Simulated mux interruption');
     await expect(readFile(muxFailed)).rejects.toMatchObject({ code: 'ENOENT' });
-    adapter.muxAudioMix = originalMux;
+    const remix = vi.spyOn(adapter, 'muxAudioMix')
+      .mockRejectedValue(new Error('Retained soundtrack must not be mixed again'));
     captures = [];
     windowStarts = 0;
     const trackResume = path.join(root, 'track-resumed.mp4');
     const withTrack = await makeService(undefined, 'driver-c').startFormalExport(input(trackResume, 6), async () => {}).completion;
     expect(withTrack).toMatchObject({ render: { reusedEncodedVideo: true, totalBytes: 0 } });
     expect(withTrack.exportStats).toMatchObject({ renderedFrames: 0, encodedReuseFrames: 12,
-      encoderInputFrames: 0, encoderInputBytes: 0, route: 'track', renderedByShot: { [shot.id]: 0 } });
+      encoderInputFrames: 0, encoderInputBytes: 0, route: 'track', soundtrack: 'reused', renderedByShot: { [shot.id]: 0 } });
+    expect(attach).toHaveBeenCalledTimes(2);
+    expect(remix).not.toHaveBeenCalled();
+    remix.mockRestore();
+    attach.mockRestore();
     expect(captures).toEqual([]);
     expect(windowStarts).toBe(0);
     expect(await decoded(trackResume)).toEqual(await decoded(baseline));

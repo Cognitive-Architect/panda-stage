@@ -141,6 +141,7 @@ export interface FullProbeMediaAdapter {
     signal?: AbortSignal,
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
+  renderFormalMp4Soundtrack?(plan: ExportAudioMixPlan, output: string, signal: AbortSignal): Promise<void>;
   muxAudioMix?(
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
@@ -1997,6 +1998,7 @@ export class ExportService {
         record.phase = 'muxing';
         this.emit(record);
         const source = path.join(jobDirectory, 'verified-soundtrack.mp4');
+        let retainedSoundtrackRejected = false;
         if (adapter.attachVerifiedSoundtrack && await currentEdition()?.restoreSoundtrack(source, signal)) {
           try {
             await adapter.attachVerifiedSoundtrack(silentVideoPath, source, finalOutputStagingPath, signal);
@@ -2009,12 +2011,47 @@ export class ExportService {
             this.throwIfCancelled(active);
             await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
             fallbacks.push('soundtrack');
+            retainedSoundtrackRejected = true;
           }
         }
         if (!reusedSoundtrack) {
-          await adapter.muxAudioMix!({
-            videoPath: silentVideoPath, audioMixPlan, outputPath: finalOutputStagingPath, overwrite: false,
-          }, signal);
+          let preparedSoundtrack: string | undefined;
+          const recovery = currentEdition();
+          if (!retainedSoundtrackRejected && recovery && cachePlan?.writable &&
+              adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
+            const mixed = path.join(jobDirectory, 'independent-soundtrack.m4a');
+            try {
+              await adapter.renderFormalMp4Soundtrack(audioMixPlan, mixed, signal);
+              mark('mixSoundtrackMs');
+              if (recovery === currentEdition() && await recovery.retainSoundtrack(mixed, signal)) {
+                preparedSoundtrack = mixed;
+              }
+              this.throwIfCancelled(active);
+            } catch {
+              this.throwIfCancelled(active);
+              fallbacks.push('independent-soundtrack');
+            }
+          }
+          if (preparedSoundtrack && adapter.attachVerifiedSoundtrack) {
+            // A packaging failure leaves the verified mix and picture in their
+            // private cache locations. No user output is touched before final probe.
+            await adapter.attachVerifiedSoundtrack(silentVideoPath, preparedSoundtrack, finalOutputStagingPath, signal);
+            try {
+              const probe = await adapter.probeVideo(finalOutputStagingPath, signal);
+              this.assertFormalProbeMatches(probe, settings, record.totalFrames, audioMixPlan);
+              restoredProbe = probe;
+            } catch {
+              this.throwIfCancelled(active);
+              await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
+              preparedSoundtrack = undefined;
+              fallbacks.push('independent-soundtrack');
+            }
+          }
+          if (!preparedSoundtrack) {
+            await adapter.muxAudioMix!({
+              videoPath: silentVideoPath, audioMixPlan, outputPath: finalOutputStagingPath, overwrite: false,
+            }, signal);
+          }
           mark('muxMs');
         }
         this.throwIfCancelled(active);

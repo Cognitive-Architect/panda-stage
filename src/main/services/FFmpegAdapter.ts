@@ -726,6 +726,19 @@ export class FFmpegAdapter {
     return { ...await this.renderAudioMix(request, videoPath, signal), videoPath };
   }
 
+  async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+    const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
+    if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.m4a') {
+      throw new Error('Formal MP4 soundtrack needs a non-empty mix and an M4A output.');
+    }
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
+    const probe = await this.probeAudioFile(outputPath, signal);
+    if (probe.codecName !== 'aac' || probe.sampleRate !== 48000 || !Number.isFinite(probe.durationSeconds) ||
+        Math.abs(probe.durationSeconds - plan.durationMs / 1000) > 0.08) {
+      throw new Error('The independent soundtrack does not match the formal audio clock.');
+    }
+  }
+
   async renderObservationSoundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
     const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
@@ -787,7 +800,7 @@ export class FFmpegAdapter {
     }
 
     let versionLine: string | null = null;
-    if (videoPath && audioInputs.length > 0) {
+    if ((videoPath || path.extname(outputPath).toLowerCase() === '.m4a') && audioInputs.length > 0) {
       const validation = path.extname(outputPath).toLowerCase() === '.webm'
         ? await this.validateWebmExecutable('libopus', signal) : await this.validateAudioMuxExecutable(signal);
       versionLine = validation.versionLine;
@@ -1867,7 +1880,9 @@ export class FFmpegAdapter {
     outputPath: string;
     overwrite: boolean;
   }): readonly string[] {
-    const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
+    const extension = path.extname(request.outputPath).toLowerCase();
+    const webm = extension === '.webm';
+    const aacOnly = !request.videoPath && extension === '.m4a';
     const args = [
       request.overwrite ? '-y' : '-n',
       '-hide_banner',
@@ -1957,9 +1972,9 @@ export class FFmpegAdapter {
       '-map',
       '[mixed]',
       '-c:a',
-      request.videoPath ? (webm ? 'libopus' : 'aac') : 'pcm_s16le',
+      aacOnly ? 'aac' : request.videoPath ? (webm ? 'libopus' : 'aac') : 'pcm_s16le',
       ...(request.exactStereo ? ['-ar', '48000', '-ac', '2'] : []),
-      ...(request.videoPath ? ['-b:a', '192k', ...(webm ? [] : ['-movflags', '+faststart'])] : []),
+      ...(request.videoPath || aacOnly ? ['-b:a', '192k', ...(webm ? [] : ['-movflags', '+faststart'])] : []),
       request.outputPath,
     );
     return args;
