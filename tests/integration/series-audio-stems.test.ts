@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -11,6 +12,7 @@ import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { ExportService } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { resolveMediaToolPaths } from '../../src/main/services/production-resources';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { QueuePageSchema } from '../../src/shared/export-queue';
@@ -51,8 +53,12 @@ it('writes isolated, clock-aligned native WAV stems and full mix without losing 
     decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
   }, { getCurrentProjectSnapshot: () => null });
   const renderer = { loadProbe: vi.fn(), loadFormal: vi.fn(), renderFrame: vi.fn(), cancelJob: () => false };
-  const tools = new FFmpegAdapter({ ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg',
-    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+  const require = createRequire(import.meta.url);
+  const tools = new FFmpegAdapter(resolveMediaToolPaths({
+    isPackaged: false,
+    resourcesPath: root,
+    resolvePackageJson: name => require.resolve(`${name}/package.json`),
+  }));
   const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'renders'), {
     inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
   }), tools);
@@ -122,7 +128,12 @@ it('writes isolated, clock-aligned native WAV stems and full mix without losing 
       expect(snapshot.mediaManifest.some(item => item.assetId === missing.id)).toBe(false);
     }
     for (const row of captured.items) await queue.command({ kind: 'resume', jobId: row.jobId });
-    await vi.waitFor(async () => expect((await get()).counts).toEqual({ completed: 5 }), { timeout: 30000, interval: 50 });
+    await vi.waitFor(async () => {
+      const results = await get();
+      expect(results.counts, JSON.stringify(results.items.map(row => ({
+        bus: row.series?.audioStem?.bus, state: row.state, reason: row.reason,
+      })))).toEqual({ completed: 5 });
+    }, { timeout: 30000, interval: 50 });
     expect(renderer.loadFormal).not.toHaveBeenCalled();
     const output = new Map<SeriesAudioBus, ReturnType<typeof wavSamples>>();
     for (const row of (await get()).items) {
@@ -174,7 +185,8 @@ it('writes isolated, clock-aligned native WAV stems and full mix without losing 
     const selectedStatus = async () => QueuePageSchema.parse(await service.command({ kind: 'status', batchId: selected.batchId }));
     await vi.waitFor(async () => {
       const found = (await selectedStatus()).items;
-      expect(found.find(row => row.series?.audioStem?.bus === 'mix')?.state).toBe('completed');
+      const mix = found.find(row => row.series?.audioStem?.bus === 'mix');
+      expect(mix?.state, mix?.reason).toBe('completed');
       expect(['failed', 'attention']).toContain(found.find(row => row.series?.audioStem?.bus === 'effects')?.state);
     }, { timeout: 10000 });
     expect((await readFile(blocked)).toString()).toBe('保持原始字节');
