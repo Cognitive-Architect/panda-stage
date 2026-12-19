@@ -43,7 +43,7 @@ type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
   followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; retained?: RehearsalDraft; combined?: true };
 
-type BatchRow = { id: string; label: string; operations?: Variant['operations']; cost: number; attempts: number;
+type BatchRow = { id: string; label: string; direction?: string; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
@@ -354,8 +354,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
-  const batchRow = ({ id, label, status, attempts, error }: BatchRow) =>
-    ({ id, label, status, attempts, ...(error && { error }) });
+  const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
+    ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
@@ -635,8 +635,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
-      const rows: BatchRow[] = action.variants.map(({ label, operations }) => ({
-        id: crypto.randomUUID(), label, operations, cost: BATCH_ROW_COST + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
+      const rows: BatchRow[] = action.variants.map(({ label, direction, operations }) => ({
+        id: crypto.randomUUID(), label, direction, operations, cost: BATCH_ROW_COST + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
         revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
@@ -718,6 +718,40 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (action.kind === 'batch-shortlist') {
+      if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
+      if (editor.current.revision !== set.revision) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
+      }
+      const limit = action.limit ?? 5;
+      const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
+      const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
+      const ready = set.batch.rows.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
+      const signatures = new Set<string>();
+      const directions = new Set<string>();
+      const firstByDirection = [], overflow = [];
+      let duplicates = 0, unchanged = 0;
+      for (const row of ready) {
+        const candidate = set.candidates.get(row.id);
+        if (!candidate?.changes.length) { unchanged++; continue; }
+        // Decide only on stored native differences; never instantiate a Project or request pixels.
+        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
+          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
+        const signature = bytesToHex(sha256(JSON.stringify(ordered)));
+        if (signatures.has(signature)) { duplicates++; continue; }
+        signatures.add(signature);
+        const entry = { id: row.id, label: row.label, version: candidate.version, ...(row.direction && { direction: row.direction }) };
+        if (!row.direction || directions.has(row.direction)) {
+          if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
+        } else {
+          directions.add(row.direction);
+          if (firstByDirection.length < limit) firstByDirection.push({ ...entry, reason:
+            row.direction && preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+        }
+      }
+      return result({ status: 'batch-shortlist', ...batchProgress(set), basis: 'declared-direction-and-exact-native-delta',
+        duplicates, unchanged, recommendations: [...firstByDirection, ...overflow].slice(0, limit) });
+    }
     if (action.kind === 'batch-status' || action.kind === 'batch-advance') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
       if (action.kind === 'batch-status') {

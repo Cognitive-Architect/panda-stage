@@ -694,6 +694,44 @@ it('prepares 100 ordinary-image variations in one bounded set and resolves only 
   run({ kind: 'release', setId: planId });
 });
 
+it('shortlists prepared batch directions without rendering, repeating an exact edit or discarding other rows', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-batch-shortlist.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw new Error('Shortlisting must not render.'); });
+  const setId = randomUUID(), expectedRevision = initial.revision;
+  const variant = (label: string, direction: string | undefined, value: number, layerId: string = IDS.layerAsset) => ({ label, direction, operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': value } },
+  }] });
+  expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '五种表演方向', shotIds: [IDS.shot],
+    variants: [variant('未标方向', undefined, 5), variant('横向重复未标', undefined, 10), variant('横一', '横移', 10), variant('换名不换戏', '另名', 10), variant('横二', '横移', 20),
+      variant('纵向节奏', '停顿', 30), variant('无法准备', '失败版', 40, randomUUID()), variant('未准备', '待生成', 50)] }))
+    .toMatchObject({ ok: true, data: { pending: 8 } });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw new Error(page.message);
+  const [untagged, untaggedDuplicate, first, duplicate, alternate, pause, failed] = (page.data.rows as { id: string }[]).map(row => row.id);
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [untagged, untaggedDuplicate, first, duplicate, alternate, pause, failed] }))
+    .toMatchObject({ ok: true, data: { ready: 6, failed: 1, pending: 1 } });
+  const select = { kind: 'batch-shortlist', setId, preferredDirections: ['停顿'] };
+  expect(run({ ...select, limit: 2 })).toMatchObject({ ok: true, data: {
+    basis: 'declared-direction-and-exact-native-delta', ready: 6, duplicates: 2, failed: 1, pending: 1,
+    recommendations: [
+      { id: pause, direction: '停顿', reason: 'preferred-direction' }, { id: first, direction: '横移', reason: 'distinct-direction' },
+    ],
+  } });
+  expect(run({ ...select, limit: 4 })).toMatchObject({ ok: true, data: {
+    recommendations: [{ id: pause }, { id: first }, { id: alternate, reason: 'remaining-unique' }, { id: untagged, reason: 'remaining-unique' }],
+  } });
+  expect(run({ kind: 'batch-status', setId })).toMatchObject({ ok: true, data: { ready: 6, failed: 1, pending: 1 } });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  run({ kind: 'release', setId });
+});
+
 it('keeps director-locked paths unchanged across batch generation, derivation and application', () => {
   const project = buildProject();
   editorProjectStore.open('flash-locked-batch.pandastage', project);

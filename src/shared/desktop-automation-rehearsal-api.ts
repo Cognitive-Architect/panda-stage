@@ -217,6 +217,7 @@ export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSou
 
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
+  const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
@@ -224,11 +225,14 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
-      variants: z.array(variant).min(1),
+      variants: z.array(variant.extend({ direction: direction.optional() })).min(1),
       lockedPaths: z.array(z.array(RehearsalSelectorSchema).min(3).max(32)).min(1).max(32).optional(),
       autoAdvance: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
+    z.strictObject({ kind: z.literal('batch-shortlist'), setId: z.uuid(),
+      limit: z.int().min(1).max(5).optional(),
+      preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional() }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
       retryFailed: z.literal(true).optional() }),
