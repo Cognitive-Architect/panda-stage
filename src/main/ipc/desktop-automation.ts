@@ -12,7 +12,7 @@ import { RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObser
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
-import { createDirectorReviewStore, directorReviewLocators } from './desktop-automation-director';
+import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -2312,6 +2312,12 @@ export async function startDesktopAutomation(options: {
               dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
               return;
             }
+            if (action.kind === 'detail' && action.receiptMode === 'brief') {
+              reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
+                nextAction: { kind: 'detail', reviewId: receipt.id },
+              } });
+              return;
+            }
             const comparisonJobId = action.comparisonJobId;
             const capture = receipt.capture;
             const evidenceScope = capture?.sessionId === sessionId ? {
@@ -2343,6 +2349,16 @@ export async function startDesktopAutomation(options: {
               ? options.frameObservation?.reviewComparison(comparisonJobId, evidenceScope) : undefined;
             const answer = (still?: Awaited<ReturnType<typeof directorReviews.readStill>>) =>
               reply({ ok: true, data: { receipt,
+                ...((action.receiptMode === 'detailed' || action.receiptMode === 'diagnostic') && {
+                  receiptMode: action.receiptMode, summary: summarizeDirectorReview(receipt), changeCounts: countDirectorChanges(receipt),
+                }),
+                ...(action.receiptMode === 'diagnostic' && { evidenceChecks: {
+                  capture: !capture ? 'not-recorded' : evidenceScope ? 'recorded-current-session' : 'recorded-other-session',
+                  comparison: !comparisonJobId ? 'not-requested' : !evidenceScope ? 'capture-unbound'
+                    : !options.frameObservation ? 'service-unavailable' : comparison ? 'found' : 'unavailable-or-out-of-scope',
+                  retainedStill: !action.includeRetainedStill ? 'not-requested' : !still ? 'unavailable'
+                    : still.evidence ? 'verified' : 'legacy-unbound',
+                } }),
                 locators: directorReviewLocators(receipt).map(locator => ({ ...locator,
                   navigation: { name: 'navigate', session: command.session, shotId: locator.shotId,
                     ...(locator.layerId ? { layerId: locator.layerId } : {}),

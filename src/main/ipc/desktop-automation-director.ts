@@ -31,6 +31,25 @@ function validatedPng(bytes: Uint8Array): string {
 const sha256 = (input: string | Uint8Array) => createHash('sha256').update(input).digest('hex');
 const digestReceipt = (receipt: DirectorReceipt) => sha256(JSON.stringify(DirectorReceiptSchema.parse(receipt)));
 
+export function summarizeDirectorReview(receipt: DirectorReceipt) {
+  const { id: reviewId, title, shotIds, revisionOf, changes } = receipt;
+  return { reviewId, title, shotIds, changeCount: changes.length, ...(revisionOf && { revisionOf }) };
+}
+
+export function countDirectorChanges(receipt: DirectorReceipt) {
+  const shots = new Map<string, number>();
+  const shared = new Map<string, number>();
+  for (const { path: [root, owner] } of receipt.changes) {
+    if (!root || !('field' in root)) continue; // Already validated at the store boundary.
+    if (root.field === 'shots' && owner && 'id' in owner) shots.set(owner.id, (shots.get(owner.id) ?? 0) + 1);
+    else shared.set(root.field, (shared.get(root.field) ?? 0) + 1);
+  }
+  return {
+    byShot: [...shots].map(([shotId, changeCount]) => ({ shotId, changeCount })),
+    shared: [...shared].map(([field, changeCount]) => ({ field, changeCount })),
+  };
+}
+
 export function directorReviewLocators(receipt: DirectorReceipt) {
   const keys = new Set<string>();
   return receipt.changes.flatMap(change => {

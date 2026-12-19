@@ -175,6 +175,31 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2',
       capture: { sessionId: state.session.sessionId, beforeRevision: expect.any(Number), afterRevision: chosen.revision },
     }, observationStatus: 'not-retained' });
+    const inspectDetail = (receiptMode: 'brief' | 'standard' | 'detailed' | 'diagnostic', comparisonId?: string) =>
+      run('director.review', { session: state.session, expectedRevision: state.revision,
+        action: { kind: 'detail', reviewId: chosen.directorReviewId, receiptMode,
+          ...(comparisonId && { comparisonJobId: comparisonId }) },
+      }).then(reply => reply.data);
+    const brief = await inspectDetail('brief');
+    expect(brief).toEqual({
+      receiptMode: 'brief',
+      summary: { reviewId: chosen.directorReviewId, title: '意见 2',
+        shotIds: [third.id], changeCount: details.receipt.changes.length },
+      nextAction: { kind: 'detail', reviewId: chosen.directorReviewId },
+    });
+    expect(JSON.stringify(brief).length).toBeLessThan(JSON.stringify(details).length);
+    expect(await inspectDetail('standard')).toEqual(details);
+    const detailed = await inspectDetail('detailed');
+    expect(detailed).toMatchObject({
+      receipt: details.receipt, locators: details.locators, receiptMode: 'detailed',
+      summary: { reviewId: chosen.directorReviewId, changeCount: expect.any(Number) },
+      changeCounts: { byShot: [{ shotId: third.id, changeCount: details.receipt.changes.length }], shared: [] },
+    });
+    const diagnostics = await inspectDetail('diagnostic', randomUUID());
+    expect(diagnostics).toMatchObject({ receiptMode: 'diagnostic', changeCounts: detailed.changeCounts,
+      observationStatus: 'unavailable',
+      evidenceChecks: { capture: 'recorded-current-session', comparison: 'unavailable-or-out-of-scope', retainedStill: 'not-requested' } });
+    await expect(inspectDetail('brief', comparisonJobId)).rejects.toThrow(/invalid parameters/i);
     const mark = details.locators.find((locator: { layerId?: string; timeMs?: number }) => locator.layerId === layer.id && locator.timeMs === 500);
     expect(mark).toMatchObject({ shotId: third.id, layerId: layer.id, timeMs: 500, tracks: expect.any(Array) });
     const { name: name_, ...navigation } = mark.navigation;
@@ -193,6 +218,16 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const reviewRoot = path.join(dir, 'director-review');
     const retainedFile = path.join(reviewRoot, (await readdir(reviewRoot))[0]!, chosen.directorReviewId + '.json.still');
     const substituted = JSON.parse(await readFile(retainedFile, 'utf8'));
+    const inspectStill = () => run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'detail', reviewId: chosen.directorReviewId, includeRetainedStill: true, receiptMode: 'diagnostic' },
+    }).then(reply => reply.data);
+    expect(await inspectStill()).toMatchObject({ evidenceChecks: { retainedStill: 'verified' } });
+    const legacy = { ...substituted };
+    delete legacy.evidence;
+    await writeFile(retainedFile, JSON.stringify(legacy));
+    expect(await inspectStill()).toMatchObject({
+      evidenceChecks: { retainedStill: 'legacy-unbound' }, observationStatus: 'retained-still',
+    });
     substituted.beforePng = afterBytes.toString('base64');
     await writeFile(retainedFile, JSON.stringify(substituted));
     const missingStill = (await run('director.review', { session: state.session, expectedRevision: state.revision,

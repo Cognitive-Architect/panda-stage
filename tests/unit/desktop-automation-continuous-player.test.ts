@@ -2,11 +2,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { Window } from 'happy-dom';
+import { Window, type HTMLInputElement, type HTMLSelectElement, type HTMLAudioElement } from 'happy-dom';
 import { expect, it, vi } from 'vitest';
 import { writeContinuousComparison } from '../../src/main/ipc/desktop-automation-continuous-observation';
 
-it('coalesces a fast scrub and pins the exact released frame in every lane', async () => {
+it('coalesces a fast scrub and pins the exact released frame on the shared clock', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
