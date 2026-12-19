@@ -83,7 +83,11 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     const asset = audioAssets.get(id);
     if (!asset) return id; // Keep unresolved legacy references conservative.
     const analysis = candidate.dialogueSilence?.[id];
-    const intervals = analysis && analysis.sha256 === asset.sha256 ? analysis.intervals : [];
+    // A stale or unverifiable silence map cannot establish visual equivalence
+    // with an unanalysed dub. Keep this uncertainty local to its voice clip.
+    const intervals = analysis && analysis.sha256 !== asset.sha256
+      ? { unverified: analysis, id, assetHash: asset.sha256 }
+      : analysis?.intervals ?? [];
     const key = digest([asset.durationMs, intervals]);
     voicePictures.set(id, key);
     return key;

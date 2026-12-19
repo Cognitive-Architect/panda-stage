@@ -986,7 +986,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const versions = [...candidate.retained.images ?? [], ...candidate.retained.audio ?? []].filter(image => used.has(image.id) && current.get(image.id) !== image.sha256).map(image => image.id);
       for (const source of candidate.retained.imageLayerSources ?? []) {
         const actual = editor.current.project.shots.find(shot => shot.id === source.shotId)?.layers.find(layer => layer.id === source.layerId)?.source;
-        if (actual?.kind !== 'asset' || actual.assetId !== source.assetId) versions.push(source.assetId);
+        // The retained manifest describes the preview. Before adoption a replaced
+        // layer must still use the original, not the image we are about to apply.
+        const binding = candidate.batchArtworkBindings?.find(({ layerId, version }) =>
+          layerId === source.layerId && version.shotId === source.shotId && version.after.id === source.assetId);
+        const original = binding?.version.before;
+        const expectedId = original?.id ?? source.assetId;
+        if (actual?.kind !== 'asset' || actual.assetId !== expectedId ||
+            (original && current.get(expectedId) !== original.sha256)) versions.push(source.assetId);
       }
       return [...new Set(versions)];
     }

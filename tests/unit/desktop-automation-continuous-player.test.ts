@@ -4,7 +4,7 @@ import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { Window, type HTMLInputElement, type HTMLSelectElement, type HTMLAudioElement, type HTMLImageElement } from 'happy-dom';
 import { expect, it, vi } from 'vitest';
-import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
+import { parseRehearsalPlaybackTail, type RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import { writeContinuousComparison } from '../../src/main/ipc/desktop-automation-continuous-observation';
 
 async function withComparisonPlayer(test: (player: {
@@ -14,7 +14,7 @@ async function withComparisonPlayer(test: (player: {
   receiveTail: (update: RehearsalPlaybackTail | null) => void;
   decodeBoundary: (count?: number, error?: boolean) => void;
   overlayDraws: { source: string | null; alpha: number }[];
-}) => void | Promise<void>, pictured = false, opening = false, silentOpening = false) {
+}) => void | Promise<void>, pictured = false, opening = false, silentOpening = false, follow = false) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
@@ -26,7 +26,7 @@ async function withComparisonPlayer(test: (player: {
       { label: '原版', frames: frames('original') },
       { label: '候选', frames: frames('candidate'), audioPath: silentOpening ? undefined : path.join(directory, 'audition.wav'),
         ...(pictured && { alignment: { alignedFrames: [{ frameIndex: 23, timeMs: 958, deltaMs: 125 }], unmatchedReference: [], unmatchedCandidate: [] } }) },
-      { label: '第二候选', frames: frames('alternate'), audioPath: silentOpening ? undefined : path.join(directory, 'alternate.wav') },
+      { label: '第二候选', follow, frames: frames('alternate'), audioPath: silentOpening ? undefined : path.join(directory, 'alternate.wav') },
     ], () => undefined, undefined, undefined, opening ? { endFrame: 29 } : undefined);
     const html = await readFile(file, 'utf8');
     const doc = view.document;
@@ -95,7 +95,7 @@ async function withComparisonPlayer(test: (player: {
       status: () => doc.querySelector('#audio-status')!.textContent,
       playLabel: () => doc.querySelector('#play')!.textContent,
       receiveTail: update => { if (!handler) throw new Error('No growing player.'); handler(update); },
-      decodeBoundary: (count = 3, error = false) => {
+      decodeBoundary: (count = 6, error = false) => {
         for (const image of pendingImages.filter(row => row.hasAttribute('src') && !readyImages.has(row)).slice(0, count)) {
           if (!error) readyImages.add(image);
           const event = new view.Event(error ? 'error' : 'load');
@@ -393,6 +393,53 @@ const growth: RehearsalPlaybackTail = {
   })),
 };
 
+it('validates intermediate and final deliveries before exposing the update to the player', () => {
+  const middle = { ...growth, more: true, lanes: growth.lanes.map(lane => ({ ...lane, audioSrc: null })) };
+  expect(parseRehearsalPlaybackTail(middle)).toEqual(middle);
+  expect(parseRehearsalPlaybackTail(growth)).toEqual(growth);
+  for (const malformed of [{}, { ...growth, lanes: [{ audioSrc: null }] }, { ...growth, extra: true }]) {
+    expect(parseRehearsalPlaybackTail(malformed)).toBeNull();
+  }
+});
+
+it('reports a missing tracking region only in a lane that requested tracking', () =>
+  withComparisonPlayer(({ view }) => {
+    const doc = view.document;
+    expect(doc.querySelectorAll('canvas[aria-label="跟拍区域"]')).toHaveLength(3);
+    const messages = [...doc.querySelectorAll('#lanes section p')].map(row => row.textContent);
+    expect(messages).toEqual(['', '', '未定位跟拍区域，保留原景']);
+  }, true, false, false, true));
+
+it('retains the opening if the last tracked crop fails even with no sound', () =>
+  withComparisonPlayer(({ seek, play, frame, advance, receiveTail, decodeBoundary }) => {
+    play();
+    advance(380);
+    receiveTail({ ...growth, lanes: growth.lanes.map(row => ({ ...row, audioSrc: null })) });
+    decodeBoundary(5);
+    expect(seek.max).toBe('7');
+    decodeBoundary(1, true);
+    expect(frame()).toBe('F27');
+    expect(seek.max).toBe('7');
+  }, false, true, true, true));
+
+it.each(['ready', 'error'])('stops at the common frame when a later image is delayed: %s', outcome =>
+  withComparisonPlayer(({ view, seek, play, frame, advance, receiveTail, decodeBoundary }) => {
+    play();
+    advance(380);
+    receiveTail({ ...growth, lanes: growth.lanes.map(row => ({ ...row, audioSrc: null })) });
+    // The first two lanes finish both frames before the third even starts.
+    decodeBoundary(4);
+    expect(seek.max).toBe('7');
+    decodeBoundary(1);
+    advance(100);
+    expect(seek.max).toBe('8');
+    expect(frame()).toBe('F28');
+    decodeBoundary(1, outcome === 'error');
+    expect(frame()).toBe(outcome === 'ready' ? 'F29' : 'F28');
+    expect(seek.max).toBe(outcome === 'ready' ? '9' : '8');
+    expect(view.document.querySelectorAll('canvas[aria-label="原景"][hidden]')).toHaveLength(0);
+  }, false, true, true));
+
 it('holds at the verified opening end and continues into the same selected soundtrack on its original clock', () =>
   withComparisonPlayer(async ({ view, seek, listen, audio, play, frame, status, advance, receiveTail, decodeBoundary }) => {
     vi.spyOn(audio, 'play').mockResolvedValue();
@@ -412,7 +459,7 @@ it('holds at the verified opening end and continues into the same selected sound
     expect(audio.getAttribute('src')).toBe('audition.wav');
     expect(status()).toBe('正在补齐后续画格…');
     receiveTail(growth);
-    decodeBoundary(2);
+    decodeBoundary(5);
     expect(seek.max).toBe('7');
     expect(frame()).toBe('F27');
     expect(audio.getAttribute('src')).toBe('audition.wav');

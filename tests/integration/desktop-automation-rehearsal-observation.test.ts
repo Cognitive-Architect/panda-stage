@@ -348,6 +348,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(continuous.candidates[0].frames[1].region).toBeNull();
     const playback = await readFile(continuous.playbackPath, 'utf8');
     expect(playback).toContain('连续排练对照');
+    expect([...playback.matchAll(/"follow":(true|false)/gu)].map(match => match[1]))
+      .toEqual(['true', 'false', 'false', 'false', 'false']);
     expect(playback).toContain('审片疑点 · 成像与听感仍需人工核对');
     expect(playback).toContain('<option value="aligned">落脚对齐</option>');
     expect(playback).toContain('参考原片');
@@ -454,6 +456,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     let prefixAfterAudioLoss: ReturnType<typeof observation.inspect> | undefined;
     let openedPartialPrefix: ReturnType<typeof observation.controls> | undefined;
     let openedMutedPrefix: ReturnType<typeof observation.controls> | undefined;
+    let partialTail: Promise<RehearsalPlaybackTail | null> | undefined;
+    let mutedTail: Promise<RehearsalPlaybackTail | null> | undefined;
     let firstPrefixAudioDuration: number | undefined;
     onRenderedTime = async () => {
       if (renderedTimes.length === workBeforePriority + 5) {
@@ -498,11 +502,15 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
           if (!openedPartialPrefix.ok) throw new Error('Expected a partial player.');
           await unlink(openedPartialPrefix.data.playbackPath as string);
           openedPartialPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+          if (!openedPartialPrefix.ok) throw new Error('Expected a regenerated partial player.');
+          partialTail = observation.playbackTail(prioritized.jobId, root, session, revision, openedPartialPrefix.data.playbackPath as string)?.();
           for (const source of audioSources.slice(0, -1)) {
             await unlink(path.resolve(path.dirname(file), decodeURIComponent(source[1]!)));
           }
           prefixAfterAudioLoss = observation.inspect({ name: 'job.status', jobId: prioritized.jobId });
           openedMutedPrefix = observation.controls(prioritized.jobId, root, session, revision, 'open');
+          if (!openedMutedPrefix.ok) throw new Error('Expected a silent player.');
+          mutedTail = observation.playbackTail(prioritized.jobId, root, session, revision, openedMutedPrefix.data.playbackPath as string)?.();
         }
       }
     };
@@ -535,6 +543,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       else expect(row.audioSrc).toBeNull();
     }
     if (testAudio) {
+      const partial = await partialTail, muted = await mutedTail;
+      expect(partial?.lanes.map(lane => lane.audioSrc)).toEqual([expect.any(String), expect.any(String), expect.any(String), null]);
+      expect(muted?.lanes.map(lane => lane.audioSrc)).toEqual(prioritized.candidateIds.map(() => null));
+      for (const receipt of [partial, muted]) {
+        expect(receipt?.lanes.map(lane => lane.frames.at(-1)?.frameIndex)).toEqual(prioritized.candidateIds.map(() => 34));
+      }
       expect(firstPrefixAudioDuration).toBeCloseTo(12 / project.fps, 2);
       if (!openedPartialPrefix?.ok) throw new Error('Healthy tracks must remain playable.');
       expect(openedPartialPrefix.data).not.toHaveProperty('prefixAudioUnavailable');

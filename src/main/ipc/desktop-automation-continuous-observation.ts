@@ -38,7 +38,7 @@ type ReferenceFrame = { frameIndex: number; sourceTimeMs: number; deltaMs: numbe
 type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readonly (ReferenceFrame | null)[];
   region?: { x: number; y: number; width: number; height: number } };
 
-type ComparisonCandidates = readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
+type ComparisonCandidates = readonly { label: string; follow?: boolean; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
 
 export async function writeContinuousComparison(directory: string, fps: number,
   candidates: ComparisonCandidates,
@@ -68,6 +68,7 @@ export function comparisonHtml(directory: string, fps: number, candidates: Compa
   const relative = (file: string | null | undefined) =>
     file ? relativePlaybackSource(directory, file) : null;
   const data = JSON.stringify(candidates.map(candidate => ({
+    follow: candidate.follow ?? candidate.frames.some(frame => !!frame.region),
     label: candidate.label, alignment: candidate.alignment, audioSrc: relative(candidate.audioPath), audioError: candidate.audioError, audit: candidate.audit,
     frames: candidate.frames.map(frame => ({
       frameIndex: frame.frameIndex,
@@ -126,7 +127,7 @@ if(referenceSection){
 }
 const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
-  title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','脚部');
+  title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','跟拍区域');
   section.append(title,overall,foot,status); lanes.append(section);
   if(candidate.audit){
     const audit=create('details'), heading=create('summary');
@@ -161,7 +162,7 @@ const columns=candidates.map(candidate=>{
     }
     section.append(audit);
   }
-  return {overall,foot,status,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
+  return {overall,foot,status,follow:candidate.follow,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
     const image=row.src ? new Image() : null;
     return {...row,image};
   })};
@@ -227,22 +228,22 @@ function render(){
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
-  for(const {overall,foot,status,frames,alignment} of columns){
+  for(const {overall,foot,status,frames,alignment,follow} of columns){
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if(row.appendBoundary || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
+      if(row.appended || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
     }
     const row=wanted, img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
     overall.hidden=!available; foot.hidden=!available||!row.region||full.checked;
-    status.textContent=available ? (row.region||full.checked?'':'未定位脚部，保留原景') : row?.src?'正在读取画格或画格不可用':'画格缺失';
+    status.textContent=available ? (!follow||row.region||full.checked?'':'未定位跟拍区域，保留原景') : row?.src?'正在读取画格或画格不可用':'画格缺失';
     if(alignedView()) status.textContent=mapped?
-      'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(available?'':' · '+status.textContent):
-      '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(available?'':' · '+status.textContent);
+      'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(status.textContent?' · '+status.textContent:''):
+      '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(status.textContent?' · '+status.textContent:'');
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
   renderOverlay();
@@ -426,7 +427,7 @@ function receiveTail(update){
     opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
   };
   const boundary=columns[0].frames.at(-1).frameIndex;
-  const additional=update?.lanes[0]?.frames.length??0;
+  const additional=update?.lanes?.[0]?.frames?.length??0;
   if(!additional||update.afterFrame!==boundary||update.lanes.length!==columns.length||
       ((update.more||length>openingLength)&&(candidates.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc)))||
       update.lanes.some(lane=>lane.frames.length!==additional||
@@ -434,39 +435,49 @@ function receiveTail(update){
     failTail();return;
   }
   decodingTail=true;
-  const rows=update.lanes.map(lane=>lane.frames.map((row,i)=>({...row,image:new Image(),appendBoundary:i===0})));
-  const first=rows.map(lane=>lane[0]);
-  let remaining=first.length;
-  function publishTail(){
-    awaitingTail=update.more===true;
-    decodingTail=false;
+  const rows=update.lanes.map(lane=>lane.frames.map(row=>({...row,image:new Image(),appended:true})));
+  const remaining=Array(additional).fill(columns.length);
+  const wholeTail=candidates.some(lane=>lane.follow||lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc);
+  let published=0;
+  function publishReady(){
+    let end=published;
+    while(remaining[end]===0)end++;
+    // Audio and tracked crops switch as a full interval. Only plain silent
+    // comparisons may advance through a partially decoded packet.
+    if(end===published||(wholeTail&&end<additional))return;
+    decodingTail=end<additional;
+    awaitingTail=decodingTail||update.more===true;
     for(const [i,column] of columns.entries()){
-      for(const row of rows[i])row.image.onload=row.image.onerror=render;
-      column.frames.push(...rows[i]);
+      const ready=rows[i].slice(published,end);
+      for(const row of ready)row.image.onload=row.image.onerror=render;
+      column.frames.push(...ready);
     }
-    if(!update.more)tailAudio=update.lanes;
+    if(!awaitingTail)tailAudio=update.lanes;
     const oldLength=length;
-    length+=additional;seek.max=String(length-1);
+    length+=end-published;published=end;seek.max=String(length-1);
     if(!explicitLoopEnd)loopEnd=length-1;
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
     if(heldAtFrontier){
       heldAtFrontier=false;index=oldLength;render();syncAudio();
     }else render();
     renderLoop();
+    if(decodingTail)return;
     const next=queuedTail;queuedTail=undefined;
     if(next&&awaitingTail)receiveTail(next.update);
   }
-  // File ownership was checked in Main. The playback boundary also waits
-  // for one real decoded frame in every lane, not just a readable filename.
   const invalidImage=()=>{
     if(!awaitingTail)return;
-    for(const row of first){row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');}
+    queuedTail=undefined;
+    for(const lane of rows)for(const row of lane.slice(published)){
+      row.image.onload=row.image.onerror=null;row.image.removeAttribute('src');
+    }
     failTail();
   };
-  for(const row of first){
+  for(const lane of rows)for(const [position,row] of lane.entries()){
     row.image.onload=()=>{
       if(!row.image.naturalWidth||!row.image.naturalHeight){invalidImage();return;}
-      if(--remaining===0&&awaitingTail)publishTail();
+      row.image.onload=null;
+      if(--remaining[position]===0)publishReady();
     };
     row.image.onerror=invalidImage;
     row.image.src=row.src;

@@ -53,7 +53,7 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         if (observedLayers.length === 1) await held;
         const data = new Uint8Array(captured.width * captured.height * 4);
         const x = layerIds.includes(torso.id) ? 0 : (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
-        data[4 * x + 3] = 255;
+        if (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83) data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
           pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
       },
@@ -93,15 +93,30 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     expect(observations.request({ ...cmd, samples: { kind: 'times', timesMs: [42] } }, root)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     const frontBackground = { ...project, shots: [{ ...project.shots[0]!, backgroundLayerId: front.id }] };
     snapshot = { ...snapshot, revision: 3, project: frontBackground };
-    expect(observations.request({ ...cmd, jobId: randomUUID(), expectedRevision: 3 }, root)).toMatchObject({
+    const unsupported = { ...cmd, jobId: randomUUID(), expectedRevision: 3 };
+    const receipt = observations.request(unsupported, root);
+    expect(receipt).toMatchObject({
       ok: true, data: { status: 'unknown', measuredSamples: 0 },
     });
+    expect(observations.has(unsupported.jobId)).toBe(true);
+    expect(observations.inspect({ name: 'job.status', jobId: unsupported.jobId })).toEqual(receipt);
+    expect(observations.request(unsupported, root)).toEqual(receipt);
+    expect(observations.request({ ...unsupported, samples: { kind: 'times', timesMs: [42] } }, root))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     snapshot = { ...snapshot, revision: 3, project: base };
     expect(observations.request({ ...cmd, jobId: randomUUID(), expectedRevision: 3 }, root)).toMatchObject({
       ok: true, data: { status: 'unknown', measuredSamples: 0, peakAmongMeasuredSamples: null,
         frameSamples: [{ shotTimeMs: 0, status: 'unknown' }, { shotTimeMs: 42, status: 'unknown' }] },
     });
     expect(observedLayers).toHaveLength(6);
+    snapshot = { ...snapshot, revision: 4, project };
+    const emptyId = randomUUID();
+    observations.request({ ...cmd, jobId: emptyId, expectedRevision: 4, samples: { kind: 'times', timesMs: [0, 83] } }, root);
+    await observations.whenSettled(emptyId);
+    expect(observations.inspect({ name: 'job.status', jobId: emptyId })).toMatchObject({ ok: true, data: {
+      status: 'partial', measuredSamples: 1, peakAmongMeasuredSamples: { shotTimeMs: 0 },
+      frameSamples: [{ status: 'measured' }, { status: 'unknown', tipPixels: 0, torsoPixels: 1, outsideTorsoPixels: null }],
+    } });
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });

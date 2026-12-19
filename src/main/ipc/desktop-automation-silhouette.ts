@@ -106,6 +106,6 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
   const protrusion = bounds ? tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
-  return { tipPixels, torsoPixels, outsideTorsoPixels: torsoPixels ? outsideTorsoPixels : null,
+  return { tipPixels, torsoPixels, outsideTorsoPixels: tipPixels && torsoPixels ? outsideTorsoPixels : null,
     visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null, ...protrusion };
 }

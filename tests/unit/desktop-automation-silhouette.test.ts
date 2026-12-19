@@ -26,7 +26,7 @@ it('measures the farthest tip pixel to the nearest real torso pixel, including a
 it('reports no protrusion when the tip is inside, and unknown if either contour is absent', () => {
   const point = png([[1, 1]]);
   const empty = png([]);
-  expect(measureSilhouetteAlpha(width, height, point, point, empty, true)).toMatchObject({ protrusionPx: 0, farthestTipPixel: null });
-  expect(measureSilhouetteAlpha(width, height, point, empty, empty, true)).toMatchObject({ protrusionPx: null, farthestTipPixel: null });
-  expect(measureSilhouetteAlpha(width, height, empty, point, empty, true)).toMatchObject({ protrusionPx: null, farthestTipPixel: null });
+  expect(measureSilhouetteAlpha(width, height, point, point, empty, true)).toMatchObject({ outsideTorsoPixels: 0, protrusionPx: 0, farthestTipPixel: null });
+  expect(measureSilhouetteAlpha(width, height, point, empty, empty, true)).toMatchObject({ outsideTorsoPixels: null, protrusionPx: null, farthestTipPixel: null });
+  expect(measureSilhouetteAlpha(width, height, empty, point, empty, true)).toMatchObject({ outsideTorsoPixels: null, protrusionPx: null, farthestTipPixel: null });
 });

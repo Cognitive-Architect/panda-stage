@@ -230,6 +230,13 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(initial.project);
 
+    const fullDraft = await wire({ kind: 'resume', draftId: combined.data.candidate.id });
+    expect(await wire({ kind: 'confirm', setId: fullDraft.data.setId, candidateId: fullDraft.data.candidate.id }))
+      .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true, directorReviewStatus: 'recorded' } });
+    expect(editor.getSnapshot()!.project.shots[0]).toEqual(composed);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(initial.project);
+
     const resumed = await wire({ kind: 'resume', draftId: combined.data.candidate.id });
     expect(resumed).toMatchObject({ ok: true, data: { status: 'resumed', setId: expect.any(String) } });
     const resumedId = resumed.data.setId, resumedCandidate = resumed.data.candidate.id;
