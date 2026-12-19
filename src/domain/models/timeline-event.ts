@@ -97,6 +97,7 @@ const ExpressionEventV22Schema = z
   .object({
     ...TimelineEventBaseShape,
     type: z.literal('expression'),
+    switchClock: z.literal('frame').optional(),
     expressionId: IdSchema,
     localControllerBakeId: IdSchema.optional(),
   })
@@ -115,6 +116,7 @@ const VisibilityEventV22Schema = z
   .object({
     ...TimelineEventBaseShape,
     type: z.literal('visibility'),
+    switchClock: z.literal('frame').optional(),
     visible: z.boolean(),
   })
   .strict();

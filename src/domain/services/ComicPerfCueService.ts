@@ -43,8 +43,8 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
     if (target.kind === 'expression') {
       if (!restore.currentExpressionId) throw new Error('原表情未能独立恢复；请改用单独图层的显隐演法。');
       // Reuse the formal Expression service, including expression ownership.
-      next = upsertExpressionEventAtTime(next, shotId, layer.id, target.expressionId, startMs, createId);
-      next = upsertExpressionEventAtTime(next, shotId, layer.id, restore.currentExpressionId, endMs, createId);
+      next = upsertExpressionEventAtTime(next, shotId, layer.id, target.expressionId, startMs, createId, 'frame');
+      next = upsertExpressionEventAtTime(next, shotId, layer.id, restore.currentExpressionId, endMs, createId, 'frame');
       if (stateAt(next, startMs)?.currentExpressionId !== target.expressionId ||
           stateAt(next, endMs)?.currentExpressionId !== restore.currentExpressionId)
         throw new Error('正式采样未能精确切入与恢复该表情。');
@@ -56,7 +56,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
         shot.effectCues?.some(effect => effect.layerIds.includes(layer.id) || effect.anchorLayerId === layer.id || effect.sourceLayerId === layer.id))
         throw new Error('显隐演法只接收独立普通图片，不改动角色、遮罩、附属物或联动。');
       const event = (timeMs: number, visible: boolean): TimelineEvent => ({
-        id: createId(), type: 'visibility', layerId: layer.id, startMs: timeMs, endMs: timeMs, visible,
+        id: createId(), type: 'visibility', switchClock: 'frame', layerId: layer.id, startMs: timeMs, endMs: timeMs, visible,
       });
       next = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
         ...row, timelineEvents: [...row.timelineEvents, event(startMs, target.visible), event(endMs, restore.visible)],

@@ -689,7 +689,7 @@ export function evaluateLayerPreTrackState(
     ? graphicFrameTimeMs ?? timeMs
     : timeMs;
   // A floor-rounded export sample can be 1 ms before its authored frame.
-  // Only discrete switches use that frame boundary. Motion keeps its original clock.
+  // Only explicit frame cues opt in. A millisecond edit can land at the same timestamp.
   const switchTimeMs = discreteSwitchTime(graphicTimeMs, graphicFrameTimeMs, shot.durationMs);
   const resolvedTimeLink = animationSource
     ? resolveLayerAnimationTimeLink(shot, layer)
@@ -757,7 +757,7 @@ export function evaluateLayerPreTrackState(
       continue;
     }
     if (event.type === 'visibility') {
-      if (switchTimeMs >= event.startMs) visible = event.visible;
+      if ((event.switchClock === 'frame' ? switchTimeMs : graphicTimeMs) >= event.startMs) visible = event.visible;
       continue;
     }
     // Future events (timeMs before the event starts) must not participate
@@ -765,7 +765,8 @@ export function evaluateLayerPreTrackState(
     // (or the state produced by earlier events) instead of overwriting it
     // with `from`. Events whose start has passed keep contributing — for
     // timeMs > endMs `rawProgress` resolves to 1, applying the final state.
-    if ((event.type === 'expression' ? switchTimeMs : graphicTimeMs) < event.startMs) {
+    const eventTimeMs = event.type === 'expression' && event.switchClock === 'frame' ? switchTimeMs : graphicTimeMs;
+    if (eventTimeMs < event.startMs) {
       continue;
     }
     const span = Math.max(1, event.endMs - event.startMs);
@@ -791,7 +792,7 @@ export function evaluateLayerPreTrackState(
         break;
       }
       case 'expression': {
-        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, switchTimeMs)) {
+        if (layer.source.kind === 'character' && activeExpressionBake(event, layer, eventTimeMs)) {
           const resolved = resolveExpressionState(
             project,
             layer,
@@ -1464,8 +1465,11 @@ function evaluatePreparedShot(
       ...(characterBonePose?.length ? { characterBonePose } : {}),
       assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',
       currentExpressionId:
-        layerEvents.some((event) => event.type === 'expression' && event.startMs <= switchTimeMs &&
-          activeExpressionBake(event, layer, switchTimeMs))
+        layerEvents.some((event) => {
+          if (event.type !== 'expression') return false;
+          const at = event.switchClock === 'frame' ? switchTimeMs : timeMs;
+          return event.startMs <= at && activeExpressionBake(event, layer, at);
+        })
           ? preTrack.currentExpressionId
           : controllerComposition?.expressionId ?? preTrack.currentExpressionId,
       ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
