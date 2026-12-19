@@ -557,7 +557,8 @@ export function DialogueInspector({
 
   const mouthPoseDraftControl = snapshot && shot && timed ? <>
     {(audioClip || dialogue.voiceSplice) && <DialogueVoiceSpliceControls
-      key={JSON.stringify([shot.id, dialogue.id, snapshot.revision])} snapshot={snapshot} shot={shot} dialogue={dialogue} />}
+      key={JSON.stringify([shot.id, dialogue.id, snapshot.revision])} snapshot={snapshot} shot={shot} dialogue={dialogue} canEdit={() => !readOnly && isCurrentDockedTarget() &&
+        (!timelinePresentation || dialogueSelectionStore.getSelectedDialogueId() === dialogue.id)} />}
     <MouthPoseDraftControl
     key={JSON.stringify([shot.id, dialogue.id, audioClip?.id, audioClip?.assetId,
       audioClip?.startMs ?? dialogue.startMs, audioClip?.endMs ?? dialogue.endMs, audioClip?.offsetMs])}
