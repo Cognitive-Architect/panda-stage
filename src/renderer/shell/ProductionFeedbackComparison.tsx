@@ -28,8 +28,8 @@ function Summary({ title, row }: { title: string; row: Run }) {
     <h4>{title} · {statusLabels[row.status] ?? '状态未知'}</h4>
     <dl>
       <dt>正式单元</dt><dd>{value(formal.reportedUnitCount)}</dd>
-      <dt>收到工程副本回执</dt><dd>{time(formal.copyReceiptObservedMs)}</dd>
-      <dt>收到有音轨交付回执</dt><dd>{time(formal.audioExportReceiptObservedMs)}</dd>
+      <dt>提交后收到工程副本回执</dt><dd>{time(formal.copyReceiptObservedMs)}</dd>
+      <dt>提交后收到有音轨交付回执</dt><dd>{time(formal.audioExportReceiptObservedMs)}</dd>
       <dt>经媒体探测的产物</dt><dd>{formal.verifiedMediaCount}</dd>
       <dt>首次连续看片（补记）</dt><dd>{time(reported.firstContinuousLookMs)}</dd>
       <dt>人工／等待（补记）</dt><dd>{time(reported.manualMs)}／{time(reported.waitElapsedMs)}</dd>
@@ -43,12 +43,63 @@ function Summary({ title, row }: { title: string; row: Run }) {
   </section>;
 }
 
+const noteFields = [
+  ['firstLook', '首次连续看片（秒）'], ['manual', '人工用时（秒）'], ['waiting', '等待区间（秒）'],
+  ['trips', '外部往返次数'], ['tokens', '可见 Token'], ['amount', '费用金额'], ['currency', '费用币种（如 CNY）'],
+  ['director', '导演意见'],
+] as const;
+type Field = (typeof noteFields)[number][0] | 'basis';
+type NotesDraft = Partial<Record<Field, string>>;
+
+function readNotes(draft: NotesDraft) {
+  const number = (field: Field, seconds = false) => {
+    const raw = draft[field]?.trim();
+    if (!raw) return undefined;
+    const decimal = seconds || field === 'amount';
+    if (!(decimal ? /^\d+(?:\.\d+)?$/u : /^\d+$/u).test(raw)) throw new Error('补记时间、次数与金额必须是非负数字。');
+    return seconds ? Math.round(Number(raw) * 1000) : Number(raw);
+  };
+  const waiting = draft.waiting?.trim();
+  const amount = number('amount'), currency = draft.currency?.trim().toUpperCase();
+  if ((amount === undefined) !== !currency) throw new Error('补记费用须同时填写金额和币种。');
+  const notes = {
+    firstContinuousLookMs: number('firstLook', true), manualMs: number('manual', true),
+    ...(waiting ? { waiting: waiting.split(/[;；\n]/u).filter(row => row.trim()).map(row => {
+      const match = /^\s*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*$/u.exec(row);
+      if (!match) throw new Error('等待按接到请求起的秒数填写，例如 2–6；10–12。');
+      return { startMs: Math.round(Number(match[1]) * 1000), endMs: Math.round(Number(match[2]) * 1000) };
+    }) } : {}),
+    externalRoundTrips: number('trips'), visibleTokens: number('tokens'),
+    ...(amount !== undefined ? { cost: { amount, currency, basis: draft.basis || 'estimate' } } : {}),
+    directorNotes: draft.director?.trim() || undefined,
+  };
+  const present = Object.fromEntries(Object.entries(notes).filter(([, value]) => value !== undefined));
+  return Object.keys(present).length ? present : undefined;
+}
+
+function NoteInputs({ title, notes, disabled, change }: {
+  title: string; notes: NotesDraft; disabled: boolean; change: (field: Field, value: string) => void;
+}) {
+  return <fieldset disabled={disabled}><legend>{title}</legend>
+    {noteFields.map(([name, label]) => <label key={name}>{label}
+      <input value={notes[name] ?? ''} maxLength={name === 'director' ? 500 : name === 'waiting' ? 1200 : 24}
+        placeholder={name === 'waiting' ? '2–6；10–12' : undefined}
+        inputMode={name === 'manual' || name === 'firstLook' || name === 'amount' ? 'decimal' :
+          name === 'trips' || name === 'tokens' ? 'numeric' : undefined}
+        onChange={event => change(name, event.target.value)} /></label>)}
+    {notes.amount?.trim() && <label>费用依据<select value={notes.basis ?? 'estimate'}
+      onChange={event => change('basis', event.target.value)}>
+      <option value="estimate">估算</option><option value="recorded">有记录</option>
+    </select></label>}
+  </fieldset>;
+}
+
 export function ProductionFeedbackComparison({ projectId, instanceId }: { projectId: string; instanceId: number }) {
   const [earlier, setEarlier] = useState('');
   const [current, setCurrent] = useState('');
   const [generation, setGeneration] = useState('');
-  const [earlierNote, setEarlierNote] = useState('');
-  const [currentNote, setCurrentNote] = useState('');
+  const [earlierNotes, setEarlierNotes] = useState<NotesDraft>({});
+  const [currentNotes, setCurrentNotes] = useState<NotesDraft>({});
   const [result, setResult] = useState<z.infer<typeof comparison>>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -67,11 +118,11 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
       const bridge = window.pandaStage.desktopAutomation;
       const scope = await bridge.rehearsal({ name: 'query', target: { kind: 'project' } });
       if (!scope.ok) throw new Error(scope.message);
+      const left = readNotes(earlierNotes), right = readNotes(currentNotes);
       const command = DesktopProductionComparisonWorkbenchSchema.parse({
         name: 'production.status', view: 'feedback', operationId: current.trim(), session: scope.data.session,
         ...(generation.trim() && { generation: generation.trim() }),
-        compare: { operationId: earlier.trim(), ...(earlierNote.trim() && { earlierNotes: { directorNotes: earlierNote.trim() } }),
-          ...(currentNote.trim() && { currentNotes: { directorNotes: currentNote.trim() } }) },
+        compare: { operationId: earlier.trim(), ...(left ? { earlierNotes: left } : {}), ...(right ? { currentNotes: right } : {}) },
       });
       if (request !== epoch.current) return;
       if (projectId !== command.session.projectId || instanceId !== command.session.instanceId) throw new Error('工程已切换，请重新打开场记。');
@@ -88,17 +139,22 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
 
   return <details>
     <summary>返工回执对照</summary>
-    <p>选同一工程会话的两次返工。回执时间从提交算起；没有记录的内容保持未知。</p>
+    <p>选同一工程会话的两次返工。应用只计从提交到收到回执的时间；人工补记按接到请求起算，没有记录就留空。</p>
     <div className="performance-note-row">
-      <label>上次操作编号<input value={earlier} disabled={busy} onChange={e => { setEarlier(e.target.value); reset(); }} /></label>
-      <label>这次操作编号<input value={current} disabled={busy} onChange={e => { setCurrent(e.target.value); reset(); }} /></label>
+      <label>上次操作编号<input value={earlier} disabled={busy} onChange={e => { setEarlier(e.target.value); setEarlierNotes({}); reset(); }} /></label>
+      <label>这次操作编号<input value={current} disabled={busy} onChange={e => { setCurrent(e.target.value); setCurrentNotes({}); reset(); }} /></label>
       <Button variant="secondary" disabled={busy || !selectable} onClick={() => void lookup()}>{busy ? '读取中…' : '查看对照'}</Button>
     </div>
     <details>
-      <summary>批次编号或导演意见</summary>
+      <summary>批次编号和人工补记</summary>
       <label>批次编号（旧任务可不填）<input value={generation} disabled={busy} onChange={e => { setGeneration(e.target.value); reset(); }} /></label>
-      <label>上次意见（不保存）<input maxLength={500} value={earlierNote} disabled={busy} onChange={e => { setEarlierNote(e.target.value); reset(); }} /></label>
-      <label>这次意见（不保存）<input maxLength={500} value={currentNote} disabled={busy} onChange={e => { setCurrentNote(e.target.value); reset(); }} /></label>
+      <p>补记只用于本次对照，不保存，也不代表应用实测。等待区间重叠时只算一次。</p>
+      <div className="performance-note-row">
+        <NoteInputs title="上次补记" notes={earlierNotes} disabled={busy}
+          change={(field, value) => { setEarlierNotes(notes => ({ ...notes, [field]: value })); reset(); }} />
+        <NoteInputs title="这次补记" notes={currentNotes} disabled={busy}
+          change={(field, value) => { setCurrentNotes(notes => ({ ...notes, [field]: value })); reset(); }} />
+      </div>
     </details>
     {error && <p role="alert">{error}</p>}
     {result && <>

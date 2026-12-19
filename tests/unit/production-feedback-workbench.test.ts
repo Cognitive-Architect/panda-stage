@@ -55,3 +55,56 @@ it('queries only the formal two-operation feedback on the displayed project inst
     vi.unstubAllGlobals();
   }
 });
+
+it('sends explicit notes for each selected run and keeps a cleared field unknown', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const session = { sessionId, projectId, instanceId: 5 };
+  const send = vi.fn(async (input: { name: string }) => input.name === 'query'
+    ? { ok: true, data: { session } }
+    : { ok: true, data: { comparison: { earlier: record, current: record, steps: null } } });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const field = (scope: ParentNode, title: string) => [...scope.querySelectorAll('label')]
+    .find(item => item.textContent?.startsWith(title))!.querySelector('input,select')!;
+  const write = async (control: Element, value: string) => act(async () => {
+    if (control instanceof HTMLSelectElement) {
+      control.value = value;
+      control.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(control, value);
+      control.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  try {
+    await act(async () => root.render(createElement(ProductionFeedbackComparison, { projectId, instanceId: 5 })));
+    await write(field(host, '上次操作编号'), earlier);
+    await write(field(host, '这次操作编号'), current);
+    const [previous, next] = [...host.querySelectorAll('fieldset')];
+    await write(field(previous!, '首次连续看片'), '3.5');
+    await write(field(previous!, '人工用时'), '0');
+    await write(field(previous!, '等待区间'), '2–6；4-8');
+    await write(field(previous!, '外部往返次数'), '2');
+    await write(field(previous!, '可见 Token'), '98');
+    await write(field(previous!, '费用金额'), '1.25');
+    await write(field(previous!, '费用币种'), 'cny');
+    await write(field(previous!, '费用依据'), 'recorded');
+    await write(field(next!, '导演意见'), '保留收势');
+    await act(async () => host.querySelector('button')!.click());
+    expect(send.mock.lastCall?.[0]).toMatchObject({ name: 'production.status', compare: {
+      operationId: earlier, earlierNotes: { firstContinuousLookMs: 3500, manualMs: 0,
+        waiting: [{ startMs: 2000, endMs: 6000 }, { startMs: 4000, endMs: 8000 }],
+        externalRoundTrips: 2, visibleTokens: 98, cost: { amount: 1.25, currency: 'CNY', basis: 'recorded' } },
+      currentNotes: { directorNotes: '保留收势' },
+    } });
+    expect(host.textContent).toContain('提交后收到有音轨交付回执');
+    await write(field(host, '上次操作编号'), 'e061b7f3-6a56-4af5-8d2c-84cde1d89543');
+    await act(async () => host.querySelector('button')!.click());
+    expect(send.mock.lastCall?.[0]).toMatchObject({ compare: { currentNotes: { directorNotes: '保留收势' } } });
+    expect(send.mock.lastCall?.[0]).not.toHaveProperty(['compare', 'earlierNotes']);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
