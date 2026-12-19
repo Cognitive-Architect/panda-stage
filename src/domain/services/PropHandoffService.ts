@@ -3,7 +3,7 @@ import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMa
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
-import type { Layer } from '../models/layer';
+import type { ContactPass, HandoffLink, Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { PropHandoffSchema, type PropHandoff } from '../models/propHandoff';
 import type { Shot } from '../models/shot';
@@ -57,14 +57,33 @@ function handDefinition(project: Project, actor: Layer, handId: string) {
 
 /** Native owner transitions and child pose continuity, then bounded IK on the
  * two hand pivots. The prop never reads either solved hand as its parent. */
-export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId = () => crypto.randomUUID()) {
+export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID()): HandoffResult {
   const input = PropHandoffSchema.parse(raw);
   assertShotEditable(saved, shotId);
   const initial = saved.shots.find(row => row.id === shotId);
   if (!initial?.layers.some(row => row.id === input.propId)) throw new Error('请选择可编辑的单件舞台图像道具。');
   const pass = { kind: 'handoff' as const, shotId, layerId: input.propId,
     startMs: frameTimeMs(Math.min(input.first.graspFrame, input.second.graspFrame)), endMs: frameTimeMs(input.flightEndFrame) };
-  const project = clearGeneratedContactPass(saved, pass);
+  const conflicts = initial.layers.find(row => row.id === input.propId)?.contactPasses
+    ?.filter(row => row.kind === 'handoff' && row.startMs < pass.endMs && pass.startMs < row.endMs) ?? [];
+  if (conflicts.length > 1) throw new Error('与不止一个已有交接相交；请缩小范围。');
+  const oldPass = conflicts[0];
+  if (oldPass?.handoffSource) throw new Error('请从原镜头的交接道具发起跨镜重排。');
+  if (input.cut && input.editorialCut) throw new Error('两种切镜方式需分别核对。');
+  if (oldPass?.handoffLink && (!(input.cut || input.editorialCut) || oldPass.startMs !== pass.startMs))
+    throw new Error('此次交接已有切镜，重排时须保留原起拍与切点。');
+  if (input.editorialCut) return planEditorialHandoff(saved, shotId, input, input.editorialCut, pass, oldPass, createId);
+  if (oldPass?.handoffLink && (oldPass.handoffLink.kind !== 'adjacent' || !input.cut ||
+      oldPass.handoffLink.rightShotId !== input.cut.shotId || oldPass.handoffLink.rightPropId !== input.cut.propId ||
+      oldPass.handoffLink.frame !== input.cut.afterFrame)) throw new Error('切镜或道具身份已改；未重排。');
+  if (oldPass?.handoffLink?.kind === 'adjacent' &&
+    Boolean(oldPass.handoffLink.carriedPosition) !== (input.cut?.carry === true)) {
+    throw new Error('沿用已采用交接的原切镜与接续方式；核对模式不改下一镜。');
+  }
+  if (input.cut?.carry) assertExclusiveCarry(saved, shotId, input.cut.shotId);
+  const clean = oldPass?.handoffLink?.kind === 'adjacent' && oldPass.handoffLink.carriedPosition
+    ? restoreCarry(saved, oldPass, oldPass.handoffLink) : saved;
+  const project = clearGeneratedContactPass(clean, pass);
   const shot = project.shots.find(row => row.id === shotId);
   const prop = shot?.layers.find(row => row.id === input.propId);
   const assetId = prop?.source.kind === 'asset' ? prop.source.assetId : undefined;
@@ -159,28 +178,128 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
       }
     }
   }
-  let transfer;
-  if (input.cut && input.editorialCut) throw new Error('两种切镜方式需分别核对。');
+  let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
+  let link: HandoffLink | undefined;
   if (input.cut) {
     const linked = verifyCut(next, shotIn(next), prop, input.cut, input.flightEndFrame);
-    next = linked.project;
+    const { shotId: rightShotId, propId: rightPropId } = input.cut;
+    link = { kind: 'adjacent', rightShotId, rightPropId, frame: input.cut.afterFrame };
+    if (input.cut.carry) {
+      const right = (state: Project) => state.shots.find(row => row.id === rightShotId)!.layers.find(row => row.id === rightPropId)!;
+      const position = ({ x, y }: Layer) => ({ x, y });
+      link.carriedPosition = { before: position(right(next)), after: position(right(linked.project)) };
+      next = recordGeneratedContactPass(next, linked.project, { ...carryAddress(rightShotId, rightPropId),
+        handoffSource: { shotId, propId: input.propId } });
+    } else next = linked.project;
     transfer = linked.receipt;
   }
-  let split;
-  if (input.editorialCut) {
-    const linked = splitHandoffOccurrence(next, shotId, input.editorialCut, prop, grips.map(grip => grip.actor), start, input.flightEndFrame, createId);
-    next = linked.project;
-    split = linked.split;
+  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link }),
+    changes, launch, velocity, maxResidual, ...(transfer && { transfer }) };
+}
+
+type PassAddress = Pick<ContactPass, 'kind' | 'shotId' | 'layerId' | 'startMs' | 'endMs'>;
+type EditorialLink = Extract<HandoffLink, { kind: 'editorial' }>;
+type HandoffResult = { project: Project; changes: { frame: number; ownerId: string | null; name: string }[];
+  launch: Point; velocity: Point; maxResidual: number; transfer?: ReturnType<typeof verifyCut>['receipt'];
+  split?: Omit<EditorialLink, 'kind' | 'frame' | 'rightPropId' | 'actorPairs'> };
+
+const carryAddress = (shotId: string, layerId: string): PassAddress => ({
+  kind: 'handoff', shotId, layerId, startMs: 0, endMs: frameTimeMs(2),
+});
+function requireCounterpart(project: Project, address: PassAddress, source: { shotId: string; propId: string }) {
+  assertShotEditable(project, address.shotId);
+  const layer = project.shots.find(row => row.id === address.shotId)?.layers.find(row => row.id === address.layerId);
+  const pass = layer?.contactPasses?.find(row => row.kind === address.kind && row.shotId === address.shotId &&
+    row.layerId === address.layerId && row.startMs === address.startMs && row.endMs === address.endMs && row.handoffSource?.shotId === source.shotId && row.handoffSource?.propId === source.propId);
+  if (!layer || !pass) throw new Error('上次生成的跨镜轨道记录已改变；保留现有编排。');
+  return layer;
+}
+function assertExclusiveCarry(project: Project, sourceId: string, targetId: string) {
+  for (const shotId of [sourceId, targetId]) {
+    const activeId = editorialSequence(project)?.id;
+    const references = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+      .filter(occurrence => occurrence.shotId === shotId).map(occurrence => ({ sequenceId: sequence.id, occurrence })));
+    if (references.length > 1 || references.some(ref => ref.sequenceId !== activeId || ref.occurrence.takeId) ||
+      project.shotTakes?.some(row => row.shotId === shotId)) {
+      throw new Error('跨镜接续的源镜头或下一镜被其他出镜／演法复用；仅核对，不覆盖共用内容。');
+    }
   }
-  const output = input.cut || input.editorialCut ? ProjectSchema.parse(next) : recordGeneratedContactPass(project, next, pass);
-  return { project: output, changes, launch, velocity, maxResidual,
-    ...(transfer && { transfer }), ...(split && { split }) };
+}
+function restoreCarry(project: Project, source: ContactPass, link: Extract<HandoffLink, { kind: 'adjacent' }>) {
+  const address = carryAddress(link.rightShotId, link.rightPropId);
+  const current = requireCounterpart(project, address, { shotId: source.shotId, propId: source.layerId });
+  const owned = link.carriedPosition!;
+  if (current.x !== owned.after.x || current.y !== owned.after.y) throw new Error('下一镜道具基准已手修；保留现有编排。');
+  if (source.shotId === address.shotId) throw new Error('跨镜记录无效。');
+  return layers.updatePosition(clearGeneratedContactPass(project, address), address.shotId, address.layerId, owned.before);
+}
+
+function planEditorialHandoff(saved: Project, shotId: string, input: PropHandoff,
+  cut: NonNullable<PropHandoff['editorialCut']>, address: PassAddress, old: ContactPass | undefined,
+  createId: () => string): HandoffResult {
+  const source = saved.shots.find(row => row.id === shotId)!;
+  const prop = source.layers.find(row => row.id === input.propId)!;
+  const actors = [input.first, input.second].map(grip => source.layers.find(row => row.id === grip.actorId));
+  if (!actors[0] || !actors[1] || cut.frame <= Math.min(input.first.graspFrame, input.second.graspFrame) ||
+    cut.frame > input.flightEndFrame) throw new Error('需选择原交接人物，以及仍在交接或飞行段内的切点。');
+  const local = { ...input, editorialCut: undefined, cut: undefined };
+  let unsolved: Project, link: EditorialLink;
+  if (old?.handoffLink) {
+    if (old.handoffLink.kind !== 'editorial') throw new Error('已有不同类型的交接切镜；未重排。');
+    link = old.handoffLink;
+    if (link.sequenceId !== cut.sequenceId || link.leftOccurrenceId !== cut.occurrenceId || link.frame !== cut.frame ||
+      actors.some(actor => !link.actorPairs.some(pair => pair.left === actor?.id))) throw new Error('仅能按原人物、出镜和切点重排。');
+    const right = { ...address, shotId: link.rightShotId, layerId: link.rightPropId, startMs: old.startMs, endMs: old.endMs };
+    requireCounterpart(saved, right, { shotId, propId: input.propId });
+    unsolved = clearGeneratedContactPass(clearGeneratedContactPass(saved, right), address);
+  } else {
+    const initial = splitHandoffOccurrence(clearGeneratedContactPass(saved, address), shotId, cut, prop, Math.min(input.first.graspFrame, input.second.graspFrame),
+      input.flightEndFrame, createId, [actors[0], actors[1]]);
+    unsolved = initial.project;
+    link = initial.link;
+  }
+  assertEditorialLink(unsolved, shotId, link);
+  const left = planPropHandoff(unsolved, shotId, local, createId);
+  const counterpart = (grip: PropHandoff['first']) => ({
+    ...grip, actorId: link.actorPairs.find(pair => pair.left === grip.actorId)!.right,
+  });
+  const right = planPropHandoff(left.project, link.rightShotId, { ...local, propId: link.rightPropId,
+    first: counterpart(local.first), second: counterpart(local.second) }, createId);
+  verifyEditorialHandoff(right.project, shotId, prop, link);
+  const linked = ProjectSchema.parse({ ...right.project, shots: right.project.shots.map(shot => {
+    if (shot.id !== shotId && shot.id !== link.rightShotId) return shot;
+    const left = shot.id === shotId;
+    return { ...shot, layers: shot.layers.map(layer => layer.id !== (left ? prop.id : link.rightPropId) ? layer : {
+      ...layer, contactPasses: layer.contactPasses?.map(pass => pass.kind === 'handoff' && pass.startMs === address.startMs &&
+        pass.endMs === address.endMs ? { ...pass, ...(left ? { handoffLink: link } : { handoffSource: { shotId, propId: prop.id } }) } : pass),
+    }) };
+  }) });
+  const { sequenceId, leftOccurrenceId, rightOccurrenceId, rightShotId, cutSequenceTime } = link;
+  return { ...left, project: linked, maxResidual: Math.max(left.maxResidual, right.maxResidual),
+    split: { sequenceId, leftOccurrenceId, rightOccurrenceId, rightShotId, cutSequenceTime } };
+}
+
+function assertEditorialLink(project: Project, shotId: string, link: EditorialLink) {
+  const spans = editorialClock(editorialView(project, link.sequenceId)).spans;
+  const left = spans.find(span => span.occurrence?.id === link.leftOccurrenceId);
+  const right = left && spans[left.index + 1];
+  const at = frameTimeMs(link.frame);
+  if (left?.shot.id !== shotId || right?.shot.id !== link.rightShotId || right?.occurrence?.id !== link.rightOccurrenceId ||
+    left.sourceOutMs !== at || right.sourceInMs !== at || left.endMs !== link.cutSequenceTime ||
+    left.rate !== 1 || right.rate !== 1 || left.reverse || right.reverse || left.transitionMs > 0 || right.transitionMs > 0 ||
+    left.occurrence?.takeId || right.occurrence?.takeId || left.occurrence?.exchange?.gap || right.occurrence?.exchange?.gap ||
+    spans.filter(span => span.shot.id === shotId || span.shot.id === link.rightShotId).length !== 2 ||
+    project.shotTakes?.some(take => take.shotId === shotId || take.shotId === link.rightShotId) ||
+    project.editorialSequences?.some(seq => seq.id !== link.sequenceId &&
+      seq.occurrences.some(row => row.shotId === shotId || row.shotId === link.rightShotId))) {
+    throw new Error('原切镜的出镜、边界或复用已改变；保留现有编排。');
+  }
 }
 
 /** Formal duplicate + occurrence trim: retain one independently editable Shot on
  * each side and do not retime the layers, locks or unrelated creator keys. */
 function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullable<PropHandoff['editorialCut']>,
-  prop: Layer, actors: readonly Layer[], firstFrame: number, finalFrame: number, createId: () => string) {
+  prop: Layer, firstFrame: number, finalFrame: number, createId: () => string, actors: readonly Layer[]) {
   const sequence = editorialSequence(project, cut.sequenceId);
   const spans = editorialClock(editorialView(project, cut.sequenceId)).spans;
   const left = spans.find(span => span.occurrence?.id === cut.occurrenceId);
@@ -212,34 +331,58 @@ function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullab
     rightAt.some(row => row.id === layer.id && row.visible));
   const rightProp = sameAsset.length === 1 ? sameAsset[0] : undefined;
   if (!rightProp) throw new Error('切镜后的道具不是唯一可见实例。');
-  const leftPose = visible(originalAt, prop), rightPose = visible(rightAt, rightProp);
-  const leftParent = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, sourceAt).parentLayerId;
-  const rightParent = resolveLayerParentBindingAtTime(rightProp, sourceAt).parentLayerId;
-  // ShotService preserves layer order while cloning and independently remaps IDs.
-  if (source.layers.findIndex(row => row.id === leftParent) !== right.layers.findIndex(row => row.id === rightParent) ||
-    Math.hypot(pivot(leftPose).x - pivot(rightPose).x, pivot(leftPose).y - pivot(rightPose).y) > 1e-5) {
-    throw new Error('新镜头的道具姿态或归属无法无损接续。');
-  }
-  for (const actor of actors) {
+  visible(originalAt, prop);
+  const actorPairs = actors.map(actor => {
     const copy = right.layers[source.layers.findIndex(layer => layer.id === actor.id)];
     if (!copy) throw new Error('切镜后缺少人物。');
-    for (const time of [frameTimeMs(cut.frame - 1), sourceAt, frameTimeMs(cut.frame + 1)]) {
-      if (time > source.durationMs) continue;
-      const a = visible(pose(made, source, time), actor);
-      const b = visible(pose(made, right, time), copy);
-      if (!a.characterBonePose?.length || JSON.stringify(a.characterBonePose) !== JSON.stringify(b.characterBonePose) ||
-        Math.hypot(pivot(a).x - pivot(b).x, pivot(a).y - pivot(b).y) > 1e-5) {
-        throw new Error(actor.name + '在切镜处的实际手姿不一致；保留本镜原演法。');
-      }
-    }
-  }
+    return { left: actor.id, right: copy.id };
+  });
   const id = createId();
   const linked = saveEditorialSequence(made, { ...sequence, occurrences: sequence.occurrences.flatMap(row => row.id !== original.id
     ? [row] : [{ ...row, sourceOutMs: sourceAt }, { ...row, id, shotId: right.id, sourceInMs: sourceAt,
       transitionIn: undefined }]), markers: sequence.markers?.map(row => row.occurrenceId === original.id && row.timeMs >= cutSequenceTime
     ? { ...row, occurrenceId: id } : row) });
-  return { project: linked, split: { sequenceId: sequence.id, leftOccurrenceId: original.id, rightOccurrenceId: id,
-    rightShotId: right.id, cutSequenceTime } };
+  const link: EditorialLink = { kind: 'editorial', sequenceId: sequence.id, leftOccurrenceId: original.id,
+    rightOccurrenceId: id, rightShotId: right.id, rightPropId: rightProp.id, frame: cut.frame, cutSequenceTime, actorPairs };
+  return { project: linked, link };
+}
+
+function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, link: EditorialLink) {
+  const source = project.shots.find(row => row.id === shotId)!, right = project.shots.find(row => row.id === link.rightShotId)!;
+  const rightProp = right.layers.find(row => row.id === link.rightPropId)!;
+  const at = frameTimeMs(link.frame);
+  const assetId = prop.source.kind === 'asset' ? prop.source.assetId : undefined;
+  const leftAt = pose(project, source, at), rightAt = pose(project, right, at);
+  const leftPose = visible(leftAt, prop), rightPose = visible(rightAt, rightProp);
+  for (const [shot, sampled, expected] of [[source, leftAt, prop.id], [right, rightAt, rightProp.id]] as const) {
+    const copies = shot.layers.filter(layer => layer.source.kind === 'asset' && layer.source.assetId === assetId &&
+      sampled.some(row => row.id === layer.id && row.visible));
+    if (copies.length !== 1 || copies[0]?.id !== expected) throw new Error('切点两镜须各有唯一可见的原道具实例。');
+  }
+  const leftParent = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, at).parentLayerId;
+  const rightParent = resolveLayerParentBindingAtTime(rightProp, at).parentLayerId;
+  const a = evaluatedLayerWorldMatrix(leftPose), b = evaluatedLayerWorldMatrix(rightPose);
+  if ((leftParent ? link.actorPairs.find(pair => pair.left === leftParent)?.right : undefined) !== rightParent ||
+    Boolean(leftParent) !== Boolean(rightParent) ||
+    Math.max(...(['a', 'b', 'c', 'd', 'tx', 'ty'] as const).map(key => Math.abs(a[key] - b[key]))) > 1e-5 ||
+    Math.abs((leftPose.effectiveDepth ?? 0) - (rightPose.effectiveDepth ?? 0)) > 1e-5) {
+    throw new Error('切镜处道具姿态或归属不能连续；保留现有编排。');
+  }
+  for (const pair of link.actorPairs) {
+    const actor = source.layers.find(row => row.id === pair.left)!, copy = right.layers.find(row => row.id === pair.right)!;
+    if (actor.source.kind !== 'character' || copy.source.kind !== 'character' || actor.source.characterId !== copy.source.characterId)
+      throw new Error('切镜人物身份已变化。');
+    for (const frame of [link.frame - 1, link.frame, link.frame + 1]) {
+      const time = frameTimeMs(frame);
+      if (time > lastValidFrameTime(source.durationMs) || time > lastValidFrameTime(right.durationMs)) continue;
+      const a = visible(frame === link.frame ? leftAt : pose(project, source, time), actor);
+      const b = visible(frame === link.frame ? rightAt : pose(project, right, time), copy);
+      if (!a.characterBonePose?.length || JSON.stringify(a.characterBonePose) !== JSON.stringify(b.characterBonePose) ||
+        Math.hypot(pivot(a).x - pivot(b).x, pivot(a).y - pivot(b).y) > 1e-5) {
+        throw new Error(actor.name + '在原切点附近的手姿不一致；保留现有编排。');
+      }
+    }
+  }
 }
 
 function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable<PropHandoff['cut']>, lastFrame: number) {

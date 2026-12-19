@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { ShotService } from '../../src/domain/services/ShotService';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -63,6 +65,48 @@ it('previews both release orders, applies only the accepted cut, and preserves e
     expect(clock.spans[1]?.shot.id).not.toBe(shotId);
     expect(clock.durationMs).toBe(duration);
     expect(clock.spans[1]?.shot.layers.some(row => row.endEffectorLocks?.some(lock => lock.targetSamples?.length))).toBe(true);
+
+    editor.open(root, reopened);
+    const beforeReorder = editor.getSnapshot()!;
+    const revise = (frame: number) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { name: 'prop.handoff.apply', session: { sessionId, projectId: beforeReorder.project.id,
+        instanceId: editor.getProjectInstanceId() }, expectedRevision: editor.getSnapshot()!.revision, shotId,
+        input: { ...input, editorialCut: { ...editorialCut, frame } } },
+    }), preview);
+    expect(revise(9)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(editor.getSnapshot()).toBe(beforeReorder);
+    expect(revise(8)).toMatchObject({ ok: true, data: { status: 'applied' } });
+    const changed = editor.getSnapshot()!.project, updatedClock = editorialClock(changed);
+    expect(updatedClock.spans.map(span => [span.occurrence?.id, span.shot.id, span.sourceInMs, span.sourceOutMs]))
+      .toEqual(clock.spans.map(span => [span.occurrence?.id, span.shot.id, span.sourceInMs, span.sourceOutMs]));
+    const link = prop.contactPasses?.[0]?.handoffLink;
+    if (link?.kind !== 'editorial') throw new Error('missing cross-cut ledger');
+    const rightSecond = link.actorPairs.find(pair => pair.left === input.second.actorId)?.right;
+    const rightFirst = link.actorPairs.find(pair => pair.left === input.first.actorId)?.right;
+    for (const span of updatedClock.spans) {
+      const asset = prop.source.kind === 'asset' ? prop.source.assetId : '';
+      const visibleProps = evaluateShotAtTime(span.shot, frameTimeMs(8), changed).layers.filter(row =>
+        row.visible && span.shot.layers.some(item => item.id === row.id && item.source.kind === 'asset' && item.source.assetId === asset));
+      expect(visibleProps).toHaveLength(1);
+      const chosenProp = span.shot.layers.find(row => row.id === visibleProps[0]!.id)!;
+      expect(resolveLayerParentBindingAtTime(chosenProp, frameTimeMs(8)).parentLayerId)
+        .toBe(span.shot.id === shotId ? input.second.actorId : rightSecond);
+    }
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(beforeReorder.project);
+    expect(editor.redo()).toBe(true);
+    const edited = { ...changed, shots: changed.shots.map(row => row.id !== link.rightShotId ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== rightFirst ? layer : { ...layer,
+        endEffectorLocks: layer.endEffectorLocks?.map(lock => ({ ...lock, target: { ...lock.target, x: lock.target.x + 1 } })),
+      }),
+    }) };
+    await projects.save(root, edited);
+    editor.clear();
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const beforeRefusal = editor.getSnapshot();
+    expect(revise(8)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('已手修') });
+    expect(editor.getSnapshot()).toBe(beforeRefusal);
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });
@@ -110,6 +154,83 @@ it('replans an adopted handoff after real save and reopen without trampling a la
     const beforeConflict = editor.getSnapshot();
     expect(apply(input)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
     expect(editor.getSnapshot()).toBe(beforeConflict);
+  } finally {
+    editor.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+it('recalculates explicit next-shot flight carry after save/reopen and refuses edited target base position', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-prop-carry-reedit-'));
+  const root = path.join(dir, '接续.pandastage');
+  try {
+    const projects = new ProjectService(), created = await projects.create(root, { name: '接续' });
+    const { project, shotId, input } = handoffFixture();
+    const bounded = { ...project, id: created.project.id, shots: project.shots.map(row => row.id !== shotId ? row : {
+      ...row, durationMs: frameTimeMs(15),
+    }) };
+    const source = bounded.shots.find(row => row.id === shotId)!;
+    const staged = new ShotService().duplicate(bounded, shotId);
+    const right = staged.shots[staged.shots.findIndex(row => row.id === shotId) + 1]!;
+    const propId = right.layers[source.layers.findIndex(row => row.id === input.propId)]!.id;
+    const cut = { shotId: right.id, propId, afterFrame: 14, ownerId: null, carry: true as const };
+    await projects.save(root, staged);
+    const reopen = async () => {
+      editor.clear();
+      editor.open(root, (await projects.openReadOnly(root)).project);
+    };
+    await reopen();
+    const sessionId = randomUUID();
+    const apply = (reversed: boolean, carry = true) => {
+      const snap = editor.getSnapshot()!;
+      return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name: 'prop.handoff.apply', session: { sessionId, projectId: snap.project.id,
+          instanceId: editor.getProjectInstanceId() }, expectedRevision: snap.revision, shotId,
+          input: { ...input, cut: { ...cut, carry: carry ? true : undefined }, ...(reversed && {
+            first: { ...input.first, releaseFrame: 10 }, second: { ...input.second, releaseFrame: 7 }, releasePush: { x: 9, y: -3 },
+          }) },
+        },
+      }), () => true);
+    };
+    expect(apply(false)).toMatchObject({ ok: true, data: { transfer: { carried: true } } });
+    await projects.save(root, editor.getSnapshot()!.project);
+    await reopen();
+    const unshared = editor.getSnapshot()!.project;
+    const beforeModeChange = editor.getSnapshot();
+    expect(apply(true, false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('核对模式') });
+    expect(editor.getSnapshot()).toBe(beforeModeChange);
+    await projects.save(root, { ...unshared, editorialSequences: [1].map(i => ({
+      id: randomUUID(), name: '接续引用 ' + i, occurrences: [{
+        id: randomUUID(), shotId: right.id, sourceInMs: 0, sourceOutMs: right.durationMs,
+      }],
+    })) });
+    await reopen();
+    const shared = editor.getSnapshot();
+    expect(apply(true)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('复用') });
+    expect(editor.getSnapshot()).toBe(shared);
+    const validSequenceId = randomUUID();
+    await projects.save(root, { ...unshared, activeEditorialSequenceId: validSequenceId, editorialSequences: [{
+      id: validSequenceId, name: '唯一真实接续', occurrences: [{
+        id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs: source.durationMs,
+      }, {
+        id: randomUUID(), shotId: right.id, sourceInMs: 0, sourceOutMs: right.durationMs,
+      }],
+    }] });
+    await reopen();
+    expect(apply(true)).toMatchObject({ ok: true, data: { transfer: { carried: true } } });
+    const changed = editor.getSnapshot()!.project;
+    const currentSource = changed.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)!;
+    expect(resolveLayerParentBindingAtTime(currentSource, frameTimeMs(8)).parentLayerId).toBe(input.first.actorId);
+    const rightLayer = changed.shots.find(row => row.id === right.id)!.layers.find(row => row.id === propId)!;
+    await projects.save(root, { ...changed, shots: changed.shots.map(row => row.id !== right.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== propId ? layer : { ...layer, x: rightLayer.x + 1 }),
+    }) });
+    await reopen();
+    const before = editor.getSnapshot();
+    expect(apply(false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('基准已手修') });
+    expect(editor.getSnapshot()).toBe(before);
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });

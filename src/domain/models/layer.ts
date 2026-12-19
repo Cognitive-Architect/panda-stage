@@ -329,6 +329,16 @@ export const CharacterEndEffectorLocksSchema = z
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;
 
+const HandoffLinkSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('editorial'), sequenceId: IdSchema, leftOccurrenceId: IdSchema,
+    rightOccurrenceId: IdSchema, rightShotId: IdSchema, rightPropId: IdSchema, frame: z.int().nonnegative(),
+    cutSequenceTime: MillisecondsSchema, actorPairs: z.array(z.strictObject({ left: IdSchema, right: IdSchema })).length(2) }),
+  z.strictObject({ kind: z.literal('adjacent'), rightShotId: IdSchema, rightPropId: IdSchema, frame: z.int().nonnegative(),
+    carriedPosition: z.strictObject({ before: z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema }),
+      after: z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema }) }).optional() }),
+]);
+export type HandoffLink = z.infer<typeof HandoffLinkSchema>;
+
 const ContactPassSchema = z.strictObject({
   kind: z.enum(['seat', 'handoff']), shotId: IdSchema, layerId: IdSchema, startMs: MillisecondsSchema, endMs: MillisecondsSchema,
   parents: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: LayerParentKeySchema.optional(),
@@ -337,7 +347,8 @@ const ContactPassSchema = z.strictObject({
     keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
       after: AnimationKeySchema.optional() })).max(256) })).max(2),
   locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
-  createdMotion: z.boolean(),
+  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(),
+  handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
 });
 export type ContactPass = z.infer<typeof ContactPassSchema>;
 
