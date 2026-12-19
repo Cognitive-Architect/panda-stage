@@ -639,6 +639,47 @@ it('prepares 100 ordinary-image variations in one bounded set and resolves only 
   run({ kind: 'release', setId: planId });
 });
 
+it('keeps director-locked paths unchanged across batch generation, derivation and application', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-locked-batch.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { shown = candidate; return true; });
+  const planId = randomUUID(), expectedRevision = initial.revision;
+  const layerPath = [{ field: 'shots' }, { id: IDS.shot }, { field: 'layers' }, { id: IDS.layerAsset }];
+  const otherLayerId = randomUUID();
+  const edit = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 30 } } };
+  const camera = { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } };
+  const plan = { kind: 'start-batch', planId, expectedRevision, goal: '锁前景图，允许改镜头',
+    shotIds: [IDS.shot], lockedPaths: [layerPath], variants: [
+      { label: '非法改锁定图', operations: [edit] }, { label: '合法改镜头', operations: [camera] },
+    ] };
+  expect(run({ ...plan, planId: randomUUID(), lockedPaths: [[...layerPath.slice(0, -1), { id: otherLayerId }]] }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run(plan)).toMatchObject({ ok: true, data: { lockedPaths: [layerPath], pending: 2 } });
+  const page = run({ kind: 'batch-status', setId: planId });
+  if (!page.ok) throw new Error(page.message);
+  const [locked, allowed] = page.data.rows as { id: string }[];
+  expect(run({ kind: 'batch-advance', setId: planId, expectedRevision, candidateIds: [locked!.id, allowed!.id] }))
+    .toMatchObject({ ok: true, data: { ready: 1, failed: 1, rows: [
+      { id: locked!.id, status: 'failed', error: expect.stringContaining('锁定') }, { id: allowed!.id, status: 'ready' },
+    ] } });
+  expect(run({ kind: 'derive', setId: planId, candidateId: allowed!.id, variant: { label: '仍不能改锁定图', operations: [edit] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('锁定') });
+  expect(run({ kind: 'preview', setId: planId, candidateId: allowed!.id, shotId: IDS.shot }).ok).toBe(true);
+  expect(shown?.shots[0]?.camera?.mode).toBe('manual');
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', setId: planId, candidateId: allowed!.id, expectedRevision }).ok).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers).toEqual(initial.project.shots[0]?.layers);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  run({ kind: 'release', setId: planId });
+});
+
 it('advances a registered batch without further requests and stops before crossing a live revision', async () => {
   vi.useFakeTimers();
   const project = buildProject();

@@ -22,6 +22,7 @@ import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
   applyRehearsalChanges,
+  changedRehearsalLocks,
   matchesRehearsalChangeScope,
   rehearsalEventsConflict,
   rehearsalChanges,
@@ -60,7 +61,7 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
-  batch?: { rows: BatchRow[]; signature: string; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
+  batch?: { rows: BatchRow[]; signature: string; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
@@ -267,6 +268,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string) {
+    if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
+      throw new Error('候选改动了导演锁定的内容。');
+    }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
@@ -322,6 +326,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   function batchProgress(set: Set) {
     const rows = set.batch!.rows;
     return { setId: set.id, revision: set.revision, total: rows.length,
+      ...(set.batch!.lockedPaths && { lockedPaths: set.batch!.lockedPaths }),
       ...(set.batch!.autoStatus && { autoStatus: set.batch!.autoStatus }),
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
@@ -595,13 +600,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               operation.name !== 'audio.place' && operation.name !== 'audio.edit') || !action.shotIds.includes(operation.shotId)))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的普通图片关键帧、摄影机及音频编辑。' };
       }
+      const { lockedPaths } = action;
+      if (lockedPaths && (pathKeys(lockedPaths).size !== lockedPaths.length ||
+          lockedPaths.some(path => {
+            const [root, shot] = path;
+            return !root || !('field' in root) || root.field !== 'shots' ||
+              !shot || !('id' in shot) || !action.shotIds.includes(shot.id) ||
+              readRehearsalValue(editor.current.project, path).value === undefined;
+          }))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '锁定路径必须唯一，并指向已声明镜头中的现有内容。' };
+      }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
       const rows: BatchRow[] = action.variants.map(({ label, operations }) => ({
         id: crypto.randomUUID(), label, operations, cost: BATCH_ROW_COST + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature } };
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
       if (action.autoAdvance && editor.readLive) {
@@ -1401,6 +1416,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        if (set.batch?.lockedPaths) {
+          const conflicts = changedRehearsalLocks(current, rebased.project, set.batch.lockedPaths);
+          if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
+            message: '采纳会改动导演锁定的内容。' });
+        }
         if (repair) repairNativeDelta(current, rebased.project, repair.scope);
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
         if (dependencyConflicts.length) return result({

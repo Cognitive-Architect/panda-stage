@@ -688,6 +688,13 @@ function lookup(value: unknown, path: readonly RehearsalSelector[]): { found: bo
   return { found: true, value };
 }
 
+export function changedRehearsalLocks(before: Project, after: Project, paths: readonly RehearsalSelector[][]) {
+  return paths.filter(path => {
+    const original = lookup(before, path), candidate = lookup(after, path);
+    return original.found !== candidate.found || !equal(original.value, candidate.value);
+  });
+}
+
 function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replacement: unknown, parentField?: string): unknown {
   if (!part) return replacement;
   if ('field' in part && isRecord(value)) {
