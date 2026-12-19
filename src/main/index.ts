@@ -621,7 +621,7 @@ async function initialize(): Promise<void> {
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
-        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())));
+        (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot);
   }
   try {
     const profile = app.getPath('userData');
