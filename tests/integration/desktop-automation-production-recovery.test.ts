@@ -6,14 +6,18 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it } from 'vitest';
 import { DialogueService } from '../../src/domain';
+import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
+import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
-import { productionCopyProof, productionRestartState, recoveryAliasesExist,
+import { createProductionRecoveryStore, productionCopyProof, productionRevisionBaseline, productionRoot, productionRestartState, recoveryAliasesExist,
   verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { ProductionScriptSchema } from '../../src/shared/structured-script-input';
+import { DirectorUnitRevisionSchema } from '../../src/shared/desktop-automation-revision-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -22,6 +26,8 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   beforeApply?: (goal: string) => boolean;
   afterApply?: (apply: { goal: string; requestId: string }) => Promise<boolean>;
   staleSnapshot?: () => boolean;
+  executeScript?: (command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>) => DesktopAutomationResult;
+  afterScript?: () => Promise<void>;
 } = {}) {
   const ipc = new EventEmitter() as EventEmitter & Pick<IpcMain, 'handle' | 'removeHandler'>;
   ipc.handle = () => undefined;
@@ -33,7 +39,8 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     const goal = request.command.name === 'director.unit.apply' ? request.command.revision.goal : undefined;
     if (goal && hooks.beforeApply?.(goal) === false) return;
-    const result = executeDesktopAutomation(request, () => false);
+    const result = request.command.name === 'script.apply' && hooks.executeScript
+      ? hooks.executeScript(request.command) : executeDesktopAutomation(request, () => false);
     if (request.command.name === 'query' && result.ok) {
       if (request.captureProductionBaseline && !hooks.staleSnapshot?.()) tracked = readSnapshot();
       result.data.desktopAvailability = {
@@ -44,6 +51,8 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
     const respond = () => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     if (goal && hooks.afterApply) {
       void hooks.afterApply({ goal, requestId: request.requestId }).then(send => { if (send) respond(); });
+    } else if (request.command.name === 'script.apply' && hooks.afterScript) {
+      void hooks.afterScript().then(respond);
     } else respond();
   } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
@@ -456,6 +465,76 @@ it.each([false, true])('rechecks an acknowledged no-change prerequisite against 
     await expect.poll(() => dispatched).toEqual(saveTitle ? ['dialogue', 'independent'] : ['independent']);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text)
       .toBe(saveTitle ? '只有前置已存才修改' : '原对白');
+  } finally {
+    wire?.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.each([false, true])('resumes only the listed consumers of an exact verified partial product (independent=%s)', async independent => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-partial-slots-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '续作' });
+    const original = { ...buildProject(), id: doc.project.id };
+    const slot = { kind: 'prop' as const, blockIndex: 1, index: 0 };
+    const otherSlot = { ...slot, index: 1 };
+    const script = '镜头：有产物的前置\n道具：原杯、缺件';
+    const image = original.assets.find(asset => asset.kind === 'image')!;
+    const binding = { kind: 'image' as const, assetId: image.id };
+    const formal = planScriptPerformance(original, script, { overrides: { scene: { '1': { props: { '0': binding } } } } });
+    const saved = captureGenesisScriptSource(formal);
+    if (!saved) throw new Error('Native source generation produced no candidate.');
+    const shotId = formal.createdShotIds[0]!;
+    const layerId = saved.shots.find(shot => shot.id === shotId)!.layers.find(layer =>
+      layer.source.kind === 'asset' && layer.source.assetId === image.id)!.id;
+    await projects.save(doc.projectRoot, saved);
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const operationId = randomUUID();
+    const prior = { id: 'prior', script, slotAliases: { cup: slot, missing: otherSlot } };
+    const consumer = (id: string, alias: string) => ({ id, dependsOn: ['prior'], script: `镜头：${id}\n道具：同一杯`,
+      slotReferences: [{ target: slot, unitId: 'prior', alias }] });
+    const separate = { id: 'independent', revise: DirectorUnitRevisionSchema.parse(revisionUnit('independent', rootXAt(500), 82).revise) };
+    const recoveryPlan = [{ ...prior }, consumer('proven', 'cup'), consumer('missing-consumer', 'missing'),
+      { id: 'plain', dependsOn: ['prior'], script: '镜头：不用已证产物' }, ...(independent ? [separate] : [])];
+    // The fixture starts at a previously durable native partial result.
+    await createProductionRecoveryStore(dir).write({ version: 1, operationId, signature: 'native partial fixture',
+      root: await productionRoot(doc.projectRoot), projectId: saved.id, baseRevision: 0, status: 'stopped',
+      plan: ProductionScriptSchema.parse({ units: recoveryPlan }), units: [{
+        id: 'prior', state: 'settled', proof: { kind: 'shots', ids: [shotId] },
+        step: { id: 'prior', status: 'partial', shotIds: [shotId], slotAliases: { cup: { shotId, layerId, binding } } },
+      }, ...recoveryPlan.slice(1).map(unit => ({ id: unit.id, state: 'pending' as const,
+        ...(unit.id === 'independent' ? { takeOwner: null, baselineDigest: productionRevisionBaseline(saved, separate.revise) } : {}),
+      }))],
+    });
+    const dispatched: unknown[] = [];
+    const persist = async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); };
+    wire = await openRecoveryWire(dir, saved.id, {
+      executeScript: command => {
+        dispatched.push(command.script);
+        const nextPlan = planScriptPerformance(editorProjectStore.getSnapshot()!.project, command.script as string,
+          { overrides: { scene: command.scene } });
+        const next = captureGenesisScriptSource(nextPlan);
+        if (!next) return { ok: false, code: 'COMMAND_FAILED', message: 'Fixture native plan had no candidate.' };
+        editorProjectStore.updateProject(next, '续作');
+        return { ok: true, data: { revision: editorProjectStore.getSnapshot()!.revision,
+          changed: true, createdShotIds: nextPlan.createdShotIds } };
+      },
+      afterScript: persist,
+      beforeApply: goal => { dispatched.push(goal); return true; },
+      afterApply: async () => { await persist(); return true; },
+    });
+    const identity = { operationId, session: wire.session() };
+    expect((await wire.run('production.reconcile', identity)).data).toMatchObject({
+      eligible: independent ? ['proven', 'independent'] : ['proven'],
+    });
+    await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await expect.poll(async () => (await wire!.run('production.status', identity)).data.status).toBe('partial');
+    expect(dispatched).toEqual(independent ? ['镜头：proven\n道具：同一杯', 'independent'] : ['镜头：proven\n道具：同一杯']);
+    expect((await projects.openReadOnly(doc.projectRoot)).project.shots.find(shot => shot.name === 'proven')?.layers)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ source: { kind: 'asset', assetId: image.id } })]));
   } finally {
     wire?.close();
     editorProjectStore.clear();

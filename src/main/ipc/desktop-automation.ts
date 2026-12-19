@@ -1,4 +1,4 @@
-import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
+import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -76,6 +76,7 @@ type ProductionReceipt = {
   cancelled?: true;
   recovery?: ProductionRecoveryJournal;
   recoveredSteps?: Map<string, ProductionStepReceipt>;
+  resumeEligible?: ReadonlySet<string>;
 };
 type UnitReceiptSpec = {
   id: string;
@@ -846,7 +847,6 @@ export async function startDesktopAutomation(options: {
     job.steps = steps;
     const details = job.unitDetails = new Map();
     let revision = job.revision;
-    const outcomes = new Map<string, ProductionStepReceipt['status']>();
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
     const checkpointUnavailable = () => {
       job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
@@ -871,39 +871,24 @@ export async function startDesktopAutomation(options: {
       for (let index = from; index < units.length; index++) {
         const unit = units[index]!;
         const recovered = job.recoveredSteps?.get(unit.id);
-        if (recovered) {
-          steps.push(recovered);
-          outcomes.set(unit.id, recovered.status);
+        if (recovered) { steps.push(recovered); continue; }
+        if (job.resumeEligible && !job.resumeEligible.has(unit.id)) {
+          steps.push({ id: unit.id, status: 'blocked' });
           continue;
         }
-        const observe = 'observe' in unit ? unit.observe : undefined;
-        const producer = observe ? steps.find(entry => entry.id === observe.unitId) : undefined;
-        const aliases = producer?.shotAliases;
-        const observedShot = observe && aliases && Object.hasOwn(aliases, observe.shotAlias) ? aliases[observe.shotAlias] : undefined;
-        const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
-          ref, saved: steps.find(item => item.id === ref.unitId)?.slotAliases,
-        })).map(({ ref, saved }) => ({ ref, slot: saved && Object.hasOwn(saved, ref.alias) ? saved[ref.alias] : undefined }));
-        const requiredAudio = ('audioFromUnit' in unit ? Object.entries(unit.audioFromUnit ?? {}) : [])
-          .map(([ordinal, id]) => ({ ordinal, id, media: steps.find(item => item.id === id)?.importedMedia }));
-        const missingAudio = requiredAudio.find(item => item.media?.kind !== 'audio');
+        const { observedShot, requiredSlots, requiredAudio, missingAudio, missingSlot, dependency } =
+          productionUnitInputs(unit, id => steps.find(item => item.id === id));
         if (missingAudio) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency: missingAudio.id,
             message: `对白 ${missingAudio.ordinal} 需要已正式导入的录音，未找到相符的音频。` });
           continue;
         }
-        const missingSlot = requiredSlots.find(item => !item.slot);
         if (missingSlot) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency: missingSlot.ref.unitId,
             message: `正式产物未提供别名 ${missingSlot.ref.alias}；没有按名称推测替代对象。` });
           continue;
         }
-        const dependency = unit.dependsOn?.find(id => outcomes.get(id) !== 'succeeded' &&
-          !(outcomes.get(id) === 'partial' && ((id === observe?.unitId && observedShot) ||
-            requiredSlots.some(item => item.ref.unitId === id))));
         if (dependency) {
-          outcomes.set(unit.id, 'blocked');
           steps.push({ id: unit.id, status: 'blocked', dependency });
           continue;
         }
@@ -949,7 +934,6 @@ export async function startDesktopAutomation(options: {
               stop(index + 1, result);
               return;
             }
-            outcomes.set(unit.id, step.status);
             if (status !== null) advance(index + 1);
           };
           if (job.recovery) void settleRecoveryUnit(job, unit, step, result, beforeUnitRevision).then(proceed, checkpointUnavailable);
@@ -1593,7 +1577,8 @@ export async function startDesktopAutomation(options: {
                 if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');
                 journal.status = 'active';
                 const job: ProductionReceipt = { signature: journal.signature, session: command.session, revision: expectedRevision,
-                  submittedAt: performance.now(), recovery: journal, recoveredSteps };
+                  submittedAt: performance.now(), recovery: journal, recoveredSteps,
+                  ...(evidence && { resumeEligible: new Set(evidence.data.eligible) }) };
                 production.set(productionKey(operationId), job);
                 try { await recoveryStore.write(journal); }
                 catch (error) { production.delete(productionKey(operationId)); throw error; }

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ProductionSavedSlotSchema, ProductionScriptSchema } from '../../shared/structured-script-input';
+import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
@@ -216,6 +216,33 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
   }
 }
 
+type DependencyReceipt = Pick<ProductionRecoveryStep, 'status' | 'shotAliases' | 'slotAliases'> &
+  { importedMedia?: { assetId: string; kind: string } };
+
+const ownAlias = <T,>(values: Record<string, T> | undefined, id: string) =>
+  values && Object.hasOwn(values, id) ? values[id] : undefined;
+
+/** Resolve exactly the declared native product for both inspection and
+ * dispatch. A partial receipt is not blanket success for other operations. */
+export function productionUnitInputs(unit: ProductionScriptUnit,
+  read: (id: string) => DependencyReceipt | undefined) {
+  const observe = 'observe' in unit ? unit.observe : undefined;
+  const observedShot = observe && ownAlias(read(observe.unitId)?.shotAliases, observe.shotAlias);
+  const requiredSlots = ('slotReferences' in unit ? unit.slotReferences ?? [] : []).map(ref => ({
+    ref, slot: ownAlias(read(ref.unitId)?.slotAliases, ref.alias),
+  }));
+  const requiredAudio = ('audioFromUnit' in unit ? Object.entries(unit.audioFromUnit ?? {}) : [])
+    .map(([ordinal, id]) => ({ ordinal, id, media: read(id)?.importedMedia }));
+  const missingSlot = requiredSlots.find(item => !item.slot);
+  const missingAudio = requiredAudio.find(item => item.media?.kind !== 'audio');
+  const dependency = unit.dependsOn?.find(id => {
+    const status = read(id)?.status;
+    return status !== 'succeeded' && !(status === 'partial' &&
+      ((id === observe?.unitId && observedShot) || requiredSlots.some(item => item.ref.unitId === id && item.slot)));
+  });
+  return { observedShot, requiredSlots, requiredAudio, missingSlot, missingAudio, dependency };
+}
+
 /** Read-only view shared with the native series rough-cut checklist. */
 export async function inspectProductionRestart(journal: ProductionRecoveryJournal, project: Project,
   readDirector: (reviewId: string) => Promise<DirectorReceipt>) {
@@ -296,10 +323,11 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         ...(row.original ? { original: row.original } : {}) };
 
     }));
-    const canContinue = new Set(units.filter(row => row.state === 'verified' && row.step?.status === 'succeeded').map(row => row.id));
+    const canContinue = new Set<string>();
     const eligible = journal.status === 'cancelled' ? [] : plan.flatMap(unit => {
-      if (units.find(row => row.id === unit.id)?.state !== 'pending' ||
-          unit.dependsOn?.some(id => !canContinue.has(id))) return [];
+      if (units.find(row => row.id === unit.id)?.state !== 'pending') return [];
+      const inputs = productionUnitInputs(unit, id => steps.get(id) ?? (canContinue.has(id) ? { status: 'succeeded' } : undefined));
+      if (inputs.missingSlot || inputs.missingAudio || inputs.dependency || 'observe' in unit && !inputs.observedShot) return [];
       canContinue.add(unit.id);
       return [unit.id];
     });
