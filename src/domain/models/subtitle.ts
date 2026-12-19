@@ -7,6 +7,9 @@ export const SUBTITLE_STYLE_STROKE_WIDTH_MAX = 32;
 export const DEFAULT_SUBTITLE_STROKE_COLOR = '#000000';
 export const DEFAULT_SUBTITLE_STROKE_WIDTH = 6;
 
+/** Optional native duration from the first grapheme to the complete caption. */
+export const SubtitleRevealMsSchema = z.number().int().min(1).max(10_000);
+
 export const SubtitleStyleV22Schema = z
   .object({
     id: IdSchema,

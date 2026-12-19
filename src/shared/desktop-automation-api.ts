@@ -94,7 +94,7 @@ import { AnimationTargetRefSchema } from '../domain/models/animationCore';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
-import { SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
+import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema } from '../domain/models/subtitle';
 import { CharacterBoneMotionMappingRuleSchema, CharacterHeadSchema, CharacterMotionMappingRuleSchema, TalkingAnimationPlaybackSchema,
   TalkingHeadMotionIntensityPercentSchema } from '../domain/models/character';
 import { MouthCueStateSchema } from '../domain/models/timeline-event';
@@ -373,7 +373,7 @@ const GuardedDialogueEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('voice.unbind') }),
   z.strictObject({ kind: z.literal('subtitle'), hidden: z.boolean().optional(),
     style: z.union([z.uuid(), z.literal('inherit')]).optional(), localStyle: SubtitleStyleOverrideSchema.nullable().optional(),
-    anchorY: z.number().min(0).max(1).nullable().optional(),
+    anchorY: z.number().min(0).max(1).nullable().optional(), revealMs: SubtitleRevealMsSchema.nullable().optional(),
     window: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).nullable().optional() }),
   z.strictObject({ kind: z.literal('remove') }),
 ]);

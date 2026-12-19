@@ -1,6 +1,6 @@
 import { followDialogueAnchors } from './DialogueAnchorService';
 import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
-import { SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
+import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
 import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
 import {
   reconcileDialogueMouthPoses,
@@ -136,6 +136,7 @@ export interface UpdateDialogueInput {
   useAutomaticSpeaker?: boolean;
   subtitleHidden?: boolean;
   subtitleAnchorY?: number | null;
+  subtitleRevealMs?: number | null;
   subtitleStyleId?: string;
   subtitleStyleInherits?: boolean;
   subtitleLocalStyle?: SubtitleStyleOverride | null;
@@ -690,6 +691,11 @@ export class DialogueService {
     }
     if (input.audioDurationMode !== undefined && input.audioDurationMode !== next.audioDurationMode) {
       next = { ...next, audioDurationMode: input.audioDurationMode };
+    }
+    if (input.subtitleRevealMs !== undefined && input.subtitleRevealMs !== (next.subtitleRevealMs ?? null)) {
+      next = { ...next };
+      if (input.subtitleRevealMs === null) delete next.subtitleRevealMs;
+      else next.subtitleRevealMs = SubtitleRevealMsSchema.parse(input.subtitleRevealMs);
     }
     if (input.subtitleWindow !== undefined) {
       if (input.subtitleWindow === null) {
