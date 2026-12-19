@@ -29,7 +29,7 @@ export function PropHandoffControl({ snapshot, shot, layer, suspended, onPreview
   const { currentTimeMs } = useTimelineUi();
   const [settings, setSettings] = useState({ hands: ['', ''], marks: ['', ''], release: [7, 10],
     inherit: false, switchLead: false, cut: false, split: false, carry: false, push: { x: 8, y: -3 } });
-  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; layerId: string; instance: string | null; start: number; target: string; result: ReturnType<typeof planPropHandoff> }>();
+  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; layerId: string; instance: ReturnType<typeof editorProjectStore.getProjectInstanceId>; start: number; target: string; result: ReturnType<typeof planPropHandoff> }>();
   const [error, setError] = useState('');
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
