@@ -220,15 +220,16 @@ export function moveEditorialRevealVisual(project: Project, sequenceId: string, 
     const entry = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === layer.id);
     return !!entry?.visible && entry.opacity > 0 && !entry.parentSpaceUnavailable;
   };
+  // This is where the native visibility gate opens, not an audience-pixel verification.
   const firstFrame = exportFrameIndexAtOrAfter(audienceTargetMs, project.fps);
   const frameMs = exportFrameTimeMs(firstFrame, project.fps);
   const first = revealPlayPosition(view, frameMs);
   if (first?.occurrenceId !== picked.id || !isVisible(span.shot, previous.location.sourceTimeMs) ||
       !isVisible(candidate, first.sourceTimeMs) || at.sourceTimeMs > span.sourceInMs && isVisible(candidate, at.sourceTimeMs - 1))
-    throw new Error('未能验证所选原生出镜的实际可见画格；旧方案保留。');
+    throw new Error('未能验证所选原生出镜的首个显示开关画格；旧方案保留。');
   if (previous.location.sourceTimeMs === at.sourceTimeMs) {
     const moved = moveEditorialReveal(project, sequenceId, clueId, audienceTargetMs);
-    return { ...moved, takeId: picked.takeId, firstVisibleMs: frameMs, firstVisibleFrame: firstFrame };
+    return { ...moved, takeId: picked.takeId, firstGateFrameMs: frameMs, firstGateFrame: firstFrame };
   }
   const id = createId();
   const base = project.shotTakes?.find(set => set.shotId === original.id);
@@ -247,5 +248,5 @@ export function moveEditorialRevealVisual(project: Project, sequenceId: string, 
   const settled = report.evidence.find(row => row.id === evidenceId)?.resolution;
   if (settled?.status !== 'located' || settled.location.atMs !== audienceTargetMs)
     throw new Error('保存方案未能复现该显示时刻；旧方案保留。');
-  return { project: next, takeId: id, firstVisibleMs: frameMs, firstVisibleFrame: firstFrame, affected: report.reactions };
+  return { project: next, takeId: id, firstGateFrameMs: frameMs, firstGateFrame: firstFrame, affected: report.reactions };
 }

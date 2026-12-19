@@ -198,11 +198,11 @@ it('moves the actual native visual reveal one second on one occurrence without t
   const baseline = move(saved, 1900);
   const later = move(saved, 2900);
   const reopened = await saveAndReopenProject(later.project);
-  expect(later.firstVisibleFrame - baseline.firstVisibleFrame).toBe(24);
-  expect(canSee(saved, baseline.firstVisibleMs)).toBe(true);
-  expect(canSee(reopened, baseline.firstVisibleMs)).toBe(false);
+  expect(later.firstGateFrame - baseline.firstGateFrame).toBe(24);
+  expect(canSee(saved, baseline.firstGateFrameMs)).toBe(true);
+  expect(canSee(reopened, baseline.firstGateFrameMs)).toBe(false);
   expect(canSee(reopened, 2899)).toBe(false);
-  expect(canSee(reopened, later.firstVisibleMs)).toBe(true);
+  expect(canSee(reopened, later.firstGateFrameMs)).toBe(true);
   expect(canSee(reopened, 1100)).toBe(canSee(saved, 1100));
   expect(reopened.shots).toEqual(saved.shots);
   expect(reopened.editorialSequences![0]!.occurrences.find(row => row.id === first)).toEqual(saved.editorialSequences![0]!.occurrences.find(row => row.id === first));
@@ -211,7 +211,7 @@ it('moves the actual native visual reveal one second on one occurrence without t
   expect(editorialClock(editorialView(reopened, sequenceId)).spans[1]?.shot.timelineEvents.find(row => row.id === eventId))
     .toMatchObject({ startMs: 2000 });
   const earlier = move(reopened, 1700);
-  expect(canSee(earlier.project, earlier.firstVisibleMs)).toBe(true);
+  expect(canSee(earlier.project, earlier.firstGateFrameMs)).toBe(true);
   expect(canSee(earlier.project, 1699)).toBe(false);
   const shared = saveEditorialReveal(saved, sequenceId, { ...clue, evidence: saved.editorialSequences![0]!.reveals![0]!.evidence,
     knowledge: [...clue.knowledge, { kind: 'narrator', at: saved.editorialSequences![0]!.reveals![0]!.evidence.at(-1)!.at }],

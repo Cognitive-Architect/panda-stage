@@ -631,7 +631,7 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 
 `editorial.reveal` 使用同一工程的 `session`、`expectedRevision`、`sequenceId` 与 `action`。支持 `list`，`save { clue }`，`inspect { clueId, audition?: "earliest" | "target" }`，以及 `move { clueId, audienceTargetMs, standaloneSoundClipId? }`。工作台入口在「作品序列 → 线索：人物知情与观众揭晓」。
 
-`move-visual { clueId, evidenceId, audienceTargetMs, previewOnly?: true }` 仅接受明确登记为观众依据的独立显示事件起点。先试播再采用，只为同一正向普通出镜建立可编辑演法，验证可见画格；人物表演、知情时间、声音及其他出镜不变。整身画稿里的手、遮罩、联动、过渡及无法独立验证的来源不自动改，沿用剪辑或人工处理。
+`move-visual { clueId, evidenceId, audienceTargetMs, previewOnly?: true }` 仅接受明确登记为观众依据的独立显示事件起点。先试播再采用，只为同一正向普通出镜建立可编辑演法，返回作品时钟的首个原生显示开关画格（`firstGateFrame` / `firstGateFrameMs`）。这不证明素材落在画内、像素不透明或未被遮挡，需试播核对；人物表演、知情时间、声音及其他出镜不变。整身画稿里的手、遮罩、联动、过渡及无法独立验证的来源不自动改，沿用剪辑或人工处理。
 
 
 线索包含 `id/name/happens/audienceTargetMs/knowledge/evidence/reactions`。原点可引用 `{kind:"frame",occurrenceId,shotId,sourceTimeMs}`，时间轴标记/事件 `{kind:"driver",occurrenceId,shotId,driver}`，原生镜头录音 `{kind:"audio",occurrenceId,shotId,clipId}`，或跨镜头混音 `{kind:"mix-audio",clipId}`。人物记录是 `{kind:"character",characterId,state,at,note?}`（`saw/heard/misread/pretends/unaware`），叙述者为独立的 `{kind:"narrator",at,note?}`。观众依据为 `{id,at,note,disposition:"review"|"intentional-early"}`。依赖反应/镜头为 `{id,at,note,characterId?}`，只提示这些已登记依赖。

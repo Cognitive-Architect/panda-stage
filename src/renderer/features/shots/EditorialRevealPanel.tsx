@@ -58,7 +58,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     </button> : <span>无法核对：{resolution.reason}</span>;
   return <details>
     <summary>线索：人物知情与观众揭晓</summary>
-    <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。仅可另行试演已独立标记的显示事件／音效。</p>
+    <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。独立显示可另行试演；显示开关不证明观众能看见，请看片核对。</p>
     <label>线索<select value={clue?.id ?? ''} onChange={event => {
       const match = sequence?.reveals?.find(row => row.id === event.target.value);
       setSelected(event.target.value); setName(match?.name ?? ''); setTarget(match ? String(match.audienceTargetMs) : ''); setMessage('');
@@ -153,7 +153,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
           }}>试播独立显示改期</button>
           <button type="button" onClick={() => edit(() =>
             moveEditorialRevealVisual(project, sequenceId, clue!.id, row.id, inputInteger(targetText)).project,
-          '已采用这次出镜的独立显示改期，原表演与录音保留。')}>采用独立显示改期</button>
+          '已采用这次出镜的独立显示改期；原表演与录音保留，画面仍需复看。')}>采用独立显示改期</button>
         </>}
         <button type="button" onClick={() => save(() => ({ ...report.clue, evidence: report.clue.evidence.filter(item => item.id !== row.id) }),
           '观众依据已移除。')}>移除观众依据</button></li>)}</ul>

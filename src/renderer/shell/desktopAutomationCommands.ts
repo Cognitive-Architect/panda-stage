@@ -634,8 +634,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       if (action.kind === 'move-visual') {
         const visual = moveEditorialRevealVisual(current.project, sequenceId, action.clueId, action.evidenceId, action.audienceTargetMs);
-        const receipt = { clueId: action.clueId, takeId: visual.takeId, firstVisibleMs: visual.firstVisibleMs,
-          firstVisibleFrame: visual.firstVisibleFrame, affected: visual.affected };
+        const receipt = { clueId: action.clueId, takeId: visual.takeId, firstGateFrameMs: visual.firstGateFrameMs,
+          firstGateFrame: visual.firstGateFrame, affected: visual.affected };
         if (action.previewOnly) {
           const point = inspectEditorialReveal(visual.project, sequenceId, action.clueId).target;
           const previewed = !!point && previewDraft({ ...visual.project, activeEditorialSequenceId: sequenceId }, point.shotId, 'project',
