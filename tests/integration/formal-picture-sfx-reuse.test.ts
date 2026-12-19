@@ -14,6 +14,8 @@ import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import type { ExportScope } from '../../src/shared/export-preparation-types';
+import { resolveExportScope } from '../../src/shared/export-types';
+import { planImpactRework } from '../../src/domain/services/ImpactReworkService';
 import { buildProject } from '../unit/domain/testProject';
 
 const run = promisify(execFile);
@@ -32,7 +34,7 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
     });
-    const [audioId, shotA, shotB, sequenceId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const [audioId, shotA, shotB, sequenceId, alternateSoundId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const inputAsset = { id: audioId, kind: 'audio' as const, name: '碰撞', relativePath: 'assets/impact.wav',
       mimeType: 'audio/wav', durationMs: 250 };
     const base = buildProject();
@@ -44,7 +46,7 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
         startMs: 250, endMs: 500, offsetMs: 0, volume: 1 }] : [],
     }));
     const scope: ExportScope = kind === 'sequence' ? { kind, sequenceId } : { kind, shotId: shotA };
-    const project = ProjectSchema.parse({ ...base, shots, assets: [...base.assets, inputAsset], activeEditorialSequenceId: kind === 'sequence' ? sequenceId : undefined,
+    const project = ProjectSchema.parse({ ...base, shots, assets: [...base.assets, inputAsset, { ...inputAsset, id: alternateSoundId, relativePath: 'assets/alternate.wav', sha256: 'c'.repeat(64) }], activeEditorialSequenceId: kind === 'sequence' ? sequenceId : undefined,
       editorialSequences: kind === 'sequence' ? [{ id: sequenceId, name: '全片', occurrences: shots.map(shot => ({
         id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
       })) }] : [] });
@@ -58,7 +60,7 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
       await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i', 'sine=frequency=' + frequency + ':duration=0.25', target]);
       return Uint8Array.from(await readFile(target));
     };
-    const [impact1, impact2, portraitImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710)]);
+    const [impact1, impact2, portraitImpact, adoptedImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710), generateTone(580)]);
     const capture = vi.fn();
     const startRenderer = vi.fn(async () => {});
     let dimensions = { width: 24, height: 16 };
@@ -76,7 +78,8 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
-      const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: audioId, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
+      const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
+      const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
       const result = await service.startFormalExport({ media, candidate: {
         project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope,
@@ -105,6 +108,19 @@ it.each(['shot', 'sequence'] as const)('reuses exactly the encoded picture after
     expect(await checkTrack(replacement.outputPath, 'v:0')).toEqual(firstTrack);
     expect(await checkTrack(replacement.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
 
+    if (kind === 'sequence') {
+      const occurrence = project.editorialSequences![0]!.occurrences[0]!;
+      const edited = planImpactRework(project, { projectId: project.id, sequenceId, occurrenceId: occurrence.id, shotId: shotA,
+        sourceInMs: 0, sourceOutMs: 1250, startMs: 0, endMs: 1250, rate: 1, reverse: false, sequenceTimeMs: 250, sourceTimeMs: 250 },
+      { kind: 'sound', clipId: project.shots[0]!.audioClips[0]!.id, expectedAssetId: audioId, assetId: alternateSoundId });
+      expect(edited.project.editorialSequences![0]!.occurrences[0]!.takeId).toBe(edited.takeId);
+      const edition = await deliver('adopted-impact', edited.project, adoptedImpact);
+      expect(edition).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {
+        route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: total, soundtrack: 'mixed',
+      } } });
+      expect(await checkTrack(edition.outputPath, 'v:0')).toEqual(firstTrack);
+      expect(await checkTrack(edition.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+    }
     const withoutSound = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot, audioClips: [] })) });
     const removed = await deliver('removed-last-sfx', withoutSound, undefined);
     expect(removed).toMatchObject({ captures: 0, launches: 0, result: { probe: { hasAudio: false, frameCount: total },

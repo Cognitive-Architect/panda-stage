@@ -65,7 +65,9 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   Reflect.deleteProperty(catalog, 'editorialSequences');
   const sequence = editorialSequence(project);
   const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues, occurrences: sequence.occurrences.map(row => ({
-    id: row.id, shotId: row.shotId, takeId: row.takeId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
+    // The scoped Shot list already contains the resolved takes in occurrence order.
+    // Take identity alone (e.g. an isolated SFX version) cannot change those pixels.
+    id: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
     rate: row.rate, reverse: row.reverse, transitionIn: row.transitionIn,
   })), range: candidate.scope?.kind === 'sequence' && candidate.scope.selectedRange ? sequence.range : undefined } : undefined;
   Reflect.deleteProperty(catalog, 'updatedAt');
@@ -83,7 +85,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   });
   const hasDialogue = !!sequence?.subtitleCues?.length || shots.some(shot => shot.dialogues.length > 0);
   const common = digest([
-    'visual-inputs-v5', catalog, visualSequence, candidate.cameraMode, candidate.dialogueSilence,
+    'visual-inputs-v6', catalog, visualSequence, candidate.cameraMode, candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio' || voices.has(asset.id)),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
