@@ -218,7 +218,14 @@ export function RehearsalObservationControls({
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation: 'status', jobId: id, session, expectedRevision: revision,
       });
-      if (!result.ok && result.code === 'NOT_FOUND') markExpired(id);
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND') markExpired(id);
+        return;
+      }
+      const next = ObservationReceipt.parse(result.data);
+      // A poll or a later control may already have replaced this snapshot.
+      if (next.revision === revision) updateEntry(id, entry => entry.receipt === receipt
+        ? { ...entry, receipt: next, statusError: undefined } : entry);
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
@@ -373,7 +380,8 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && receipt.status !== 'completed' && <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
+      {receipt && !running && (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
+        <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
       {adjacentShots?.next && <Button disabled={busy}

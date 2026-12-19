@@ -391,15 +391,16 @@ it('distinguishes a missing priority still from an expired finished observation'
   const root = createRoot(host);
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
-  const receipt = { revision: 4, status: 'partial', playbackAvailable: true,
+  const receipt = { revision: 4, status: 'completed', playbackAvailable: true,
     priorityFrames: [20], priorityFramesReady: true,
-    candidates: [{ id: candidateId, label: '候选 A', completedFrames: 2, totalFrames: 19, missing: [{ startFrame: 22, endFrame: 38 }] }],
+    candidates: [{ id: candidateId, label: '候选 A', completedFrames: 19, totalFrames: 19, missing: [] }],
   };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
     .mockResolvedValueOnce({ ok: true, data: receipt });
   preload.invoke.mockReset()
     .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '优先画格已不可读，请补取缺帧。' })
-    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, priorityFramesReady: false,
+      candidates: [{ ...receipt.candidates[0], completedFrames: 18, missing: [{ startFrame: 20, endFrame: 20 }] }] } })
     .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '对照播放已不可用，请重新观察。' })
     .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '此排练观察不属于当前工程与版本。' });
   try {
@@ -409,7 +410,9 @@ it('distinguishes a missing priority still from an expired finished observation'
     })));
     const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
     await act(async () => button('连续对照')!.click());
+    expect(button('补取缺帧')).toBeUndefined();
     await act(async () => button('查看 F20 对照')!.click());
+    expect(button('查看 F20 对照')).toBeUndefined();
     expect(host.textContent).toContain('优先画格已不可读');
     expect(host.textContent).not.toContain('已过期');
     expect(button('补取缺帧')).toBeDefined();
