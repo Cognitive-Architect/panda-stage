@@ -28,6 +28,9 @@ import {
   isLayerMotionTransformEditableAtTime,
   isSupportedLayerMotionLayer,
 } from '../../src/renderer/features/properties/layerTransformTemporalGuard';
+import * as layerTransformTemporalGuard from '../../src/renderer/features/properties/layerTransformTemporalGuard';
+import { positionAuthoringSessionStore } from '../../src/renderer/stores/positionAuthoringSessionStore';
+import { addLayerMotionKey } from '../../src/renderer/features/timeline/addLayerMotionKey';
 import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
@@ -179,6 +182,38 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     timelineUiStore.setLayerMotionAutoKey(false);
     timelineUiStore.seek(0, 3_000);
     vi.restoreAllMocks();
+  });
+
+  it('checks Add Key eligibility only for the open layer menu and still uses the live editing guard', async () => {
+    const { project, graphicLayerId, imageLayerId } = createStandaloneGraphicProject();
+    editorProjectStore.open('D:/test-timeline-layer-menu', project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(500, 3_000);
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    const eligible = vi.spyOn(layerTransformTemporalGuard, 'canInsertLayerMotionKeyAtTime');
+    const openMenu = async (layerId: string) => {
+      const label = container.querySelector(`[data-layer-id="${layerId}"] .timeline-lane-label`)!;
+      await act(async () => label.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    };
+    const addKey = () => [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(item => item.textContent === '添加关键帧');
+
+    await act(async () => root.render(createElement(TimelineHarness)));
+    await act(async () => timelineUiStore.seek(750, 3_000));
+    expect(eligible).not.toHaveBeenCalled();
+
+    await openMenu(imageLayerId);
+    expect(addKey()).toBeDefined();
+    expect(eligible.mock.calls.map(([, , layerId, timeMs]) => [layerId, timeMs])).toEqual([[imageLayerId, 750]]);
+    const before = editorProjectStore.getSnapshot()!;
+    await act(async () => addKey()!.click());
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+    expect(eligible.mock.calls.every(([, , layerId]) => layerId === imageLayerId)).toBe(true);
+
+    await act(async () => layerStore.setLocked(graphicLayerId, true));
+    await openMenu(graphicLayerId);
+    expect(addKey()).toBeUndefined();
+    expect(eligible.mock.calls.at(-1)?.[2]).toBe(graphicLayerId);
   });
 
   it('moves a parent handoff to the playhead through the inspector and records one undoable edit', async () => {
@@ -454,6 +489,31 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
       (l) => l.id === graphicLayerId,
     )!;
     expect(eval500.x).toBe(710);
+  });
+
+  it('adds the first native transform key from the workbench without entering position authoring', () => {
+    const { project, imageLayerId } = createStandaloneGraphicProject();
+    editorProjectStore.open('D:/test-flash-image-first-key', project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(500, 3000);
+    const before = editorProjectStore.getSnapshot()!;
+    const shot = before.project.shots[0]!;
+    const image = shot.layers.find(layer => layer.id === imageLayerId)!;
+    selectionStore.select(imageLayerId);
+    const draft = positionAuthoringSessionStore.begin();
+    if (!draft.ok) throw new Error(draft.error.message);
+    addLayerMotionKey(before, shot, image);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(positionAuthoringSessionStore.getSnapshot()?.sessionId).toBe(draft.snapshot.sessionId);
+    draft.session.cancel();
+    addLayerMotionKey(before, shot, image);
+    const after = editorProjectStore.getSnapshot()!;
+    const currentShot = after.project.shots[0]!;
+    const keyedImage = currentShot.layers.find(layer => layer.id === imageLayerId)!;
+    expect(layerCompositeKeyTimes(keyedImage)).toContain(500);
+    expect(currentShot.timelineEvents).toEqual(shot.timelineEvents);
+    expect(isLayerMotionTransformEditableAtTime(after.project, IDS.shot, imageLayerId, 500)).toBe(true);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   });
 
   it('wires Stage continuity (including 0ms Clip v2), single-gesture History, and editability guards', () => {

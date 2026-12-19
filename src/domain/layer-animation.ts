@@ -15,6 +15,7 @@ import {
 } from './models/animationCore';
 import type { Project } from './models/project';
 import type { Layer } from './models/layer';
+import type { Shot } from './models/shot';
 
 export interface LayerBasePose {
   readonly x: number;
@@ -35,6 +36,15 @@ export function canAuthorLayerRootMotion(layer: Layer): boolean {
     layer.depthKeys?.length ||
     layer.cameraSpace === 'screen',
   );
+}
+
+/**
+ * A plain foreground image can start a native root track. Keep existing
+ * Position Move chains on their original editor rather than hiding their keys.
+ */
+export function canInsertLayerRootMotion(shot: Shot, layer: Layer): boolean {
+  return layer.id !== shot.backgroundLayerId && (canAuthorLayerRootMotion(layer) ||
+    (layer.source.kind === 'asset' && !shot.timelineEvents.some(event => event.layerId === layer.id && event.type === 'move')));
 }
 
 export function findLayerMotionGraphic(project: Project, layer: Layer) {
@@ -76,9 +86,10 @@ export function remapShotMotionOwner(motion: ShotMotion, layerId: string): ShotM
 
 /** Freeze the real Graphic basis. Ordinary Layer roots continue to use their live transform. */
 export function createLayerAnimationClip(project: Project, shotId: string, layerId: string): ShotMotion {
-  const layer = project.shots.find((shot) => shot.id === shotId)?.layers.find((entry) => entry.id === layerId);
+  const shot = project.shots.find((entry) => entry.id === shotId);
+  const layer = shot?.layers.find((entry) => entry.id === layerId);
   const definition = layer && findLayerMotionGraphic(project, layer);
-  if (layer && !definition && canAuthorLayerRootMotion(layer)) return { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] };
+  if (shot && layer && !definition && canInsertLayerRootMotion(shot, layer)) return { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] };
   if (!layer || layer.source.kind !== 'animation') {
     throw new Error('对象动作关键帧需要普通动画图层。');
   }

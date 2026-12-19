@@ -142,7 +142,7 @@ export class EncodedExportCheckpoint {
     await unlink(pending).catch(() => {});
   }
 
-  async retain(source: string, signal: AbortSignal, independent = false): Promise<void> {
+  async retain(source: string, signal: AbortSignal, independent = false): Promise<boolean> {
     const video = path.join(this.directory, 'silent.track');
     const marker = path.join(this.directory, 'silent.json');
     // Fixed, exclusive names ensure two attempts cannot replace each other's
@@ -153,7 +153,7 @@ export class EncodedExportCheckpoint {
     let ownsMarker = false;
     try {
       const original = await lstat(source);
-      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > this.byteLimit) return;
+      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > this.byteLimit) return false;
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
         if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
@@ -164,7 +164,7 @@ export class EncodedExportCheckpoint {
       const staged = await lstat(temporary);
       if (!staged.isFile() || staged.isSymbolicLink() ||
           (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
-          staged.size !== original.size) return;
+          staged.size !== original.size) return false;
       const digest = await digestFile(temporary, signal);
       const fd = await open(pendingMarker, 'wx', 0o600);
       ownsMarker = true;
@@ -176,8 +176,10 @@ export class EncodedExportCheckpoint {
       ownsTemporary = false;
       await rename(pendingMarker, marker);
       ownsMarker = false;
+      return true;
     } catch {
       // Cache I/O cannot keep a formal export from proceeding.
+      return false;
     } finally {
       if (ownsTemporary) await unlink(temporary).catch(() => {});
       if (ownsMarker) await unlink(pendingMarker).catch(() => {});

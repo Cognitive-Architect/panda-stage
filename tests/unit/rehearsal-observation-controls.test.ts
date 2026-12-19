@@ -45,7 +45,7 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
     expect(button).toBeDefined();
     await act(async () => button!.click());
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      continuous: { startFrame: 20, endFrame: 38 },
+      continuous: { startFrame: 20, endFrame: 38, priorityFrames: [20], previewInitialPlayback: true },
     }));
     expect(host.textContent).toContain('缺 F23');
 
@@ -124,6 +124,320 @@ it('shows a first retained audit hint and sends exact original and candidate ide
   } finally {
     await act(async () => root.unmount());
     host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('takes another observation while the first is running and cancels only the selected receipt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = {
+    revision: 4, status: 'running', playbackAvailable: false,
+    candidates: [{ id: candidateId, label: '版本 A', completedFrames: 0, totalFrames: 19, missing: [] }],
+  };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, queued: true } });
+  preload.invoke.mockResolvedValue({ ok: true, data: { ...receipt, status: 'cancelled' } });
+  vi.stubGlobal('pandaStage', preload.api);
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '版本 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    expect(button('连续对照').disabled).toBe(false);
+    await act(async () => button('连续对照').click());
+    expect(host.textContent).toContain('已受理，等待取帧');
+    const [first, second] = submit.mock.calls;
+    expect(first![0].jobId).not.toBe(second![0].jobId);
+    const select = host.querySelector('select')!;
+    await act(async () => {
+      select.value = first![0].jobId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => button('停止取帧').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, expect.objectContaining({
+      jobId: first![0].jobId, operation: 'cancel',
+    }));
+    await act(async () => {
+      select.value = second![0].jobId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('已受理，等待取帧');
+    expect(button('停止取帧')).toBeDefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('opens the playable prefix and scoped priority stills without advertising complete playback', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [20],
+      priorityFramesReady: true, prefixPlaybackFrames: [20, 21],
+      candidates: [{ id: candidateId, label: '候选 A', completedFrames: 2, totalFrames: 19, missing: [] }] },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    const action = submit.mock.calls[0]![0];
+    preload.invoke.mockResolvedValue({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
+      { id: setId, label: '原版', pngBase64: 'aGVsbG8=' },
+      { id: candidateId, label: '候选 A', pngBase64: 'aGVsbG8=' },
+    ] } });
+    expect(button('播放对照')).toBeUndefined();
+    expect(action.continuous?.previewInitialPlayback).toBe(true);
+    await act(async () => button('先看开头').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
+      operation: 'open', jobId: action.jobId, session, expectedRevision: 4,
+    });
+    await act(async () => button('查看 F20 对照').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
+      operation: 'read-priority', jobId: action.jobId, session, expectedRevision: 4, frameIndex: 20,
+    });
+    expect([...host.querySelectorAll('img')].map(img => [img.alt, img.src])).toEqual([
+      ['原版 · F20', 'data:image/png;base64,aGVsbG8='], ['候选 A · F20', 'data:image/png;base64,aGVsbG8='],
+    ]);
+    await act(async () => button('收起优先画格').click());
+    expect(host.querySelector('img')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('offers explicit reuse when candidates change or the ranges overlap', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const [a, b, c] = ['A', 'B', 'C'].map(label => ({ id: crypto.randomUUID(), label }));
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: true,
+      candidates: [a!, b!].map(row => ({ ...row, completedFrames: 19, totalFrames: 19, missing: [] })) },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [a!, b!, c!], currentFrame: 20, frameCount: 72,
+      output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    const previous = submit.mock.calls[0]![0];
+    expect(button('复用原组画格')).toBeUndefined();
+    const boxes = host.querySelectorAll<HTMLInputElement>('input[type=checkbox]');
+    await act(async () => boxes[1]!.click());
+    await act(async () => boxes[2]!.click());
+    await act(async () => button('复用原组画格').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidateIds: [setId, a!.id, c!.id],
+      continuous: expect.objectContaining({ reuseOf: previous.jobId, startFrame: 20, endFrame: 38 }),
+    }));
+    const second = submit.mock.calls[1]![0];
+    async function setFrame(input: HTMLInputElement, value: number) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, String(value));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
+    await setFrame(end!, 48);
+    await setFrame(start!, 45);
+    expect(button('复用原组画格')).toBeUndefined();
+    await setFrame(start!, 34);
+    await setFrame(end!, 42);
+    await act(async () => button('复用原组画格').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidateIds: [setId, a!.id, c!.id],
+      continuous: expect.objectContaining({ reuseOf: second.jobId, startFrame: 34, endFrame: 42 }),
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps a failed second submission visible after the first task polls successfully', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = { revision: 4, status: 'running', playbackAvailable: false, candidates: [] };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '第二组未能受理' });
+  preload.invoke.mockClear()
+    .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '第一组状态暂时不可读' })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: 'completed', playbackAvailable: true } });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const start = [...host.querySelectorAll('button')].find(item => item.textContent === '连续对照')!;
+    await act(async () => start.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(host.textContent).toContain('第一组状态暂时不可读');
+    await act(async () => start.click());
+    expect(host.textContent).toContain('第二组未能受理');
+    expect(host.textContent).toContain('第一组状态暂时不可读');
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(host.textContent).toContain('播放对照');
+    expect(host.textContent).not.toContain('第一组状态暂时不可读');
+    expect(host.textContent).toContain('第二组未能受理');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('expires a missing observation without advertising stale frames or blocking a fresh partial result', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const candidates = ['候选 A', '候选 B'].map(label => ({ id: crypto.randomUUID(), label }));
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = { revision: 4, status: 'running', playbackAvailable: false,
+    priorityFrames: [20], priorityFramesReady: true, prefixPlaybackFrames: [20, 21],
+    candidates: [{ ...candidates[0]!, completedFrames: 2, totalFrames: 19, missing: [{ startFrame: 22, endFrame: 38 }] }],
+  };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: receipt })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: 'partial', playbackAvailable: true } })
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: 'running' } });
+  preload.invoke.mockImplementation(async (_channel, request) =>
+    request.operation === 'read-priority'
+      ? { ok: true, data: { jobId: request.jobId, frameIndex: 20, rows: [{ id: setId, label: '原版', pngBase64: 'aGVsbG8=' }] } }
+      : { ok: false, code: 'NOT_FOUND', message: '此排练观察不属于当前工程与版本。' });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates, currentFrame: 20,
+      frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+    await act(async () => button('连续对照')!.click());
+    const old = submit.mock.calls[0]![0];
+    expect(button('先看开头')).toBeDefined();
+    await act(async () => button('查看 F20 对照')!.click());
+    expect(host.querySelector('img')).not.toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(host.textContent).toContain('此观察已过期，请重新观察。');
+    expect(host.querySelector('img')).toBeNull();
+    expect(button('停止取帧')).toBeUndefined();
+    expect(button('补取缺帧')).toBeUndefined();
+    expect(button('先看开头')).toBeUndefined();
+    expect(button('查看 F20 对照')).toBeUndefined();
+    await act(async () => host.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[1]!.click());
+    expect(button('复用原组画格')).toBeUndefined();
+    await act(async () => button('连续对照')!.click());
+    const next = submit.mock.calls[1]![0];
+    expect(next.jobId).not.toBe(old.jobId);
+    expect(next.continuous?.reuseOf).toBeUndefined();
+    expect(next.continuous?.retryOf).toBeUndefined();
+    expect(host.querySelector('[role=alert]')).toBeNull();
+    expect(host.querySelector('select')?.value).toBe(next.jobId);
+    expect(host.textContent).toContain('缺 F22–F38 帧');
+    expect(button('播放对照')).toBeDefined();
+    await act(async () => button('补取缺帧')!.click());
+    expect(submit.mock.calls[2]![0].continuous?.retryOf).toBe(next.jobId);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['completed', 'running'])('refreshes a missing priority still after a %s observation without expiring it', async initialStatus => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const receipt = { revision: 4, status: 'completed', playbackAvailable: true,
+    priorityFrames: [20], priorityFramesReady: true,
+    candidates: [{ id: candidateId, label: '候选 A', completedFrames: 19, totalFrames: 19, missing: [] }],
+  };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: initialStatus } });
+  let finishRead!: () => void;
+  const reading = new Promise<void>(resolve => { finishRead = resolve; });
+  preload.invoke.mockReset().mockImplementationOnce(async () => {
+    await reading;
+    return { ok: false, code: 'NOT_FOUND', message: '优先画格已不可读，请补取缺帧。' };
+  });
+  if (initialStatus === 'running') preload.invoke.mockResolvedValueOnce({ ok: true, data: receipt });
+  preload.invoke
+    .mockResolvedValueOnce({ ok: true, data: { ...receipt, priorityFramesReady: false,
+      candidates: [{ ...receipt.candidates[0], completedFrames: 18, missing: [{ startFrame: 20, endFrame: 20 }] }] } })
+    .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '对照播放已不可用，请重新观察。' })
+    .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', message: '此排练观察不属于当前工程与版本。' });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+    await act(async () => button('连续对照')!.click());
+    expect(button('补取缺帧')).toBeUndefined();
+    await act(async () => button('查看 F20 对照')!.click());
+    if (initialStatus === 'running') {
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(button('停止取帧')).toBeUndefined();
+    }
+    await act(async () => { finishRead(); });
+    expect(button('查看 F20 对照')).toBeUndefined();
+    expect(host.textContent).toContain('优先画格已不可读');
+    expect(host.textContent).not.toContain('已过期');
+    expect(button('补取缺帧')).toBeDefined();
+    await act(async () => button('播放对照')!.click());
+    expect(host.textContent).toContain('此观察已过期，请重新观察。');
+    expect(host.textContent).not.toContain('优先画格已不可读');
+    expect(button('补取缺帧')).toBeUndefined();
+    expect(button('播放对照')).toBeUndefined();
+    expect(button('连续对照')?.disabled).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

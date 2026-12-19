@@ -1,6 +1,7 @@
 import {
   evaluateShotAtTime,
   canAuthorLayerRootMotion,
+  canInsertLayerRootMotion,
   findLayerMotionGraphic,
   isValidFrameTime,
   type Layer,
@@ -23,12 +24,23 @@ export function isSupportedLayerMotionLayer(
   return canAuthorLayerRootMotion(layer) || Boolean(findLayerMotionGraphic(project, layer));
 }
 
-/** True when a standalone FLA Graphic Layer can commit a static or keyframed transform at `currentTimeMs`. */
+/** Existing motion editor eligibility; do not switch legacy Position authoring implicitly. */
 export function isLayerMotionTransformEditableAtTime(
   project: Project,
   shotId: string,
   layerId: string,
   currentTimeMs: number,
+): boolean {
+  return canEditLayerMotionAtTime(project, shotId, layerId, currentTimeMs, false);
+}
+
+/** Explicit Add Key may start a fresh image root track without changing the inactive editor. */
+export function canInsertLayerMotionKeyAtTime(project: Project, shotId: string, layerId: string, timeMs: number): boolean {
+  return canEditLayerMotionAtTime(project, shotId, layerId, timeMs, true);
+}
+
+function canEditLayerMotionAtTime(
+  project: Project, shotId: string, layerId: string, currentTimeMs: number, insert: boolean,
 ): boolean {
   if (!isValidFrameTime(currentTimeMs) || currentTimeMs < 0) return false;
   const shot = project.shots.find((candidate) => candidate.id === shotId);
@@ -38,7 +50,7 @@ export function isLayerMotionTransformEditableAtTime(
     !layer ||
     layer.locked ||
     currentTimeMs > shot.durationMs ||
-    !isSupportedLayerMotionLayer(project, shot, layer)
+    !(isSupportedLayerMotionLayer(project, shot, layer) || (insert && canInsertLayerRootMotion(shot, layer)))
   ) {
     return false;
   }

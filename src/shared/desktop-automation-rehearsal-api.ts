@@ -10,7 +10,7 @@ import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
 import { AudioAssetSchema, ImageAssetSchema } from '../domain/models/asset';
 import { AnimationInterpolationSchema } from '../domain/models/animationKeys';
-import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
@@ -145,7 +145,10 @@ const ObserveRehearsalActionSchema = z.strictObject({
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
-    startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(),
+    startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
+    priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
+    previewInitialPlayback: z.boolean().optional(),
+    replaceQueuedJobId: z.uuid().optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
     // Optional explicitly calibrated shoe anchors in composed output pixels.
@@ -163,7 +166,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
         })).max(24),
       })).max(5).optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame, audit }) => endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+  }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId }) =>
+    !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
+    endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
+    (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
+      priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
     [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
@@ -172,6 +179,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
     beatLabels: z.array(z.string().trim().min(1).max(64)).max(MAX_OBSERVATION_SAMPLES).optional(),
   })).min(1).max(5).optional(),
+  reachProbe: ObservationReachProbeSchema.optional(),
   delivery: z.enum(['png', 'geometry']).optional(), includeContactSheet: z.boolean().optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(), includeTrajectory: z.boolean().optional(),
   output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
@@ -187,13 +195,15 @@ const ObserveRehearsalActionSchema = z.strictObject({
       new Set(track.frames.map(frame => frame.frameIndex)).size === track.frames.length &&
       track.frames.every(frame => frame.frameIndex >= a.continuous!.startFrame && frame.frameIndex <= a.continuous!.endFrame)) ?? true)),
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
+  .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 
-export const RehearsalObservationControlSchema = z.strictObject({
-  operation: z.enum(['status', 'cancel', 'open']),
-  jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative(),
-});
+const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative() };
+export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
+  z.strictObject({ operation: z.enum(['status', 'cancel', 'open']), ...observationControlScope }),
+  z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
+]);
 export type RehearsalObservationControl = z.infer<typeof RehearsalObservationControlSchema>;
 
 /** Renderer-to-Main only; never included in a socket job receipt. */
@@ -212,6 +222,14 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
+      goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
+      variants: z.array(variant).min(1), autoAdvance: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
+      offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
+    z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
+      candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
+      retryFailed: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('voice-sample-search'), expectedRevision: TimeMsSchema, search: VoiceSampleSearchSchema }),
     z.strictObject({ kind: z.literal('voice-audition'), expectedRevision: TimeMsSchema, input: VoiceAuditionInputSchema }),
     z.strictObject({ kind: z.literal('voice-audition-reveal'), setId: z.uuid(), candidateId: z.uuid() }),

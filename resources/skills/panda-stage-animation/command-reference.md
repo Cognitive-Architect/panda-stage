@@ -36,6 +36,23 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 矢量蒙皮定义查 character 的 vector-skins，镜头实例查 `vector-skin-status`，传 shotId、layerId 和帧格上的 timeMs，核对 requiresAnimationClip、status.deformed 和 fallback。
 - 复制私有动作的分件姿态用 `action.source.edit` 的 key.copy。fromSourceTimeMs 和目标 sourceTimeMs 均按动作源时间填写，已有键默认保留。
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
+- 普通前景图片通过 `layer.place` 放上舞台后，可直接用 `layer.keyframe` 写首个原生根键，无需建角色或骨骼。使用镜头的正式帧格和相对变换值；旧式位置移动链沿用原编辑入口。
+连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程和成像条件下，替换候选或移动普通跟拍选段时，可传 `continuous.reuseOf` 指向原观察任务。只用身份和内容均未变的候选在重叠范围已核验的原景画格，`reusedFrames` 记录实际保留数；范围改变时按新窗口重新准备同期声与跟拍框。带审片规则的请求仅在选段不变时允许复用；无可用重叠画格时拒绝，不会静默改为重画。此参数与 `retryOf` 不同时使用。导演面板在改版或改选段、有可用重叠画格时提供「复用原组画格」。 普通连续观察可传 `continuous.previewInitialPlayback: true`；范围超过 12 帧且未启用审片规则或落脚对齐时，优先补齐各版开头。任务进行中返回实际可播放的共同连续前缀 `prefixPlaybackFrames` 与 `prefixPlaybackPath`。面板的「先看开头」只播放这个已留档的片段，选中版可试听同窗口同期声；它不会自动延长。完成后打开「播放对照」查看完整范围。 CLI 若要撤下同一会话、工程修订、镜头和排练组中尚在排队的普通连续观察，可用新 jobId 并附 `continuous.replaceQueuedJobId`。仅在新请求受理后替代旧观察；旧回执保留为 `cancelled` 并给出 `replacedByJobId`，新回执有 `replacesJobId`。已开始、审片、落脚对齐、异范围身份和容量不足时不动原任务；与 `retryOf` 或 `reuseOf` 不同时使用。
+
+`observe.frames` 和 `rehearsal` 的 `observe` 可在 `delivery: "geometry"` 时附加 `reachProbe: {tip:{layerId,boneId?,x,y},torsoBox:{layerId,boneId?,x,y,width,height}}`。两个目标独立绑定图层或骨骼，坐标是各自的显式校准局部坐标。按正式求值与摄影机映射返回工程屏幕像素的外伸距离（框内或边上为 0）；不渲染、不回传图像。缺骨骼、对象或不可用变换时对应值为 null。回执区分已测采样、连续帧段与采样峰值，跨未取样的帧不连段。该框是手工校准范围，不是像素蒙皮轮廓；遮挡与可见比例仍是未知。
+
+普通前景图片可用 `layer.keyframe` 的 `upsert-many` 一次写入多段原生表演。局部返工用 `edit:{kind:"replace-authored",keys:[{timeMs,expectedValues,values}]}`：只替换列出的既有图层根键数值；新旧必须列出相同属性，任一所列原生数值与预期不符（包括键不存在）就拒绝整次写入。其他键和曲线参数保留，相邻区间的插值结果仍可能随数值改变。可在正式版本读取或核对后重新挑选要修改的键，不要改用普通 upsert 强行覆盖。一次修改对应一次 Undo。
+
+百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。默认是会话内的显式分批。登记时也可指定 `autoAdvance:true`，编辑器按小批轮流推进已登记候选；本次命令返回或请求方断开后，仍在线的同一编辑器会话可以完成余下各批。用 `batch-status` 查看 `autoStatus`：`completed` 指无待处理项（失败数另列），修订变化时停止在 `stopped-revision`，不拿新版本替代旧基线。释放排练组可停止后续推进。不会自动采纳，也不会在编辑器重启后自动重放。
+
+连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
+
+若只想快速比较代表帧，`rehearsal.frame.summary` 使用同一个任务及 `session,expectedRevision,shotId,jobId`。先考虑明确的 `focusFrames`、请求优先帧和已有的像素变化、求值疑点；以同一帧横看各版，不为了摘要再渲染。 `budget:{level}` 有 `minimal`（4 张）、`economy`（6 张）、`balanced`（默认 8 张）、`detailed`（24 张）和 `custom`（传 `maxImages`，1–48 张）。结果只返回读取引用、各版缺失和未入选范围；预算不足或某版缺失的关注帧列在 `focusIncomplete`。需看片时逐个用返回的 `rehearsal.frame.read` 引用加当前会话与修订；摘要本身不传 PNG，不能代替全段看片或证明无穿帮。
+
+读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
+
+观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
+
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
@@ -73,7 +90,10 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - For an unknown production outcome, inspect `recoveryTarget` in `production.status` and call `production.reconcile` with that same operation ID, generation, and Project session. It settles only the original authenticated receipt or exact formal job. Recovered Genesis units retain their committed Shot and object aliases in the normal step receipt. Use `production.status` with `unit` to retrieve details; blocked steps are not replayed. If no formal proof remains, inspect the actual project or delivery destination and plan only the remaining work.
 
 - **自动骨骼绑定（Project AutoRig V1–V4）**：支持 PNG/JPG 及安全转换的 WebP/SVG 素材，内置本地 CPU ONNX 姿态模型（MoveNet SinglePose Lightning v4，Apache-2.0，无模型时自动回退传统 `silhouette-cv`，零外部 API/Python/CUDA）。拆件角色先用 `character.autorig.prepare`（`kind: "parts"` 或 `"loose-parts-layout"`）规划并检查语义、关节与歧义，再用 `character.autorig.apply`（默认 `supplement` 保留既有骨骼/ID/关键帧，`rebind` 显式重绑并自动清理失效末端锁、骨姿态、骨轨、事件与遮罩）。完整图用 `character.autorig.prepare`（`kind: "image"`，可指定 `personIndex`、`foregroundRect`、`includeSplitPreview: true`、`asyncJob: true` 启动 Worker 后台任务）在本地 CPU 识别前景与骨骼；用 `character.autorig.inspect` 核对 `runtime-status`、`draft`（含实时拆件 `previewDataUrl`）或 `character-rig`；用 `character.autorig.edit` 切换多人物 `personIndex`、微调草稿关节/跳过项、使用 `maskOverrides`/`maskExcludes` 纳入/排除/转移拆件区域、执行 `job-cancel`/`job-retry`、单部件 `regeneratePartSlot`/`restorePartSlot`、编辑位图蒙皮顶点与权重笔刷、设置刚性区域或 `restore-bind-pose`，也可设置离散 `part-draw-order-key`。确认时用 `character.autorig.apply` 传稳定 `operationId` 幂等提交 `image-rig`、`image-split` 或 `part-replace`（单部件原地原子换源与恢复，连续替换不累积坐标与 UV 偏差）；已绑定角色也可用 `character.skin.mesh.generate` 生成含内洞支持的自适应位图蒙皮并用 `query` 的 `bitmap-skin-status` 检查变形状态。
+- 符合既有增量条件的有声 MP4 会在封装前暂存验证通过的独立音轨；封装中断后，同一有效画轨和音轨可直接重新封装。缓存不可用或音画校验不符时保留原兼容链路，不改写已有成片。
 - **通用动作与跨角色重定向（V5）**：用 `motion.universal.list` 或 `query` 的 `universal-motions` 查看内置 10 类基础动作与工程内独立动作；用 `motion.universal.capture` 从已有角色动作或镜头骨骼关键帧保存独立通用动作（源角色删除后仍可用）。应用前先用 `motion.universal.retarget.plan` 检查匹配部位、跳过部位与比例警告，再用 `motion.universal.retarget.apply` 应用到目标图层：支持 `bodyMask`（如 `upperBody` 挥手叠加 `lowerBody` 走路）、`rootMotionMode`（`preserve`/`in-place`）、`blendMode`（`override`/`additive`）、`priority`/`weight`/`fadeInMs`/`fadeOutMs`、`mirror`、`stabilizeFeet` 及 `bakeToKeyframes: true` 展开为原生骨骼关键帧。多角色复用用 `motion.universal.batch`（按角色独立提交、保留部分成功）。完成后沿 `observe.frames` 观察真实画面并定点修正，再执行 `project.save` 和五格式 `export.prepare`/`export.start`。
+
+- 撤回确实持久记录时，`director.review` 回执的 `restoreAction` 给出本次撤回的正确恢复入口；执行前仍须提供当前版本和新的写入 `operationId`。若返回 `checkReceiptAction`，它只是按原操作身份补查，不会重放写入。
 
 ### Creative Studio
 

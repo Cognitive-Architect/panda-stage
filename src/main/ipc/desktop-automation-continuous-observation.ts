@@ -38,12 +38,29 @@ type ReferenceFrame = { frameIndex: number; sourceTimeMs: number; deltaMs: numbe
 type ReferenceLane = { real: readonly (ReferenceFrame | null)[]; aligned: readonly (ReferenceFrame | null)[];
   region?: { x: number; y: number; width: number; height: number } };
 
+type ComparisonCandidates = readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[];
+
 export async function writeContinuousComparison(directory: string, fps: number,
-  candidates: readonly { label: string; frames: readonly Frame[]; audioPath?: string | null; audioError?: string; alignment?: Alignment; audit?: RehearsalAuditReport }[],
+  candidates: ComparisonCandidates,
   register: (file: string, identity: BigIntStats) => void,
   retryId?: string,
   reference?: ReferenceLane,
+  prefix?: { endFrame: number; muted?: true },
 ): Promise<string> {
+  const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
+  const handle = await open(file, 'wx');
+  try {
+    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix));
+  } finally {
+    try { register(file, await handle.stat({ bigint: true })); }
+    finally { await handle.close(); }
+  }
+  return file;
+}
+
+export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
+  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true },
+): string {
   const relative = (file: string | null | undefined) =>
     file ? path.relative(directory, file).split(path.sep).map(encodeURIComponent).join('/') : null;
   const data = JSON.stringify(candidates.map(candidate => ({
@@ -58,15 +75,15 @@ export async function writeContinuousComparison(directory: string, fps: number,
     real: reference.real.map(frame => frame && { ...frame, path: undefined, src: relative(frame.path) }),
     aligned: reference.aligned.map(frame => frame && { ...frame, path: undefined, src: relative(frame.path) }),
   } : null).replaceAll('<', '\\u003c');
-  const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
-  const handle = await open(file, 'wx');
-  try {
-    await handle.writeFile(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src file:; media-src file:"><title>连续排练对照</title>
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src file:; media-src file:"><title>连续排练对照</title>
 <style>
 body{color:#eee;background:#171920;font:16px system-ui;margin:16px}header{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center}
 #lanes{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}section{min-width:0}canvas{max-width:100%;height:auto;background:#101115;display:block;margin-block:8px}canvas[hidden]{display:none}
 button,select,input{font:inherit}h1,h2{font-size:1em}
 </style><h1>连续排练对照</h1>
+${prefix ? '<p role="status">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
+      candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
+${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
 <header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
@@ -87,6 +104,7 @@ const create=tag=>document.createElement(tag);
 for(const [i,candidate] of candidates.entries()){
   const option=create('option');option.textContent=candidate.label;option.value=String(i);listen.append(option);
 }
+const silentOption=create('option');silentOption.value='mute';silentOption.textContent='静音';listen.append(silentOption);
 const referenceSection=reference?create('section'):null, referenceCanvas=reference?create('canvas'):null;
 const referenceStatus=reference?create('p'):null, referenceImage=reference?new Image():null;
 if(referenceSection){
@@ -137,7 +155,9 @@ const columns=candidates.map(candidate=>{
 });
 const length=columns[0]?.frames.length??0;
 seek.max=String(Math.max(0,length-1));
-let index=0, playing=false, clock=0, start=0, scheduled=0;
+let index=0, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
+const audioLoading='正在准备同期声…';
+let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
   canvas.width=region.width; canvas.height=region.height;
@@ -162,7 +182,8 @@ function renderReference(){
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
-  seek.value=String(index); byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
+  if(pendingSeek===null)seek.value=String(index);
+  byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
   for(const {overall,foot,status,frames,alignment} of columns){
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
@@ -182,46 +203,110 @@ function render(){
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
 }
-function syncAudio(){
-  const selected=candidates[Number(listen.value)];
-  const src=selected?.audioSrc;
+function invalidateClock(){
+  if(scheduled!==null)cancelAnimationFrame(scheduled);
+  scheduled=null;
+  const epoch=++audioEpoch;
+  audio.onwaiting=audio.onplaying=audio.onerror=null;
   audio.pause();
-  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';return;}
+  return epoch;
+}
+function startClock(epoch,position=index){
+  if(!playing||epoch!==audioEpoch)return;
+  start=position;clock=performance.now();
+  scheduled=requestAnimationFrame(now=>tick(now,epoch));
+}
+function syncAudio(){
+  const muted=listen.value==='mute', selected=candidates[Number(listen.value)];
+  const src=selected?.audioSrc;
+  const epoch=invalidateClock();
+  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
   if(!src){
-    audio.removeAttribute('src');audio.load();
-    audioStatus.textContent=selected?.audioError??'这版没有同期声';
+    if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
+    audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
+    startClock(epoch);
     return;
   }
   audioStatus.textContent='';
   if(audio.getAttribute('src')!==src)audio.src=src;
   audio.playbackRate=Number(byId('speed').value);
   audio.currentTime=index/fps;
-  if(playing)audio.play().catch(()=>{if(audio.getAttribute('src')===src&&playing)audioStatus.textContent='同期声无法播放';});
-}
-function stop(){playing=false;cancelAnimationFrame(scheduled);audio.pause();play.textContent='播放';}
-function move(value){stop();index=Math.max(0,Math.min(length-1,value));render();}
-function tick(now){
   if(!playing)return;
-  const delta=Math.floor((now-clock)*fps/1000*Number(byId('speed').value));
-  const offset=start+delta;
+  // The media promise settles when playback actually starts, not just
+  // when metadata arrives. A superseded play must not start the picture.
+  audioStatus.textContent=audioLoading;
+  const failed=()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
+  };
+  audio.onerror=failed;
+  audio.play().then(()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    let buffering=false;
+    audio.onwaiting=()=>{
+      if(epoch!==audioEpoch||!playing||buffering)return;
+      buffering=true;
+      if(scheduled!==null)cancelAnimationFrame(scheduled);
+      scheduled=null;
+      audioStatus.textContent=audioLoading;
+    };
+    audio.onplaying=()=>{
+      if(epoch!==audioEpoch||!playing||!buffering)return;
+      buffering=false;
+      audioStatus.textContent='';
+      startClock(epoch,audio.currentTime*fps);
+    };
+    audioStatus.textContent='';
+    startClock(epoch);
+  },failed);
+}
+function stop(){
+  playing=false;invalidateClock();play.textContent='播放';
+  if(audioStatus.textContent===audioLoading)audioStatus.textContent='';
+}
+function move(value){
+  if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
+  seekRedraw=null;pendingSeek=null;stop();
+  index=Math.max(0,Math.min(length-1,value));render();
+}
+function queueSeek(){
+  stop();pendingSeek=Number(seek.value);
+  if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
+    seekRedraw=null;
+    if(pendingSeek!==null)move(pendingSeek);
+  });
+}
+function tick(now,epoch){
+  if(!playing||epoch!==audioEpoch)return;
+  scheduled=null;
+  const delta=(now-clock)*fps/1000*Number(byId('speed').value);
+  const audible=!alignedView()&&audio.hasAttribute('src');
+  // Follow the media clock when it drifts. Never seek over a slow audio buffer.
+  let offset=Math.floor(start+delta);
+  if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
+    start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
+  }
   if(offset>=length&&!byId('loop').checked){move(length-1);return;}
   const next=offset%length;
-  if(next!==index){const wrapped=next<index;index=next;render();if(wrapped)syncAudio();}
-  if(audio.getAttribute('src')&&!audio.paused&&Math.abs(audio.currentTime-index/fps)>.16)audio.currentTime=index/fps;
-  scheduled=requestAnimationFrame(tick);
+  if(next!==index){index=next;render();}
+  if(offset>=length){
+    if(audible){syncAudio();return;}
+    // Subtract whole laps without losing the fractional part of this refresh.
+    start-=offset-next;
+  }
+  scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
-play.onclick=()=>{if(playing){stop();return;} if(!length)return; if(index===length-1)index=0;
-  playing=true;start=index;clock=performance.now();play.textContent='暂停';render();syncAudio();scheduled=requestAnimationFrame(tick);
+play.onclick=()=>{if(playing){stop();return;} if(!length)return;
+  if(pendingSeek!==null)move(pendingSeek);
+  if(index===length-1)index=0;
+  playing=true;play.textContent='暂停';render();syncAudio();
 };
-byId('prev').onclick=()=>move(index-1);byId('next').onclick=()=>move(index+1);seek.oninput=()=>move(Number(seek.value));
+byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
+seek.oninput=queueSeek;
+seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=()=>{start=index;clock=performance.now();syncAudio();};
+full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();render();</script></html>`);
-  } finally {
-    try { register(file, await handle.stat({ bigint: true })); }
-    finally { await handle.close(); }
-  }
-  return file;
+syncAudio();render();</script></html>`;
 }

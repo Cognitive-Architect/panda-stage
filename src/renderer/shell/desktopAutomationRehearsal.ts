@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
@@ -10,6 +12,7 @@ import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSplice
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -40,6 +43,12 @@ type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
   followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; retained?: RehearsalDraft; combined?: true };
 
+type BatchRow = { id: string; label: string; operations?: Variant['operations']; cost: number; attempts: number;
+  status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
+
+type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
+type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']> };
+
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -52,10 +61,12 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
+  batch?: { rows: BatchRow[]; signature: string; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
+  readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   prepareConfirmation?: true;
   voiceLevelVerified?: true;
@@ -66,7 +77,62 @@ type Editor = {
 
 const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
+const BATCH_ROW_COST = 256;
 let boundProject: Command['session'] | undefined;
+let batchTurn: ReturnType<typeof setTimeout> | undefined;
+let lastRunBatchId: string | undefined;
+const AUTO_BATCH_TURN_MS = 24;
+const AUTO_BATCH_ITEMS_PER_TURN = 2;
+
+function scheduleRehearsalBatchTurn() {
+  if (batchTurn !== undefined || ![...sets.values()].some(set => set.batch?.runner)) return;
+  batchTurn = setTimeout(() => {
+    batchTurn = undefined;
+    const active = [...sets.values()].filter(set => set.batch?.runner);
+    if (!active.length) return;
+    const previous = active.findIndex(set => set.id === lastRunBatchId);
+    const set = active[(previous + 1) % active.length]!;
+    lastRunBatchId = set.id;
+    const batch = set.batch!;
+    const runner = batch.runner!;
+    const finish = (status: AutoBatchStatus) => {
+      batch.autoStatus = status;
+      delete batch.runner;
+    };
+    try {
+      const live = runner.readLive();
+      if (!live || live.instanceId !== runner.session.instanceId || live.project.id !== runner.session.projectId ||
+          boundProject?.sessionId !== runner.session.sessionId || boundProject.projectId !== runner.session.projectId ||
+          boundProject.instanceId !== runner.session.instanceId) {
+        finish('stopped-session');
+      } else if (live.revision !== set.revision) {
+        finish('stopped-revision');
+      } else {
+        const candidateIds = batch.rows.filter(row => row.status === 'pending')
+          .slice(0, AUTO_BATCH_ITEMS_PER_TURN).map(row => row.id);
+        if (candidateIds.length) {
+          const response = executeDesktopRehearsal({ name: 'rehearsal', session: runner.session,
+            action: { kind: 'batch-advance', setId: set.id, expectedRevision: set.revision, candidateIds },
+          }, {
+            current: live,
+            edit: (project, operation) => {
+              if (operation.name !== 'layer.keyframe') throw new Error('Only registered native keyframes may advance.');
+              return applyDesktopLayerKeyframe(project, operation).project;
+            },
+            preview: () => false,
+            commit: () => { throw new Error('Background rehearsal must never edit the formal Project.'); },
+          });
+          if (!response.ok) finish('stopped-error');
+        }
+        if (batch.runner && !batch.rows.some(row => row.status === 'pending')) finish('completed');
+      }
+    } catch {
+      finish('stopped-error');
+    } finally {
+      scheduleRehearsalBatchTurn();
+    }
+  }, AUTO_BATCH_TURN_MS);
+}
 
 function imageLayerBindings(shots: Project['shots'], imageIds: ReadonlySet<string>) {
   return shots.flatMap(shot => shot.layers.flatMap(layer =>
@@ -181,6 +247,16 @@ function withSources<T extends AttributedChange>(changes: readonly T[], origin: 
   });
 }
 
+/** Retain only immutable source + native delta, not the materialized Project.
+ * This helper must not receive the expanded Project in its getter closure. */
+function compactCandidate(base: Project, options: RehearsalScopeOptions, fields: Omit<Candidate, 'project'>): Candidate {
+  return { ...fields, get project() {
+    const restored = applyRehearsalChanges(base, fields.changes, options);
+    if (restored.conflicts.length) throw new Error('这个候选无法从冻结基线还原。');
+    return restored.project;
+  } };
+}
+
 function threeWay(current: Project, change: Pick<RehearsalChange, 'path' | 'before' | 'after'>) {
   const actual = readRehearsalValue(current, change.path);
   return { path: change.path, before: change.before, current: actual.value, after: change.after,
@@ -194,18 +270,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = []) {
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string) {
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
-    const used = [...sets.values()].reduce((total, item) => item === set ? total : total + use(item), use(set));
+    const used = totalUse() + (sets.get(set.id) === set ? 0 : use(set));
     if (used + cost > CHANGE_BUDGET) throw new Error('Release unused candidates before allocating another rehearsal.');
-    const candidate: Candidate = { id: crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
-      parentIds: parents.map(parent => parent.id), project, changes, followingPaths, cost,
+    const fields: Omit<Candidate, 'project'> = { id: compactId ?? crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
+      parentIds: parents.map(parent => parent.id), changes, followingPaths, cost,
       artworkVersions: [...new Map([...parents.flatMap(parent => parent.artworkVersions), ...artworkVersions]
         .filter(({ shotId }) => changes.some(({ path: [, owner] }) => owner && 'id' in owner && shotId === owner.id))
         .map(row => [JSON.stringify(row), row])).values()],
       retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
+    const candidate = compactId ? compactCandidate(set.base, set.scopeOptions, fields) : { ...fields, project };
+    if (compactId && rehearsalChanges(candidate.project, project, set.shotIds, set.scopeOptions).length) {
+      throw new Error('此候选的正式变化不能按原样轻量恢复。');
+    }
     set.candidates.set(candidate.id, candidate);
     return candidate;
   }
@@ -237,9 +317,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     };
   }
   function use(set: Set) {
-    return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512);
+    return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512) +
+      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2) ?? 0);
   }
-  function build(set: Set, variant: Variant, parent?: Candidate) {
+  function totalUse() {
+    return [...sets.values()].reduce((total, set) => total + use(set), 0);
+  }
+  function batchProgress(set: Set) {
+    const rows = set.batch!.rows;
+    return { setId: set.id, revision: set.revision, total: rows.length,
+      ...(set.batch!.autoStatus && { autoStatus: set.batch!.autoStatus }),
+      ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
+      failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
+  }
+  const batchRow = ({ id, label, status, attempts, error }: BatchRow) =>
+    ({ id, label, status, attempts, ...(error && { error }) });
+  function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
     const project = followEffectCues(base, direct);
@@ -254,7 +347,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         after: version(operation.input.replacementAssetId) }];
     });
     if (project === direct && !parent?.followingPaths.length) {
-      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions);
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions, compactId);
     }
     const explicit = changeKeys(rehearsalChanges(base, direct, set.shotIds, set.scopeOptions));
     const inherited = pathKeys(parent?.followingPaths ?? []);
@@ -263,7 +356,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const key = pathKey(change.path);
       if (!explicit.has(key)) inherited.add(key);
     }
-    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions);
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions, compactId);
   }
 
   try {
@@ -488,6 +581,41 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
+    if (action.kind === 'start-batch') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新确认百版计划。' };
+      // Retain a complete, bounded plan under a caller-provided id. Do
+      // not run an unbounded generation loop on the Renderer event turn.
+      const signature = bytesToHex(sha256(JSON.stringify(action)));
+      const existing = sets.get(action.planId);
+      if (existing) {
+        if (existing.batch?.signature === signature) return result({ status: 'batch-registered', ...batchProgress(existing) });
+        return { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
+      }
+      if (new Set(action.shotIds).size !== action.shotIds.length ||
+          action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
+          action.variants.some(variant => variant.operations.some(operation =>
+            operation.name !== 'layer.keyframe' || !action.shotIds.includes(operation.shotId)))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的图层关键帧。' };
+      }
+      if (action.autoAdvance && !editor.readLive)
+        return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
+      const rows: BatchRow[] = action.variants.map(({ label, operations }) => ({
+        id: crypto.randomUUID(), label, operations, cost: BATCH_ROW_COST + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
+      }));
+      const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature } };
+      if (totalUse() + use(set) > CHANGE_BUDGET)
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+      if (action.autoAdvance && editor.readLive) {
+        set.batch!.autoStatus = 'running';
+        set.batch!.runner = { session, readLive: editor.readLive };
+      }
+      sets.set(set.id, set);
+      scheduleRehearsalBatchTurn();
+      return result({ status: 'batch-registered', ...batchProgress(set) });
+    }
+
     if (action.kind === 'discard-draft' || action.kind === 'list-drafts') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };
 
     if (action.kind === 'resume') {
@@ -555,6 +683,44 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (action.kind === 'batch-status' || action.kind === 'batch-advance') {
+      if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
+      if (action.kind === 'batch-status') {
+        const start = action.offset ?? 0, end = start + (action.limit ?? 24);
+        return result({ status: 'batch-status', ...batchProgress(set), rows: set.batch.rows.slice(start, end).map(batchRow),
+          nextOffset: end < set.batch.rows.length ? end : null });
+      }
+      if (action.expectedRevision !== set.revision || editor.current.revision !== set.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动；登记的批次不会继续改用新基线。' };
+      const rows = action.candidateIds.map(id => set.batch!.rows.find(row => row.id === id));
+      if (rows.some(row => !row)) return { ok: false, code: 'NOT_FOUND', message: '候选编号不属于这组排练。' };
+      for (const row of rows) {
+        const operations = row?.operations;
+        if (!row || !operations || row.status !== (action.retryFailed ? 'failed' : 'pending')) continue;
+        const planCost = row.cost;
+        // Convert reservation to actual delta size, and preserve only failed
+        // instructions for explicit retry. Siblings are never regenerated.
+        row.cost = BATCH_ROW_COST;
+        row.attempts++;
+        try {
+          for (const operation of operations) {
+            if (operation.name !== 'layer.keyframe' || !set.base.shots.find(shot => shot.id === operation.shotId)
+              ?.layers.some(layer => layer.id === operation.layerId && layer.source.kind === 'asset')) {
+              throw new Error('此候选需要冻结镜头中的普通图片。');
+            }
+          }
+          build(set, { label: row.label, operations }, undefined, row.id);
+          row.status = 'ready';
+          delete row.operations;
+          delete row.error;
+        } catch (error) {
+          row.cost = planCost;
+          row.status = 'failed';
+          row.error = (error instanceof Error ? error.message : '本候选未能生成。').slice(0, 240);
+        }
+      }
+      return result({ status: 'batch-progress', ...batchProgress(set), rows: rows.flatMap(row => row ? [batchRow(row)] : []) });
+    }
     if (set.voiceAudition && action.kind !== 'preview' && action.kind !== 'release' && action.kind !== 'voice-audition-reveal')
       return { ok: false, code: 'INVALID_REQUEST', message: '盲听不公开候选差异，不写入工程。' };
     if (action.kind === 'voice-audition-reveal') {
@@ -1307,7 +1473,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({ status: 'extracted', candidateId: candidate.id, revision, recipeId: recipe.id, presetId: motion.id });
       }
       case 'release':
-        if (action.candidateId) set.candidates.delete(action.candidateId);
+        if (action.candidateId) {
+          set.candidates.delete(action.candidateId);
+          const row = set.batch?.rows.find(row => row.id === action.candidateId);
+          if (row) {
+            row.status = 'released';
+            row.cost = BATCH_ROW_COST;
+            delete row.operations;
+            delete row.error;
+          }
+        }
         else sets.delete(set.id);
         return result({ status: 'released' });
     }

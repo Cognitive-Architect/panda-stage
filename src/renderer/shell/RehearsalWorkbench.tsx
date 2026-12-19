@@ -653,9 +653,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {
           const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
-          return admitted.ok ? window.pandaStage.desktopAutomation.rehearsalObservationControl({
-            operation: 'status', jobId: action.jobId, session, expectedRevision: action.expectedRevision,
-          }) : admitted;
+          // Keep the admitted ID even if the next status read is temporarily unavailable.
+          // Status uses its own scoped channel; socket results can contain local file paths.
+          return admitted.ok ? { ok: true, data: {
+            revision: action.expectedRevision, status: 'running', playbackAvailable: false, candidates: [],
+          } } : admitted;
         }} />
     </>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>

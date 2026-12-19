@@ -54,7 +54,10 @@ export const DesktopDirectorCommandSchema = z.strictObject({
   action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),
-      includeRetainedStill: z.boolean().optional() }),
+      includeRetainedStill: z.boolean().optional(),
+      receiptMode: z.enum(['brief', 'standard', 'detailed', 'diagnostic']).optional(),
+    }).refine(action => action.receiptMode !== 'brief' || !(action.comparisonJobId || action.includeRetainedStill),
+      'Brief reviews summarize the durable receipt; use standard or higher for evidence.'),
     z.strictObject({ kind: z.literal('retain-still'), reviewId: z.uuid(), comparisonJobId: z.uuid(),
       shotTimeMs: z.number().int().nonnegative() }),
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid(), preview: z.boolean().optional(),

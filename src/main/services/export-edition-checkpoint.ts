@@ -39,12 +39,19 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   const prefix = 'mp4-' + mixKey + '-';
   const key = prefix + pictureKey;
   const entry = new EncodedExportCheckpoint(directory, key, undefined, owner);
+  // Reuse the same bounded slot: before mux it holds only the verified audio;
+  // after successful delivery the complete edition replaces it.
+  const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   return {
     restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
     async restoreSoundtrack(file: string, signal: AbortSignal) {
+      if (await soundtrackEntry.restore(file, signal, true)) return true;
       const prior = await EncodedExportCheckpoint.inspect(directory);
       if (!prior || prior.key === key || !prior.key.startsWith(prefix)) return false;
       return new EncodedExportCheckpoint(directory, prior.key).restore(file, signal);
+    },
+    async retainSoundtrack(file: string, signal: AbortSignal) {
+      return writable && await soundtrackEntry.retain(file, signal, true);
     },
     async retain(file: string, signal: AbortSignal) {
       if (writable) await entry.retain(file, signal, true);

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const MAX_OBSERVATION_SAMPLES = 12;
+export const MAX_OBSERVATION_FRAME_CHUNK_BYTES = 48 * 1024;
 
 export const ExportObservationRegionSchema = z.strictObject({
   x: z.number().int().min(0).max(8190),
@@ -25,6 +26,15 @@ export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('sequence'), startFrame: ObservationTime, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
     step: z.number().int().min(1).optional() }),
 ]);
+const ProbeCoordinate = z.number().min(-100_000).max(100_000);
+const ProbeTarget = { layerId: z.uuid(), boneId: z.uuid().optional() };
+export const ObservationReachProbeSchema = z.strictObject({
+  tip: z.strictObject({ ...ProbeTarget, x: ProbeCoordinate, y: ProbeCoordinate }),
+  torsoBox: z.strictObject({ ...ProbeTarget, x: ProbeCoordinate, y: ProbeCoordinate,
+    width: z.number().positive().max(100_000), height: z.number().positive().max(100_000) }),
+});
+export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
+
 export const ObservationOutputSchema = z.strictObject({
   width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(), transparent: z.boolean().optional(),
 }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Observation output exceeds the pixel budget.');

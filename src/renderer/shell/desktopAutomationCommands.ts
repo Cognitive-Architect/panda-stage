@@ -545,7 +545,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...(directorRevisionReceipt && { directorRevisionReceipt }) });
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
-      current, verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation, voiceLevelVerified,
+      current,
+      readLive: () => {
+        const snapshot = editorProjectStore.getSnapshot();
+        const instanceId = editorProjectStore.getProjectInstanceId();
+        return snapshot && instanceId !== null ? { ...snapshot, instanceId } : undefined;
+      },
+      verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation, voiceLevelVerified,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);

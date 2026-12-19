@@ -1,6 +1,6 @@
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { ObserveRehearsalAction, RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -24,6 +24,11 @@ const ObservationReceipt = z.object({
   revision: z.int().nonnegative(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
+  prefixPlaybackFrames: z.array(z.int().nonnegative()).optional(),
+  prefixAudioUnavailable: z.literal(true).optional(),
+  queued: z.boolean().optional(),
+  priorityFrames: z.array(z.int().nonnegative()).optional(),
+  priorityFramesReady: z.boolean().optional(),
   sheetError: z.string().optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
@@ -33,6 +38,19 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true };
+// Order responses by when status was requested, not when a prior file read began.
+function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
+  if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
+      (entry.receipt.status !== 'running' && next.status === 'running')) return entry;
+  return { ...entry, receipt: next, receiptOrder: order, statusError: undefined };
+}
+
+const PriorityPreview = z.object({
+  jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
+    id: z.uuid(), label: z.string(), pngBase64: z.string(),
+  })).min(1).max(5),
+});
 
 const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
@@ -114,10 +132,13 @@ export function RehearsalObservationControls({
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
-  const [storedReceipt, setReceipt] = useState<Receipt>();
-  const [acceptedAction, setAcceptedAction] = useState<ObserveRehearsalAction>();
+  const requestOrder = useRef(0);
+  const [history, setHistory] = useState<{ scope: string; entries: ObservationEntry[] }>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [readingPriority, setReadingPriority] = useState(false);
+  const [priorityError, setPriorityError] = useState<{ scope: string; jobId: string; message: string }>();
+  const [preview, setPreview] = useState<{ scope: string; value: z.infer<typeof PriorityPreview> }>();
+  const [submissionError, setSubmissionError] = useState<{ scope: string; message: string }>();
   const [supportKey, setSupportKey] = useState('');
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
@@ -143,53 +164,122 @@ export function RehearsalObservationControls({
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const { sessionId, projectId, instanceId } = session;
-  const receipt = storedReceipt?.revision === revision && acceptedAction?.setId === setId ? storedReceipt : undefined;
+  const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId]);
+  const entries = history?.scope === scope ? history.entries : [];
+  const selected = entries.find(entry => entry.action.jobId === jobId);
+  const expired = selected?.expired;
+  const receipt = expired ? undefined : selected?.receipt;
+  const acceptedAction = selected?.action;
   const running = receipt?.status === 'running';
   const firstValid = Number.isInteger(first) && first >= 0 && first < frameCount;
   const invalid = !firstValid || !Number.isInteger(last) || last >= frameCount || last < first || last - first >= 24;
 
+  const updateEntry = useCallback((id: string, change: (entry: ObservationEntry) => ObservationEntry) =>
+    setHistory(previous => previous?.scope !== scope ? previous : ({
+      ...previous, entries: previous.entries.map(entry => entry.action.jobId === id && !entry.expired ? change(entry) : entry),
+    })), [scope]);
+
+  const markExpired = useCallback((id: string) => {
+    updateEntry(id, entry => ({ ...entry, expired: true }));
+    setPreview(previous => previous?.scope === scope && previous.value.jobId === id ? undefined : previous);
+  }, [scope, updateEntry]);
+
   useEffect(() => {
     if (!jobId || !running) return;
+    const update = (change: (entry: ObservationEntry) => ObservationEntry) =>
+      updateEntry(jobId, entry => entry.receipt.status === 'running' ? change(entry) : entry);
     let disposed = false;
     let timer: number;
+    let transportDelay = 300;
+    const retry = (message: string) => {
+      if (disposed) return;
+      update(entry => ({ ...entry, statusError: message }));
+      transportDelay = Math.min(2000, transportDelay * 2);
+      timer = window.setTimeout(poll, transportDelay);
+    };
     const poll = async () => {
+      const order = ++requestOrder.current;
       try {
         const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
           operation: 'status', jobId, session: { sessionId, projectId, instanceId }, expectedRevision: revision,
         });
         if (disposed) return;
         if (!result.ok) {
-          setError(result.message);
-          setReceipt(undefined);
+          if (result.code === 'NOT_FOUND') markExpired(jobId);
+          else retry(result.message);
           return;
         }
         const next = ObservationReceipt.parse(result.data);
-        setReceipt(next);
+        transportDelay = 300;
+        updateEntry(jobId, entry => applyReceipt(entry, next, order));
         if (next.status === 'running') timer = window.setTimeout(poll, 300);
       } catch {
-        if (!disposed) { setError('读取观察结果失败，可重新观察。'); setReceipt(undefined); }
+        retry('暂时无法读取观察状态，正在重试。');
       }
     };
     timer = window.setTimeout(poll, 300);
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [jobId, running, sessionId, projectId, instanceId, revision]);
+  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry, markExpired]);
+
+  async function checkExpired(id: string) {
+    const order = ++requestOrder.current;
+    // Individual playback/priority files can go missing while the job and its other frames remain valid.
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'status', jobId: id, session, expectedRevision: revision,
+      });
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND') markExpired(id);
+        return;
+      }
+      const next = ObservationReceipt.parse(result.data);
+      updateEntry(id, entry => applyReceipt(entry, next, order));
+    } catch { /* An unavailable status channel does not establish expiry. */ }
+  }
 
   async function perform(action: ObserveRehearsalAction) {
-    if (busy || running) return;
+    if (busy) return;
     setBusy(true);
-    setError(undefined);
+    setSubmissionError(undefined);
     try {
       const response = await submit(action);
-      if (!response.ok) { setError(response.message); return; }
-      setReceipt(ObservationReceipt.parse(response.data));
-      setAcceptedAction(action);
+      if (!response.ok) {
+        setSubmissionError({ scope, message: response.message });
+        const source = action.continuous?.retryOf ?? action.continuous?.reuseOf;
+        if (source && (response.code === 'INVALID_REQUEST' || response.code === 'NOT_FOUND')) void checkExpired(source);
+        return;
+      }
+      const receipt = ObservationReceipt.parse(response.data);
+      setHistory(previous => ({ scope, entries: [
+        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt },
+      ] }));
       setJobId(action.jobId);
-    } catch { setError('无法开始观察，请重新选择画格。'); }
+    } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
     finally { setBusy(false); }
   }
 
-  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false) {
-    if (!context && (invalid || (!audit && !chosen.length))) return;
+  const selectedCandidates = [setId, ...chosen.map(candidate => candidate.id)];
+  const follow = followTargets?.length ? {
+    width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)),
+    targets: followTargets,
+  } : undefined;
+  const alignFootContactLayerId = contactLayers?.some(layer => layer.id === contactLayerId) ? contactLayerId : undefined;
+  const priorRange = acceptedAction?.continuous;
+  const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
+  const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
+  const canReuseGroup = Boolean(receipt && !running && !invalid && chosen.length && acceptedAction?.shotId === shotId &&
+    priorRange && !priorRange.audit && overlapStart <= overlapEnd &&
+    acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
+    priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
+    receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id) &&
+      Array.from({ length: overlapEnd - overlapStart + 1 }, (_, i) => overlapStart + i).some(frame =>
+        !row.missing.some(range => frame >= range.startFrame && frame <= range.endFrame))) &&
+    (priorRange.startFrame !== first || priorRange.endFrame !== last ||
+      acceptedAction.candidateIds.length !== selectedCandidates.length ||
+      selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
+
+  function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
+    if ((reuseOf && expired) || (!context && (invalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
     if (to < from) return;
@@ -205,97 +295,159 @@ export function RehearsalObservationControls({
     } : undefined;
     return perform({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
-      candidateIds: context ? [setId] : [setId, ...chosen.map(candidate => candidate.id)],
+      candidateIds: context ? [setId] : selectedCandidates,
       continuous: { startFrame: from, endFrame: to, ...(rules && { audit: rules }),
-        ...(!context && contactLayers?.some(layer => layer.id === contactLayerId) ? { alignFootContactLayerId: contactLayerId } : {}), ...(!context && followTargets?.length ? {
-        follow: { width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)), targets: followTargets },
-      } : {}) }, output,
+        ...(!context && !audit && !alignFootContactLayerId && { previewInitialPlayback: true }),
+        ...(!context && Number.isInteger(currentFrame) && currentFrame >= from && currentFrame <= to
+          ? { priorityFrames: [currentFrame] } : {}),
+        ...(!context && alignFootContactLayerId && { alignFootContactLayerId }),
+        ...(!context && follow && { follow }),
+        ...(reuseOf && { reuseOf }),
+      }, output,
     });
   }
 
   function retry() {
-    if (!acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
+    if (expired || !acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
-      continuous: { ...acceptedAction.continuous, retryOf: acceptedAction.jobId } });
+      continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
+  }
+
+  const priorityFrame = receipt?.priorityFramesReady ? receipt.priorityFrames?.[0] : undefined;
+  const shownPreview = !expired && preview?.scope === scope && preview.value.jobId === jobId ? preview.value : undefined;
+  async function showPriority() {
+    if (shownPreview) { setPreview(undefined); return; }
+    if (!jobId || expired || priorityFrame === undefined || readingPriority) return;
+    setReadingPriority(true);
+    setPriorityError(undefined);
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'read-priority', jobId, session, expectedRevision: revision, frameIndex: priorityFrame,
+      });
+      if (!result.ok) {
+        setPriorityError({ scope, jobId, message: result.message });
+        if (result.code === 'NOT_FOUND') void checkExpired(jobId);
+        return;
+      }
+      const value = PriorityPreview.parse(result.data);
+      if (value.jobId === jobId && value.frameIndex === priorityFrame) setPreview({ scope, value });
+    } catch {
+      setPriorityError({ scope, jobId, message: '优先画格暂时无法打开。' });
+    } finally { setReadingPriority(false); }
   }
 
   async function control(operation: 'open' | 'cancel') {
-    if (!jobId) return;
+    if (!jobId || expired) return;
+    const order = ++requestOrder.current;
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation, jobId, session, expectedRevision: revision,
       });
-      if (!result.ok) setError(result.message);
-      else if (operation === 'cancel') setReceipt(ObservationReceipt.parse(result.data));
-    } catch { setError('无法操作这次观察。'); }
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND' && operation === 'cancel') markExpired(jobId);
+        else {
+          updateEntry(jobId, entry => ({ ...entry, controlError: result.message }));
+          if (result.code === 'NOT_FOUND') void checkExpired(jobId);
+        }
+      } else {
+        const next = operation === 'cancel' ? ObservationReceipt.parse(result.data) : undefined;
+        updateEntry(jobId, entry => ({ ...(next ? applyReceipt(entry, next, order) : entry), controlError: undefined }));
+      }
+    } catch { updateEntry(jobId, entry => ({ ...entry, controlError: '无法操作这次观察。' })); }
   }
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
     <div className="rehearsal-continuous-controls">
       <label>起始帧 <input type="number" min={0} max={frameCount - 1} value={Number.isNaN(first) ? '' : first}
-        onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy || running} /></label>
+        onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy} /></label>
       <label>结束帧 <input type="number" min={firstValid ? first : 0}
         max={firstValid ? Math.min(frameCount - 1, first + 23) : frameCount - 1} value={Number.isNaN(last) ? '' : last}
-        onChange={event => setLast(event.target.valueAsNumber)} disabled={busy || running} /></label>
-      {!!contactLayers?.length && <label>落脚对齐 <select value={contactLayerId} disabled={busy || running}
+        onChange={event => setLast(event.target.valueAsNumber)} disabled={busy} /></label>
+      {!!contactLayers?.length && <label>落脚对齐 <select value={contactLayerId} disabled={busy}
         onChange={event => setContactLayerId(event.target.value)}><option value="">不对齐</option>
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
-      <Button onClick={() => void start()} disabled={busy || running || !chosen.length || invalid}>连续对照</Button>
+      <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid}>连续对照</Button>
+      {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
+        复用原组画格
+      </Button>}
+      {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
+        onChange={event => setJobId(event.target.value)}>
+        {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
+          第 {index + 1} 组 · F{action.continuous?.startFrame}–{action.continuous?.endFrame}{expired && ' · 已过期'}
+        </option>)}
+      </select></label>}
+      {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
+      {receipt && running && !receipt.queued && !receipt.candidates.length && <span role="status">已受理</span>}
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
-      {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放对照</Button>}
-      {receipt && !running && receipt.status !== 'completed' && <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
-      {adjacentShots?.previous && <Button disabled={busy || running}
+      {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
+        {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
+      </Button>}
+      {(receipt?.playbackAvailable || receipt?.prefixPlaybackFrames?.length) ?
+        <Button onClick={() => void control('open')}>{receipt.playbackAvailable ? '播放对照'
+          : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
+      {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
+        <span role="status">开头同期声已失效。</span>}
+      {receipt && !running && (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
+        <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
+      {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
-      {adjacentShots?.next && <Button disabled={busy || running}
+      {adjacentShots?.next && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
     </div>
+    {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
+    {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
+      {shownPreview.rows.map(row => <figure key={row.id}>
+        <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + shownPreview.frameIndex} />
+        <figcaption>{row.label}</figcaption>
+      </figure>)}
+    </div>}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段固定骨点
-        <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy || running}>
+        <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
           <option value="">不查固定支撑</option>{followTargets.map((target, index) => target.boneId &&
             <option key={target.layerId + ':' + target.boneId} value={target.layerId + ':' + target.boneId}>跟拍骨点 {index + 1}</option>)}
         </select></label>}
-      {support && <label><input type="checkbox" disabled={busy || running} checked={intentionalSlide}
+      {support && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
         onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
-      {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy || running}
+      {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
         onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
         {soundChecks.map(({ cueId, clipId, label }) =>
           <option key={cueId + ':' + clipId} value={cueId + ':' + clipId}>{label}</option>)}
       </select></label>}
-      {sound && <label>预期声画偏移（毫秒） <input type="number" min={-20000} max={20000} disabled={busy || running}
+      {sound && <label>预期声画偏移（毫秒） <input type="number" min={-20000} max={20000} disabled={busy}
         value={Number.isNaN(expectedOffset) ? '' : expectedOffset} onChange={event => setExpectedOffset(event.target.valueAsNumber)} /></label>}
-      <label>与原版逐帧比像素<select value={pictureCandidate} onChange={event => setPictureCandidate(event.target.value)} disabled={busy || running}>
+      <label>与原版逐帧比像素<select value={pictureCandidate} onChange={event => setPictureCandidate(event.target.value)} disabled={busy}>
         <option value="">不比像素</option>
         {chosen.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
       </select></label>
       <label>原景区域（x,y,宽,高；留空整图）
-        <input value={pictureRegion} placeholder="120,80,320,240" maxLength={45} disabled={busy || running}
+        <input value={pictureRegion} placeholder="120,80,320,240" maxLength={45} disabled={busy}
           onChange={event => setPictureRegion(event.target.value)} />
       </label>
       {pictureCandidate && auditLayers?.length ? <label>回跳时选中的对象（不归因）
-        <select value={pictureLayer} onChange={event => setPictureLayer(event.target.value)} disabled={busy || running}>
+        <select value={pictureLayer} onChange={event => setPictureLayer(event.target.value)} disabled={busy}>
           <option value="">只回到时间</option>{auditLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
         </select>
       </label> : null}
       <details><summary>记下已看片的疑点</summary>
-        <label>版本 <select value={noteCandidate} onChange={event => setNoteCandidate(event.target.value)} disabled={busy || running}>
+        <label>版本 <select value={noteCandidate} onChange={event => setNoteCandidate(event.target.value)} disabled={busy}>
           <option value="">原版</option>{chosen.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.label}</option>)}
         </select></label>
         <label>问题<select value={noteCategory} onChange={event => setNoteCategory(AuthoredReviewIssueSchema.parse(event.target.value))}
-          disabled={busy || running}>
+          disabled={busy}>
           {Object.entries(AuthoredReviewIssueLabels).map(([category, label]) => <option value={category} key={category}>{label}</option>)}
         </select></label>
         <label>原景帧 <input type="number" min={firstValid ? first : 0} max={last} value={Number.isNaN(noteFrame) ? '' : noteFrame}
-          onChange={event => setNoteFrame(event.target.valueAsNumber)} disabled={busy || running} /></label>
-        <label>观察记录 <input maxLength={180} value={note} onChange={event => setNote(event.target.value)} disabled={busy || running} /></label>
-        {auditSources?.length ? <label>精确源位置<select value={noteSource} onChange={event => setNoteSource(event.target.value)} disabled={busy || running}>
+          onChange={event => setNoteFrame(event.target.valueAsNumber)} disabled={busy} /></label>
+        <label>观察记录 <input maxLength={180} value={note} onChange={event => setNote(event.target.value)} disabled={busy} /></label>
+        {auditSources?.length ? <label>精确源位置<select value={noteSource} onChange={event => setNoteSource(event.target.value)} disabled={busy}>
           <option value="">只记录画格</option>{auditSources.map(row =>
             <option key={row.kind + ':' + row.id} value={row.kind + ':' + row.id}>{row.label}</option>)}
         </select></label> : null}
-        <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy || running} /></label>
+        <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || running || invalid || noteInvalid || pictureInvalid ||
+      <Button variant="secondary" disabled={busy || invalid || noteInvalid || pictureInvalid ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>
@@ -303,7 +455,7 @@ export function RehearsalObservationControls({
       <span>原版</span>
       {candidates.map(candidate => <label key={candidate.id}><input type="checkbox"
         checked={chosen.some(row => row.id === candidate.id)}
-        disabled={busy || running || (chosen.length >= 4 && !chosen.some(row => row.id === candidate.id))}
+        disabled={busy || (chosen.length >= 4 && !chosen.some(row => row.id === candidate.id))}
         onChange={event => {
           const next = new Set(chosen.map(row => row.id));
           if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id);
@@ -350,6 +502,10 @@ export function RehearsalObservationControls({
         </details>}
       </li>)}
     </ul>}
-    {(error ?? receipt?.sheetError) && <p role="alert">{error ?? receipt?.sheetError}</p>}
+    {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
+    {expired ? <p role="alert">此观察已过期，请重新观察。</p> : <>
+      {selected?.statusError && <p role="alert">{selected.statusError}</p>}
+      {(selected?.controlError ?? receipt?.sheetError) && <p role="alert">{selected?.controlError ?? receipt?.sheetError}</p>}
+    </>}
   </section>;
 }

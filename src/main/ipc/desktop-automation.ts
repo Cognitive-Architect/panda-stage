@@ -12,7 +12,7 @@ import { RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObser
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
-import { createDirectorReviewStore, directorReviewLocators } from './desktop-automation-director';
+import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -310,8 +310,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -1982,6 +1982,18 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'observe.frames' || command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
       }
+      if (command.name === 'rehearsal.frame.summary') {
+        const summarize = options.frameObservation?.summarizeRehearsalFrames;
+        if (!summarize) reply(failure('UNAVAILABLE', 'Rehearsal frame summaries are unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => summarize(command, root));
+        return;
+      }
+      if (command.name === 'rehearsal.frame.read') {
+        const read = options.frameObservation?.readRehearsalFrame;
+        if (!read) reply(failure('UNAVAILABLE', 'Retained rehearsal frame reading is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => read(command, root));
+        return;
+      }
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
@@ -2207,6 +2219,7 @@ export async function startDesktopAutomation(options: {
           };
           if (edit?.operationId) {
             const operationId = edit.operationId;
+            const checkReceiptAction = { ...edit, receiptOnly: true };
             const root = scope.root;
             const projectId = command.session.projectId;
             const choice = edit.kind === 'reverse' ? { selection: edit.selection, preserveConflicts: edit.preserveConflicts, groups: edit.groups } : {};
@@ -2225,6 +2238,11 @@ export async function startDesktopAutomation(options: {
               reply(failure('UNAVAILABLE', 'The current desktop session has too many pending review operations.'));
               return;
             }
+            function recordedResult(data: Record<string, unknown>): DesktopAutomationResult {
+              return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded',
+                ...(revisionOf.kind === 'reverse' && { restoreAction: { kind: 'restore', reviewId: operationId } }),
+              } };
+            }
             function settle(result: DesktopAutomationResult): Promise<DesktopAutomationResult> | DesktopAutomationResult {
               if (!result.ok || !result.data.changed) return result;
               const { directorRevisionReceipt, ...data } = result.data;
@@ -2235,14 +2253,15 @@ export async function startDesktopAutomation(options: {
               return directorReviews.save(projectId, root, verified.data)
                 .then((): DesktopAutomationResult => {
                   directorRevisions.delete(key);
-                  return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                  return recordedResult(data);
                 }, async (): Promise<DesktopAutomationResult> => {
                   const recorded = await directorReviews.get(projectId, root, operationId).catch(() => undefined);
                   if (recorded && JSON.stringify(recorded) === JSON.stringify(verified.data)) {
                     directorRevisions.delete(key);
-                    return { ok: true, data: { ...data, directorReviewId: operationId, directorReviewStatus: 'recorded' } };
+                    return recordedResult(data);
                   }
                   return { ok: true, data: { ...data, directorReviewStatus: 'pending', operationId,
+                    checkReceiptAction,
                     warning: 'The edit was applied. Recheck this operation ID to save its receipt without repeating the edit.' } };
                 });
             }
@@ -2260,8 +2279,8 @@ export async function startDesktopAutomation(options: {
               }
               if (recorded) {
                 if (JSON.stringify(recorded.revisionOf) !== signature) return failure('INVALID_REQUEST', 'This operation ID belongs to another selection.');
-                return { ok: true, data: { status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
-                  directorReviewId: operationId, directorReviewStatus: 'recorded', recovered: true, changed: false } };
+                return recordedResult({ status: edit.kind === 'restore' ? 'restored' : 'reversed', reviewId: edit.reviewId,
+                  recovered: true, changed: false });
               }
               if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
@@ -2305,6 +2324,12 @@ export async function startDesktopAutomation(options: {
               dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, receipt);
               return;
             }
+            if (action.kind === 'detail' && action.receiptMode === 'brief') {
+              reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
+                nextAction: { kind: 'detail', reviewId: receipt.id },
+              } });
+              return;
+            }
             const comparisonJobId = action.comparisonJobId;
             const capture = receipt.capture;
             const evidenceScope = capture?.sessionId === sessionId ? {
@@ -2336,6 +2361,16 @@ export async function startDesktopAutomation(options: {
               ? options.frameObservation?.reviewComparison(comparisonJobId, evidenceScope) : undefined;
             const answer = (still?: Awaited<ReturnType<typeof directorReviews.readStill>>) =>
               reply({ ok: true, data: { receipt,
+                ...((action.receiptMode === 'detailed' || action.receiptMode === 'diagnostic') && {
+                  receiptMode: action.receiptMode, summary: summarizeDirectorReview(receipt), changeCounts: countDirectorChanges(receipt),
+                }),
+                ...(action.receiptMode === 'diagnostic' && { evidenceChecks: {
+                  capture: !capture ? 'not-recorded' : evidenceScope ? 'recorded-current-session' : 'recorded-other-session',
+                  comparison: !comparisonJobId ? 'not-requested' : !evidenceScope ? 'capture-unbound'
+                    : !options.frameObservation ? 'service-unavailable' : comparison ? 'found' : 'unavailable-or-out-of-scope',
+                  retainedStill: !action.includeRetainedStill ? 'not-requested' : !still ? 'unavailable'
+                    : still.evidence ? 'verified' : 'legacy-unbound',
+                } }),
                 locators: directorReviewLocators(receipt).map(locator => ({ ...locator,
                   navigation: { name: 'navigate', session: command.session, shotId: locator.shotId,
                     ...(locator.layerId ? { layerId: locator.layerId } : {}),
@@ -2372,6 +2407,12 @@ export async function startDesktopAutomation(options: {
             if (!parsed.success || parsed.data.setId !== action.setId || parsed.data.shotId !== action.shotId ||
                 parsed.data.revision !== action.expectedRevision) {
               return failure('COMMAND_FAILED', 'The Editor did not return a verified rehearsal observation scope.');
+            }
+            // Renderer verification is asynchronous; an export might acquire
+            // the same public job ID before observation admission.
+            if (options.exportJobs?.has(action.jobId)) return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
+            if (socket.destroyed && action.continuous?.replaceQueuedJobId) {
+              return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
             }
             return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
           });
@@ -2766,7 +2807,11 @@ export async function startDesktopAutomation(options: {
       readObservationScope(window, requested, expectedRevision, resolve));
     if (!scoped.ok) return scoped;
     if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
-    const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, operation);
+    if (request.data.operation === 'read-priority') {
+      const outcome = await options.frameObservation?.readPriorityFrame?.(jobId, scoped.root, requested, expectedRevision, request.data.frameIndex);
+      return trustedSender(event) && outcome ? outcome : failure('UNAVAILABLE', '优先画格预览当前不可用。');
+    }
+    const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, request.data.operation);
     if (!outcome) return failure('UNAVAILABLE', '排练观察当前不可用。');
     if (operation !== 'open' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;

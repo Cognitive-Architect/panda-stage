@@ -9,6 +9,7 @@ import {
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
+import { usePositionAuthoringSession } from '../../stores/positionAuthoringSessionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon, IconButton } from '../../ui';
 import { useActionWorkbench } from '../actions/actionWorkbench';
@@ -16,7 +17,7 @@ import { CREATIVE_TOOL_GROUPS } from '../tools/creativeToolCatalog';
 import { actionPresetStore } from '../actions/actionPresetStore';
 import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
-import { isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
+import { canInsertLayerMotionKeyAtTime, isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
 import { addLayerMotionKey } from '../timeline/addLayerMotionKey';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { placeCanvasObjectToolbar } from './canvasObjectToolbarPosition';
@@ -37,14 +38,16 @@ interface CanvasObjectToolbarProps {
 
 export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapshot, instanceId, shot, layer, currentTimeMs }: CanvasObjectToolbarProps): React.JSX.Element | null {
   const actionWorkbench = useActionWorkbench();
+  const positionDraft = usePositionAuthoringSession();
   const [preset, setPreset] = useState<ActionPresetDefinition | null>(null);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const presetOpener = useRef<HTMLElement | null>(null);
   const controls = layer.source.kind === 'control';
   const time = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-  const canKey = isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, time);
-  const motionPresets = canKey ? snapshot.project.userMotionPresets ?? [] : [];
+  const canKey = !positionDraft &&
+    canInsertLayerMotionKeyAtTime(snapshot.project, shot.id, layer.id, time);
+  const motionPresets = isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, time) ? snapshot.project.userMotionPresets ?? [] : [];
   const hasKey = canKey && layerCompositeKeyTimes(layer).includes(time);
   const source = layer.source;
   const character = source.kind === 'character' ? snapshot.project.characters.find(item => item.id === source.characterId) : undefined;

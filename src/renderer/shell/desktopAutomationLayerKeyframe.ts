@@ -1,5 +1,5 @@
 import {
-  canAuthorLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
+  canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
@@ -13,11 +13,25 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   project: Project; label: string; value: Record<string, unknown>;
 } {
   const { shotId, layerId, edit } = command;
-  if (edit.kind === 'upsert-many') {
+  if (edit.kind === 'replace-authored' || edit.kind === 'upsert-many') {
+    if (edit.kind === 'replace-authored') {
+      const shot = project.shots.find(candidate => candidate.id === shotId);
+      const layer = shot?.layers.find(candidate => candidate.id === layerId);
+      if (!shot || !layer) throw new Error('Layer not found in the specified Shot.');
+      const tracks = layer.shotMotion?.tracks ?? [];
+      for (const { timeMs, expectedValues } of edit.keys) {
+        const actual = readTargetAuthoredKeyValues(tracks, { kind: 'layer', layerId }, timeMs);
+        for (const property of Object.keys(expectedValues) as RootProperty[]) {
+          if (actual?.[property] !== expectedValues[property]) {
+            throw new Error(`F${frameIndexForTimeMs(timeMs)} 的 ${property} 原生键已变化或不存在；未改动任何关键帧。`);
+          }
+        }
+      }
+    }
     // Compose the existing domain edits in memory. The outer formal edit validates
     // and publishes the result once; any rejected point leaves the whole request unchanged.
-    const next = edit.keys.reduce((draft, key) => applyDesktopLayerKeyframe(draft, {
-      ...command, edit: { kind: 'upsert', ...key },
+    const next = edit.keys.reduce((draft, { timeMs, values }) => applyDesktopLayerKeyframe(draft, {
+      ...command, edit: { kind: 'upsert', timeMs, values },
     }).project, project);
     return { project: next, label: '批量编辑图层关键帧', value: {
       shotId, layerId, action: edit.kind, timeDomain: 'shot-local', requestedKeyCount: edit.keys.length,
@@ -29,7 +43,7 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   if (shot.backgroundLayerId === layerId || layer.locked) throw new Error('A background or locked Layer cannot be keyframed.');
   const target = edit.kind === 'easing' && edit.trackTarget ? edit.trackTarget : { kind: 'layer' as const, layerId };
   if (target.layerId !== layerId) throw new Error('The property target must belong to this layer.');
-  if (target.kind === 'layer' && !canAuthorLayerRootMotion(layer) && !findLayerMotionGraphic(project, layer)) {
+  if (target.kind === 'layer' && !canInsertLayerRootMotion(shot, layer) && !findLayerMotionGraphic(project, layer)) {
     throw new Error('This Layer does not support native root motion keys.');
   }
   const tracks = targetTracks(layer.shotMotion?.tracks ?? [], target);

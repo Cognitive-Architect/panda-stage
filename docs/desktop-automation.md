@@ -46,6 +46,22 @@ Agent 用 `editorial.camera-borrow`，传 `session/expectedRevision/action`：
 - `project.create / open / close` 使用本地绝对路径及正式会话。传 `sessionId`，以及 `expected: null`（无工程）或 `expected: {projectId, instanceId, revision}`（当前工程）。默认拒绝带未保存修改的切换或关闭；确实要处理时显式指定 `onDirty: "save"` 或 `"discard"`。创建返回实际工程路径；若已建成但未能打开，结果仍是 `ok: false`，但带有 `partial: {kind: "project.create", created: true, opened: false, createdRoot}`。先重新查询当前工程，再用 `project.open` 打开该路径，不要再建一次。
 - `redo` 要求当前 `session` 与 `expectedRevision`，与界面共用重做历史。工具抽屉的「暂停自动化」会拒绝未开始的排队操作并仍允许查询；恢复后先重新读取状态，不会重新执行已拒绝的请求。
 
+连续排练观察可传 `continuous.priorityFrames: [121]`，优先取每个版本指定的画格，仍补齐整个请求范围。用 `job.status` 的 `priorityFramesReady` 和候选帧检查首轮：只有已核验可读的帧才计入。范围内最多四个不同优先帧。 排练面板会优先取范围内的当前播放头帧；出现「查看 F… 对照」后，无需等待连续播放即可打开。 同一冻结工程和成像条件下，替换候选或移动普通跟拍选段时，可传 `continuous.reuseOf` 指向原观察任务。只用身份和内容均未变的候选在重叠范围已核验的原景画格，`reusedFrames` 记录实际保留数；范围改变时按新窗口重新准备同期声与跟拍框。带审片规则的请求仅在选段不变时允许复用；无可用重叠画格时拒绝，不会静默改为重画。此参数与 `retryOf` 不同时使用。导演面板在改版或改选段、有可用重叠画格时提供「复用原组画格」。 普通连续观察可传 `continuous.previewInitialPlayback: true`；范围超过 12 帧且未启用审片规则或落脚对齐时，优先补齐各版开头。任务进行中返回实际可播放的共同连续前缀 `prefixPlaybackFrames` 与 `prefixPlaybackPath`。面板的「先看开头」只播放这个已留档的片段，选中版可试听同窗口同期声；它不会自动延长。完成后打开「播放对照」查看完整范围。 CLI 若要撤下同一会话、工程修订、镜头和排练组中尚在排队的普通连续观察，可用新 jobId 并附 `continuous.replaceQueuedJobId`。仅在新请求受理后替代旧观察；旧回执保留为 `cancelled` 并给出 `replacedByJobId`，新回执有 `replacesJobId`。已开始、审片、落脚对齐、异范围身份和容量不足时不动原任务；与 `retryOf` 或 `reuseOf` 不同时使用。
+
+`observe.frames` 和 `rehearsal` 的 `observe` 可在 `delivery: "geometry"` 时附加 `reachProbe: {tip:{layerId,boneId?,x,y},torsoBox:{layerId,boneId?,x,y,width,height}}`。两个目标独立绑定图层或骨骼，坐标是各自的显式校准局部坐标。按正式求值与摄影机映射返回工程屏幕像素的外伸距离（框内或边上为 0）；不渲染、不回传图像。缺骨骼、对象或不可用变换时对应值为 null。回执区分已测采样、连续帧段与采样峰值，跨未取样的帧不连段。该框是手工校准范围，不是像素蒙皮轮廓；遮挡与可见比例仍是未知。
+
+普通前景图片可用 `layer.keyframe` 的 `upsert-many` 一次写入多段原生表演。局部返工用 `edit:{kind:"replace-authored",keys:[{timeMs,expectedValues,values}]}`：只替换列出的既有图层根键数值；新旧必须列出相同属性，任一所列原生数值与预期不符（包括键不存在）就拒绝整次写入。其他键和曲线参数保留，相邻区间的插值结果仍可能随数值改变。可在正式版本读取或核对后重新挑选要修改的键，不要改用普通 upsert 强行覆盖。一次修改对应一次 Undo。
+
+百版轻量排练从 `rehearsal` 的 `start-batch` 登记：给定新 `planId`（也作为 `setId`）、当前 `expectedRevision`、`goal`、`shotIds` 和一次完整 `variants:[{label,operations}]`。此入口目前只接普通图片的 `layer.keyframe`；登记不物化计划，完全相同的计划编号可重查。使用 `batch-status {setId,offset?,limit?}` 获取稳定候选 ID 和状态，再以 `batch-advance {setId,expectedRevision,candidateIds}` 每次推进最多八项。只对明确需要重试的失败项附 `retryFailed:true`；已成功或释放的编号不会再运行。已准备的候选只保留正式差量，照旧用 `preview/observe/compare/combine/confirm`；采纳才写正式工程。默认是会话内的显式分批。登记时也可指定 `autoAdvance:true`，编辑器按小批轮流推进已登记候选；本次命令返回或请求方断开后，仍在线的同一编辑器会话可以完成余下各批。用 `batch-status` 查看 `autoStatus`：`completed` 指无待处理项（失败数另列），修订变化时停止在 `stopped-revision`，不拿新版本替代旧基线。释放排练组可停止后续推进。不会自动采纳，也不会在编辑器重启后自动重放。
+
+连续排练中，Agent 可用 `rehearsal.frame.read` 指定 `session,expectedRevision,shotId,jobId,candidateId,frameIndex` 读取该版已留档的原景 PNG，不必重跑观察，也不用接触本地文件路径。可选 `byteOffset` 和 `byteLimit`；一次最多 48 KiB 原始字节，解码各段 `chunkBase64` 后拼接，按 `nextOffset` 继续直到为 null。回执给实际读取字节数、总量和帧身份；未就绪、文件被替换或工程修订变更时不返回旧字节。旧任务状态回执保持兼容。
+
+若只想快速比较代表帧，`rehearsal.frame.summary` 使用同一个任务及 `session,expectedRevision,shotId,jobId`。先考虑明确的 `focusFrames`、请求优先帧和已有的像素变化、求值疑点；以同一帧横看各版，不为了摘要再渲染。 `budget:{level}` 有 `minimal`（4 张）、`economy`（6 张）、`balanced`（默认 8 张）、`detailed`（24 张）和 `custom`（传 `maxImages`，1–48 张）。结果只返回读取引用、各版缺失和未入选范围；预算不足或某版缺失的关注帧列在 `focusIncomplete`。需看片时逐个用返回的 `rehearsal.frame.read` 引用加当前会话与修订；摘要本身不传 PNG，不能代替全段看片或证明无穿帮。
+
+读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
+
+观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。
+
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
 
 ## 标定单次落脚
@@ -168,6 +184,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 排练的「采纳历史」与桌面命令共用已保存的回执。合版可预览一次选择：把 `reverse` 的 `preview:true` 回执里 `selections` 中 `candidateId`、`candidateVersion` 和存在时的 `selectionId` 原样传到 `reverse.selection`。默认遇冲突不动工程；显式 `preserveConflicts:true` 只反转其余安全部分，保留后来手修和耦合编辑。正式选择撤回和 `restore` 均需新 `operationId`；结果不明时带原操作、原 `operationId` 和原 `expectedRevision`，明确加 `receiptOnly:true` 补查，收到无记录时先重新预览，不重发写命令。恢复使用撤回返回的 `directorReviewId`，只逆转上次实际撤掉的差异，不重放整份原选择。无细分来源的旧记录仍以既有镜头分组为准。
 
+撤回确实持久记录时，`director.review` 回执的 `restoreAction` 给出本次撤回的正确恢复入口；执行前仍须提供当前版本和新的写入 `operationId`。若返回 `checkReceiptAction`，它只是按原操作身份补查，不会重放写入。
+
 同一回执内若有内容冲突，用 `action: {kind:"reverse", reviewId, preview:true}` 只读核对各组。返回的 `groups` 按真实镜头分组：`title` 是独立标题，`content` 保留该镜头其余编辑的依赖范围，不允许任意选字段拆开锚点、变换或配音。只撤回其中几组时，在当前 `expectedRevision` 下传 `groups: [{shotId, kind}]`，省略 `preview`。选中的组一起重新校验；有冲突就全部不写，成功只记一次撤销。省略 `groups` 保持原来的整条回执撤回。
 
 ## 导入本地文件和查询细节
@@ -233,7 +251,7 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 - 工程运动预设：用 `motion-preset.save` 保存源图层上已创作的键段或更新指定预设，`motion-preset.list` 查询，`motion-preset.apply` 在指定镜头和图层重用。支持重命名和安全删除；被配方引用时，只有明确要求 `detachRecipeReferences` 才会解除引用。删除预设不移除已应用到镜头的关键帧。
 
 - Graphic：`query` 的 `graphics` 和 `graphic-nodes` 返回已有定义与节点路径。用 `graphic.create` 从指定镜头里已有 Graphic 实例的真实节点提取原生定义，`layer.place` 可放置新定义。`graphic.edit` 明确 `scope: "definition"` 后才编辑共享节点或内帧；只想改某个实例时先 `graphic.instance.detach`，再用它返回的定义 ID。
-- 表演：`layer.keyframe` 使用 `edit` 参数对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。
+- 表演：`layer.keyframe` 使用 `edit` 参数对指定镜头/图层的根轨道使用正式帧格，支持写入、移动、复制、删除和原生缓动/Bézier；写入量是轨道相对变换，不是世界坐标。新放置的普通前景图片可直接写首个根键，无需角色或骨骼；已有旧式位置移动链仍沿用原位置编辑入口。`camera.edit` 支持相机模式、自动构图设置、手动相机键和正式帧求值。`audio.place` 用已有音频放置 BGM/SFX，`audio.edit` 移动、裁切、调音量，受对白绑定保护。`dialogue.create` 添加正式旁白或角色台词，不自动附加音频。
 - 原生运镜预设：在手工相机或自动+手工接管模式下，用 `camera.edit` 和 `edit: {kind: "preset.plan", motion: {preset: "push-in", startTimeMs: 500, durationMs: 750}}` 得到实际帧格、构图、冲突键与接管范围，不修改工程或历史。用同一 `motion` 和 `kind: "preset.apply"` 正式写入普通相机关键帧，一次可撤销；两种操作均传 `session / expectedRevision / shotId`。已有普通键必须显式 `overwriteExisting: true` 才会覆盖；对白锚点所属键不会被覆盖。混合模式可明确指定 `hybridAction: "use-selected-override"` 和 `selectedOverrideId`，或用 `"create-override"` 创建不重叠的接管段，返回真实接管 ID。
 - 正式配音：`dialogue.edit` 要求 `session / expectedRevision / shotId / dialogueId`。未排轴的对白先传 `edit: {kind: "voice.prepare", source: {assetId, sourceStartMs?, sourceEndMs?}}` 选用已有录音，再传 `{kind: "arrange", startMs?}` 使正式对白和声音一起落到时间轴。未排轴时可用 `source: null` 清除准备。已排轴对白用 `voice.bind` 和同样的 `source`；`voice.edit` 调整播放起点 `startMs` 及录音原始范围 `sourceStartMs / sourceEndMs`；`voice.fit` 让对白时长跟随配音；`voice.unbind` 解除绑定。只接受工程内已有的有效音频，不生成声音。删除对白用 `{kind: "remove"}`，不会删除源素材。
 - 对白表现：`dialogue.edit` 可用 `speaker: {kind: "narrator"}` 或 `speaker: {kind: "character", characterId, layerId?}` 随 `edit.kind: "speaker"` 设置说话人，有效图层才可绑定；省略 `layerId` 使用自动实例。用 `edit.kind: "subtitle"` 独立编辑本行字幕，可传 `hidden / style / localStyle / anchorY / window`。`style` 接受共享字幕样式 ID 或 `"inherit"`，后三项可传 null 清除设置。手工嘴型用 `mouth.cue`，传 `session / expectedRevision / shotId / layerId` 和 `edit: {kind: "set", timeMs, state: "open" | "rest"}` 或 `{kind: "remove", eventId}`，沿用正式帧格、已有嘴型视觉及锁定校验，不自动生成口型。`audio.edit` 也支持独立 BGM/SFX 的复制 `duplicate`、分割 `split`、删除 `remove`，不能绕过对白配音的专属编辑入口。
@@ -259,7 +277,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 - 确认范围后，用 `{"kind":"clear","scope":"project","confirm":true}` 清理当前工程名下的已编码画轨和片段。把 `scope` 改为 `all` 才会清理其他工程及可识别的共享帧和像素。返回 `removedBytes` 与 `failed`。正式导出中只查询，工程及用户成片始终保留。
 - 同一台电脑、同一个应用用户目录下，`project.save-as` 保存的下一集可以沿用已核实的相同画面。普通位图和角色片段还按实际绘制结果匹配，部分 ID 或镜头位置改变也能复用。字幕字体、相机、有效图像、渲染环境和编码设置都参与核对。每个工程重新确认素材、混音和输出位置，缓存清理由原写入工程归属决定。复杂效果或不匹配的内容按正常流程计算。
 - 在 `export.prepare` 顶层加 `estimateReuse: true`，预检完成后读 `job.status.reuseEstimate`。支持的 MP4 返回 `status: "estimated"`、预计沿用的 `encodedReuseFrames`、仍需送入编码器的 `encoderInputFrames` 和相应 `ranges`。每段包含 `shotId`、从本次输出第 0 帧算起的 `fromFrame` 和不含末帧的 `endFrameExclusive`。仅查本机缓存清单，发现损坏时正式导出会重算。同一姿势可以少绘制多次，实际重画量看完成回执。`status: "unavailable"` 附原因，仍可正常启动导出。
-- 在支持画轨复用的 MP4 路径，`route: "edition"` 表示直接复用了已核对的完整音画版本。带混音的任务可查 `soundtrack: "reused" | "mixed"`。声音不变时可沿用已编码音轨，关闭声音可单独复用画面。所有交付仍需正式探测并核准输出位置。应用在本机另留最多一份 64 MiB 以内的混合版本，沿用 24 小时保留期，计入 `export.cache` 的 `encodedBytes`，可按工程或全局清理。已交付文件与临时副本相互独立。
+- 在支持画轨复用的 MP4 路径，`route: "edition"` 表示直接复用了已核对的完整音画版本。带混音的任务可查 `soundtrack: "reused" | "mixed"`。声音不变时可沿用已编码音轨，关闭声音可单独复用画面。所有交付仍需正式探测并核准输出位置。应用在本机另留最多一份 64 MiB 以内的混合版本或封装前音轨，沿用 24 小时保留期，计入 `export.cache` 的 `encodedBytes`，可按工程或全局清理。已交付文件与临时副本相互独立。
+- 符合既有增量条件的有声 MP4 会在封装前暂存验证通过的独立音轨；封装中断后，同一有效画轨和音轨可直接重新封装。缓存不可用或音画校验不符时保留原兼容链路，不改写已有成片。
 - 正式视频完成后，`job.status` 的 `exportStats` 记录成功路径。新绘 `renderedFrames`、画面复用 `visualReuseFrames`、帧检查点 `checkpointFrames`、已编码复用 `encodedReuseFrames` 合计为总帧数。前三项仍需送入编码器，见 `encoderInputFrames / encoderInputBytes`。最多 64 镜时另列 `renderedByShot`。缺失表示未采集，0 表示实测为零。回退原因及废弃尝试收到的画面单列为 `fallbacks / discardedCaptures`。另可查看输出方式 `route`、帧检查点可用性 `checkpoint`、正式导出内部耗时 `elapsedMs` 和阶段耗时 `intervals`，耗时均为毫秒，不含提交前的预检。
 - `project.save-as`：传 `session / expectedRevision / jobId / parentDirectory / projectName`，以当前版本生成独立的 `.pandastage` 工程和引用的素材。它不覆盖同名工程、不切换当前窗口、不把原工程标成已保存；缺失或非法素材会阻止复制成功。完成后用 `job.status` 里的 `copy.projectRoot` 打开副本。
 

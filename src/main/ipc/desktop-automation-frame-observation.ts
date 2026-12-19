@@ -1,5 +1,5 @@
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
-import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample } from '../../domain/services/rehearsalObservationAudit';
+import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
 import type { RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
@@ -7,23 +7,24 @@ import { alignFootContacts, footContactObservation, type FootContactObservation 
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
-import { continuousFootRegions, writeContinuousComparison } from './desktop-automation-continuous-observation';
+import { comparisonHtml, continuousFootRegions, writeContinuousComparison } from './desktop-automation-continuous-observation';
 import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
-import { lstatSync, type BigIntStats } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, prepareShotCamera,
+  ProjectSchema, evaluatedLayerWorldMatrix, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, layerAttachmentWorldMatrix, prepareShotCamera,
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import type { ObserveRehearsalAction, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
-import type { DesktopAutomationResult, DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion } from '../../shared/desktop-frame-observation';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
+import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
+import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
@@ -114,40 +115,68 @@ function milestoneSamples(shot: Shot, fps: number, limit: number, layerIds?: rea
 type FollowTargets = NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets']>;
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
   cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
-  follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport']) {
+  follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport'],
+  reachProbe?: ObservationReachProbe) {
   const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
   const camera = cameraAt(cameraTimeMs) ?? null;
   const anomalies = detectFrameObservationAnomalies(project, shot, evaluated, camera, layerIds);
   const projected = evaluated.layers.filter(layer => !layerIds || layerIds.has(layer.id));
+  function projectAnchor(target: { layerId: string; boneId?: string }, visibleOnly: boolean) {
+    const layer = evaluated.layers.find(row => row.id === target.layerId && !row.control && (!visibleOnly || row.visible));
+    if (!layer) return;
+    const plane = resolveLayerCameraTransform(layer, camera ?? undefined, project.width, project.height);
+    if (!plane || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return;
+    const owner = shot.layers.find(row => row.id === layer.id);
+    if (!owner) return;
+    try {
+      const local = target.boneId ? resolveLayerBoneAttachmentLocalMatrix(project, owner, layer, target.boneId)
+        : { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+      if (!local) return;
+      const transform = layerAttachmentWorldMatrix(layer, local, layer.parentSpace);
+      const angle = plane.rotation * Math.PI / 180;
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      return (localX: number, localY: number) => {
+        const x = transform.a * localX + transform.c * localY + transform.tx;
+        const y = transform.b * localX + transform.d * localY + transform.ty;
+        const dx = (x - plane.offsetX) * plane.scaleX, dy = (y - plane.offsetY) * plane.scaleY;
+        const point = { x: plane.x + dx * cos - dy * sin, y: plane.y + dx * sin + dy * cos };
+        return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : undefined;
+      };
+    } catch {
+      return; // Missing source basis does not invalidate unrelated measurements.
+    }
+  }
   let footPoints: { x: number; y: number }[] | undefined;
   if (follow) {
     const output = fitExportRectangle(project.width, project.height, follow.output.width, follow.output.height, follow.output.fit, follow.output.cropPosition);
     const points = follow.targets.map(target => {
-      const layer = evaluated.layers.find(row => row.id === target.layerId && row.visible && !row.control);
-      if (!layer) return undefined;
-      const bone = target.boneId === undefined ? null : layer.characterBonePose?.find(row => row.boneId === target.boneId);
-      if (target.boneId && !bone) return undefined;
-      const world = evaluatedLayerWorldMatrix(layer);
-      const transform = bone ? multiplyAffineMatrices(world, bone.world) : world;
-      const xOffset = target.offsetX ?? 0, yOffset = target.offsetY ?? 0;
-      const point = { x: transform.a * xOffset + transform.c * yOffset + transform.tx,
-        y: transform.b * xOffset + transform.d * yOffset + transform.ty };
-      const plane = resolveLayerCameraTransform(layer, camera ?? undefined, project.width, project.height);
-      const angle = (plane?.rotation ?? 0) * Math.PI / 180;
-      const dx = plane ? (point.x - plane.offsetX) * plane.scaleX : point.x;
-      const dy = plane ? (point.y - plane.offsetY) * plane.scaleY : point.y;
-      const x = (plane?.x ?? 0) + dx * Math.cos(angle) - dy * Math.sin(angle);
-      const y = (plane?.y ?? 0) + dx * Math.sin(angle) + dy * Math.cos(angle);
-      return { x: output.x + x * output.width / project.width, y: output.y + y * output.height / project.height };
+      const point = projectAnchor(target, true)?.(target.offsetX ?? 0, target.offsetY ?? 0);
+      return point && { x: output.x + point.x * output.width / project.width, y: output.y + point.y * output.height / project.height };
     });
     if (points.every(point => point !== undefined)) footPoints = points;
+  }
+  let reachPx: number | null = null;
+  if (reachProbe) {
+    const { tip, torsoBox: box } = reachProbe;
+    const point = projectAnchor(tip, false)?.(tip.x, tip.y);
+    const torsoPoint = projectAnchor(box, false);
+    if (point && torsoPoint) {
+      const topLeft = torsoPoint(box.x, box.y);
+      const topRight = torsoPoint(box.x + box.width, box.y);
+      const bottomRight = torsoPoint(box.x + box.width, box.y + box.height);
+      const bottomLeft = torsoPoint(box.x, box.y + box.height);
+      if (topLeft && topRight && bottomRight && bottomLeft) {
+        reachPx = distanceOutsideAuthoredBox(point, [topLeft, topRight, bottomRight, bottomLeft]);
+      }
+    }
   }
   const auditSupportPoint = fixedSupport && readAuditSupportPoint(project, shot, evaluated.layers, fixedSupport);
   return {
     ...(auditSupportPoint && { auditSupportPoint }),
     ...(footPoints && { footPoints }),
+    ...(reachProbe && { reachPx }),
     frameIndex: isValidFrameTime(timeMs, project.fps) ? frameIndexForTimeMs(timeMs, project.fps) : null,
     shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs, anomalies,
     state: {
@@ -169,15 +198,16 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
 function readGeometry(project: Project, shot: Shot, times: readonly number[], cmd: ObservationCommand) {
   const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
   const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
-  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected));
-  return geometryFromSamples(project, samples);
+  const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected, undefined, undefined, cmd.reachProbe));
+  return geometryFromSamples(project, samples, cmd.reachProbe);
 }
 
-function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[]) {
+function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[], reachProbe?: ObservationReachProbe) {
   const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
   return {
     source: 'formal-evaluation',
     pixelCapture: false,
+    ...(reachProbe && { reach: summarizeAuthoredReach(reachProbe, samples) }),
     samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs, anomalies }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs, ...(anomalies.length && { anomalies }) })),
     camera: samples.map(sample => sample.state.camera ?? {
       centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
@@ -252,24 +282,35 @@ type Difference = {
   pairs: { firstTimeMs: number; candidateTimeMs: number; beatLabel?: string }[];
   changedLayerIds: string[]; cameraChanged: boolean; comparedFiles?: number; differingFiles?: number;
 };
+type Soundtrack = { owner: Job; path: string };
+
 type Batch = {
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
   playback?: { owner: Job; path: string };
   frozenRequest?: string;
+  reusableRenderScope?: string;
+  reusableVariants?: Map<string, string>;
   borrowedJobs?: Set<Job>;
+  invalidated?: true;
+  snapshotDirty: boolean;
   continuousFrames?: number[];
+  priorityFrames?: number[];
   picturePairs?: Awaited<ReturnType<typeof captureRehearsalPixelPairs>>;
   audit?: { rules: RehearsalObservationAudit; shotId: string };
   alignment?: { referenceId: string; layerId: string };
+  prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
+    candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string> };
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
-    soundtrack?: { owner: Job; path: string }; audioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
+    borrowedFrames?: Map<number, Job>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack;
+    audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
-  id: string; signature: string; revision: number; scope: { root: string; session: ObservationCommand['session'] }; status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  id: string; signature: string; revision: number; scope: { root: string; session: ObservationCommand['session']; setId: string; shotId: string };
+  replacesJobId?: string; replacedByJobId?: string; status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   assessment: { id: string; version: number; label: string; job?: Job; error?: string; diffFromFirst?: Difference }[];
   cancelling: boolean; completion?: Promise<void>; expiry?: ReturnType<typeof setTimeout>;
   frozenMedia: FrozenObservationMedia; cancelPreparation?: (id: string) => void;
@@ -417,6 +458,56 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const batches = new Map<string, Batch>();
   let active: Job | undefined;
   let activeBatch: Batch | undefined;
+  type RenderRequest = Job | Batch;
+  const waiting = new Map<RenderRequest, { start: () => Promise<void>; resolve: () => void }>();
+  let rendering = false;
+  let disposed = false;
+
+  function drainRenderQueue() {
+    if (rendering || disposed) return;
+    const item = waiting.entries().next();
+    if (item.done) return;
+    const [owner, entry] = item.value;
+    waiting.delete(owner);
+    rendering = true;
+    const execute = async () => {
+      try { await entry.start(); }
+      finally {
+        rendering = false;
+        entry.resolve();
+        drainRenderQueue();
+      }
+    };
+    void execute().catch(error => {
+      console.error('Unexpected observation queue failure:', error);
+    });
+  }
+
+  function enqueueRender(owner: RenderRequest, start: () => Promise<void>): Promise<void> {
+    return new Promise(resolve => {
+      waiting.set(owner, { start, resolve });
+      drainRenderQueue();
+    });
+  }
+
+  function cancelWaiting(owner: RenderRequest): boolean {
+    const queued = waiting.get(owner);
+    if (!queued) return false;
+    waiting.delete(owner);
+    owner.cancelling = true;
+    if ('assessment' in owner) invalidateStaleContinuous(owner);
+    owner.status = 'cancelled';
+    if ('assessment' in owner) {
+      owner.frozenMedia.clear();
+      owner.expiry = setTimeout(() => retireBatch(owner), retentionMs);
+    } else {
+      delete owner.saved;
+      owner.expiry = setTimeout(() => retire(owner), retentionMs);
+    }
+    owner.expiry.unref();
+    queued.resolve();
+    return true;
+  }
 
   function makePreparation(residentBudget: number, reader?: ExportPreparationMediaReader,
     soundtrackScope?: { root: string; baseline: Snapshot; project: Project }) {
@@ -450,8 +541,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
-      phase: job.status !== 'running' ? 'finished' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
-      ...(job.waitingForRenderer ? { waitingForRenderer: true } : {}),
+      phase: job.status !== 'running' ? 'finished' : waiting.has(job) ? 'queued' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
+      ...(waiting.has(job) || job.waitingForRenderer ? { waitingForRenderer: true } : {}),
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
@@ -468,16 +559,60 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }),
     };
   };
-  const continuousCount = (jobs: readonly Job[]) => new Set(jobs.flatMap(job => {
-    const verify = verifiedFrameReader(job);
-    return (job.frames ?? []).filter(frame => verify(frame.path)).map(frame => frame.frameIndex);
-  })).size;
-  const retainedContinuousFrames = (batch: Batch, candidateId: string) =>
-    new Map(batch.continuousRows?.get(candidateId)?.jobs.flatMap(job => {
+  function invalidateStaleContinuous(batch: Batch) {
+    if (batch.invalidated) return true;
+    if (!batch.continuousRows || batch.status !== 'running') return false;
+    const current = getSnapshot(batch.scope.root);
+    if (current?.project.id === batch.scope.session.projectId && current.openInstanceId === batch.scope.session.instanceId &&
+        current.revision === batch.revision && current.dirty === batch.snapshotDirty) return false;
+    batch.invalidated = true;
+    batch.sheetError = 'The Project revision or open instance changed; request a fresh rehearsal observation.';
+    return true;
+  }
+  const retainedContinuousFrames = (batch: Batch, candidateId: string, onlyFrame?: number) => {
+    const row = invalidateStaleContinuous(batch) ? undefined : batch.continuousRows?.get(candidateId);
+    return new Map(row?.jobs.flatMap(job => {
       const verify = verifiedFrameReader(job);
-      return job.frames?.flatMap(frame => frame.frameIndex !== null && verify(frame.path)
+      return job.frames?.flatMap(frame => frame.frameIndex !== null && (onlyFrame === undefined || frame.frameIndex === onlyFrame) &&
+        (!batch.borrowedJobs?.has(job) || row.borrowedFrames?.get(frame.frameIndex) === job) && verify(frame.path)
         ? [[frame.frameIndex, { frame, job }] as const] : []) ?? [];
     }) ?? []);
+  };
+  const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
+    const prefix = batch.prefixPlayback;
+    if (!prefix || batch.cancelling || batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
+    const verify = verifiedFrameReader(prefix.owner);
+    const lost = new Set(prefix.soundtracks.filter(track => !verifiedFrameReader(track.owner)(track.path)).map(track => track.path));
+    if (!lost.size) return { file: verify(prefix.path), frames: prefix.frames, audioUnavailable: false };
+    const owned = prefix.owner.owned;
+    // The first retained frame owns the directory. A different page may
+    // still be usable even when the original HTML is no longer there.
+    if (lost.size < prefix.soundtracks.length && owned && verify(prefix.candidates[0]?.frames[0]?.path ?? null)) {
+      // Status and open are synchronous. Create one small immutable page only
+      // on a new partial loss, then reuse it without touching the WAVs.
+      const mask = prefix.candidates.map(row => row.audioPath && lost.has(row.audioPath) ? '1' : '0').join('');
+      let page = verify(prefix.variants.get(mask) ?? null);
+      if (!page) {
+        const candidates = prefix.candidates.map((row, index) => mask[index] === '1'
+          ? { ...row, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' } : row);
+        const file = path.join(owned.directory, 'continuous-comparison-' + randomUUID() + '.html');
+        try {
+          const html = comparisonHtml(owned.directory, batch.fps!, candidates, undefined, { endFrame: batch.continuousFrames!.at(-1)! });
+          const fd = openSync(file, 'wx');
+          try { writeFileSync(fd, html); }
+          finally {
+            try { owned.files.set(file, fstatSync(fd, { bigint: true })); }
+            finally { closeSync(fd); }
+          }
+          prefix.variants.set(mask, file);
+          page = file;
+        } catch { /* The prebuilt silent page is still safe. */ }
+      }
+      const file = page && verify(page);
+      if (file) return { file, frames: prefix.frames, audioUnavailable: false };
+    }
+    return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true };
+  };
   const describeBatch = (batch: Batch, gui = false) => {
     const pictureRule = batch.audit?.rules.pictureComparison;
     const pictureRows = pictureRule && batch.picturePairs && batch.continuousFrames && (() => {
@@ -486,38 +621,41 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return summarizeRehearsalPixelPairs(pictureRule, batch.continuousFrames!, batch.picturePairs!,
         frame => a.has(frame) && b.has(frame));
     })();
+    const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
+      [row.id, retainedContinuousFrames(batch, row.id)] as const));
+    const prefix = verifiedPrefix(batch, retained);
+    let priorityFramesReady = true;
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
+    ...(waiting.has(batch) && { queued: true }),
+    ...(batch.replacesJobId && { replacesJobId: batch.replacesJobId }),
+    ...(batch.replacedByJobId && { replacedByJobId: batch.replacedByJobId }),
     completedCandidates: batch.assessment.filter(row => batch.continuousRows
-      ? continuousCount(batch.continuousRows.get(row.id)?.jobs ?? []) === batch.continuousFrames?.length
+      ? retained.get(row.id)?.size === batch.continuousFrames?.length
       : row.job?.status === 'completed').length,
     reusedFrozenImageReads: batch.frozenMedia.hits, temporary: true, retentionMs,
     mode: batch.mode,
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
-      playbackAvailable: Boolean(batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
-      ...(!gui && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }) }),
+      playbackAvailable: Boolean(!batch.invalidated && batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
+      ...(!gui && !batch.invalidated && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }),
+      ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
+      ...(prefix?.audioUnavailable && { prefixAudioUnavailable: true }) }),
     ...(batch.sheet && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
       manifestPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.manifestPath) }),
-    ...(batch.sheetError && { sheetError: gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
+    ...(batch.sheetError && { sheetError: gui && batch.invalidated ? '工程或打开实例已变化，请重新观察。' : gui ? '暂时无法生成同步播放，可以重新生成。' : batch.sheetError }),
     ...(batch.alignment && { alignment: batch.alignment }),
     ...(batch.reference && { reference: batch.reference }),
     candidates: batch.assessment.map(({ id, version, label, job, error, diffFromFirst }) => {
       const continuous = batch.continuousRows?.get(id);
       if (continuous) {
-        const auditedSamples: AuditSample[] = [];
-        const available = new Map(continuous.jobs.flatMap(capture => {
-          const read = verifiedFrameReader(capture);
-          return (capture.frames ?? []).flatMap(frame => {
-            const file = read(frame.path);
-            if (file && batch.audit && frame.frameIndex !== null) auditedSamples.push({
-              frameIndex: frame.frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
-              layerIds: frame.state.layers.map(layer => layer.layerId),
-              truncated: frame.state.truncated || frame.anomalies.length >= 24,
-              support: frame.auditSupportPoint,
-            });
-            return file ? [[frame.frameIndex, { path: file, shotTimeMs: frame.shotTimeMs, width: frame.width, height: frame.height }] as const] : [];
-          });
-        }));
+        const available = retained.get(id)!;
+        const auditedSamples: AuditSample[] = batch.audit ? [...available].map(([frameIndex, { frame }]) => ({
+          frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
+          layerIds: frame.state.layers.map(layer => layer.layerId),
+          truncated: frame.state.truncated || frame.anomalies.length >= 24,
+          support: frame.auditSupportPoint,
+        })) : [];
+        if (batch.priorityFrames?.some(frame => !available.has(frame))) priorityFramesReady = false;
         const missing: { startFrame: number; endFrame: number }[] = [];
         const frames = batch.continuousFrames!.map((frameIndex, offset) => {
           const frame = available.get(frameIndex);
@@ -526,9 +664,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (prior?.endFrame === frameIndex - 1) prior.endFrame = frameIndex;
             else missing.push({ startFrame: frameIndex, endFrame: frameIndex });
           }
-          return { frameIndex, shotTimeMs: frameTimeMs(frameIndex, batch.fps!), path: null, ...frame, region: continuous.regions[offset] ?? null };
+          return { frameIndex, shotTimeMs: frameTimeMs(frameIndex, batch.fps!), path: null,
+            ...(frame && { path: frame.frame.path, shotTimeMs: frame.frame.shotTimeMs,
+              width: frame.frame.width, height: frame.frame.height }), region: continuous.regions[offset] ?? null };
         });
-        const audioPath = continuous.soundtrack && verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
+        const audioPath = !batch.invalidated && continuous.soundtrack && verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
         const alignment = batch.alignment && continuous.contacts && (() => {
           const reference = batch.continuousRows?.get(batch.alignment.referenceId)?.contacts;
           if (!reference) return undefined;
@@ -542,6 +682,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }) : undefined;
         return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
           ...(!gui && { frames }), missing, totalFrames: frames.length, completedFrames: available.size,
+          ...(continuous.borrowedFrames && { reusedFrames: [...available].filter(([index, { job }]) =>
+            continuous.borrowedFrames?.get(index) === job).length }),
           ...(!gui && audioPath && { audioPath }), ...(continuous.audioError && { audioError: continuous.audioError }),
           ...(error && { error: gui ? '本版未能取全，请查看缺帧范围。' : error }), status: batch.status === 'running' ? 'running'
             : !missing.length ? 'completed' : batch.cancelling ? 'cancelled' : available.size ? 'partial' : 'failed' };
@@ -566,15 +708,31 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reviewGroups = batch.audit && batch.status !== 'running'
       ? groupRehearsalAuditSources(description.candidates.map(row => ({ id: row.id, label: row.label,
         audit: 'audit' in row ? row.audit : undefined })), batch.audit.rules) : undefined;
-    return { ...description, ...(reviewGroups?.length && { reviewGroups }) };
+    return { ...description, ...(batch.priorityFrames && { priorityFrames: batch.priorityFrames, priorityFramesReady }),
+      ...(reviewGroups?.length && { reviewGroups }) };
   };
 
+  const comparisonUses = new Map<Job, number>();
+  const comparisonExpired = new WeakSet<Job>();
   const retire = (job: Job) => {
+    if (comparisonUses.has(job)) {
+      comparisonExpired.add(job);
+      return;
+    }
     if (job.expiry) clearTimeout(job.expiry);
     jobs.delete(job.id);
     void clearObservation(job);
   };
+  const releaseComparisonSource = (source: Job) => {
+    const count = comparisonUses.get(source) ?? 0;
+    if (count > 1) comparisonUses.set(source, count - 1);
+    else {
+      comparisonUses.delete(source);
+      if (comparisonExpired.has(source)) retire(source);
+    }
+  };
   const retainedJobs = new WeakMap<Job, number>();
+  const retainedSoundtracks = new WeakMap<Soundtrack, number>();
   function releaseContinuousJob(job: Job) {
     const retainCount = retainedJobs.get(job) ?? 1;
     if (retainCount > 1) retainedJobs.set(job, retainCount - 1);
@@ -586,6 +744,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const retireBatch = (batch: Batch) => {
     if (batch.expiry) clearTimeout(batch.expiry);
     batches.delete(batch.id);
+    if (batch.prefixPlayback) {
+      const { owner, path, silentPath, variants } = batch.prefixPlayback;
+      const pages = new Set([path, ...variants.values()]);
+      if (silentPath) pages.add(silentPath);
+      void clearObservation(owner, pages);
+    }
     if (batch.referenceFiles) {
       if (batch.playback?.owner === batch.referenceFiles.owner) batch.referenceFiles.files.add(batch.playback.path);
       void clearObservation(batch.referenceFiles.owner, batch.referenceFiles.files);
@@ -594,19 +758,36 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     for (const row of batch.assessment) {
       if (batch.continuousRows) {
-        for (const job of batch.continuousRows.get(row.id)?.jobs ?? []) releaseContinuousJob(job);
+        const continuous = batch.continuousRows.get(row.id);
+        const preview = continuous?.prefixSoundtrack;
+        if (preview) void clearObservation(preview.owner, new Set([preview.path]));
+        const sound = continuous?.soundtrack;
+        if (sound) {
+          const count = retainedSoundtracks.get(sound) ?? 1;
+          if (count > 1) retainedSoundtracks.set(sound, count - 1);
+          else {
+            retainedSoundtracks.delete(sound);
+            void clearObservation(sound.owner, new Set([sound.path]));
+          }
+        }
+        for (const job of continuous?.jobs ?? []) releaseContinuousJob(job);
       } else if (row.job) void clearObservation(row.job);
     }
   };
   const makeRoom = (needed = 1, prior?: Job, priorBatch?: Batch) => {
+    const fixed = [...jobs.values()].filter(job => job === prior || job.status === 'running' || comparisonUses.has(job)).length
+      + [...batches.values()].reduce((sum, batch) => sum +
+        (batch === priorBatch || batch.status === 'running' ? batch.assessment.length : 0), 0);
+    if (fixed + needed > maxReceipts) return false;
     const used = () => jobs.size + [...batches.values()].reduce((sum, batch) => sum + batch.assessment.length, 0);
     while (used() + needed > maxReceipts) {
       const oldestBatch = [...batches.values()].find(batch => batch !== priorBatch && batch.status !== 'running');
-      const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
+      const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running' && !comparisonUses.has(job));
       if (oldestBatch) retireBatch(oldestBatch);
       else if (oldest) retire(oldest);
-      else break;
+      else return false;
     }
+    return true;
   };
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
@@ -661,6 +842,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           } finally { delete job.waitingForRenderer; }
         }
         if (job.cancelling) return;
+        if (job.allowPartialFrames && job.rehearsal && !sameSnapshot(getSnapshot(projectRoot), job.rehearsal.baseline)) {
+          throw new Error('The Project identity changed while waiting for the renderer.');
+        }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const native = exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
@@ -741,11 +925,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describe(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
-    if (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) {
+    if ((geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
-    if (!geometryOnly && (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
-      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
+      return fail('UNAVAILABLE', 'The formal renderer is unavailable in the current environment.');
     }
     const snapshot = saved?.snapshot ?? getSnapshot(projectRoot);
     if (!snapshot || snapshot.project.id !== cmd.session.projectId || snapshot.openInstanceId !== cmd.session.instanceId) {
@@ -775,10 +959,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparisonKey = JSON.stringify([saved ? 'saved-project' : 'open-project', cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
       cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
     const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
-    if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
+    if (cmd.compareToJobId && (prior?.status !== 'completed' || comparisonExpired.has(prior) || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
       return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
     }
-    makeRoom(1, prior);
+    if (!makeRoom(1, prior)) return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
@@ -794,8 +978,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.expiry.unref();
     } else {
       jobs.set(job.id, job);
-      active = job;
-      job.completion = run(job, projectRoot, snapshot, cmd, times, prior);
+      // Pin the exact base from admission through cancellation or settlement,
+      // not just during the synchronous receipt capacity check.
+      if (prior) comparisonUses.set(prior, (comparisonUses.get(prior) ?? 0) + 1);
+      const completion = enqueueRender(job, async () => {
+        if ((!saved && !sameSnapshot(getSnapshot(projectRoot), snapshot)) ||
+            (prior && jobs.get(prior.id) !== prior)) {
+          job.status = 'failed';
+          job.error = 'The observation source or referenced output changed while queued; request a fresh observation.';
+          job.expiry = setTimeout(() => retire(job), retentionMs);
+          job.expiry.unref();
+          return;
+        }
+        active = job;
+        await run(job, projectRoot, snapshot, cmd, times, prior);
+      });
+      job.completion = prior ? completion.finally(() => releaseComparisonSource(prior)) : completion;
     }
     return ok(describe(job));
   }
@@ -808,8 +1006,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describeBatch(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different rehearsal observation.');
     const geometryOnly = action.delivery === 'geometry';
-    if (!geometryOnly && (active || activeBatch || exporter.getActiveJobId() || (!canLeaseRenderer() && !waitForRenderer))) {
-      return fail('UNAVAILABLE', 'The formal renderer is busy. Try again when the active task has settled.');
+    if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
+      return fail('UNAVAILABLE', 'The formal renderer is unavailable in the current environment.');
     }
     const baseline = getSnapshot(projectRoot);
     if (!baseline || baseline.project.id !== session.projectId || baseline.openInstanceId !== session.instanceId) {
@@ -860,7 +1058,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('INVALID_REQUEST', 'The batch exceeds the observation pixel budget; reduce output size or samples.');
     }
     const budget = OBSERVATION_IMAGE_BUDGET / 2;
-    const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, scope: { root: projectRoot, session }, status: 'running', cancelling: false,
+    const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes)),
     };
@@ -875,74 +1073,174 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (frameIndexes) {
       batch.fps = baseline.project.fps;
       batch.continuousFrames = frameIndexes;
+      batch.priorityFrames = action.continuous?.priorityFrames;
       batch.continuousRows = new Map(variants.map(variant => [variant.id, { jobs: [], regions: [] }]));
     }
-    let retryBatch: Batch | undefined;
+    let previousBatch: Batch | undefined;
+    let sameWindow = false;
+    const reusable = new Map<string, Map<number, Job>>();
     if (action.continuous) {
-      const frozenRequest = createHash('sha256').update(JSON.stringify([{ ...action, jobId: undefined, continuous: { ...action.continuous, retryOf: undefined } }, session, projectRoot, variants])).digest('hex');
-      retryBatch = action.continuous.retryOf ? batches.get(action.continuous.retryOf) : undefined;
-      if (action.continuous.retryOf && (!retryBatch || retryBatch.status === 'running' || retryBatch.frozenRequest !== frozenRequest)) {
+      const previousId = action.continuous.retryOf ?? action.continuous.reuseOf;
+      previousBatch = previousId ? batches.get(previousId) : undefined;
+      const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+      batch.reusableRenderScope = hash([{ ...action, jobId: undefined, candidateIds: undefined,
+        continuous: { ...action.continuous, startFrame: undefined, endFrame: undefined,
+          retryOf: undefined, reuseOf: undefined, priorityFrames: undefined,
+          previewInitialPlayback: undefined, replaceQueuedJobId: undefined,
+          // Only automatic targets affect capture. Crop dimensions and manual
+          // anchors are reapplied to the original frames after reuse.
+          follow: action.continuous.follow?.targets } },
+        session, projectRoot, baseline.dirty, baseline.project.fps]);
+      batch.reusableVariants = new Map(variants.map(variant => [variant.id, hash(variant)]));
+      batch.frozenRequest = hash([{ ...action, jobId: undefined,
+        continuous: { ...action.continuous, retryOf: undefined, reuseOf: undefined, replaceQueuedJobId: undefined } }, session, projectRoot, variants]);
+      if (action.continuous.retryOf && (!previousBatch || previousBatch.status === 'running' || previousBatch.replacedByJobId ||
+          previousBatch.frozenRequest !== batch.frozenRequest)) {
         return fail('INVALID_REQUEST', '原观察已不可重取，或镜头、修订、候选及范围不一致。');
       }
-      batch.frozenRequest = frozenRequest;
+      if (previousBatch) {
+        sameWindow = previousBatch.continuousFrames?.[0] === frameIndexes?.[0] &&
+          previousBatch.continuousFrames?.at(-1) === frameIndexes?.at(-1);
+      }
+      if (action.continuous.reuseOf && (!previousBatch || previousBatch.status === 'running' ||
+          previousBatch.reusableRenderScope !== batch.reusableRenderScope || (!sameWindow && batch.audit))) {
+        return fail('INVALID_REQUEST', '原观察已不可复用，或工程、镜头、成像条件及候选身份不匹配。');
+      }
+      if (previousBatch) {
+        for (const variant of variants) {
+          if (action.continuous.reuseOf &&
+              previousBatch.reusableVariants?.get(variant.id) !== batch.reusableVariants?.get(variant.id)) continue;
+          const captured = retainedContinuousFrames(previousBatch, variant.id);
+          const matching = new Map(frameIndexes!.flatMap(frame => {
+            const retained = captured.get(frame);
+            return retained ? [[frame, retained.job] as const] : [];
+          }));
+          if (matching.size) reusable.set(variant.id, matching);
+        }
+      }
+      if (action.continuous.reuseOf && !reusable.size) {
+        return fail('INVALID_REQUEST', '原观察没有可复用的重叠画格，或候选身份不匹配。');
+      }
     }
-    if (retryBatch) {
-      batch.frozenMedia.matchFrozenSource(retryBatch.frozenMedia);
+    function projectVariant(variant: RehearsalObservationVariant, frozenBaseline: Snapshot) {
+      // Keep only one projected Project resident, not a full clone per candidate.
+      // The batch's validated frozen media is still reused across both passes.
+      const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+      const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
+      const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
+      if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
+      rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
+      const preview = ProjectSchema.parse(candidate.project);
+      const target = preview.shots.find(shot => shot.id === action.shotId);
+      if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
+      const plan = per.get(variant.id);
+      const times = common ?? (plan && resolveTimes(plan.samples, target));
+      if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
+      return { preview, target, plan, times };
+    }
+    const replaceQueuedId = action.continuous?.replaceQueuedJobId;
+    const replaced = replaceQueuedId ? batches.get(replaceQueuedId) : undefined;
+    if (replaceQueuedId && (!replaced || !waiting.has(replaced) ||
+        !matchesObservationScope(replaced, projectRoot, session, action.expectedRevision) ||
+        replaced.scope.setId !== action.setId || replaced.scope.shotId !== action.shotId ||
+        replaced.audit || replaced.alignment || batch.audit || batch.alignment || previousBatch)) {
+      return fail('INVALID_REQUEST', '只能替代同一镜头、版本和排练组中仍在等待的普通观察；原任务未更改。');
+    }
+    if (replaced) {
+      try {
+        // Check each exact projected target before withdrawing the old job.
+        // Do not retain candidate Project copies or acquire the renderer here.
+        for (const variant of variants) {
+          const { target, times } = projectVariant(variant, baseline);
+          if (!times.some(time => time < target.durationMs)) throw new Error('Candidate has no requested frame within the Shot.');
+        }
+      } catch (error) {
+        return fail('INVALID_REQUEST', error instanceof Error ? error.message : 'The replacement could not be validated.');
+      }
+    }
+    // Count both receipts before touching either. A rejected admission must
+    // never discard the existing task, and its old ID remains queryable.
+    if (!makeRoom(variants.length, undefined, previousBatch)) {
+      return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
+    }
+    if (previousBatch) {
+      batch.frozenMedia.matchFrozenSource(previousBatch.frozenMedia);
       batch.borrowedJobs = new Set();
-      for (const [id, row] of batch.continuousRows!) {
-        const original = retryBatch.continuousRows?.get(id);
-        if (!original) continue;
-        for (const job of original.jobs) {
-          if (!continuousCount([job])) continue;
+      for (const [id, frames] of reusable) {
+        const row = batch.continuousRows!.get(id)!;
+        row.borrowedFrames = frames;
+        for (const job of new Set(frames.values())) {
           retainedJobs.set(job, (retainedJobs.get(job) ?? 1) + 1);
           row.jobs.push(job);
           batch.borrowedJobs.add(job);
         }
-        const sound = original.soundtrack;
-        if (sound && batch.borrowedJobs.has(sound.owner) && verifiedFrameReader(sound.owner)(sound.path)) row.soundtrack = sound;
+        const sound = previousBatch.continuousRows?.get(id)?.soundtrack;
+        if (sameWindow && sound && row.jobs.includes(sound.owner) && verifiedFrameReader(sound.owner)(sound.path)) {
+          retainedSoundtracks.set(sound, (retainedSoundtracks.get(sound) ?? 1) + 1);
+          row.soundtrack = sound;
+        }
       }
     }
-    makeRoom(variants.length, undefined, retryBatch);
+    if (replaced && cancelWaiting(replaced)) {
+      replaced.replacedByJobId = batch.id;
+      batch.replacesJobId = replaced.id;
+    }
     batches.set(batch.id, batch);
-    if (!geometryOnly) activeBatch = batch;
-    const workspace = makePreparation(budget, batch.frozenMedia);
-    batch.cancelPreparation = id => { workspace.cancel(id); };
-    batch.completion = runCandidates(baseline);
+    batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {
+      activeBatch = batch;
+      await runCandidates(baseline);
+    });
 
     async function runCandidates(frozenBaseline: Snapshot) {
+      const workspace = makePreparation(budget, batch.frozenMedia);
+      batch.cancelPreparation = id => { workspace.cancel(id); };
+      const priority = new Set(batch.priorityFrames?.map(frame => frameTimeMs(frame, frozenBaseline.project.fps)));
+      const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
+        common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(0, MAX_OBSERVATION_SAMPLES)) : undefined;
+      const rows = (stage: 'priority' | 'prefix' | 'remainder') =>
+        variants.map((variant, index) => ({ variant, index, stage }));
+      const schedule = [
+        ...(priority.size ? rows('priority') : []),
+        ...(prefixTimes ? [...rows('prefix'), { stage: 'publish' } as const] : []),
+        ...rows('remainder'),
+      ];
+      const admitted = new Set<string>();
+      function prepareVariant(variant: RehearsalObservationVariant) {
+        const { preview, target, plan, times } = projectVariant(variant, frozenBaseline);
+        const cost = delivery.width * delivery.height * times.length;
+        if (!admitted.has(variant.id)) {
+          if (!geometryOnly && cost > remainingPixels) throw new Error('This candidate exceeds the observation pixel budget.');
+          if (!geometryOnly) remainingPixels -= cost;
+          admitted.add(variant.id);
+        }
+        return { preview, target, plan, times };
+      }
       let releaseRendererReuse: (() => void) | undefined;
       try {
+        if (invalidateStaleContinuous(batch)) return;
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
-        for (const [index, variant] of variants.entries()) {
-          if (batch.cancelling) break;
+        for (const entry of schedule) {
+          if (batch.cancelling || invalidateStaleContinuous(batch)) break;
+          if (entry.stage === 'publish') {
+            // Publish an immutable playable prefix while capture continues.
+            if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
+              try { await writePlayablePrefix(batch); } catch { /* Full playback is unaffected. */ }
+            }
+            continue;
+          }
+          const { variant, index, stage } = entry;
+          const priorityOnly = stage === 'priority';
           const row = batch.assessment[index]!;
           try {
             if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
               row.error = 'The Project revision changed before this candidate could freeze.';
               continue;
             }
-            // Optional JSON fields become explicit undefined at the domain seam.
-            const changes = variant.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-            // This projection is read-only. Confirmation checks shared-edit authority separately.
-            const projection = { allowSharedDefinitions: true, allowSharedScenes: true };
-            const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
-            if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
-            // Recheck authoritative identities and read-only Shot scope after
-            // applying the normal rehearsal change contract in Main.
-            rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
-            const preview = ProjectSchema.parse(candidate.project);
-            const target = preview.shots.find(shot => shot.id === action.shotId);
-            if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
-            const plan = per.get(variant.id);
-            const times = common ?? (plan && resolveTimes(plan.samples, target));
-            if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
-            const cost = delivery.width * delivery.height * times.length;
-            if (!geometryOnly && cost > remainingPixels) {
-              throw new Error('This candidate exceeds the observation pixel budget.');
-            }
+            if (!priorityOnly && priority.size && !admitted.has(variant.id)) continue;
+            const { preview, target, plan, times } = prepareVariant(variant);
             if (batch.continuousRows) {
               const continuous = batch.continuousRows.get(variant.id)!;
-              if (batch.audit) {
+              if (!priorityOnly && batch.audit) {
                 let finalFrame = Math.max(0, Math.ceil(target.durationMs * preview.fps / 1000) - 1);
                 if (finalFrame > 0 && frameTimeMs(finalFrame, preview.fps) >= target.durationMs) finalFrame--;
                 continuous.finalShotFrame = finalFrame;
@@ -954,15 +1252,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 const sound = batch.audit.rules.contactSound;
                 if (sound) continuous.auditAudio = readAuditAudioClock(target, preview.fps, sound);
               }
-              if (batch.alignment) {
+              if (!priorityOnly && batch.alignment) {
                 continuous.contacts = footContactObservation(preview, target, batch.alignment.layerId, times[0]!, times.at(-1)!);
               }
-              remainingPixels -= cost;
-              const healthy = new Set(continuous.jobs.flatMap(job => {
-                const read = verifiedFrameReader(job);
-                return (job.frames ?? []).filter(frame => read(frame.path)).map(frame => frame.shotTimeMs);
-              }));
-              const missing = times.filter(time => !healthy.has(time));
+              const healthy = new Set([...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.shotTimeMs));
+              // Preserve the caller's priority order without changing returned order.
+              // A failed priority sample remains missing for explicit retry.
+              // Do not silently spend the capture budget twice on the same sample.
+              const desired = priorityOnly ? [...priority].filter(time => times.includes(time))
+                : times.filter(time => !priority.has(time) &&
+                  (!prefixTimes || prefixTimes.has(time) === (stage === 'prefix')));
+              const missing = desired.filter(time => !healthy.has(time));
               for (let index = 0; index < missing.length && !batch.cancelling; index += MAX_OBSERVATION_SAMPLES) {
                 if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
                   row.error = 'The Project revision changed before all frames could freeze.';
@@ -984,20 +1284,37 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 await job.completion;
                 if (job.error) row.error = job.error;
               }
+              if (priorityOnly) continue;
               const follow = action.continuous?.follow;
               if (follow) {
                 const manual = new Map(follow.tracks?.find(track => track.candidateId === variant.id)?.frames.map(frame => [frame.frameIndex, frame.points]));
-                const inferred = new Map(continuous.jobs.flatMap(job => (job.frames ?? []).map(frame => [frame.frameIndex, frame.footPoints])));
+                const inferred = new Map([...retainedContinuousFrames(batch, variant.id)].map(([index, { frame }]) =>
+                  [index, frame.footPoints]));
                 continuous.regions = continuousFootRegions(renderSettings, follow,
                   frameIndexes!.map(frame => manual.get(frame) ?? inferred.get(frame)));
               }
-              const owner = continuous.jobs.find(job => job.owned && job.status === 'completed');
-              if (owner && !continuous.soundtrack && !batch.cancelling) {
+              const audioOwners = continuous.jobs.filter(job => job.owned && job.status === 'completed');
+              const owner = audioOwners.find(job => !batch.borrowedJobs?.has(job)) ?? audioOwners[0];
+              const initial = stage === 'prefix';
+              const previewFrames = initial ? frameIndexes!.slice(0, MAX_OBSERVATION_SAMPLES) : undefined;
+              const prefixCaptures = previewFrames && retainedContinuousFrames(batch, variant.id);
+              const hasPrefix = !previewFrames || previewFrames.every(frame => prefixCaptures?.has(frame));
+              if (owner && hasPrefix && (initial || !continuous.soundtrack) && !batch.cancelling) {
                 try {
-                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, target, times, batch);
-                  if (soundtrack) continuous.soundtrack = { owner, path: soundtrack };
+                  // Bound audio on disk, not just with the player's RAF. A
+                  // backgrounded window must not play into unrendered frames.
+                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, target,
+                    times[0]!, (previewFrames ?? frameIndexes!).at(-1)!, batch, initial);
+                  if (soundtrack) {
+                    if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
+                    else continuous.soundtrack = { owner, path: soundtrack };
+                  }
                 } catch {
-                  if (!batch.cancelling) continuous.audioError = '这个候选的同期声暂不可用。画格仍可对照。';
+                  if (!batch.cancelling) {
+                    const message = '这个候选的同期声暂不可用。画格仍可对照。';
+                    if (initial) continuous.prefixAudioError = message;
+                    else continuous.audioError = message;
+                  }
                 }
               }
               continue;
@@ -1015,14 +1332,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (geometryOnly) {
               const camera = prepareShotCamera(preview, target, action.cameraMode ?? 'static');
               const selected = action.layerIds && new Set(action.layerIds);
-              job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected));
-              job.geometry = geometryFromSamples(preview, job.samples);
+              job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected, undefined, undefined, action.reachProbe));
+              job.geometry = geometryFromSamples(preview, job.samples, action.reachProbe);
               delete job.rehearsal;
               job.status = 'completed';
               row.job = job;
               continue;
             }
-            remainingPixels -= cost;
             row.job = job;
             active = job;
             job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, times, undefined, workspace);
@@ -1032,7 +1348,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
         if (!batch.cancelling && !batch.continuousRows) await summarizeBatch(batch, action, variants, session.projectId);
-        if (!batch.cancelling && batch.continuousRows) {
+        if (!batch.cancelling && batch.continuousRows && !invalidateStaleContinuous(batch)) {
           if (picture && frameIndexes) {
             const a = retainedContinuousFrames(batch, picture.referenceId);
             const b = retainedContinuousFrames(batch, picture.candidateId);
@@ -1047,7 +1363,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           const owner = [...batch.continuousRows.values()].flatMap(row => row.jobs).find(job => job.owned && job.status === 'completed');
           const owned = owner?.owned;
-          if (owner && owned) {
+          if (owner && owned && !invalidateStaleContinuous(batch)) {
             const rows = describeBatch(batch).candidates;
             const reference = batch.alignment && common && referenceContactPlayback(frozenBaseline.project, shot!,
               batch.alignment.layerId, batch.continuousRows.get(batch.alignment.referenceId)?.contacts ?? [], common);
@@ -1090,6 +1406,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 };
               }
             }
+            if (invalidateStaleContinuous(batch)) return;
             const playbackPath = await writeContinuousComparison(owned.directory, batch.fps!, rows.map(row => ({
               label: row.label, alignment: 'alignment' in row ? row.alignment : undefined, audioPath: 'audioPath' in row ? row.audioPath : undefined,
               audioError: 'audioError' in row ? row.audioError : undefined, audit: 'audit' in row ? row.audit : undefined, frames: 'frames' in row && row.frames ? row.frames.map((frame, i) => ({
@@ -1103,13 +1420,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       } catch (error) {
         batch.sheetError = error instanceof Error ? error.message : 'Could not prepare the comparison.';
       } finally {
+        invalidateStaleContinuous(batch);
         batch.frozenMedia.clear();
         delete batch.cancelPreparation;
         const continuous = batch.continuousRows;
-        const completed = batch.assessment.filter(row => continuous
-          ? continuousCount(continuous.get(row.id)?.jobs ?? []) === frameIndexes?.length
-          : row.job?.status === 'completed').length;
-        const hasResults = completed || (continuous && [...continuous.values()].some(row => row.jobs.some(job => job.status === 'completed')));
+        const counts = batch.assessment.map(row => continuous
+          ? retainedContinuousFrames(batch, row.id).size : Number(row.job?.status === 'completed'));
+        const completed = counts.filter(count => count === (frameIndexes?.length ?? 1)).length;
+        const hasResults = counts.some(count => count > 0);
         batch.status = batch.cancelling ? 'cancelled'
           : completed === variants.length && (!continuous || (batch.playback && !batch.sheetError)) ? 'completed' : hasResults ? 'partial' : 'failed';
         if (activeBatch === batch) activeBatch = undefined;
@@ -1119,11 +1437,43 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
 
+    async function writePlayablePrefix(currentBatch: Batch) {
+      const requested = currentBatch.continuousFrames!;
+      const lanes = currentBatch.assessment.map(row => ({
+        label: row.label, captures: retainedContinuousFrames(currentBatch, row.id), row: currentBatch.continuousRows!.get(row.id)!,
+      }));
+      const frames = requested.slice(0, MAX_OBSERVATION_SAMPLES);
+      if (lanes.some(lane => frames.some(frame => !lane.captures.has(frame)))) return;
+      const owner = lanes[0]?.captures.get(frames[0]!)?.job;
+      if (!owner?.owned) return;
+      const owned = owner.owned;
+      const soundtracks = lanes.flatMap(lane => lane.row.prefixSoundtrack ? [lane.row.prefixSoundtrack] : []);
+      const candidates = lanes.map(lane => ({
+        label: lane.label, audioPath: lane.row.prefixSoundtrack?.path,
+        audioError: lane.row.prefixAudioError, frames: frames.map((frameIndex, i) => ({
+          frameIndex, path: lane.captures.get(frameIndex)!.frame.path, region: lane.row.regions[i] ?? null,
+        })),
+      }));
+      const register = (file: string, identity: BigIntStats) => { owned.files.set(file, identity); };
+      const prefix = { endFrame: requested.at(-1)! };
+      const playbackPath = await writeContinuousComparison(owned.directory, currentBatch.fps!, candidates,
+        register, currentBatch.id + '-start', undefined, prefix);
+      const record: NonNullable<Batch['prefixPlayback']> = { owner, path: playbackPath, frames, soundtracks, candidates, variants: new Map() };
+      currentBatch.prefixPlayback = record;
+      if (soundtracks.length) {
+        // Keep a truly silent player ready without rewriting the original or
+        // reading, remixing, or exposing an invalidated WAV on a later open.
+        record.silentPath = await writeContinuousComparison(owned.directory, currentBatch.fps!,
+          candidates.map(candidate => ({ ...candidate, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' })),
+          register, currentBatch.id + '-start-muted', undefined, { ...prefix, muted: true });
+      }
+    }
+
     async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project, target: Shot,
-      times: readonly number[], currentBatch: Batch): Promise<string | undefined> {
+      startTimeMs: number, endFrame: number, currentBatch: Batch, initial: boolean): Promise<string | undefined> {
       const shotScope = resolveExportScope(project, { kind: 'shot', shotId: target.id });
-      const startMs = shotScope.startMs + times[0]!;
-      const endMs = shotScope.startMs + Math.min(target.durationMs, frameTimeMs(action.continuous!.endFrame + 1, project.fps));
+      const startMs = shotScope.startMs + startTimeMs;
+      const endMs = shotScope.startMs + Math.min(target.durationMs, frameTimeMs(endFrame + 1, project.fps));
       if (endMs <= startMs) return;
       const scope = { kind: 'range' as const, startMs, endMs };
       const audition = editorialView(project);
@@ -1152,7 +1502,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         controller.signal.throwIfAborted();
         const input = await store.acquireCandidateForExport(snapshotId);
         if (!sameSnapshot(getSnapshot(projectRoot), baseline)) throw new Error('The candidate revision changed.');
-        const file = path.join(directory, currentBatch.borrowedJobs?.has(owner) ? 'soundtrack-' + currentBatch.id + '.wav' : 'soundtrack.wav');
+        const file = path.join(directory, initial ? 'soundtrack-start-' + currentBatch.id + '.wav'
+          : currentBatch.borrowedJobs?.has(owner) ? 'soundtrack-' + currentBatch.id + '.wav' : 'soundtrack.wav');
         const available = await exporter.renderObservationSoundtrack(input, file, controller.signal);
         if (!available) return;
         const stat = await lstat(file, { bigint: true });
@@ -1249,6 +1600,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     else activeBatch.cancelPreparation?.(active.id);
   }
 
+  function matchesObservationScope(batch: Batch, root: string, session: ObservationCommand['session'], expectedRevision: number) {
+    return batch.mode === 'continuous' && batch.scope.root === root && batch.revision === expectedRevision &&
+      batch.scope.session.sessionId === session.sessionId && batch.scope.session.projectId === session.projectId &&
+      batch.scope.session.instanceId === session.instanceId;
+  }
+
   type ReviewScope = { projectId: string; instanceId: number; beforeRevision: number;
     afterRevision: number; shotIds: readonly string[] };
   function reviewJob(jobId: string, scope: ReviewScope) {
@@ -1259,17 +1616,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return job;
   }
 
-  async function readCapturedFrame(job: Job, file: string | null, batch?: Batch) {
+  async function readCapturedFrame(job: Job, file: string | null, batch?: Batch,
+    range?: { offset: number; length: number }) {
     const limit = (batch ? 8 : 1) * 1024 * 1024;
     const expected = file && job.owned?.files.get(file);
-    if (!file || !expected || expected.size > BigInt(limit) || !verifiedFrameReader(job)(file)) return undefined;
+    if (!file || !expected || (!range && expected.size > BigInt(limit)) ||
+        (range && (expected.size > BigInt(Number.MAX_SAFE_INTEGER) || range.offset >= Number(expected.size))) ||
+        !verifiedFrameReader(job)(file)) return undefined;
     const handle = await open(file, 'r').catch(() => null);
     if (!handle) return undefined;
     try {
       if (!sameFileIdentity(await handle.stat({ bigint: true }), expected)) return undefined;
-      const bytes = Buffer.alloc(Number(expected.size) + 1);
-      const read = await handle.read(bytes, 0, bytes.length, 0);
-      if (read.bytesRead !== Number(expected.size) || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
+      const size = Number(expected.size);
+      const offset = range?.offset ?? 0;
+      const requested = range ? Math.min(range.length, size - offset) : size;
+      const bytes = Buffer.alloc(range ? requested : requested + 1);
+      const read = await handle.read(bytes, 0, bytes.length, offset);
+      if (read.bytesRead !== requested || !sameFileIdentity(await handle.stat({ bigint: true }), expected) ||
         (batch ? batches.get(batch.id) !== batch : jobs.get(job.id) !== job) || !verifiedFrameReader(job)(file)) return undefined;
       return bytes.subarray(0, read.bytesRead);
     } catch { return undefined; }
@@ -1277,6 +1640,117 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   return {
+    summarizeRehearsalFrames(command: DesktopRehearsalFrameSummaryCommand, root: string): DesktopAutomationResult {
+      const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
+      const budget = command.budget ?? { level: 'balanced' as const };
+      const batch = batches.get(jobId);
+      if (!batch?.continuousFrames?.length || !matchesObservationScope(batch, root, session, expectedRevision) ||
+          batch.scope.shotId !== shotId) {
+        return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
+      }
+      const snapshot = getSnapshot(root);
+      if (!snapshot || snapshot.revision !== expectedRevision || snapshot.openInstanceId !== session.instanceId ||
+          snapshot.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const frames = batch.continuousFrames;
+      if (focusFrames.some(frame => !frames.includes(frame))) return fail('INVALID_REQUEST', '关注帧必须在本次连续观察范围内。');
+      const limit = budget.level === 'custom' ? budget.maxImages :
+        { minimal: 4, economy: 6, balanced: 8, detailed: 24 }[budget.level];
+      const lanes = batch.assessment.map(row => ({ id: row.id, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
+      type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'evaluation-signal' | 'boundary' | 'sample';
+      const order = new Map<number, Reason>();
+      const nominate = (frame: number, reason: Reason) => { if (!order.has(frame)) order.set(frame, reason); };
+      focusFrames.forEach(frame => nominate(frame, 'focus'));
+      batch.priorityFrames?.forEach(frame => nominate(frame, 'priority'));
+      const pair = batch.audit?.rules.pictureComparison;
+      if (pair && batch.picturePairs) {
+        const left = lanes.find(lane => lane.id === pair.referenceId);
+        const right = lanes.find(lane => lane.id === pair.candidateId);
+        for (const frame of frames) {
+          if (left?.frames.has(frame) && right?.frames.has(frame) && batch.picturePairs.rows.get(frame)) {
+            nominate(frame, 'recorded-pixel-change');
+          }
+        }
+      }
+      for (const frame of frames) {
+        if (lanes.some(lane => lane.frames.get(frame)?.frame.anomalies.length)) nominate(frame, 'evaluation-signal');
+      }
+      nominate(frames[0]!, 'boundary');
+      nominate(frames.at(-1)!, 'boundary');
+      // Spread ordinary fill-ins across gaps rather than clustering the
+      // remainder at the beginning. Skip unavailable samples as anchors.
+      const usable = frames.filter(frame => lanes.some(lane => lane.frames.has(frame)));
+      const seeded = usable.filter(frame => order.has(frame));
+      const open = usable.filter(frame => !order.has(frame));
+      while (open.length) {
+        const distance = (frame: number) => Math.min(...seeded.map(base => Math.abs(base - frame)));
+        let best = 0;
+        for (let i = 1; i < open.length; i++) if (distance(open[i]!) > distance(open[best]!)) best = i;
+        const [frame] = open.splice(best, 1);
+        nominate(frame!, 'sample');
+        seeded.push(frame!);
+      }
+      let remaining = limit;
+      const picked = new Map<string, Set<number>>();
+      type FrameReference = { candidateId: string; label: string; width: number; height: number;
+        read: Pick<DesktopRehearsalFrameReadCommand, 'name' | 'jobId' | 'shotId' | 'candidateId' | 'frameIndex'> };
+      const groups: { frameIndex: number; reason: Reason; completeGroup: boolean; references: FrameReference[] }[] = [];
+      for (const [frameIndex, reason] of order) {
+        const available = lanes.filter(lane => lane.frames.has(frameIndex));
+        const references = available.slice(0, remaining).map((lane): FrameReference => {
+          const captured = lane.frames.get(frameIndex)!;
+          const selected = picked.get(lane.id) ?? new Set<number>();
+          selected.add(frameIndex);
+          picked.set(lane.id, selected);
+          return { candidateId: lane.id, label: lane.label, width: captured.frame.width, height: captured.frame.height,
+            read: { name: 'rehearsal.frame.read', jobId, shotId, candidateId: lane.id, frameIndex } };
+        });
+        if (!references.length) continue;
+        groups.push({ frameIndex, reason, completeGroup: references.length === lanes.length, references });
+        remaining -= references.length;
+        if (!remaining) break;
+      }
+      const focusIncomplete = focusFrames.filter(frame => !groups.some(row => row.frameIndex === frame && row.completeGroup));
+      return ok({ jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
+        imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
+        scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
+        candidates: lanes.map(lane => ({
+          id: lane.id, label: lane.label,
+          available: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame))),
+          missing: rehearsalAuditRanges(frames.filter(frame => !lane.frames.has(frame))),
+          availableNotSelected: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame) && !picked.get(lane.id)?.has(frame))),
+        })),
+      });
+    },
+    async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
+      root: string): Promise<DesktopAutomationResult> {
+      const { jobId, session, expectedRevision, candidateId, frameIndex, shotId, byteOffset = 0,
+        byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES } = command;
+      const batch = batches.get(jobId);
+      if (!batch || !matchesObservationScope(batch, root, session, expectedRevision) ||
+          batch.scope.shotId !== shotId || !batch.continuousFrames?.includes(frameIndex)) {
+        return fail('NOT_FOUND', '此排练观察不包含所选画格，或已不属于当前工程。');
+      }
+      const snapshot = getSnapshot(root);
+      if (!snapshot || snapshot.revision !== expectedRevision || snapshot.openInstanceId !== session.instanceId ||
+          snapshot.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const captured = retainedContinuousFrames(batch, candidateId, frameIndex).get(frameIndex);
+      const file = captured && captured.job.owned?.files.get(captured.frame.path);
+      if (!captured || !file) return fail('NOT_FOUND', '这张画格尚未留档，或已不可读。');
+      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= Number(file.size) ||
+          !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
+        return fail('INVALID_REQUEST', '画格读取范围无效。');
+      }
+      const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch, { offset: byteOffset, length: byteLimit });
+      if (!bytes) return fail('NOT_FOUND', '这张画格已不可读，请检查观察状态。');
+      if (!sameSnapshot(getSnapshot(root), snapshot) || batches.get(jobId) !== batch) {
+        return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
+      }
+      const totalBytes = Number(file.size), next = byteOffset + bytes.length;
+      return ok({ jobId, candidateId, shotId, revision: batch.revision, frameIndex, shotTimeMs: captured.frame.shotTimeMs,
+        width: captured.frame.width, height: captured.frame.height, mimeType: 'image/png',
+        byteOffset, byteCount: bytes.length, totalBytes, nextOffset: next < totalBytes ? next : null,
+        chunkBase64: bytes.toString('base64') });
+    },
     reviewComparison(jobId: string, scope: ReviewScope) {
       const job = reviewJob(jobId, scope);
       if (!job?.comparison) return undefined;
@@ -1300,8 +1774,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return before && after ? { shotId: job.shotId, shotTimeMs, before, after } : undefined;
     },
     has(jobId: string): boolean { return jobs.has(jobId) || batches.has(jobId); },
-    hasActiveCapture(): boolean { return active !== undefined || activeBatch !== undefined; },
-    cancelActiveCapture: cancelCapture,
+    hasActiveCapture(): boolean { return rendering; },
+    cancelActiveCapture() {
+      disposed = true;
+      for (const owner of waiting.keys()) cancelWaiting(owner);
+      cancelCapture();
+    },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? batches.get(jobId)?.completion; },
     request,
@@ -1323,18 +1801,51 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const bytes = await readCapturedFrame(job, job.frames[0]!.path);
       return bytes && `data:image/png;base64,${bytes.toString('base64')}`;
     },
+    async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
+      frameIndex: number): Promise<DesktopAutomationResult> {
+      const batch = batches.get(jobId);
+      if (!batch?.priorityFrames?.includes(frameIndex) || !matchesObservationScope(batch, root, session, expectedRevision)) {
+        return fail('NOT_FOUND', '此观察不包含所选优先画格，或已不属于当前工程。');
+      }
+      const baseline = getSnapshot(root);
+      if (!baseline || baseline.revision !== expectedRevision || baseline.openInstanceId !== session.instanceId ||
+          baseline.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const rows: { id: string; label: string; pngBase64: string }[] = [];
+      let remainingBytes = 12 * 1024 * 1024;
+      let remainingPixels = 8 * 1024 * 1024;
+      for (const row of batch.assessment) {
+        const captured = retainedContinuousFrames(batch, row.id).get(frameIndex);
+        if (!captured) return fail('NOT_FOUND', '这组优先画格尚未齐全或已失效。');
+        const expected = captured.job.owned?.files.get(captured.frame.path);
+        const pixels = captured.frame.width * captured.frame.height;
+        if (!expected || expected.size > BigInt(remainingBytes) || pixels > remainingPixels) {
+          return fail('UNAVAILABLE', '画格过大，请降低预览规格后重试。');
+        }
+        remainingPixels -= pixels;
+        const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
+        if (!bytes) return fail('NOT_FOUND', '优先画格已不可读，请补取缺帧。');
+        remainingBytes -= bytes.length;
+        rows.push({ id: row.id, label: row.label, pngBase64: bytes.toString('base64') });
+      }
+      if (!sameSnapshot(getSnapshot(root), baseline) || batches.get(jobId) !== batch) {
+        return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
+      }
+      return ok({ jobId, frameIndex, rows });
+    },
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const batch = batches.get(jobId);
-      if (batch?.mode !== 'continuous' || batch.scope.root !== root || batch.revision !== expectedRevision ||
-          batch.scope.session.sessionId !== session.sessionId || batch.scope.session.projectId !== session.projectId ||
-          batch.scope.session.instanceId !== session.instanceId) {
+      if (!batch || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此排练观察不属于当前工程与版本。');
       }
       if (action === 'open') {
-        const playbackPath = batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path);
-        return playbackPath ? ok({ playbackPath }) : fail('NOT_FOUND', '对照播放已不可用，请重新观察。');
+        const playbackPath = !invalidateStaleContinuous(batch) && batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path);
+        if (playbackPath) return ok({ playbackPath });
+        const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
+        const prefix = verifiedPrefix(batch, retained);
+        return prefix?.file ? ok({ playbackPath: prefix.file, ...(prefix.audioUnavailable && { prefixAudioUnavailable: true }) })
+          : fail('NOT_FOUND', prefix?.audioUnavailable ? '开头同期声已失效，静音预览不可用。' : '对照播放已不可用，请重新观察。');
       }
-      if (action === 'cancel' && batch.status === 'running' && !batch.cancelling) {
+      if (action === 'cancel' && batch.status === 'running' && !batch.cancelling && !cancelWaiting(batch)) {
         batch.cancelling = true;
         if (activeBatch === batch) cancelCapture();
       }
@@ -1345,12 +1856,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (batch) {
         if (cmd.name === 'job.status') return ok(describeBatch(batch));
         const accepted = batch.status === 'running' && !batch.cancelling;
-        if (accepted) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
+        if (accepted && !cancelWaiting(batch)) { batch.cancelling = true; if (activeBatch === batch) cancelCapture(); }
         return ok({ ...describeBatch(batch), accepted });
       }
       const job = jobs.get(cmd.jobId);
       if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
       if (cmd.name === 'job.status') return ok(describe(job));
+      if (cancelWaiting(job)) return ok({ ...describe(job), accepted: true });
       const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
       if (accepted) {
         job.cancelling = true;

@@ -42,7 +42,7 @@ import {
 } from '../geometry';
 import {
   createLayerAnimationClip,
-  canAuthorLayerRootMotion,
+  canInsertLayerRootMotion,
   evaluateLayerRelativeMotionValues,
   findLayerMotionGraphic,
   layerRootMotionClip,
@@ -193,9 +193,9 @@ function resolveLayerContext(
     throw new Error('请选择有效的 FLA 图形动画图层。');
   }
   const animation = findLayerMotionGraphic(project, layer);
-  if (!animation && !canAuthorLayerRootMotion(layer) &&
+  if (!animation && !canInsertLayerRootMotion(shot, layer) &&
     !(allowCharacterRoot && layer.source.kind === 'character')) {
-    throw new Error('对象动作仅支持 FLA 图形（Graphic）图层。');
+    throw new Error('该图层不支持对象动作关键帧。');
   }
   return { shot, layer };
 }

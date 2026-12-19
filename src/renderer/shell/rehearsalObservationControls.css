@@ -11,3 +11,11 @@
 .rehearsal-continuous-controls input[type="number"] {
   width: 6ch;
 }
+
+.rehearsal-priority-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: var(--space-2, 8px);
+}
+.rehearsal-priority-previews figure { margin: 0; min-width: 0; }
+.rehearsal-priority-previews img { display: block; width: 100%; height: auto; }

@@ -175,6 +175,31 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     expect(details).toMatchObject({ receipt: { shotIds: [third.id], title: '意见 2',
       capture: { sessionId: state.session.sessionId, beforeRevision: expect.any(Number), afterRevision: chosen.revision },
     }, observationStatus: 'not-retained' });
+    const inspectDetail = (receiptMode: 'brief' | 'standard' | 'detailed' | 'diagnostic', comparisonId?: string) =>
+      run('director.review', { session: state.session, expectedRevision: state.revision,
+        action: { kind: 'detail', reviewId: chosen.directorReviewId, receiptMode,
+          ...(comparisonId && { comparisonJobId: comparisonId }) },
+      }).then(reply => reply.data);
+    const brief = await inspectDetail('brief');
+    expect(brief).toEqual({
+      receiptMode: 'brief',
+      summary: { reviewId: chosen.directorReviewId, title: '意见 2',
+        shotIds: [third.id], changeCount: details.receipt.changes.length },
+      nextAction: { kind: 'detail', reviewId: chosen.directorReviewId },
+    });
+    expect(JSON.stringify(brief).length).toBeLessThan(JSON.stringify(details).length);
+    expect(await inspectDetail('standard')).toEqual(details);
+    const detailed = await inspectDetail('detailed');
+    expect(detailed).toMatchObject({
+      receipt: details.receipt, locators: details.locators, receiptMode: 'detailed',
+      summary: { reviewId: chosen.directorReviewId, changeCount: expect.any(Number) },
+      changeCounts: { byShot: [{ shotId: third.id, changeCount: details.receipt.changes.length }], shared: [] },
+    });
+    const diagnostics = await inspectDetail('diagnostic', randomUUID());
+    expect(diagnostics).toMatchObject({ receiptMode: 'diagnostic', changeCounts: detailed.changeCounts,
+      observationStatus: 'unavailable',
+      evidenceChecks: { capture: 'recorded-current-session', comparison: 'unavailable-or-out-of-scope', retainedStill: 'not-requested' } });
+    await expect(inspectDetail('brief', comparisonJobId)).rejects.toThrow(/invalid parameters/i);
     const mark = details.locators.find((locator: { layerId?: string; timeMs?: number }) => locator.layerId === layer.id && locator.timeMs === 500);
     expect(mark).toMatchObject({ shotId: third.id, layerId: layer.id, timeMs: 500, tracks: expect.any(Array) });
     const { name: name_, ...navigation } = mark.navigation;
@@ -193,6 +218,16 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     const reviewRoot = path.join(dir, 'director-review');
     const retainedFile = path.join(reviewRoot, (await readdir(reviewRoot))[0]!, chosen.directorReviewId + '.json.still');
     const substituted = JSON.parse(await readFile(retainedFile, 'utf8'));
+    const inspectStill = () => run('director.review', { session: state.session, expectedRevision: state.revision,
+      action: { kind: 'detail', reviewId: chosen.directorReviewId, includeRetainedStill: true, receiptMode: 'diagnostic' },
+    }).then(reply => reply.data);
+    expect(await inspectStill()).toMatchObject({ evidenceChecks: { retainedStill: 'verified' } });
+    const legacy = { ...substituted };
+    delete legacy.evidence;
+    await writeFile(retainedFile, JSON.stringify(legacy));
+    expect(await inspectStill()).toMatchObject({
+      evidenceChecks: { retainedStill: 'legacy-unbound' }, observationStatus: 'retained-still',
+    });
     substituted.beforePng = afterBytes.toString('base64');
     await writeFile(retainedFile, JSON.stringify(substituted));
     const missingStill = (await run('director.review', { session: state.session, expectedRevision: state.revision,
@@ -237,7 +272,9 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     droppedClient = undefined;
     expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const arrivedAgain = (await run('director.review', lookup)).data;
-    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded' });
+    expect(arrivedAgain).toMatchObject({ status: 'reversed', directorReviewId: operationId, directorReviewStatus: 'recorded',
+      restoreAction: { kind: 'restore', reviewId: operationId } });
+    expect(arrivedAgain.restoreAction).not.toHaveProperty('operationId');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(currentRevision + 1);
     const current = editorProjectStore.getSnapshot()!.project;
     expect(current.shots.map(shot => shot.name)).toEqual(['修改 0', '修改 1', '原镜 3']);
@@ -256,15 +293,19 @@ it('uses an authenticated receipt to reverse one of three units after a native P
     blockRestoreSave = { operationId: restoreId, file: blockedFile };
     const restore = { session: reopened.session, expectedRevision: reopened.revision,
       action: { kind: 'restore', reviewId: operationId, operationId: restoreId } };
-    expect((await run('director.review', restore)).data)
-      .toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId });
+    const pendingRestore = (await run('director.review', restore)).data;
+    expect(pendingRestore).toMatchObject({ status: 'restored', changed: true, directorReviewStatus: 'pending', operationId: restoreId,
+      checkReceiptAction: { ...restore.action, receiptOnly: true } });
+    expect(pendingRestore).not.toHaveProperty('restoreAction');
     const restoredRevision = editorProjectStore.getSnapshot()!.revision;
     expect(restoredRevision).toBe(reopened.revision + 1);
     expect(trackValue()).toBe(400);
     await rm(blockedFile, { recursive: true });
     blockRestoreSave = undefined;
-    expect((await run('director.review', { ...restore, action: { ...restore.action, receiptOnly: true } })).data)
+    const recoveredRestore = (await run('director.review', { ...restore, action: pendingRestore.checkReceiptAction })).data;
+    expect(recoveredRestore)
       .toMatchObject({ status: 'restored', changed: false, recovered: true, directorReviewStatus: 'recorded', directorReviewId: restoreId });
+    expect(recoveredRestore).not.toHaveProperty('restoreAction');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(restoredRevision);
     expect(trackValue()).toBe(400);
     expect(editorProjectStore.getSnapshot()!.project.name).toBe('回执补查前的独立手修');

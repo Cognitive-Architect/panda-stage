@@ -52,7 +52,7 @@ import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, ObservationOutputSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
@@ -404,11 +404,26 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: ObservationSamplesSchema,
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
-  delivery: z.enum(['png', 'geometry']).optional(),
+  delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
-});
+}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
+export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.literal('rehearsal.frame.read'), ...GuardedScene, jobId: z.uuid(),
+  candidateId: z.uuid(), frameIndex: TimeMsSchema, byteOffset: TimeMsSchema.optional(),
+  byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
+export type DesktopRehearsalFrameReadCommand = z.infer<typeof DesktopRehearsalFrameReadCommandSchema>;
+export const DesktopRehearsalFrameSummaryCommandSchema = z.strictObject({
+  name: z.literal('rehearsal.frame.summary'), ...GuardedScene, jobId: z.uuid(),
+  budget: z.discriminatedUnion('level', [
+    z.strictObject({ level: z.enum(['minimal', 'economy', 'balanced', 'detailed']) }),
+    z.strictObject({ level: z.literal('custom'), maxImages: z.int().min(1).max(48) }),
+  ]).optional(),
+  focusFrames: z.array(TimeMsSchema).min(1).max(8).refine(frames => new Set(frames).size === frames.length).optional(),
+});
+export type DesktopRehearsalFrameSummaryCommand = z.infer<typeof DesktopRehearsalFrameSummaryCommandSchema>;
+
+
 const AssetMetadataFields = { name: NameSchema.optional(), keywords: AssetKeywordsSchema.optional() };
 const SkinReplacementTargetIdentity = { characterId: z.uuid(), skinId: z.uuid() };
 const AssetReplacementTargetSchema = z.discriminatedUnion('kind', [
@@ -553,6 +568,14 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, values: layerKeyframeValues,
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') }),
+    z.strictObject({ kind: z.literal('replace-authored'), keys: z.array(z.strictObject({
+      timeMs: TimeMsSchema, expectedValues: layerKeyframeValues, values: layerKeyframeValues,
+    }).refine(key => {
+      const updates = Object.keys(key.values);
+      return updates.length === Object.keys(key.expectedValues).length &&
+        updates.every(property => Object.hasOwn(key.expectedValues, property));
+    }, 'Expected and replacement values must name the same properties.')).min(1).max(100)
+      .refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique authored frames.') }),
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
@@ -1518,6 +1541,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('export.cache'), ...Scene, action: ExportCacheActionSchema }),
   z.strictObject({ name: z.literal('export.idle'), ...Scene, expectedRevision: TimeMsSchema, action: IdleRenderActionSchema }),
   DesktopFrameObservationCommandSchema,
+  DesktopRehearsalFrameReadCommandSchema,
+  DesktopRehearsalFrameSummaryCommandSchema,
   DesktopReferenceFootContactSchema,
   ...DesktopLibraryCommandSchema.options,
   z.strictObject({ name: z.literal('edit.submit'), ...Scene, expectedRevision: TimeMsSchema,
