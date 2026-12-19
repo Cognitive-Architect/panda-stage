@@ -108,17 +108,25 @@ it('lists separately tagged local samples, then opens original-picture blind pai
 const pick = (row: { shotId: string; dialogueId: string }) => ({ shotId: row.shotId, dialogueId: row.dialogueId });
 
 it('reads the bounded source copy for matching, attenuates the louder crop, and rejects missing or stale sources', async () => {
-  const { project, lead, first, firstMate, second } = fixture();
+  const { project: original, lead, first, firstMate, second } = fixture();
+  const trial = new Set([first.dialogueId, second.dialogueId]);
+  const project = ProjectSchema.parse({ ...original, shots: original.shots.map(shot => ({
+    ...shot, dialogues: shot.dialogues.map(line => trial.has(line.id) ? { ...line, endMs: line.startMs + 900 } : line),
+    audioClips: shot.audioClips.map(clip => clip.id === first.clipId || clip.id === second.clipId ? { ...clip, endMs: clip.startMs + 900 } : clip),
+  })) });
   const root = await mkdtemp(path.join(tmpdir(), 'muse-local-voice-'));
   try {
     await mkdir(path.join(root, 'assets'));
     await writeFile(path.join(root, first.sample.relativePath), first.wave);
     await writeFile(path.join(root, second.sample.relativePath), second.wave);
-    const { request, revision, previous } = sessionRun(project, root);
+    const { request, revision, previous, run: send, getPreview } = sessionRun(project, root);
     const action = { kind: 'voice-audition' as const, expectedRevision: revision, input: {
-      shotId: lead.shotId, targets: [{ dialogueId: lead.dialogueId }], level: 'match' as const,
-      pairs: [{ recordings: [{ ...pick(first), gain: 0.8 }] }, { recordings: [{ ...pick(second), gain: 0.3 }] }],
+      shotId: lead.shotId, targets: [{ dialogueId: lead.dialogueId, range: { startMs: 250, endMs: 650 } }], level: 'match' as const,
+      pairs: [{ recordings: [{ ...pick(first), gain: 0.8, range: { startMs: 200, endMs: 500 } }] },
+        { recordings: [{ ...pick(second), gain: 0.3, range: { startMs: 200, endMs: 500 } }] }],
     } };
+    expect(() => buildVoiceAudition(project, { ...action.input,
+      pairs: [{ recordings: [pick(first)] }, { recordings: [pick(second)] }] }, randomUUID)).toThrow('原速放入');
     const input = request(action);
     const command = input.command;
     if (command.name !== 'rehearsal' || command.action.kind !== 'voice-audition') throw Error('incorrect command');
@@ -146,7 +154,16 @@ it('reads the bounded source copy for matching, attenuates the louder crop, and 
         getChannelData: () => Float32Array.from({ length }, (_, i) => wav.readInt16LE(44 + i * 2) / 32768) };
     };
     const run = () => prepareDesktopVoiceAudition(input, command, command.action as typeof action, bridge, () => true, execute, decode);
-    expect((await run()).ok).toBe(true);
+    const output = await run();
+    if (!output.ok) throw Error(output.message);
+    const choices = output.data.candidates as { id: string }[];
+    for (const candidate of choices) {
+      send({ kind: 'preview', setId: output.data.setId, candidateId: candidate.id, shotId: lead.shotId });
+      const decodedPreview = getPreview()!.shots[0]!.audioClips.find(row => row.id === lead.clipId);
+      expect(decodedPreview).toMatchObject({ startMs: 250, endMs: 550, offsetMs: 90 });
+      const reveal = send({ kind: 'voice-audition-reveal', setId: output.data.setId, candidateId: candidate.id });
+      expect(reveal.evidence).toMatchObject([{ sourceStartMs: 90, sourceEndMs: 390 }]);
+    }
     expect(inspected).toEqual([first.sample.id, second.sample.id]);
     expect(await readFile(path.join(root, first.sample.relativePath))).toEqual(first.wave);
     await writeFile(path.join(root, first.sample.relativePath), makeWave(1234));

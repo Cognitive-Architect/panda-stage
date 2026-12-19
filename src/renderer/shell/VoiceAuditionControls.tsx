@@ -8,8 +8,10 @@ import { Button } from '../ui';
 type Sample = ReturnType<typeof findVoiceSamples>['rows'][number];
 type Evidence = ReturnType<typeof buildVoiceAudition>[number]['evidence'];
 type Trial = { id: string; label: string };
-type Pair = { key: number; first: string; partner: string; firstGain: string; partnerGain: string };
-const empty = (key: number): Pair => ({ key, first: '', partner: '', firstGain: '100', partnerGain: '100' });
+type Take = { source: string; gain: string; start: string; end: string };
+type Pair = { key: number; first: Take; partner: Take };
+const emptyTake = (): Take => ({ source: '', gain: '100', start: '', end: '' });
+const empty = (key: number): Pair => ({ key, first: emptyTake(), partner: emptyTake() });
 const fields = [['voice', '音色'], ['pace', '语速'], ['accent', '口音'], ['performance', '演法']] as const;
 const norm = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\p{P}\s]/gu, '');
 
@@ -36,37 +38,67 @@ export function VoiceAuditionControls({ shot, shots, projectRoot, disabled, sear
   const primaryLine = lines.find(line => line.id === primary);
   const partnerLine = lines.find(line => line.id === partner);
   const options = (target: typeof primaryLine) => target ? shots.flatMap(source => source.id === shot.id ? [] :
-    source.dialogues.flatMap(line => line.audioClipId && line.startMs < line.endMs && norm(line.text) === norm(target.text)
-      ? [{ key: source.id + ':' + line.id, text: source.name + ' · ' + (source.audioClips.find(clip => clip.id === line.audioClipId)?.name ?? line.text) }] : [])) : [];
+    source.dialogues.flatMap(line => {
+      const clip = source.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
+      if (!clip || clip.muted || clip.volume <= 0 || norm(line.text) !== norm(target.text)) return [];
+      const startMs = Math.max(line.startMs, clip.startMs), endMs = Math.min(line.endMs, clip.endMs);
+      return startMs < endMs ? [{ key: source.id + ':' + line.id, text: source.name + ' · ' + clip.name, startMs, endMs }] : [];
+    })) : [];
+  type RecordingOption = ReturnType<typeof options>[number];
   const firstOptions = options(primaryLine), partnerOptions = options(partnerLine);
   const range = rangeStart || rangeEnd ? { startMs: rangeStart ? Number(rangeStart) : primaryLine?.startMs ?? 0,
     endMs: rangeEnd ? Number(rangeEnd) : primaryLine?.endMs ?? 0 } : undefined;
   const gain = (value: string) => Number(value) / 100;
-  const validGain = (value: string) => gain(value) >= 0.01 && gain(value) <= 1;
+  const windowFor = (take: Take, source: RecordingOption) => ({
+    startMs: take.start ? Number(take.start) : source.startMs,
+    endMs: take.end ? Number(take.end) : source.endMs,
+  });
+  const validateTake = (take: Take, options: RecordingOption[], targetDuration: number) => {
+    const match = options.find(item => item.key === take.source);
+    if (!match || gain(take.gain) < 0.01 || gain(take.gain) > 1 || !Number.isFinite(gain(take.gain))) return false;
+    const { startMs, endMs } = windowFor(take, match);
+    return Number.isInteger(startMs) && Number.isInteger(endMs) && startMs >= match.startMs && endMs <= match.endMs &&
+      startMs < endMs && endMs - startMs <= targetDuration;
+  };
+  const primaryWindow = range ?? primaryLine;
+  const primaryDuration = primaryWindow ? primaryWindow.endMs - primaryWindow.startMs : 0;
+  const partnerDuration = partnerLine ? partnerLine.endMs - partnerLine.startMs : 0;
   const valid = primaryLine && (!range || Number.isInteger(range.startMs) && Number.isInteger(range.endMs) &&
     range.startMs >= primaryLine.startMs && range.endMs <= primaryLine.endMs && range.startMs < range.endMs) &&
-    pairs.every(row => firstOptions.some(option => option.key === row.first) && validGain(row.firstGain) &&
-      (!partnerLine || partnerOptions.some(option => option.key === row.partner) && validGain(row.partnerGain)));
+    pairs.every(row => validateTake(row.first, firstOptions, primaryDuration) &&
+      (!partnerLine || validateTake(row.partner, partnerOptions, partnerDuration)));
   const resetPair = () => setPairs(rows => rows.map(row => empty(row.key)));
-  const selectRecording = (label: string, value: string, gainValue: string, records: ReturnType<typeof options>,
-    update: (value: string) => void, updateGain: (value: string) => void) => <>
-    <label>{label} <select value={value} onChange={event => update(event.target.value)}>
-      <option value="">选同词试录</option>
-      {records.map(row => <option value={row.key} key={row.key}>{row.text}</option>)}
-    </select></label>
-    <label>试听音量 % <input type="number" min={1} max={100} step={1} value={gainValue}
-      onChange={event => updateGain(event.target.value)} /></label>
-  </>;
+  const selectRecording = (label: string, take: Take, records: RecordingOption[], targetDuration: number, update: (take: Take) => void) => {
+    const selected = records.find(row => row.key === take.source);
+    return <>
+      <label>{label} <select value={take.source} onChange={event => update({ ...take, source: event.target.value, start: '', end: '' })}>
+        <option value="">选同词试录</option>
+        {records.map(row => <option value={row.key} key={row.key}>{row.text}</option>)}
+      </select></label>
+      {selected && <details>
+        <summary>裁选{label}试录</summary>
+        <p>按试录镜头时间，留空用原区间。原速可放 {targetDuration} 毫秒。</p>
+        <label>试录起点（毫秒） <input type="number" min={selected.startMs} max={selected.endMs} step={1}
+          value={take.start} placeholder={String(selected.startMs)} onChange={event => update({ ...take, start: event.target.value })} /></label>
+        <label>试录终点（毫秒） <input type="number" min={selected.startMs} max={selected.endMs} step={1}
+          value={take.end} placeholder={String(selected.endMs)} onChange={event => update({ ...take, end: event.target.value })} /></label>
+      </details>}
+      <label>试听音量 % <input type="number" min={1} max={100} step={1} value={take.gain}
+        onChange={event => update({ ...take, gain: event.target.value })} /></label>
+    </>;
+  };
   const submit = () => {
     if (!valid) return;
-    const recording = (key: string, value: string) => {
-      const [shotId, dialogueId] = key.split(':') as [string, string];
-      return { shotId, dialogueId, gain: gain(value) };
+    const recording = (take: Take, records: RecordingOption[]) => {
+      const [shotId, dialogueId] = take.source.split(':') as [string, string];
+      const source = records.find(row => row.key === take.source)!;
+      return { shotId, dialogueId, gain: gain(take.gain),
+        ...(take.start || take.end ? { range: windowFor(take, source) } : {}) };
     };
     setSample(undefined);
     start({ shotId: shot.id, level: matchLevel ? 'match' : 'manual', targets: [{ dialogueId: primary, range }, ...(partnerLine ? [{ dialogueId: partner }] : [])],
-      pairs: pairs.map(row => ({ recordings: [recording(row.first, row.firstGain),
-        ...(partnerLine ? [recording(row.partner, row.partnerGain)] : [])] })) }, next => {
+      pairs: pairs.map(row => ({ recordings: [recording(row.first, firstOptions),
+        ...(partnerLine ? [recording(row.partner, partnerOptions)] : [])] })) }, next => {
       setSet(next); setListened([]); setChoice(undefined);
     }, set?.id);
   };
@@ -109,10 +141,8 @@ export function VoiceAuditionControls({ shot, shots, projectRoot, disabled, sear
       {pairs.map((row, index) => {
         const update = (patch: Partial<Pair>) => setPairs(rows => rows.map(current => current.key === row.key ? { ...current, ...patch } : current));
         return <div key={row.key}>
-          {selectRecording('第 ' + (index + 1) + ' 组', row.first, row.firstGain, firstOptions,
-            first => update({ first }), firstGain => update({ firstGain }))}
-          {partnerLine && selectRecording('搭档', row.partner, row.partnerGain, partnerOptions,
-            partner => update({ partner }), partnerGain => update({ partnerGain }))}
+          {selectRecording('第 ' + (index + 1) + ' 组', row.first, firstOptions, primaryDuration, first => update({ first }))}
+          {partnerLine && selectRecording('搭档', row.partner, partnerOptions, partnerDuration, partner => update({ partner }))}
           {pairs.length > 2 && <Button variant="secondary" onClick={() => setPairs(rows => rows.filter(item => item.key !== row.key))}>移除这组</Button>}
         </div>;
       })}
