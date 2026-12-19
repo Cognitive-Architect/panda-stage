@@ -100,9 +100,13 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
     {trace.sound.map(sound => <div key={sound.id}>
       <strong>{sound.role === 'dialogue' ? '配音' : sound.role === 'bgm' ? '音乐' : '音效'}</strong>
       <span>{sound.name} · 源时刻 {timing(sound.sourceTimeMs)}{sound.origin.kind === 'occurrence' && (() => {
-        const { occurrenceId } = sound.origin;
-        const index = trace.picture.find(row => row.occurrenceId === occurrenceId)?.index;
-        return index !== undefined ? ' · 出镜 ' + (index + 1) : '';
+        const { occurrenceId, shotName, takeName, selectionReason, index: audioIndex } = sound.origin;
+        // Older archives lack independent audio labels; only then may an
+        // identical picture occurrence supply known display information.
+        const index = audioIndex ?? trace.picture.find(row => row.occurrenceId === occurrenceId)?.index;
+        return (index !== undefined ? ' · 出镜 ' + (index + 1) : '') +
+          (shotName ? ' · ' + shotName : '') + (takeName ? ' · ' + takeName : '') +
+          (selectionReason ? ' · 选用说明：' + selectionReason : '');
       })()}</span>
     </div>)}
     {!trace.sound.length && <span>{trace.audioEvidence === 'stream-absent' ? '交付成片没有音轨。' : '此时刻没有安排混音片段。'}</span>}

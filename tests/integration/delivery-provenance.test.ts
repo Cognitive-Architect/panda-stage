@@ -19,6 +19,8 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { freezeDeliveryProvenance, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { buildProject } from '../unit/domain/testProject';
 import { DeliveryProvenanceResultSchema } from '../../src/shared/delivery-provenance';
 import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -153,8 +155,10 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
           selectionReason: '第二次露面故意迟一拍', reasonScope: 'take', rehearsalDraftId: draftId },
       ],
       sound: expect.arrayContaining([
-        expect.objectContaining({ assetId: wavId, sourceTimeMs: 1308, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: first, clipId, takeId: changingTake } }),
-        expect.objectContaining({ assetId: wavId, sourceTimeMs: 2184, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: repeat, clipId, takeId: pinnedTake } }),
+        expect.objectContaining({ assetId: wavId, sourceTimeMs: 1308, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: first, clipId, takeId: changingTake, index: 0, shotName: '重复出现', takeName: '临时当前演法',
+          selectionReason: '这次始终先露面', reasonScope: 'occurrence' } }),
+        expect.objectContaining({ assetId: wavId, sourceTimeMs: 2184, origin: { kind: 'occurrence', shotId: base.id, occurrenceId: repeat, clipId, takeId: pinnedTake, index: 1, shotName: '重复出现', takeName: '指定的演法',
+          selectionReason: '第二次露面故意迟一拍', reasonScope: 'take' } }),
         expect.objectContaining({ assetId: wavId, sourceTimeMs: 168, origin: { kind: 'sequence', clipId: mixId } }),
       ]),
     });
@@ -191,3 +195,32 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     await rm(folder, { recursive: true, force: true });
   }
 }, 20_000);
+
+it('freezes off-picture provenance for two repeats of the same late dialogue across cuts', () => {
+  const sequenceId = randomUUID(), shotId = randomUUID(), assetId = randomUUID(), clipId = randomUUID();
+  const appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const seed = buildProject();
+  const project = ProjectSchema.parse({ ...seed, activeEditorialSequenceId: sequenceId,
+    assets: [...seed.assets, { id: assetId, kind: 'audio', name: '同一录音',
+      relativePath: 'assets/late.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: 'a'.repeat(64) }],
+    shots: [{ ...seed.shots[0]!, id: shotId, durationMs: 1000, name: '重复镜头', dialogues: [], timelineEvents: [],
+      audioClips: [{ id: clipId, assetId, name: '延迟配音', role: 'dialogue', startMs: 800, endMs: 1000, offsetMs: 100, volume: 1 }] }],
+    editorialSequences: [{ id: sequenceId, name: '冻结时的版本', occurrences: appearances.map((id, index) => ({
+      id, shotId, sourceInMs: 0, sourceOutMs: 1000, dialogueOffsetMs: index < 2 ? 300 : 0,
+      selectionReason: '这段配音来自第 ' + (index + 1) + ' 次出镜',
+    })) }],
+  });
+  const candidate = { project, projectId: project.id, projectRoot: '/fixture', capturedAt: '2026-01-01T00:00:00.000Z', revision: 7,
+    scope: { kind: 'range', startMs: 1000, endMs: 2500 },
+    renderSettings: { fps: 24 }, mediaManifest: [{ assetId, sha256: 'a'.repeat(64) }],
+  } as unknown as FrozenExportInput['candidate'];
+  const archive = freezeDeliveryProvenance(randomUUID(), candidate, true)!;
+  // The first audio origin is not in the archived picture range at all.
+  expect(archive.picture.map(row => row.occurrenceId)).toEqual(appearances.slice(1));
+  for (const index of [0, 1]) {
+    const result = locateDeliveryProvenance(archive, index * 1000 + 180);
+    expect(result).toMatchObject({ status: 'frozen', picture: [{ occurrenceId: appearances[index + 1], index: index + 1 }],
+      sound: [{ assetId, sourceTimeMs: 180, origin: { kind: 'occurrence', occurrenceId: appearances[index], index, clipId,
+        shotName: '重复镜头', selectionReason: `这段配音来自第 ${index + 1} 次出镜`, reasonScope: 'occurrence' } }] });
+  }
+});

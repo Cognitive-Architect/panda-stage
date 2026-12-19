@@ -18,6 +18,8 @@ const Sound = z.strictObject({
   volume: Scalar, gainEnvelope: z.array(z.strictObject({ timeMs: Time, gain: Scalar })).optional(),
   origin: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('occurrence'), ...Identity, clipId: z.uuid(),
+      index: Time.optional(), shotName: z.string().optional(), takeName: z.string().optional(),
+      selectionReason: z.string().max(240).optional(), reasonScope: z.enum(['occurrence', 'take']).optional(),
       instancePath: z.array(z.strictObject({ layerId: z.uuid(), pass: Time })).optional() }),
     z.strictObject({ kind: z.literal('sequence'), clipId: z.uuid() }),
     z.strictObject({ kind: z.literal('unknown') }),

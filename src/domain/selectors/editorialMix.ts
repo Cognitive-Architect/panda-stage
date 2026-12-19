@@ -5,7 +5,9 @@ import type { Project } from '../models/project';
 import { editorialAudioForSpan } from './editorialAudio';
 import { editorialClock, editorialSequence, type EditorialSpan } from './editorialClock';
 
-export type EditorialMixClip = CompositionAudioOccurrence & { gainEnvelope?: AudioGainPoint[]; bus?: Exclude<EditorialAudioBus, 'master'> };
+export type EditorialMixClip = CompositionAudioOccurrence & { gainEnvelope?: AudioGainPoint[]; bus?: Exclude<EditorialAudioBus, 'master'>;
+  /** The original frozen mix ID when gain automation divides a single voice. */
+  mixSourceClipId?: string };
 
 export function gainEnvelopeAt(points: readonly AudioGainPoint[] | undefined, time: number): number {
   if (!points?.length) return 1;
@@ -136,7 +138,7 @@ export function resolveEditorialAudioMix(project: Project) {
       const keys = gains.slice(index, index + MAX_AUDIO_GAIN_POINTS);
       const start = keys[0]!.timeMs, end = keys.at(-1)!.timeMs;
       portions.push({ ...trimCompositionAudioOccurrence(row.clip, start, end),
-        id: occurrenceId(row.clip.id, [], `gain-envelope:${start}`), bus: row.bus, volume: 1, gainEnvelope: keys });
+        id: occurrenceId(row.clip.id, [], `gain-envelope:${start}`), mixSourceClipId: row.clip.id, bus: row.bus, volume: 1, gainEnvelope: keys });
     }
     return portions;
   }).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);

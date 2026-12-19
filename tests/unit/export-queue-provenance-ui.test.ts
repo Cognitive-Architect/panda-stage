@@ -19,7 +19,10 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
     ok: true, data: { status: 'frozen', jobId: ids.jobId, sequenceName: '旧剪辑', revision: 8, projectId: ids.projectId, frameIndex: 12, sequenceId, sequenceTimeMs: 4500, outputTimeMs: 500,
       picture: [{ shotId: ids.shotId, occurrenceId, contentSha256: '6'.repeat(64), startMs: 4000, endMs: 5000, sourceInMs: 0, sourceOutMs: 2000, reverse: false, shotName: '片尾', sourceTimeMs: 500, index: 1,
         role: 'single', rate: 2, selectionReason: '晚 1 拍', rehearsalDraftId: ids.draftId }],
-      audioEvidence: 'stream-present', sound: [], omittedSounds: 0 },
+      audioEvidence: 'stream-present', sound: [{ id: crypto.randomUUID(), assetId: crypto.randomUUID(), assetSha256: 'a'.repeat(64),
+        name: '前镜配音', role: 'dialogue', startMs: 4400, endMs: 4700, offsetMs: 150, sourceTimeMs: 250, rate: 1, reverse: false,
+        volume: 1, gain: 1, origin: { kind: 'occurrence', shotId: ids.shotId, occurrenceId: crypto.randomUUID(),
+          clipId: crypto.randomUUID(), index: 0, shotName: '冻结前镜', selectionReason: '只保留前镜尾音', reasonScope: 'occurrence' } }], omittedSounds: 0 },
   });
   const host = document.createElement('div');
   document.body.append(host);
@@ -45,6 +48,7 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
     expect(send).toHaveBeenLastCalledWith({ kind: 'provenance', jobId: ids.jobId, timeMs: 500 });
     expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('出镜 2 · 片尾');
     expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('晚 1 拍');
+    expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('出镜 1 · 冻结前镜 · 选用说明：只保留前镜尾音');
     await click('打开关联排练');
     expect(openDraft).toHaveBeenCalledWith({ projectId: ids.projectId, shotId: ids.shotId, draftId: ids.draftId });
     await click('返工这次出镜');
