@@ -43,6 +43,11 @@ describe('comic beats in the formal Shot', () => {
     expect(samples.map(layers => layers.find(row => row.id === IDS.layerAsset)?.visible)).toEqual([true, false, true]);
     expect(samples.map(layers => layers.find(row => row.id === IDS.layerChar)?.currentExpressionId))
       .toEqual([IDS.expressionNormal, IDS.expressionAngry, IDS.expressionNormal]);
+    // Alternating clocks at the same millisecond must not poison either held pose.
+    const visibleAt = (exporting: boolean) => (exporting
+      ? evaluateExportShotAtTime(project, project.shots[0]!, 541)
+      : evaluateShotAtTime(project.shots[0]!, 541, project)).layers.find(row => row.id === IDS.layerAsset)?.visible;
+    expect([false, true, false, true].map(visibleAt)).toEqual([true, false, true, false]);
   });
 
   it('reverts the temporary expression on the authored frame without changing dialogue or source layer', () => {
