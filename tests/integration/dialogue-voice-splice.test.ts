@@ -8,7 +8,7 @@ import { DialogueService, ProjectSchema } from '../../src/domain';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
 import { resolveEditorialAudioMix, selectEditorialAudioBus, selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
-import { planShotSplit } from '../../src/domain/services/ShotStructureService';
+import { planShotSplit, planShotMerge } from '../../src/domain/services/ShotStructureService';
 import { applyDialogueVoiceSplice, planDialogueVoiceSplice, revertDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { applyMouthPoseDraft, selectMouthPoseGeneration, setManualMouthPose } from '../../src/domain/services/mouthPoses';
 import { selectDialoguePerformanceBySpeakerLayer } from '../../src/domain/selectors/dialogue-speaker';
@@ -243,6 +243,13 @@ it('keeps repeated occurrence silence after splice and permits a split beyond th
     clips: [{ startMs: 300, endMs: 450 }, { startMs: 450, endMs: 650 }, { startMs: 750, endMs: 1200 }],
   });
   expect(part.audioClips.map(clip => clip.id)).toEqual(preserved.voiceSplice!.clips.map(clip => clip.id));
+  const rightReopened = ProjectSchema.parse(JSON.parse(JSON.stringify(right.project)));
+  expect(resolveEditorialAudioMix(rightReopened)?.clips.map(clip => [clip.startMs, clip.endMs]))
+    .toEqual([[900, 1000]]);
+  const merged = planShotMerge(rightReopened, right.operationId);
+  expect(merged.issues).toEqual([]);
+  expect(resolveEditorialAudioMix(merged.project)?.clips.map(clip => [clip.startMs, clip.endMs]))
+    .toEqual([[900, 1000]]);
   const recovered = revertDialogueVoiceSplice(right.project, part.id, preserved.id);
   expect(recovered.shots.find(shot => shot.id === part.id)!.audioClips).toMatchObject([{ startMs: 300, endMs: 1200, assetId: firstAsset }]);
   const left = planShotSplit(saved, IDS.shot, 1250, randomUUID());

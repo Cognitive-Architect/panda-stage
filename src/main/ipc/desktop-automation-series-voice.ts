@@ -75,7 +75,8 @@ async function pin(saved: Saved, series: Context['series'], episodeId: string, i
   return { shotId, dialogueId, dialogueText: line.text, clipId, assetId, assetHash, characterId, voiceProfileId,
     voiceProfileHash: hash(voiceProfile), lineStartMs: line.startMs, lineEndMs: line.endMs,
     clipStartMs: first.startMs, clipEndMs: first.endMs, sourceStartMs, sourceEndMs,
-    ...(line.voiceSplice ? { segments: segments.map(({ startMs: _start, endMs: _end, ...row }) => row) } : {}) };
+    ...(line.voiceSplice ? { segments: segments.map(({ clipId, assetId, assetHash, clipStartMs, clipEndMs, sourceStartMs, sourceEndMs, volume }) =>
+      ({ clipId, assetId, assetHash, clipStartMs, clipEndMs, sourceStartMs, sourceEndMs, volume })) } : {}) };
 }
 
 function durationOf(sample: SeriesVoiceSample) {

@@ -182,19 +182,35 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
   const made = new ShotService({ createId: allocate }).duplicate(project, shotId);
   const index = project.shots.indexOf(source);
   const left = sliceShot(source, 0, cutMs, allocate);
-  const right = sliceShot(made.shots[index + 1]!, cutMs, source.durationMs, allocate);
+  const duplicate = made.shots[index + 1]!;
+  const right = sliceShot(duplicate, cutMs, source.durationMs, allocate);
+  const rightAudioIds = new Set(right.audioClips.map(clip => clip.id));
+  const leftAudioIds = new Set(left.audioClips.map(clip => clip.id));
   const splitPairs: NonNullable<Project['shotSplitReceipts']>[number]['splitPairs'] = [];
   const sequences = project.editorialSequences?.map(sequence => {
     const identities = new Map<string, string>();
+    const mutes = sequence.audioMix?.mutedNativeClipIds && new Set(sequence.audioMix.mutedNativeClipIds);
     const occurrences = sequence.occurrences.flatMap(row => {
       if (row.shotId !== shotId || row.sourceOutMs <= cutMs) return [row];
+      const mirrorMutes = (rightId: string, keepsLeft: boolean) => {
+        if (!mutes?.size) return;
+        for (const [index, clip] of source.audioClips.entries()) {
+          const former = occurrenceId(row.id, [], clip.id);
+          if (!mutes.has(former)) continue;
+          if (!keepsLeft || !leftAudioIds.has(clip.id)) mutes.delete(former);
+          const rightClipId = duplicate.audioClips[index]?.id;
+          if (rightClipId && rightAudioIds.has(rightClipId)) mutes.add(occurrenceId(rightId, [], rightClipId));
+        }
+      };
       const rebind = { ...row, shotId: right.id, sourceInMs: Math.max(cutMs, row.sourceInMs) - cutMs, sourceOutMs: row.sourceOutMs - cutMs };
-      if (row.sourceInMs >= cutMs) return [rebind];
+      if (row.sourceInMs >= cutMs) { mirrorMutes(row.id, false); return [rebind]; }
       const rightId = allocate();
+      mirrorMutes(rightId, true);
       identities.set(row.id, rightId);
       splitPairs.push({ sequenceId: sequence.id, leftReferenceId: row.id, rightReferenceId: rightId });
       return [{ ...row, sourceOutMs: cutMs }, { ...rebind, id: rightId }];
     });
+    if (mutes && mutes.size > 4096) issues.push(`作品“${sequence.name}”的出镜静音记录已满，无法安全拆分。`);
     const before = placeEditorialOccurrences(sequence.occurrences);
     const after = placeEditorialOccurrences(occurrences);
     if (before.at(-1)?.endMs !== after.at(-1)?.endMs)
@@ -202,7 +218,9 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
     const crossingAt = new Map(before.flatMap(placed => identities.has(placed.occurrence.id) ? [
       [placed.occurrence.id, editorialTimeForSource({ ...placed, ...placed.occurrence, rate: placed.rate, reverse: placed.reverse }, cutMs)] as const,
     ] : []));
-    return { ...sequence, occurrences, markers: sequence.markers?.map(marker => {
+    return { ...sequence, occurrences,
+      ...(mutes && sequence.audioMix ? { audioMix: { ...sequence.audioMix, mutedNativeClipIds: [...mutes] } } : {}),
+      markers: sequence.markers?.map(marker => {
       const id = marker.occurrenceId;
       return id && marker.timeMs >= (crossingAt.get(id) ?? Infinity) ? { ...marker, occurrenceId: identities.get(id) } : marker;
     }) };
@@ -234,14 +252,37 @@ export function planShotMerge(project: Project, operationId: string) {
   if (project.shotTakes?.some(row => row.shotId === receipt.leftId || row.shotId === receipt.rightId))
     issues.push('拆分后新增了独立演法，合并会丢失其归属。');
   if (issues.length) return { project, references, impacts, issues, operationId };
+  // The signed split preserved native clip order on each side.
+  const rightAudio = new Map(receipt.original.audioClips.filter(clip => clip.endMs > receipt.cutMs)
+    .flatMap((clip, index) => right?.audioClips[index] ? [[clip.id, right.audioClips[index]!.id] as const] : []));
+  const leftAudio = new Set(left?.audioClips.map(clip => clip.id));
   const sequences = project.editorialSequences?.map(sequence => {
     const remap = new Map<string, string>();
+    const mutes = sequence.audioMix?.mutedNativeClipIds && new Set(sequence.audioMix.mutedNativeClipIds);
     const occurrences: EditorialOccurrence[] = [];
     for (const entry of sequence.occurrences) {
       const row = entry.shotId !== receipt.rightId ? entry : { ...entry, shotId: receipt.leftId,
         sourceInMs: entry.sourceInMs + receipt.cutMs, sourceOutMs: entry.sourceOutMs + receipt.cutMs };
       const previous = occurrences.at(-1);
-      if (previous && receipt.splitPairs.some(link => link.sequenceId === sequence.id && link.leftReferenceId === previous.id &&
+      const mutedOnRight = receipt.original.audioClips.filter(clip => {
+        const rightId = rightAudio.get(clip.id);
+        return entry.shotId === receipt.rightId && rightId && mutes?.has(occurrenceId(entry.id, [], rightId));
+      });
+      const mergePreservesMutes = !mutes?.size || !previous || !receipt.original.audioClips.some(clip => {
+        if (!leftAudio.has(clip.id) || !rightAudio.has(clip.id) ||
+          clip.startMs >= previous.sourceOutMs || clip.endMs <= previous.sourceInMs ||
+          clip.startMs >= row.sourceOutMs || clip.endMs <= row.sourceInMs) return false;
+        const mutedOnLeft = mutes.has(occurrenceId(previous.id, [], clip.id));
+        return mutedOnLeft !== mutedOnRight.includes(clip);
+      });
+      const restoreMutes = (targetId: string) => {
+        if (!mutes) return;
+        for (const clip of mutedOnRight) {
+          mutes.delete(occurrenceId(entry.id, [], rightAudio.get(clip.id)!));
+          mutes.add(occurrenceId(targetId, [], clip.id));
+        }
+      };
+      if (previous && mergePreservesMutes && receipt.splitPairs.some(link => link.sequenceId === sequence.id && link.leftReferenceId === previous.id &&
         link.rightReferenceId === row.id) && entry.shotId === receipt.rightId && previous.shotId === receipt.leftId &&
         previous.sourceOutMs === row.sourceInMs && (previous.rate ?? 1) === 1 && (row.rate ?? 1) === 1 &&
         !previous.reverse && !row.reverse && !previous.transitionIn?.durationMs && !row.transitionIn?.durationMs &&
@@ -249,9 +290,15 @@ export function planShotMerge(project: Project, operationId: string) {
         stable(previous.exchange) === stable(row.exchange)) {
         occurrences[occurrences.length - 1] = { ...previous, sourceOutMs: row.sourceOutMs };
         remap.set(row.id, previous.id);
-      } else occurrences.push(row);
+        restoreMutes(previous.id);
+      } else {
+        restoreMutes(row.id);
+        occurrences.push(row);
+      }
     }
-    return { ...sequence, occurrences, markers: sequence.markers?.map(marker => marker.occurrenceId && remap.has(marker.occurrenceId)
+    return { ...sequence, occurrences,
+      ...(mutes && sequence.audioMix ? { audioMix: { ...sequence.audioMix, mutedNativeClipIds: [...mutes] } } : {}),
+      markers: sequence.markers?.map(marker => marker.occurrenceId && remap.has(marker.occurrenceId)
       ? { ...marker, occurrenceId: remap.get(marker.occurrenceId) } : marker) };
   });
   return { project: ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
