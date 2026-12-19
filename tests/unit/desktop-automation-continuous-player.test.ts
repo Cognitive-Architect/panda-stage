@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { Window, type HTMLInputElement, type HTMLSelectElement, type HTMLAudioElement } from 'happy-dom';
+import { Window, type HTMLInputElement, type HTMLSelectElement, type HTMLAudioElement, type HTMLImageElement } from 'happy-dom';
 import { expect, it, vi } from 'vitest';
 import { writeContinuousComparison } from '../../src/main/ipc/desktop-automation-continuous-observation';
 
@@ -10,14 +10,20 @@ async function withComparisonPlayer(test: (player: {
   view: Window; seek: HTMLInputElement; loop: HTMLInputElement; listen: HTMLSelectElement; audio: HTMLAudioElement;
   play: () => void; toggleFull: () => void; frame: () => string; status: () => string; playLabel: () => string;
   queuedCount: () => number; advance: (ms: number) => void;
-}) => void | Promise<void>) {
+  overlayDraws: { source: string | null; alpha: number }[];
+}) => void | Promise<void>, pictured = false) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
-    const frames = Array.from({ length: 8 }, (_, offset) => ({ frameIndex: 20 + offset, path: null, region: null }));
+    const frames = (prefix: string) => Array.from({ length: 8 }, (_, offset) => ({
+      frameIndex: 20 + offset, region: null,
+      path: pictured && !(prefix === 'candidate' && offset === 1) ? path.join(directory, prefix + '-' + offset + '.png') : null,
+    }));
     const file = await writeContinuousComparison(directory, 24, [
-      { label: '原版', frames }, { label: '候选', frames, audioPath: path.join(directory, 'audition.wav') },
-      { label: '第二候选', frames, audioPath: path.join(directory, 'alternate.wav') },
+      { label: '原版', frames: frames('original') },
+      { label: '候选', frames: frames('candidate'), audioPath: path.join(directory, 'audition.wav'),
+        ...(pictured && { alignment: { alignedFrames: [{ frameIndex: 23, timeMs: 958, deltaMs: 125 }], unmatchedReference: [], unmatchedCandidate: [] } }) },
+      { label: '第二候选', frames: frames('alternate'), audioPath: path.join(directory, 'alternate.wav') },
     ], () => undefined);
     const html = await readFile(file, 'utf8');
     const doc = view.document;
@@ -30,6 +36,25 @@ async function withComparisonPlayer(test: (player: {
     vi.spyOn(view, 'cancelAnimationFrame').mockImplementation(id => { queued.delete(id); });
     vi.spyOn(view.HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
     vi.spyOn(view.HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
+    const overlayDraws: { source: string | null; alpha: number }[] = [];
+    if (pictured) {
+      Object.defineProperties(view.HTMLImageElement.prototype, {
+        complete: { configurable: true, get(this: HTMLImageElement) { return this.hasAttribute('src'); } },
+        naturalWidth: { configurable: true, get(this: HTMLImageElement) { return this.getAttribute('src') === 'candidate-2.png' ? 640 : 1280; } },
+        naturalHeight: { configurable: true, get: () => 720 },
+      });
+      const makeContext = (overlay: boolean) => ({
+        globalAlpha: 1,
+        clearRect() {},
+        drawImage(this: { globalAlpha: number }, image: HTMLImageElement) {
+          if (overlay) overlayDraws.push({ source: image.getAttribute('src'), alpha: this.globalAlpha });
+        },
+      });
+      const overlayContext = makeContext(true), laneContext = makeContext(false);
+      vi.spyOn(view.HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: { id: string }) {
+        return (this.id === 'overlay-picture' ? overlayContext : laneContext) as never;
+      });
+    }
     doc.body.innerHTML = html.replace(/<script>[\s\S]*?<\/script>/u, '');
     let now = 0;
     runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/u)![1]!, {
@@ -46,7 +71,7 @@ async function withComparisonPlayer(test: (player: {
       frame: () => doc.querySelector('#frame')!.textContent,
       status: () => doc.querySelector('#audio-status')!.textContent,
       playLabel: () => doc.querySelector('#play')!.textContent,
-      queuedCount: () => queued.size,
+      overlayDraws, queuedCount: () => queued.size,
       advance: ms => {
         now += ms;
         for (const [id, redraw] of [...queued]) if (queued.delete(id)) redraw(now);
@@ -234,3 +259,56 @@ it('holds on buffering, resumes with the track and ignores recovery after muting
     expect(frame()).toBe('F23');
     expect(status()).toBe('已静音');
   }));
+
+it('overlays the selected same-size real-time pair on the shared scrub clock and clears unavailable frames', () =>
+  withComparisonPlayer(({ view, seek, audio, frame, overlayDraws, queuedCount, advance, play }) => {
+    const doc = view.document;
+    const overlay = doc.querySelector<HTMLSelectElement>('#overlay')!;
+    const aligned = doc.querySelector<HTMLSelectElement>('#view-clock')!;
+    const canvas = doc.querySelector('#overlay-picture')!;
+    const status = () => doc.querySelector('#overlay-status')!.textContent;
+    const change = (select: HTMLSelectElement, value: string) => {
+      select.value = value;
+      select.dispatchEvent(new view.Event('change'));
+    };
+    const scrub = (index: number) => {
+      seek.value = String(index);
+      seek.dispatchEvent(new view.Event('change'));
+    };
+    expect(doc.querySelector('#overlay-pane')!.hasAttribute('hidden')).toBe(true);
+    change(overlay, '1');
+    expect(canvas.hasAttribute('hidden')).toBe(false);
+    expect(overlayDraws.slice(-2)).toEqual([
+      { source: 'original-0.png', alpha: 1 }, { source: 'candidate-0.png', alpha: .5 },
+    ]);
+    expect(audio.hasAttribute('src')).toBe(false);
+    expect(queuedCount()).toBe(0);
+
+    scrub(1);
+    expect(frame()).toBe('F21');
+    expect(canvas.hasAttribute('hidden')).toBe(true);
+    expect(status()).toContain('缺少同帧');
+    scrub(2);
+    expect(canvas.hasAttribute('hidden')).toBe(true);
+    expect(status()).toContain('尺寸不同');
+    change(overlay, '2');
+    expect(frame()).toBe('F22');
+    expect(overlayDraws.slice(-2)).toEqual([
+      { source: 'original-2.png', alpha: 1 }, { source: 'alternate-2.png', alpha: .5 },
+    ]);
+
+    play();
+    change(overlay, '1');
+    expect(queuedCount()).toBe(1);
+    advance(48);
+    expect(frame()).toBe('F23');
+    expect(overlayDraws.slice(-2)).toEqual([
+      { source: 'original-3.png', alpha: 1 }, { source: 'candidate-3.png', alpha: .5 },
+    ]);
+    change(aligned, 'aligned');
+    expect(canvas.hasAttribute('hidden')).toBe(true);
+    expect(status()).toContain('真实时间');
+    change(aligned, 'real');
+    expect(canvas.hasAttribute('hidden')).toBe(false);
+    expect(frame()).toBe('F23');
+  }, true));

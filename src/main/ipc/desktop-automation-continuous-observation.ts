@@ -91,18 +91,24 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <label><input type="checkbox" id="loop">循环</label>
 <label>同期声 <select id="listen"></select></label><span id="audio-status" role="status"></span><audio id="audio" preload="metadata"></audio>
 <label>位置 <input id="seek" type="range" min="0" value="0"></label><output id="frame"></output>
-<label><input type="checkbox" id="full">只看原景</label></header><main id="lanes"></main>
+<label><input type="checkbox" id="full">只看原景</label>
+<label id="overlay-control" hidden>同帧叠加 <select id="overlay"><option value="">关闭</option></select></label></header>
+<section id="overlay-pane" hidden aria-label="同帧叠加"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
+<main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
 const byId=id=>document.getElementById(id);
 const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full');
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
+const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=byId('overlay-picture'), overlayStatus=byId('overlay-status');
+byId('overlay-control').hidden=candidates.length<2;
 byId('clock-mode').hidden=!candidates.some(candidate=>candidate.alignment?.alignedFrames.some(Boolean));
 const alignedView=()=>viewClock.value==='aligned';
 if(reference?.aligned.some(Boolean))byId('clock-mode').hidden=false;
 const create=tag=>document.createElement(tag);
 for(const [i,candidate] of candidates.entries()){
   const option=create('option');option.textContent=candidate.label;option.value=String(i);listen.append(option);
+  if(i>0){const pair=create('option');pair.textContent=candidates[0].label+' / '+candidate.label;pair.value=String(i);overlay.append(pair);}
 }
 const silentOption=create('option');silentOption.value='mute';silentOption.textContent='静音';listen.append(silentOption);
 const referenceSection=reference?create('section'):null, referenceCanvas=reference?create('canvas'):null;
@@ -179,6 +185,27 @@ function renderReference(){
   referenceStatus.textContent=(alignedView()&&!match?'未配对 · ':'')+(frame?'原 F'+frame.frameIndex+' · '+frame.sourceTimeMs.toFixed(1)+' ms'+
     (match?' · '+(match.deltaMs>=0?'+':'')+match.deltaMs+' ms':''):'参考原帧不可用');
 }
+function renderOverlay(){
+  overlayPane.hidden=!overlay.value;
+  if(overlayPane.hidden)return;
+  const a=columns[0]?.frames[index], b=columns[Number(overlay.value)]?.frames[index];
+  const first=a?.image, second=b?.image;
+  const unavailable=alignedView()?'切回真实时间可叠加同一帧。':
+    !a?.src||!b?.src||a.frameIndex!==b.frameIndex?'缺少同帧原景，不能叠加。':
+    !first?.complete||!second?.complete||!first.naturalWidth||!first.naturalHeight||!second.naturalWidth||!second.naturalHeight
+      ?'正在读取画格或画格不可用。':
+    first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight?'原景尺寸不同，不能叠加。':'';
+  overlayPicture.hidden=!!unavailable;overlayStatus.hidden=!unavailable;overlayStatus.textContent=unavailable;
+  if(unavailable)return;
+  const width=first.naturalWidth,height=first.naturalHeight;
+  if(overlayPicture.width!==width)overlayPicture.width=width;
+  if(overlayPicture.height!==height)overlayPicture.height=height;
+  const context=overlayPicture.getContext('2d');
+  context.clearRect(0,0,width,height);
+  context.drawImage(first,0,0);
+  context.globalAlpha=.5;
+  try{context.drawImage(second,0,0);}finally{context.globalAlpha=1;}
+}
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
@@ -202,6 +229,7 @@ function render(){
       '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(available?'':' · '+status.textContent);
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
+  renderOverlay();
 }
 function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
@@ -305,7 +333,7 @@ byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>m
 seek.oninput=queueSeek;
 seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
+full.onchange=render;overlay.onchange=renderOverlay;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 syncAudio();render();</script></html>`;
