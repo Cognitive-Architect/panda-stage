@@ -37,7 +37,7 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
-type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; statusError?: string; controlError?: string };
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; statusError?: string; controlError?: string; expired?: true };
 const PriorityPreview = z.object({
   jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
     id: z.uuid(), label: z.string(), pngBase64: z.string(),
@@ -158,7 +158,8 @@ export function RehearsalObservationControls({
   const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId]);
   const entries = history?.scope === scope ? history.entries : [];
   const selected = entries.find(entry => entry.action.jobId === jobId);
-  const receipt = selected?.receipt;
+  const expired = selected?.expired;
+  const receipt = expired ? undefined : selected?.receipt;
   const acceptedAction = selected?.action;
   const running = receipt?.status === 'running';
   const firstValid = Number.isInteger(first) && first >= 0 && first < frameCount;
@@ -166,8 +167,13 @@ export function RehearsalObservationControls({
 
   const updateEntry = useCallback((id: string, change: (entry: ObservationEntry) => ObservationEntry) =>
     setHistory(previous => previous?.scope !== scope ? previous : ({
-      ...previous, entries: previous.entries.map(entry => entry.action.jobId === id ? change(entry) : entry),
+      ...previous, entries: previous.entries.map(entry => entry.action.jobId === id && !entry.expired ? change(entry) : entry),
     })), [scope]);
+
+  const markExpired = useCallback((id: string) => {
+    updateEntry(id, entry => ({ ...entry, expired: true }));
+    setPreview(previous => previous?.scope === scope && previous.value.jobId === id ? undefined : previous);
+  }, [scope, updateEntry]);
 
   useEffect(() => {
     if (!jobId || !running) return;
@@ -189,8 +195,7 @@ export function RehearsalObservationControls({
         });
         if (disposed) return;
         if (!result.ok) {
-          if (result.code === 'NOT_FOUND') update(entry => ({ ...entry, statusError: result.message,
-            receipt: { ...entry.receipt, status: 'failed', queued: false, playbackAvailable: false } }));
+          if (result.code === 'NOT_FOUND') markExpired(jobId);
           else retry(result.message);
           return;
         }
@@ -204,7 +209,17 @@ export function RehearsalObservationControls({
     };
     timer = window.setTimeout(poll, 300);
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry]);
+  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry, markExpired]);
+
+  async function checkExpired(id: string) {
+    // Individual playback/priority files can go missing while the job and its other frames remain valid.
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'status', jobId: id, session, expectedRevision: revision,
+      });
+      if (!result.ok && result.code === 'NOT_FOUND') markExpired(id);
+    } catch { /* An unavailable status channel does not establish expiry. */ }
+  }
 
   async function perform(action: ObserveRehearsalAction) {
     if (busy) return;
@@ -212,7 +227,12 @@ export function RehearsalObservationControls({
     setSubmissionError(undefined);
     try {
       const response = await submit(action);
-      if (!response.ok) { setSubmissionError({ scope, message: response.message }); return; }
+      if (!response.ok) {
+        setSubmissionError({ scope, message: response.message });
+        const source = action.continuous?.retryOf ?? action.continuous?.reuseOf;
+        if (source && (response.code === 'INVALID_REQUEST' || response.code === 'NOT_FOUND')) void checkExpired(source);
+        return;
+      }
       const receipt = ObservationReceipt.parse(response.data);
       setHistory(previous => ({ scope, entries: [
         ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt },
@@ -243,7 +263,7 @@ export function RehearsalObservationControls({
       selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
 
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
-    if (!context && (invalid || (!audit && !chosen.length))) return;
+    if ((reuseOf && expired) || (!context && (invalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
     if (to < from) return;
@@ -272,23 +292,27 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (!acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
+    if (expired || !acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
 
   const priorityFrame = receipt?.priorityFramesReady ? receipt.priorityFrames?.[0] : undefined;
-  const shownPreview = preview?.scope === scope && preview.value.jobId === jobId ? preview.value : undefined;
+  const shownPreview = !expired && preview?.scope === scope && preview.value.jobId === jobId ? preview.value : undefined;
   async function showPriority() {
     if (shownPreview) { setPreview(undefined); return; }
-    if (!jobId || priorityFrame === undefined || readingPriority) return;
+    if (!jobId || expired || priorityFrame === undefined || readingPriority) return;
     setReadingPriority(true);
     setPriorityError(undefined);
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation: 'read-priority', jobId, session, expectedRevision: revision, frameIndex: priorityFrame,
       });
-      if (!result.ok) { setPriorityError({ scope, jobId, message: result.message }); return; }
+      if (!result.ok) {
+        setPriorityError({ scope, jobId, message: result.message });
+        if (result.code === 'NOT_FOUND') void checkExpired(jobId);
+        return;
+      }
       const value = PriorityPreview.parse(result.data);
       if (value.jobId === jobId && value.frameIndex === priorityFrame) setPreview({ scope, value });
     } catch {
@@ -297,13 +321,18 @@ export function RehearsalObservationControls({
   }
 
   async function control(operation: 'open' | 'cancel') {
-    if (!jobId) return;
+    if (!jobId || expired) return;
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
         operation, jobId, session, expectedRevision: revision,
       });
-      if (!result.ok) updateEntry(jobId, entry => ({ ...entry, controlError: result.message }));
-      else {
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND' && operation === 'cancel') markExpired(jobId);
+        else {
+          updateEntry(jobId, entry => ({ ...entry, controlError: result.message }));
+          if (result.code === 'NOT_FOUND') void checkExpired(jobId);
+        }
+      } else {
         const next = operation === 'cancel' ? ObservationReceipt.parse(result.data) : undefined;
         updateEntry(jobId, entry => ({ ...entry, controlError: undefined,
           ...(next && { receipt: next, statusError: undefined }) }));
@@ -328,8 +357,8 @@ export function RehearsalObservationControls({
       </Button>}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
         onChange={event => setJobId(event.target.value)}>
-        {entries.map(({ action }, index) => <option key={action.jobId} value={action.jobId}>
-          第 {index + 1} 组 · F{action.continuous?.startFrame}–{action.continuous?.endFrame}
+        {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
+          第 {index + 1} 组 · F{action.continuous?.startFrame}–{action.continuous?.endFrame}{expired && ' · 已过期'}
         </option>)}
       </select></label>}
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
@@ -346,7 +375,7 @@ export function RehearsalObservationControls({
       {adjacentShots?.next && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
     </div>
-    {priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
+    {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
       {shownPreview.rows.map(row => <figure key={row.id}>
         <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + shownPreview.frameIndex} />
@@ -454,7 +483,9 @@ export function RehearsalObservationControls({
       </li>)}
     </ul>}
     {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
-    {selected?.statusError && <p role="alert">{selected.statusError}</p>}
-    {(selected?.controlError ?? receipt?.sheetError) && <p role="alert">{selected?.controlError ?? receipt?.sheetError}</p>}
+    {expired ? <p role="alert">此观察已过期，请重新观察。</p> : <>
+      {selected?.statusError && <p role="alert">{selected.statusError}</p>}
+      {(selected?.controlError ?? receipt?.sheetError) && <p role="alert">{selected?.controlError ?? receipt?.sheetError}</p>}
+    </>}
   </section>;
 }
