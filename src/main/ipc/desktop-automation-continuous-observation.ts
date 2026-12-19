@@ -141,6 +141,7 @@ const columns=candidates.map(candidate=>{
 const length=columns[0]?.frames.length??0;
 seek.max=String(Math.max(0,length-1));
 let index=0, playing=false, clock=0, start=0, scheduled=0;
+let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
   canvas.width=region.width; canvas.height=region.height;
@@ -165,7 +166,8 @@ function renderReference(){
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
-  seek.value=String(index); byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
+  if(pendingSeek===null)seek.value=String(index);
+  byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
   for(const {overall,foot,status,frames,alignment} of columns){
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
@@ -202,7 +204,18 @@ function syncAudio(){
   if(playing)audio.play().catch(()=>{if(audio.getAttribute('src')===src&&playing)audioStatus.textContent='同期声无法播放';});
 }
 function stop(){playing=false;cancelAnimationFrame(scheduled);audio.pause();play.textContent='播放';}
-function move(value){stop();index=Math.max(0,Math.min(length-1,value));render();}
+function move(value){
+  if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
+  seekRedraw=null;pendingSeek=null;stop();
+  index=Math.max(0,Math.min(length-1,value));render();
+}
+function queueSeek(){
+  stop();pendingSeek=Number(seek.value);
+  if(seekRedraw===null)seekRedraw=requestAnimationFrame(()=>{
+    seekRedraw=null;
+    if(pendingSeek!==null)move(pendingSeek);
+  });
+}
 function tick(now){
   if(!playing)return;
   const delta=Math.floor((now-clock)*fps/1000*Number(byId('speed').value));
@@ -213,10 +226,14 @@ function tick(now){
   if(audio.getAttribute('src')&&!audio.paused&&Math.abs(audio.currentTime-index/fps)>.16)audio.currentTime=index/fps;
   scheduled=requestAnimationFrame(tick);
 }
-play.onclick=()=>{if(playing){stop();return;} if(!length)return; if(index===length-1)index=0;
+play.onclick=()=>{if(playing){stop();return;} if(!length)return;
+  if(pendingSeek!==null)move(pendingSeek);
+  if(index===length-1)index=0;
   playing=true;start=index;clock=performance.now();play.textContent='暂停';render();syncAudio();scheduled=requestAnimationFrame(tick);
 };
-byId('prev').onclick=()=>move(index-1);byId('next').onclick=()=>move(index+1);seek.oninput=()=>move(Number(seek.value));
+byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
+seek.oninput=queueSeek;
+seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
 full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=()=>{start=index;clock=performance.now();syncAudio();};
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
