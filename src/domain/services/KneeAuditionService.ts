@@ -1,9 +1,9 @@
 import { characterBoneWorldRestTransforms } from '../character-bone-pose';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { KneeAuditionSchema, type KneeAudition } from '../models/kneeAudition';
+import { KneeAuditionSchema, KneePlaceholderSchema, type KneeAudition, type KneePlaceholder } from '../models/kneeAudition';
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter } from '../models/character';
-import type { Project } from '../models/project';
+import { ProjectSchema, type Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
@@ -12,6 +12,7 @@ import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from './CharacterAppearanceService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { CharacterBoneService, characterBonePoseValues } from './CharacterBoneService';
+import { LayerService } from './LayerService';
 
 const bones = new CharacterBoneService();
 const fallback = ['厚裙可用整块图层表演，裙下腿部保持未知', '用已有可靠替代姿势，不把缺件当作合身',
@@ -143,4 +144,28 @@ export function kneeAuditionReceipt(plan: ReturnType<typeof planKneeAudition>) {
   const { baselinePreview, patchedPreview, project, ...receipt } = plan;
   void baselinePreview; void patchedPreview; void project;
   return receipt;
+}
+
+/** A separate native image occurrence for an explicitly marked stage point; never an inferred limb, pose or contact. */
+export function planKneePlaceholder(project: Project, shotId: string, input: KneeAudition, raw: KneePlaceholder) {
+  const { assetId, x, y } = KneePlaceholderSchema.parse(raw);
+  const audition = planKneeAudition(project, shotId, input);
+  if (audition.status !== 'approximate') throw new Error('此试演已有可检查的关节，不用占位替代。');
+  if (x < 0 || y < 0 || x > project.width || y > project.height) throw new Error('占位坐标必须在舞台范围内。');
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const { project: withImage, layer } = new LayerService().createFromAsset(project, shotId, {
+    version: 2, type: 'asset-image', assetId, position: { x, y },
+  });
+  const startMs = frameTimeMs(input.frame), endMs = frameTimeMs(input.frame + 1);
+  const visibility = (time: number, visible: boolean) => ({
+    id: crypto.randomUUID(), type: 'visibility' as const, layerId: layer.id, visible, startMs: time, endMs: time,
+  });
+  const candidate = ProjectSchema.parse({ ...withImage, shots: withImage.shots.map(row => row.id === shot.id ? {
+    ...row, layers: row.layers.map(item => item.id === layer.id ? {
+      ...item, name: `屈膝占位 F${input.frame}`, visible: false, visualPlaceholder: true,
+    } : item),
+    timelineEvents: [...row.timelineEvents, visibility(startMs, true), visibility(endMs, false)],
+  } : row) });
+  return { project: candidate, status: 'placeholder-applied' as const, layerId: layer.id, assetId, startMs, endMs, x, y,
+    contactVerified: false as const };
 }

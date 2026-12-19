@@ -1,4 +1,4 @@
-import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
+import { kneeAuditionReceipt, planKneeAudition, planKneePlaceholder } from '../../domain/services/KneeAuditionService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { applyVerifiedKneePatch } from '../features/characters/applyVerifiedKneePatch';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -19,6 +19,12 @@ export async function executeKneeAuditionApply(request: DesktopAutomationRendere
   try {
     assertAllowed();
     editorProjectStore.assertProjectOperationIdle();
+    if (command.placeholder) {
+      const { project, ...receipt } = planKneePlaceholder(snapshot.project, command.shotId, command.input, command.placeholder);
+      assertAllowed();
+      editorProjectStore.updateProject(project, '放置单帧屈膝占位');
+      return { ok: true, data: { ...receipt, changed: true, revision: editorProjectStore.getSnapshot()!.revision } };
+    }
     const plan = planKneeAudition(snapshot.project, command.shotId, command.input);
     const receipt = kneeAuditionReceipt(plan);
     if (plan.status !== 'compatible') return { ok: true, data: { ...receipt, changed: false, revision: snapshot.revision } };

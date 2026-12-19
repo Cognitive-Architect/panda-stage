@@ -2,11 +2,12 @@ import { applyVerifiedKneePatch } from '../characters/applyVerifiedKneePatch';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { selectionStore } from '../../stores/selectionStore';
 import type { Layer, Project, Shot } from '../../../domain';
-import { planKneeAudition } from '../../../domain/services/KneeAuditionService';
+import { planKneeAudition, planKneePlaceholder } from '../../../domain/services/KneeAuditionService';
+import type { KneeAudition } from '../../../domain/models/kneeAudition';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
 
@@ -17,7 +18,8 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
   const [side, setSide] = useState<'L' | 'R'>('L');
   const [angle, setAngle] = useState(32);
   const [donor, setDonor] = useState('');
-  const [draft, setDraft] = useState<{ snapshot: EditorProjectSnapshot; result: ReturnType<typeof planKneeAudition> }>();
+  const [placeholder, setPlaceholder] = useState({ assetId: '', x: '', y: '' });
+  const [draft, setDraft] = useState<{ snapshot: EditorProjectSnapshot; input: KneeAudition; result: ReturnType<typeof planKneeAudition> }>();
   const [message, setMessage] = useState('');
   const [applying, setApplying] = useState(false);
   const pending = useRef(false);
@@ -45,9 +47,10 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
     if (!live()) return;
     wipe();
     try {
-      setDraft({ snapshot, result: planKneeAudition(snapshot.project, shot.id, {
+      const input: KneeAudition = {
         layerId: layer.id, side, frame: frameIndexForTimeMs(currentTimeMs), bendDegrees: angle, ...(donor && { donorCharacterId: donor }),
-      }) });
+      };
+      setDraft({ snapshot, input, result: planKneeAudition(snapshot.project, shot.id, input) });
     } catch (cause) { setMessage(cause instanceof Error ? cause.message : '无法准备屈膝试演。'); }
   };
   const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
@@ -64,7 +67,30 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
           .map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
       </select></label>
       <Button variant="secondary" onClick={prepare}>在播放头核对动作与补图</Button>
-      {result?.status === 'approximate' && <p role="status">{result.reason} {result.fallback.join('；')}。</p>}
+      {result?.status === 'approximate' && <>
+        <p role="status">{result.reason} {result.fallback.join('；')}。</p>
+        <label>单帧占位图片<select value={placeholder.assetId}
+          onChange={event => setPlaceholder({ ...placeholder, assetId: event.currentTarget.value })}>
+          <option value="">选择已有图片</option>
+          {snapshot.project.assets.filter(asset => asset.kind === 'image').map(asset =>
+            <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+        </select></label>
+        <label>占位舞台 X<input type="number" min={0} max={snapshot.project.width} value={placeholder.x}
+          onChange={event => setPlaceholder({ ...placeholder, x: event.currentTarget.value })} /></label>
+        <label>占位舞台 Y<input type="number" min={0} max={snapshot.project.height} value={placeholder.y}
+          onChange={event => setPlaceholder({ ...placeholder, y: event.currentTarget.value })} /></label>
+        <p>仅在第 {result.frame} 帧放置独立图层；坐标由你指定，不核验关节或落点。</p>
+        <Button variant="secondary" disabled={!placeholder.assetId || !placeholder.x || !placeholder.y} onClick={() => {
+          if (!live() || !draft || frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs) !== draft.input.frame) return;
+          try {
+            const plan = planKneePlaceholder(snapshot.project, shot.id, draft.input, {
+              assetId: placeholder.assetId, x: Number(placeholder.x), y: Number(placeholder.y),
+            });
+            editorProjectStore.updateProject(plan.project, '放置单帧屈膝占位');
+            wipe();
+          } catch (cause) { setMessage(cause instanceof Error ? cause.message : '未放置占位。'); }
+        }}>放置单帧占位图层</Button>
+      </>}
       {result && result.status !== 'approximate' && <>
         <output>实际屈膝 {result.actualBendDeg.toFixed(1)}° · {result.skinned ? '已有蒙皮' : '独立位图部件'} · 绘制层序 {result.drawOrder}</output>
         {onPreview && <Button variant="secondary" onClick={() => {

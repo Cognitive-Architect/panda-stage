@@ -7,3 +7,9 @@ export const KneeAuditionSchema = z.strictObject({
   donorCharacterId: IdSchema.optional(),
 });
 export type KneeAudition = z.infer<typeof KneeAuditionSchema>;
+
+export const KneePlaceholderSchema = z.strictObject({
+  assetId: IdSchema,
+  x: z.number().finite(), y: z.number().finite(),
+});
+export type KneePlaceholder = z.infer<typeof KneePlaceholderSchema>;

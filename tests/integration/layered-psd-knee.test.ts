@@ -1,3 +1,4 @@
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
@@ -137,6 +138,35 @@ it('reads a real layered PSD, imports native original-position parts and safely 
     expect(layer(reopened).characterAppearance).toEqual(layer(observed).characterAppearance);
     expect(layer(reopened).shotMotion).toEqual(layer(observed).shotMotion);
     expect(layer(reopened).shotMotion?.tracks).toEqual(layer(before.project).shotMotion?.tracks);
+    editor.open(pathRoot, reopened);
+    const originalRequest = request('character.knee-audition.apply', absent.layerId);
+    const placement = DesktopAutomationRendererRequestSchema.parse({ ...originalRequest,
+      command: { ...originalRequest.command, placeholder: { assetId: a.id, x: 420, y: 300 } },
+    });
+    expect(await executeKneeAuditionApply(placement, () => false)).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()!.project).toEqual(reopened);
+    const applied = await executeKneeAuditionApply(placement, () => true);
+    expect(applied).toMatchObject({ ok: true, data: { status: 'placeholder-applied', contactVerified: false, changed: true } });
+    if (!applied.ok) throw new Error('placeholder not placed');
+    const placeholderLayerId = applied.data.layerId;
+    const withPlaceholder = editor.getSnapshot()!.project;
+    expect(withPlaceholder.characters).toEqual(reopened.characters);
+    expect(withPlaceholder.assets).toEqual(reopened.assets);
+    const approximateShot = withPlaceholder.shots.find(row => row.id === shotId)!;
+    const originalShot = reopened.shots.find(row => row.id === shotId)!;
+    expect(approximateShot.layers.filter(row => row.id !== placeholderLayerId)).toEqual(originalShot.layers);
+    expect(approximateShot.timelineEvents.filter(row => row.layerId !== placeholderLayerId)).toEqual(originalShot.timelineEvents);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots.find(row => row.id === shotId)?.layers).toEqual(originalShot.layers);
+    expect(editor.redo()).toBe(true);
+    await service.save(pathRoot, editor.getSnapshot()!.project);
+    const reopenedPlacement = (await service.openReadOnly(pathRoot)).project;
+    const reopenedShot = reopenedPlacement.shots.find(row => row.id === shotId)!;
+    expect(reopenedShot.layers.find(row => row.id === placeholderLayerId)).toMatchObject({ x: 420, y: 300, visualPlaceholder: true });
+    const onFrame = (frame: number) => evaluateShotAtTime(reopenedShot, frameTimeMs(frame), reopenedPlacement).layers
+      .find(row => row.id === placeholderLayerId)?.visible ?? false;
+    expect([onFrame(7), onFrame(8), onFrame(9)]).toEqual([false, true, false]);
+
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });

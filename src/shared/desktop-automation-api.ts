@@ -4,7 +4,7 @@ import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
 import { EnsembleExchangeCaptureSchema } from '../domain/models/ensembleExchange';
 import { VerticalCutRequestSchema, VerticalInsertRequestSchema } from '../domain/models/verticalCut';
-import { KneeAuditionSchema } from '../domain/models/kneeAudition';
+import { KneeAuditionSchema, KneePlaceholderSchema } from '../domain/models/kneeAudition';
 import { SceneCutEditSchema, SceneCutRequestSchema } from '../domain/models/editorialCameraCut';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
@@ -1432,7 +1432,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.knee-audition.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: KneeAuditionSchema, preview: z.enum(['original', 'candidate']).optional() }),
   z.strictObject({ name: z.literal('character.knee-audition.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
-    input: KneeAuditionSchema }),
+    input: KneeAuditionSchema, placeholder: KneePlaceholderSchema.optional() }),
   z.strictObject({ name: z.literal('character.autorig.import.psd'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), sourcePath: z.string().trim().min(1).max(32_767), characterName: z.string().trim().min(1).max(48).optional(), operationId: z.uuid() }),
   z.strictObject({ name: z.literal('character.autorig.prepare'), ...Scene, operation: AutoRigPrepareOperationSchema }),
