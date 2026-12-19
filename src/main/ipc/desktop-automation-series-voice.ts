@@ -49,20 +49,37 @@ async function pin(saved: Saved, series: Context['series'], episodeId: string, i
   if (!source) return undefined;
   const { shot, line, characterId, voiceProfileId } = source;
   const voiceProfile = saved.project.voiceProfiles.find(row => row.id === voiceProfileId && row.characterId === characterId);
-  const clip = shot.audioClips.find(row => row.id === line.audioClipId);
-  const asset = saved.project.assets.find(row => row.id === clip?.assetId);
-  // Only native forward Shot clips are eligible. A derived/retimed editorial
-  // occurrence requires a separate range treatment, never a guessed offset.
-  if (!voiceProfile || clip?.role !== 'dialogue' || 'playbackRate' in clip || 'reverse' in clip || 'sourceEndMs' in clip ||
-    clip.muted || clip.volume <= 0 || asset?.kind !== 'audio' || !asset.sha256 ||
-    typeof asset.durationMs !== 'number' || clip.endMs > shot.durationMs || clip.endMs <= clip.startMs) return undefined;
-  const sourceStartMs = clip.offsetMs + Math.max(line.startMs, clip.startMs) - clip.startMs;
-  const sourceEndMs = clip.offsetMs + Math.min(line.endMs, clip.endMs) - clip.startMs;
-  if (sourceEndMs <= sourceStartMs || sourceEndMs > asset.durationMs ||
-    await inspectGenesisAsset(saved.root, asset) !== 'ready') return undefined;
-  return { shotId, dialogueId, dialogueText: line.text, clipId: clip.id, assetId: asset.id, assetHash: asset.sha256,
-    characterId, voiceProfileId, voiceProfileHash: hash(voiceProfile), lineStartMs: line.startMs, lineEndMs: line.endMs, clipStartMs: clip.startMs,
-    clipEndMs: clip.endMs, sourceStartMs, sourceEndMs };
+  if (!voiceProfile) return undefined;
+  const ids = line.voiceSplice?.clips.map(row => row.id) ?? [line.audioClipId];
+  const segments = await Promise.all(ids.map(async id => {
+    const clip = shot.audioClips.find(row => row.id === id);
+    const asset = saved.project.assets.find(row => row.id === clip?.assetId);
+    // Only native forward Shot clips are eligible; a derived occurrence
+    // requires separate range treatment, never a guessed source offset.
+    if (clip?.role !== 'dialogue' || 'playbackRate' in clip || 'reverse' in clip || 'sourceEndMs' in clip ||
+      clip.muted || clip.volume <= 0 || asset?.kind !== 'audio' || !asset.sha256 ||
+      typeof asset.durationMs !== 'number' || clip.endMs > shot.durationMs || clip.endMs <= clip.startMs ||
+      await inspectGenesisAsset(saved.root, asset) !== 'ready') return undefined;
+    const clipStartMs = Math.max(line.startMs, clip.startMs);
+    const clipEndMs = Math.min(line.endMs, clip.endMs);
+    const sourceStartMs = clip.offsetMs + clipStartMs - clip.startMs;
+    const sourceEndMs = clip.offsetMs + clipEndMs - clip.startMs;
+    if (sourceEndMs <= sourceStartMs || sourceEndMs > asset.durationMs) return undefined;
+    return { clipId: clip.id, assetId: asset.id, assetHash: asset.sha256, clipStartMs, clipEndMs,
+      sourceStartMs, sourceEndMs, volume: clip.volume, startMs: clip.startMs, endMs: clip.endMs };
+  }));
+  if (!segments.every((row): row is NonNullable<typeof row> => !!row)) return undefined;
+  const first = segments[0];
+  if (!first) return undefined;
+  const { clipId, assetId, assetHash, sourceStartMs, sourceEndMs } = first;
+  return { shotId, dialogueId, dialogueText: line.text, clipId, assetId, assetHash, characterId, voiceProfileId,
+    voiceProfileHash: hash(voiceProfile), lineStartMs: line.startMs, lineEndMs: line.endMs,
+    clipStartMs: first.startMs, clipEndMs: first.endMs, sourceStartMs, sourceEndMs,
+    ...(line.voiceSplice ? { segments: segments.map(({ startMs: _start, endMs: _end, ...row }) => row) } : {}) };
+}
+
+function durationOf(sample: SeriesVoiceSample) {
+  return sample.segments ? sample.lineEndMs - sample.lineStartMs : sample.sourceEndMs - sample.sourceStartMs;
 }
 
 const MAX_AUDITION_MS = 30_000;
@@ -134,8 +151,10 @@ export async function handleSeriesVoice(command: SeriesVoiceOperation, context: 
   if (!sample) return reject('代表片段不存在。');
   const sourceEpisode = series.episodes.find(row => row.episodeId === record.sourceEpisodeId && row.projectId === record.sourceProjectId);
   const original = sourceEpisode && await open(sourceEpisode);
-  const asset = original?.project.assets.find(row => row.id === sample.assetId && row.sha256 === sample.assetHash && row.kind === 'audio');
-  if (!original || !asset || await inspectGenesisAsset(original.root, asset) !== 'ready')
+  if (!original || !(await Promise.all((sample.segments ?? [sample]).map(async segment => {
+    const asset = original.project.assets.find(row => row.id === segment.assetId && row.sha256 === segment.assetHash && row.kind === 'audio');
+    return asset && await inspectGenesisAsset(original.root, asset) === 'ready';
+  }))).every(Boolean))
     return reject('原录音缺失或已更换版本，不会自动改用同名素材。');
   if (command.action === 'voice-locate') return ok({ source: sample, sourceEpisodeId: record.sourceEpisodeId,
     sourceProjectId: record.sourceProjectId, versionHash: record.versionHash, withdrawn: Boolean(record.withdrawal) });
@@ -159,24 +178,32 @@ export async function handleSeriesVoice(command: SeriesVoiceOperation, context: 
     const selection = playTarget ? proof?.targetRecording : sample;
     const project = playTarget ? await open(episode) : original;
     if (!selection || !project) return reject('没有可对听的原录音。');
-    const endMs = !playTarget && proof ? proof.auditionSourceEndMs : selection.sourceEndMs;
-    const durationMs = endMs - selection.sourceStartMs;
+    const durationMs = !playTarget && proof?.sameText ? Math.min(durationOf(selection), proof.targetDurationMs) : durationOf(selection);
     if (durationMs <= 0 || durationMs > MAX_AUDITION_MS) return reject('代表片段试听仅支持 30 秒以内的有效对白。');
     const service = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => project });
-    const request = { projectRoot: project.root, assetId: selection.assetId, sha256: selection.assetHash };
-    const result = await service.read(request);
-    if (!result.ok) return reject('此版本录音无法读取。');
+    const segments = selection.segments ?? [{ ...selection, volume: 1 }];
     const folder = await mkdtemp(path.join(tmpdir(), 'panda-voice-audition-'));
     try {
-      // Snapshot the already authenticated source bytes, so file replacement
-      // between identity verification and the renderer cannot change this cut.
-      const sourcePath = path.join(folder, result.mimeType === 'audio/wav' ? 'input.wav' : 'input.mp3');
+      const clips = [];
+      const received = new Map<string, string>();
+      for (const segment of segments) {
+        const startMs = selection.segments ? segment.clipStartMs - selection.lineStartMs : 0;
+        const endMs = Math.min(durationMs, startMs + segment.sourceEndMs - segment.sourceStartMs);
+        if (endMs <= startMs) continue;
+        let sourcePath = received.get(segment.assetId);
+        if (!sourcePath) {
+          const result = await service.read({ projectRoot: project.root, assetId: segment.assetId, sha256: segment.assetHash });
+          if (!result.ok) return reject('此版本录音无法读取。');
+          sourcePath = path.join(folder, String(received.size) + (result.mimeType === 'audio/wav' ? '.wav' : '.mp3'));
+          await writeFile(sourcePath, result.bytes, { flag: 'wx', mode: 0o600 });
+          received.set(segment.assetId, sourcePath);
+        }
+        clips.push({ clipId: segment.clipId, assetId: segment.assetId, role: 'dialogue' as const, sourcePath,
+          startMs, endMs, offsetMs: segment.sourceStartMs, sourceEndMs: segment.sourceStartMs + endMs - startMs, volume: segment.volume });
+      }
+      if (!clips.length) return reject('此试替范围没有可用录音。');
       const output = path.join(folder, 'audition.wav');
-      await writeFile(sourcePath, result.bytes, { flag: 'wx', mode: 0o600 });
-      await audioRenderer.renderObservationSoundtrack(buildFormalExportAudioMixPlan(durationMs, [{
-        clipId: selection.clipId, assetId: selection.assetId, role: 'dialogue', sourcePath, startMs: 0,
-        endMs: durationMs, offsetMs: selection.sourceStartMs, sourceEndMs: endMs, volume: 1,
-      }]), output, AbortSignal.timeout(15_000));
+      await audioRenderer.renderObservationSoundtrack(buildFormalExportAudioMixPlan(durationMs, clips), output, AbortSignal.timeout(15_000));
       const bytes = await readFile(output);
       if ((trial && !await resolve()) || !validateEditor() || bytes.length > durationMs * 192 + 4096)
         return reject('试听回传前版本或工作台状态已变动。');
@@ -201,7 +228,7 @@ export async function handleSeriesVoice(command: SeriesVoiceOperation, context: 
   const sameText = sample.dialogueText === line.line.text;
   const targetRecording = sameText ? await pin(target, series, episode.episodeId, record.identityId, command.shotId, command.dialogueId) : undefined;
   const targetDurationMs = line.line.endMs - line.line.startMs;
-  const durationDeltaMs = sample.sourceEndMs - sample.sourceStartMs - targetDurationMs;
+  const durationDeltaMs = durationOf(sample) - targetDurationMs;
   const recommendation: VoiceRecommendation = { kind: record.kind, version: record.version, versionHash: record.versionHash,
     pronunciation: record.pronunciation, speechHabits: record.speechHabits, director: record.director, reason: record.reason, source: sample,
     sourceEpisodeId: record.sourceEpisodeId, sourceProjectId: record.sourceProjectId, targetEpisodeId: episode.episodeId,

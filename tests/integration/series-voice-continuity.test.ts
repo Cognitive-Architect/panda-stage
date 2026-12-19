@@ -7,6 +7,7 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { applyDialogueVoiceSplice, revertDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DesktopSeriesCommandSchema, WorkbenchPerformanceCommandSchema } from '../../src/shared/desktop-automation-series-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -184,6 +185,43 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
     expect(pcm(history.bytes as Uint8Array)).toHaveLength(400 * 96);
     for (const [index, row] of [first, second, third].entries())
       expect(await readFile(path.join(row.root, 'project.json'))).toEqual(files[index]);
+
+    const middleAssets = await Promise.all([73, 91].map(async seed => {
+      const id = randomUUID(), relativePath = `assets/middle-${seed}.wav`, bytes = wave(seed);
+      await writeFile(path.join(first.root, relativePath), bytes);
+      return { id, relativePath, name: '同名替录', kind: 'audio' as const,
+        durationMs: 1000, sha256: sha(bytes), mimeType: 'audio/wav' };
+    }));
+    const sourceLine = first.selections[0]!;
+    const cut = (project: typeof first.project, index: number) => applyDialogueVoiceSplice(project, {
+      shotId: sourceLine.shotId, dialogueId: sourceLine.dialogueId, label: '只换中间一个词',
+      selected: { startMs: 200, endMs: 350 },
+      replacement: { assetId: middleAssets[index]!.id, startMs: 0, endMs: 150 },
+    }, 'fixed');
+    const spliced = cut({ ...first.project, assets: [...first.project.assets, ...middleAssets] }, 0);
+    await projects.save(first.root, spliced);
+    const spliceReview = await data(agent({ ...base, episodeId: 'ep1', action: 'voice-review', identityId: 'boss', samples: [sourceLine] }));
+    expect(spliceReview).toMatchObject({ pins: [{ segments: [
+      { clipStartMs: 100, clipEndMs: 200, sourceStartMs: 200, sourceEndMs: 300 },
+      { clipStartMs: 200, clipEndMs: 350, assetId: middleAssets[0]!.id, sourceStartMs: 0, sourceEndMs: 150 },
+      { clipStartMs: 350, clipEndMs: 500, sourceStartMs: 450, sourceEndMs: 600 },
+    ] }] });
+    await data(agent({ ...approval, episodeId: 'ep1', recordId: 'spliced-original', expectedVersion: spliceReview.versionHash, samples: [sourceLine] }));
+    run = session();
+    const splicePreview = await data(studio({ action: 'voice-audition', recordId: 'spliced-original', sampleIndex: 0 }));
+    const splicePcm = pcm(splicePreview.bytes as Uint8Array);
+    expect(splicePcm).toHaveLength(400 * 96);
+    const peakAt = (ms: number) => Math.max(...Array.from({ length: 96 }, (_, i) => Math.abs(splicePcm.readInt16LE(ms * 96 + i * 2))));
+    expect(peakAt(40)).toBeLessThan(2000);
+    expect(peakAt(180)).toBeGreaterThan(6000);
+    expect(peakAt(315)).toBeLessThan(2000);
+    const respliced = cut(revertDialogueVoiceSplice(spliced, sourceLine.shotId, sourceLine.dialogueId), 1);
+    await projects.save(first.root, respliced);
+    expect(await agent({ ...resolve, recordId: 'spliced-original' })).toMatchObject({ ok: false, message: expect.stringContaining('发生变化') });
+    expect(await data(agent({ action: 'voice-review', episodeId: 'ep1', identityId: 'boss', samples: [sourceLine] })))
+      .not.toMatchObject({ versionHash: spliceReview.versionHash });
+    expect(await data(studio({ action: 'voice-audition', recordId: 'spliced-original', sampleIndex: 0 })))
+      .toMatchObject({ durationMs: 400 });
 
     const replaced = wave(49);
     await writeFile(path.join(first.root, first.recordings[0]!.relativePath), replaced);

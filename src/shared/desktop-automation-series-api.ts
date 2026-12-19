@@ -61,7 +61,10 @@ export const SeriesVoiceRecordSchema = z.strictObject({
   ...voiceProfile, sourceEpisodeId: id, sourceProjectId: id, versionHash: voiceHash,
   pins: z.array(z.strictObject({ shotId: id, dialogueId: id, dialogueText: z.string(), characterId: id,
     clipId: id, assetId: id, assetHash: voiceHash, voiceProfileId: id, voiceProfileHash: voiceHash, lineStartMs: clock, lineEndMs: clock,
-    clipStartMs: clock, clipEndMs: clock, sourceStartMs: clock, sourceEndMs: clock })).min(1).max(8),
+    clipStartMs: clock, clipEndMs: clock, sourceStartMs: clock, sourceEndMs: clock,
+    segments: z.array(z.strictObject({ clipId: id, assetId: id, assetHash: voiceHash,
+      clipStartMs: clock, clipEndMs: clock, sourceStartMs: clock, sourceEndMs: clock,
+      volume: z.number().min(0).max(2) })).min(1).max(3).optional() })).min(1).max(8),
   approval: z.strictObject({ acceptedAt: z.iso.datetime() }),
   withdrawal: z.strictObject({ director: label, reason: label, at: z.iso.datetime() }).optional(),
 });

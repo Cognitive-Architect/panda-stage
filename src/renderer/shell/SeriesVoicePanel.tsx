@@ -128,7 +128,7 @@ export function SeriesVoicePanel({ editor, seriesId, episodeId, dirty }: {
           {record.conditions.kind === 'episode' ? record.conditions.episodeId : '系列'} [{record.conditions.story.start}, {record.conditions.story.end})</p>
         <p>读音：{record.pronunciation}。口头习惯：{record.speechHabits}。</p>
         {record.pins.map((source, index) => <div key={source.dialogueId}>
-          <span>{record.samples[index]?.label} · {source.sourceStartMs}–{source.sourceEndMs} ms</span>
+          <span>{record.samples[index]?.label} · {source.segments ? `${source.segments.length} 段 · ${source.lineEndMs - source.lineStartMs} ms` : `${source.sourceStartMs}–${source.sourceEndMs} ms`}</span>
           <Button type="button" disabled={busy} onClick={() => void perform(async () => {
             await send(editor, { ...base, action: 'voice-locate', recordId: record.recordId, sampleIndex: index });
             setAudition({ source, recordId: record.recordId, index });
