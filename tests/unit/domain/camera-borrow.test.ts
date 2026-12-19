@@ -138,10 +138,12 @@ it('refuses synthetic gaps, lost editorial sound overrides and a nonintegral spl
 });
 
 
-it('preserves an internal authored camera step when the before/cut samples share an output frame', () => {
+it.each(['manual', 'hybrid'] as const)('preserves a %s fully manual camera step when samples share an output frame', (mode) => {
   const { old, target, source, match } = cameraBorrowFixture();
   const withStep = ProjectSchema.parse({ ...old, shots: old.shots.map((shot, i) => i ? shot : { ...shot,
-    camera: { mode: 'manual', keys: [
+    camera: { mode, ...(mode === 'hybrid' && { overrides: [
+      { id: randomUUID(), startMs: 0, endMs: 1000, blendInMs: 0, blendOutMs: 0 },
+    ] }), keys: [
       { timeMs: 0, centerX: 640, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' },
       { timeMs: 500, centerX: 860, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
     ] } }) });
@@ -155,4 +157,20 @@ it('preserves an internal authored camera step when the before/cut samples share
   expect(at(cut - 1)).toBe(at(span.sourceInMs));
   expect(at(cut)).toBeGreaterThan(at(cut - 1));
   expect(at(cut + 1)).toBe(at(cut));
+});
+
+
+it('does not author pure holds while the hybrid camera is fading', () => {
+  const { old, source } = cameraBorrowFixture();
+  const fixture = ProjectSchema.parse({ ...old, shots: old.shots.map((shot, i) => i ? shot : { ...shot,
+    camera: { mode: 'hybrid', overrides: [{ id: randomUUID(), startMs: 0, endMs: 1000,
+      blendInMs: 700, blendOutMs: 0, easingIn: 'linear' }], keys: [
+      { timeMs: 0, centerX: 740, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step' },
+      { timeMs: 500, centerX: 860, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+    ] } }) });
+  const samples = cameraBorrowReference(fixture, source).segmentSamples[0];
+  const before = samples.filter(sample => sample.timeMs < 500);
+  expect(before.length).toBeGreaterThan(1);
+  expect(before.every(sample => !sample.holdToNext)).toBe(true);
+  expect(new Set(before.map(sample => sample.u)).size).toBeGreaterThan(1);
 });

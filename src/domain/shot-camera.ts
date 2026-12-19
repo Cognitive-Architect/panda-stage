@@ -67,19 +67,42 @@ export function evaluateShotCameraOverrideWeight(
   return evaluateOverrideBlend(overrides, requestedTimeMs)?.weight ?? 0;
 }
 
-function evaluateOverrideBlend(overrides: readonly ShotCameraOverride[] | undefined, requestedTimeMs: number) {
-  const timeMs = Number.isFinite(requestedTimeMs) ? requestedTimeMs : 0;
-  const active = overrides?.find((override) => timeMs >= override.startMs && timeMs < override.endMs);
-  if (!active) return undefined;
-
+function effectiveOverrideBlends(active: ShotCameraOverride) {
   const length = active.endMs - active.startMs;
 
   const rawIn = Math.max(0, active.blendInMs);
   const rawOut = Math.max(0, active.blendOutMs);
   const totalBlend = rawIn + rawOut;
   const scale = totalBlend > length ? length / totalBlend : 1;
-  const blendInMs = rawIn * scale;
-  const blendOutMs = rawOut * scale;
+  return { blendInMs: rawIn * scale, blendOutMs: rawOut * scale };
+
+}
+
+/** True only where the formal camera uses the manual pose throughout [startMs, endMs). */
+export function hasFullManualCameraCoverage(camera: Shot['camera'], startMs: number, endMs: number): boolean {
+  if (camera?.mode === 'manual') return true;
+  if (camera?.mode !== 'hybrid') return false;
+  // Override windows are ordered and nonoverlapping. Adjacent full-weight
+  // plateaus may cover a single held key without a blend in between.
+  let coveredUntil = startMs;
+  for (const override of camera.overrides ?? []) {
+    const { blendInMs, blendOutMs } = effectiveOverrideBlends(override);
+    const fullFrom = override.startMs + blendInMs;
+    const fullUntil = override.endMs - blendOutMs;
+    if (fullUntil <= coveredUntil) continue;
+    if (fullFrom > coveredUntil) return false;
+    coveredUntil = fullUntil;
+    if (coveredUntil >= endMs) return true;
+  }
+  return false;
+}
+
+function evaluateOverrideBlend(overrides: readonly ShotCameraOverride[] | undefined, requestedTimeMs: number) {
+  const timeMs = Number.isFinite(requestedTimeMs) ? requestedTimeMs : 0;
+  const active = overrides?.find((override) => timeMs >= override.startMs && timeMs < override.endMs);
+  if (!active) return undefined;
+
+  const { blendInMs, blendOutMs } = effectiveOverrideBlends(active);
 
   const weightIn = blendInMs <= 0
     ? 1

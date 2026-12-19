@@ -8,7 +8,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { ShotCameraKey } from '../models/shotCamera';
-import { prepareShotCamera } from '../shot-camera';
+import { hasFullManualCameraCoverage, prepareShotCamera } from '../shot-camera';
 import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
 import { editorialTimeForSource, placeEditorialOccurrences } from '../selectors/editorialTiming';
 import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
@@ -89,8 +89,10 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
       if (timeMs >= span.endMs) continue;
       // A pre-cut 1 ms sample can collapse into the cut's output frame.
       // Carry the genuine hold on earlier samples so it cannot become a pan.
-      const left = span.shot.camera?.mode === 'manual' ? cameraKeys.slice().reverse().find(key => key.timeMs <= ms) : undefined;
-      const holdToNext = left?.interpolationToNext === 'step' && !left.curveToNext?.bezier;
+      const previous = [...cameraKeys].reverse().find(key => key.timeMs <= ms);
+      const until = Math.min(cameraKeys.find(key => key.timeMs > ms)?.timeMs ?? span.sourceOutMs, span.sourceOutMs);
+      const holdToNext = previous?.interpolationToNext === 'step' && !previous.curveToNext?.bezier &&
+        hasFullManualCameraCoverage(span.shot.camera, ms, until);
       projected.set(timeMs, { timeMs, u: (sample?.centerX ?? saved.width / 2) / saved.width,
         v: (sample?.centerY ?? saved.height / 2) / saved.height, zoom: sample?.zoom ?? 1,
         rotationDeg: normalizedRotation(sample?.rotationDeg ?? 0), ...(holdToNext && { holdToNext: true }) });
