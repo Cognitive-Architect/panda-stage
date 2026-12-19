@@ -190,7 +190,7 @@ it('retains unrelated upper-body controls while guarding active controllers that
   });
   const upperControl = controlled(upper.partId);
   const variant = spliceReferencePhase(upperControl, picks[0]!);
-  if (!('project' in variant)) throw new Error(variant.reason);
+  if (!variant.project) throw new Error(variant.reason);
   const evaluate = (value: Project) => evaluateShotAtTime(value.shots[0]!, 250, value).layers.find(row => row.id === IDS.layerChar);
   const moved = (value: Project) => evaluate(value)?.animationValues?.find(row =>
     row.target.kind === 'character-part' && row.target.partId === upper.partId && row.property === 'transform.offsetY')?.value;

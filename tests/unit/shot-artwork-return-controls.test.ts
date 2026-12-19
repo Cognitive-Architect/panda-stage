@@ -39,7 +39,7 @@ it('opens both art versions of each selected shot without remounting or losing t
       });
     });
     await click('查找同源镜头');
-    const checkboxes = [...host.querySelectorAll('input[type=checkbox]')];
+    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('input[type=checkbox]')];
     await act(async () => checkboxes[0]!.click());
     await act(async () => checkboxes[2]!.click());
     await click('建立试演');

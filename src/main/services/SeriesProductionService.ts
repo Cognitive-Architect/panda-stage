@@ -350,7 +350,9 @@ export class SeriesProductionService {
             reviewId => director.get(cut.projectId, cut.projectRoot, reviewId));
           return { episodeId, operationId, status: data.status, eligible: data.eligible,
             units: data.units.map(row => ({ id: row.id, state: row.state,
-              shotIds: row.step?.shotIds, jobId: row.original?.jobId ?? row.output?.jobId })) };
+              ...('step' in row && { shotIds: row.step?.shotIds }),
+              jobId: ('original' in row ? row.original?.jobId : undefined) ?? ('output' in row ? row.output?.jobId : undefined),
+            })) };
         } catch { return unknown; }
       }));
       return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart } };
