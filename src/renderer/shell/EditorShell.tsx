@@ -1,4 +1,4 @@
-import { editSceneCut } from '../../domain/services/EditorialCameraCutService';
+import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
@@ -1127,7 +1127,7 @@ export function EditorShell(): React.JSX.Element {
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
-  const draftPreviewRevision = useRef<number | undefined>(undefined);
+  const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
   const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
   const actionDraftSerial = useRef(0);
@@ -2669,7 +2669,7 @@ export function EditorShell(): React.JSX.Element {
       setProductPreviewSurfaceActive(false);
     }
     draftPreviewTime.current = geometry?.startTimeMs ?? 0;
-    draftPreviewRevision.current = editorProjectStore.getSnapshot()?.revision;
+    draftSceneCutEditor.current = createPreviewSceneCutEditor(editorProjectStore);
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;
@@ -4296,15 +4296,7 @@ export function EditorShell(): React.JSX.Element {
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
               onSceneCut={productPreviewDraft && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
-                productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? edit => {
-                const live = editorProjectStore.getEditingSnapshot();
-                if (!live || live.revision !== draftPreviewRevision.current) return '当前试剪已变化，请重新打开后再写此帧。';
-                try {
-                  const result = editSceneCut(live.project, edit);
-                  editorProjectStore.updateProject(result.project, '写入摄影切点');
-                  return '已写入原画格 ' + result.sourceTimeMs + ' ms。此预览继续使用打开时版本，不重播声音。';
-                } catch (error) { return error instanceof Error ? error.message : '不能写入该机位。'; }
-              } : undefined}
+                productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? draftSceneCutEditor.current : undefined}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}

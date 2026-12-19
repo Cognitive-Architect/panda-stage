@@ -3,8 +3,10 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
-import { planSceneCuts } from '../../src/domain/services/EditorialCameraCutService';
+import { loadSceneCutComparison, planSceneCuts } from '../../src/domain/services/EditorialCameraCutService';
 import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
+import { createPreviewSceneCutEditor } from '../../src/renderer/shell/previewSceneCutEditor';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { ProductPreviewAudioSyncInput } from '../../src/renderer/shell/productPreviewAudio';
 import { sceneCameraCutFixture } from '../helpers/sceneCameraCutFixture';
 
@@ -54,4 +56,24 @@ it('switches three lenses in the same mounted native preview without changing so
     await act(async () => root.unmount());
     mount.remove(); context.mockRestore(); vi.unstubAllGlobals();
   }
+});
+
+it('allows two edits from one preview but rejects a stale edit after an unrelated project change', () => {
+  const { base, input, targetId } = sceneCameraCutFixture();
+  const plan = planSceneCuts(base, input);
+  const store = new EditorProjectStore();
+  store.open('/tmp/camera-cut-preview-edits', plan.project);
+  const editor = createPreviewSceneCutEditor(store);
+  const sequenceId = plan.sequenceIds[0];
+  expect(editor({ sequenceId, occurrenceId: targetId, atMs: 1725, angle: 'reaction', replaceSourceTimeMs: 1000 }))
+    .toContain('1125 ms');
+  expect(editor({ sequenceId, occurrenceId: targetId, atMs: 2225, angle: 'hand', replaceSourceTimeMs: 1500 }))
+    .toContain('1625 ms');
+  const cuts = loadSceneCutComparison(store.getSnapshot()!.project, sequenceId).variants[0]!.cuts;
+  expect(cuts.map(cut => [cut.sourceTimeMs, cut.angle])).toEqual([[1125, 'reaction'], [1625, 'hand']]);
+  const project = store.getSnapshot()!.project;
+  store.updateProject({ ...project, name: '外部修改' });
+  const snapshot = store.getSnapshot();
+  expect(editor({ sequenceId, occurrenceId: targetId, atMs: 2300, angle: 'wide' })).toContain('当前试剪已变化');
+  expect(store.getSnapshot()).toBe(snapshot);
 });
