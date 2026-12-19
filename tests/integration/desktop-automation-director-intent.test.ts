@@ -157,3 +157,57 @@ it('keeps real recording and camera, renders anonymous silent previews, requires
     expect((await projects.openReadOnly(root)).project.shots[0]!.timelineEvents.find(row => row.id === eventId)).toMatchObject({ startMs: 450 });
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('lets an authored second emotion switch visible native expression without shifting the action or audio', async () => {
+  const { resolveLayerVisualParts } = await import('../../src/domain/selectors/visualParts');
+  const fixture = buildBoneFixture(2);
+  const { project, layerId, characterId, partIds, shotId } = fixture;
+  const actor = adaptiveCharacterOf(project, characterId);
+  const [normal, secondA, secondB, eventId, actionId, lineId, clipId, audioId] = Array.from({ length: 8 }, randomUUID);
+  const artwork = project.assets.filter(asset => asset.kind === 'image').slice(0, 3);
+  expect(artwork).toHaveLength(3);
+  const scene = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    id: audioId, kind: 'audio', name: '固定原声', mimeType: 'audio/wav', relativePath: 'assets/fixed.wav',
+    durationMs: 2000, sha256: '9'.repeat(64),
+  }], characters: project.characters.map(row => row.id === characterId ? { ...actor,
+    defaultExpressionId: normal,
+    expressions: [normal, secondA, secondB].map((id, i) => ({ id, name: '情绪 ' + i, assetId: artwork[i]!.id })),
+    faceBinding: { targetPartId: partIds[1], replacePartIds: [], anchorRect: { x: 0, y: 0, width: 80, height: 80 },
+      placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } },
+    actions: [{ id: actionId, name: '同一个身体动作', kind: 'layered', tracks: [{ partId: partIds[0],
+      property: 'transform.offsetX', keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs: 500, value: 20, interpolationToNext: 'linear' }] }] }],
+  } : row), shots: project.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, source: {
+      kind: 'character', characterId, expressionId: normal,
+    } } : layer),
+    timelineEvents: [{ id: eventId, type: 'character-action', layerId, actionId, startMs: 400, endMs: 800 }],
+    dialogues: [{ id: lineId, speakerLayerId: layerId, characterId, voiceProfileId: actor.defaultVoiceProfileId,
+      subtitleStyleId: project.subtitleStyles[0]!.id, text: '还是原声', startMs: 0, endMs: 1500, audioClipId: clipId }],
+    audioClips: [{ id: clipId, assetId: audioId, name: '原声', role: 'dialogue', startMs: 0, endMs: 1500, offsetMs: 0, volume: 1 }],
+  }) });
+  const started = IntentRehearsalStart.parse({ kind: 'intent-start', expectedRevision: 0, shotId, dialogueId: lineId, eventId,
+    plan: { kind: 'intent', variants: Object.keys(DirectorIntentLabels).map((intent, i) => ({
+      intent, beat: { layerId, purpose: '保留前段', concealment: '', revealMs: 440,
+        curve: [{ timeMs: 440, mood: intent, intensity: 1 },
+          { timeMs: 550, mood: i === 0 ? 'shock' : 'fear', intensity: .6, expressionId: i === 0 ? secondA : secondB }] },
+    })) },
+  });
+  const rendered = (candidate: Project, time: number) => {
+    const shot = candidate.shots.find(row => row.id === shotId)!;
+    const view = evaluateShotAtTime(shot, time, candidate).layers.find(row => row.id === layerId)!;
+    return { expressionId: view.currentExpressionId,
+      assets: resolveLayerVisualParts(candidate, shot, view, time).parts.map(part => part.assetId) };
+  };
+  const two = planDirectorIntentTrials(scene, started).trials.slice(0, 2).map(trial => trial.project);
+  expect(rendered(two[0]!, 500)).toEqual(rendered(two[1]!, 500));
+  expect(rendered(two[0]!, 625)).toMatchObject({ expressionId: secondA });
+  expect(rendered(two[1]!, 625)).toMatchObject({ expressionId: secondB });
+  expect(rendered(two[0]!, 625).assets).not.toEqual(rendered(two[1]!, 625).assets);
+  expect(rendered(two[0]!, 830)).toEqual(rendered(scene, 830));
+  for (const candidate of two) {
+    expect(candidate.shots[0]!.timelineEvents.find(row => row.id === eventId)).toEqual(scene.shots[0]!.timelineEvents[0]);
+    expect(candidate.shots[0]!.audioClips).toEqual(scene.shots[0]!.audioClips);
+    expect(candidate.shots[0]!.camera).toEqual(scene.shots[0]!.camera);
+  }
+});

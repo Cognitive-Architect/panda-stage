@@ -1,3 +1,6 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
+import type { ExpressionEvent } from '../models/timeline-event';
 import type { Project } from '../models/project';
 import { isReservedLayerExpressionAsset } from './LayerService';
 import type { CharacterActionEvent } from '../models';
@@ -41,6 +44,45 @@ export function planDirectorIntentTrials(project: Project, input: IntentInput) {
       beat.curve.some((row, index) => row.timeMs + delay >= shot!.durationMs ||
         (index > 0 && row.timeMs <= beat.curve[index - 1]!.timeMs)))
       throw new Error('目的、掩饰、露馅与情绪节拍须明确绑定当前表演者和有效、递增的镜头时刻。');
+    const expressions = beat.curve.flatMap(row => row.expressionId ? [{ ...row, expressionId: row.expressionId, at: row.timeMs + delay }] : []);
+    if (expressions.length) {
+      const chosen = next.timelineEvents.find(row => row.id === event!.id && row.type === 'character-action');
+      const first = expressions[0]!.at;
+      if (!chosen || first < chosen.startMs || expressions.at(-1)!.at >= chosen.endMs ||
+          expressions.some(row => row.timeMs <= beat.revealMs || !actor!.expressions?.some(expression => expression.id === row.expressionId)) ||
+          next.timelineEvents.some(row => row.type === 'expression' && row.layerId === beat.layerId &&
+            row.startMs >= first && row.startMs < chosen.endMs) ||
+          next.dialogueAnchors?.some(row => row.target.kind === 'event' && row.target.eventId === chosen.id))
+        throw new Error('第二情绪须明确绑定这位演员的已有表情及动作范围，不覆盖已有表情或对白锚点。');
+      const visible = (candidate: typeof next, at: number) => {
+        const active = evaluateShotAtTime(candidate, at, project).layers.find(row => row.id === beat.layerId);
+        if (!active?.visible || active.opacity <= 0) return;
+        const parts = resolveLayerVisualParts(project, candidate, active, at, undefined, { omitTemporalEffects: true }).parts
+          .filter(row => row.visible !== false && row.opacity !== 0);
+        return { id: active.currentExpressionId, paint: parts.map(row => [row.assetId && (
+          project.assets.find(asset => asset.id === row.assetId)?.sha256 ?? row.assetId), row.source.kind, row.localRect]) };
+      };
+      const restore = visible(next, chosen.endMs)?.id;
+      const native: ExpressionEvent[] = [];
+      for (const row of expressions) {
+        const before = visible({ ...next, timelineEvents: [...next.timelineEvents, ...native] }, row.at);
+        const cue: ExpressionEvent = { id: crypto.randomUUID(), type: 'expression', layerId: beat.layerId,
+          expressionId: row.expressionId, startMs: row.at, endMs: row.at };
+        native.push(cue);
+        const after = visible({ ...next, timelineEvents: [...next.timelineEvents, ...native] }, row.at);
+        if (!before || after?.id !== row.expressionId || JSON.stringify(after.paint) === JSON.stringify(before.paint))
+          throw new Error('所选第二情绪在这位演员的正式画面中没有可验证的表情差异；保留原版。');
+      }
+      // Expression events persist. Restore the original face at the selected
+      // action end unless an existing native key already takes over there.
+      if (chosen.endMs < shot!.durationMs && !next.timelineEvents.some(row => row.type === 'expression' &&
+          row.layerId === beat.layerId && row.startMs === chosen.endMs)) {
+        if (!restore) throw new Error('无法核对原表情的恢复点；保留原版。');
+        native.push({ id: crypto.randomUUID(), type: 'expression', layerId: beat.layerId,
+          expressionId: restore, startMs: chosen.endMs, endMs: chosen.endMs });
+      }
+      next = { ...next, timelineEvents: [...next.timelineEvents, ...native] };
+    }
     const details = `【${title}】${actorLayer!.name} · 目的：${beat.purpose} · 掩饰：${beat.concealment || '无'} · 露馅：${beat.revealMs + delay} ms · 情绪：` +
       beat.curve.map(row => `${row.timeMs + delay} ms ${DirectorIntentLabels[row.mood]} ${Math.round(row.intensity * 100)}%`).join(' / ');
     const previous = next.storyboard?.actionPlan ?? '';

@@ -7,7 +7,7 @@ const intention = z.enum(['suspicion', 'shock', 'anger', 'fear', 'comedy']);
 export const DirectorIntentLabels = { suspicion: '怀疑', shock: '震惊', anger: '愤怒', fear: '害怕', comedy: '喜剧' } as const;
 const beat = z.strictObject({
   layerId: Id, purpose: z.string().trim().min(1).max(140), concealment: z.string().trim().max(140),
-  revealMs: clock, curve: z.array(z.strictObject({ timeMs: clock, mood: intention, intensity: z.number().min(0).max(1) })).min(1).max(8),
+  revealMs: clock, curve: z.array(z.strictObject({ timeMs: clock, mood: intention, intensity: z.number().min(0).max(1), expressionId: Id.optional() })).min(1).max(8),
 });
 const variant = z.strictObject({
   intent: intention, beat, actionId: Id.optional(), delayMs: clock.max(3000).optional(),

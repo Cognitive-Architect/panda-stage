@@ -11,7 +11,7 @@ type Reading = keyof typeof DirectorIntentLabels;
 const readings = Object.keys(DirectorIntentLabels) as Reading[];
 type Candidate = { id: string; label: string; blindLabel?: string; observation?: { saw: string; unclear: string }; changed: number };
 type InputRow = { actionId: string; purpose: string; concealment: string; delay: number; reveal: number; intensity: number;
-  second?: Reading; microKind: 'keep' | 'still' | 'slower' | 'prop'; microEvent: string; propLayerId: string; propAssetId: string };
+  second?: Reading; secondExpressionId?: string; microKind: 'keep' | 'still' | 'slower' | 'prop'; microEvent: string; propLayerId: string; propAssetId: string };
 const blank: InputRow = { actionId: '', purpose: '', concealment: '', delay: 0, reveal: 0, intensity: 1,
   microKind: 'keep', microEvent: '', propLayerId: '', propAssetId: '' };
 
@@ -47,7 +47,7 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
   function beat(reading: Reading, row: InputRow) {
     return { layerId: layer!.id, purpose: row.purpose, concealment: row.concealment, revealMs: row.reveal,
       curve: [{ timeMs: row.reveal, mood: reading, intensity: row.intensity },
-        ...(row.second && row.reveal + 100 < shot.durationMs ? [{ timeMs: row.reveal + 100, mood: row.second, intensity: row.intensity * 0.6 }] : [])] };
+        ...(row.second && row.reveal + 100 < shot.durationMs ? [{ timeMs: row.reveal + 100, mood: row.second, intensity: row.intensity * 0.6, expressionId: row.secondExpressionId || undefined }] : [])] };
   }
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
@@ -76,8 +76,12 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
                 <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
             <label>迟到反应 (ms)<input type="number" min={0} max={3000} value={row.delay} onChange={e => update(reading, { delay: Number(e.target.value) })} /></label>
             <label>露馅重音<input type="number" min={0} max={1} step={0.1} value={row.intensity} onChange={e => update(reading, { intensity: Number(e.target.value) })} /></label>
-            <label>后续混合情绪<select value={row.second ?? ''} onChange={e => update(reading, { second: e.target.value as Reading || undefined })}>
+            <label>后续混合情绪<select value={row.second ?? ''} onChange={e => update(reading, { second: e.target.value as Reading || undefined, secondExpressionId: undefined })}>
               <option value="">无</option>{readings.filter(id => id !== reading).map(id => <option key={id} value={id}>{DirectorIntentLabels[id]}</option>)}</select></label>
+            {row.second && <label>后续使用本演员表情<select value={row.secondExpressionId ?? ''}
+              onChange={e => update(reading, { secondExpressionId: e.target.value })}>
+              <option value="">只记录为导演提示</option>{actor?.expressions?.map(item =>
+                <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
             <label>微动作<select value={row.microKind} onChange={e => update(reading, { microKind: e.target.value as InputRow['microKind'] })}>
               <option value="keep">不改</option><option value="still">静住</option><option value="slower">降频</option><option value="prop">换独立道具</option>
             </select></label>
