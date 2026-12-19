@@ -1,3 +1,4 @@
+import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -1536,7 +1537,13 @@ export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.litera
     shoeAnchors: ReferenceShoeAnchorsSchema.optional(), anchors: z.array(ReferenceFootAnchorSchema).max(MAX_REFERENCE_FOOT_ANCHORS).optional() });
 // Series evidence is issued only by the saved-source service, never by generic live exports.
 const DesktopQueueSubmission = QueueSubmissionSchema.omit({ series: true });
+export const DesktopProductionFeedbackDraftSchema = z.strictObject({
+  name: z.literal('production.feedback-draft'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+  action: FeedbackDraftActionSchema,
+});
+
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  DesktopProductionFeedbackDraftSchema,
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
   z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
@@ -1682,6 +1689,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopRehearsalSchema,
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,
+  DesktopProductionFeedbackDraftSchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore'),
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),

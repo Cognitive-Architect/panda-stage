@@ -405,6 +405,24 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],
       candidateQuestion: 'Can the original result be verified without repeating the write?',
     } });
+    const privateFields = { expected: '一次看到有声结果', observed: '回执丢失，素材在 C:\\private\\file.png',
+      workaround: '核对原任务', remaining: '下次查同一回执', cause: 'environment', outcome: 'partially-resolved-in-use', issueNumber: 1894 };
+    const privateRequest = { session, operationId: args.operationId };
+    const savedDraft = await run('production.feedback-draft', { ...privateRequest, action: { kind: 'save', expectedVersion: 0, fields: privateFields } });
+    expect(savedDraft).toMatchObject({ ok: true, data: { draftOnly: true,
+      draft: { version: 1, fields: privateFields, source: { appVersion: '1.2.3', submittedRevision: 7, unitCount: 1, succeededUnitCount: 1 } } } });
+    expect(savedDraft.data.preview).not.toContain('private');
+    expect(await run('production.feedback-draft', { ...privateRequest, action: { kind: 'open' } })).toEqual(savedDraft);
+    const workbench = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+    expect(await workbench({ sender, senderFrame: mainFrame }, {
+      name: 'production.feedback-draft', ...privateRequest, action: { kind: 'open' },
+    })).toEqual(savedDraft);
+    await expect(run('production.feedback-draft', { ...privateRequest, action: { kind: 'save', expectedVersion: 0, fields: privateFields } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    await expect(run('production.feedback-draft', { ...privateRequest, session: { ...session, instanceId: 2 }, action: { kind: 'open' } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    await expect(run('production.feedback-draft', { ...privateRequest, action: { kind: 'publish' } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     const id = lost.data.recoveryTarget.jobId;
     const original = jobData.get(id)!;
     jobData.set(id, { ...original, instanceId: session.instanceId + 1, status: 'completed', outputPath: out });

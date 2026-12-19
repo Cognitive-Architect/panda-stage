@@ -1,3 +1,4 @@
+import { ProductionFeedbackDraft } from './ProductionFeedbackDraft';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { DesktopProductionComparisonWorkbenchSchema } from '../../shared/desktop-automation-api';
@@ -113,6 +114,7 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
   const [result, setResult] = useState<z.infer<typeof comparison>>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [draftEditing, setDraftEditing] = useState(false);
   const epoch = useRef(0);
   useEffect(() => () => { epoch.current++; }, []);
   const selectable = [earlier, current].every(id => z.uuid().safeParse(id.trim()).success) &&
@@ -153,12 +155,12 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
     <p>选同一工程会话的两次返工。应用只计从提交到收到回执的时间；人工补记按接到请求起算，没有记录就留空。</p>
     <div className="performance-note-row">
       <label>上次操作编号<input value={earlier} disabled={busy} onChange={e => { setEarlier(e.target.value); setEarlierNotes({}); reset(); }} /></label>
-      <label>这次操作编号<input value={current} disabled={busy} onChange={e => { setCurrent(e.target.value); setCurrentNotes({}); reset(); }} /></label>
+      <label>这次操作编号<input value={current} disabled={busy || draftEditing} onChange={e => { setCurrent(e.target.value); setCurrentNotes({}); reset(); }} /></label>
       <Button variant="secondary" disabled={busy || !selectable} onClick={() => void lookup()}>{busy ? '读取中…' : '查看对照'}</Button>
     </div>
     <details>
       <summary>批次编号和人工补记</summary>
-      <label>批次编号（旧任务可不填）<input value={generation} disabled={busy} onChange={e => { const next = e.target.value;
+      <label>批次编号（旧任务可不填）<input value={generation} disabled={busy || draftEditing} onChange={e => { const next = e.target.value;
         setGeneration(next);
         if (next.trim() !== generation.trim()) {
           setEarlierNotes({});
@@ -178,5 +180,7 @@ export function ProductionFeedbackComparison({ projectId, instanceId }: { projec
       <div className="performance-note-row"><Summary title="上次" row={result.earlier} /><Summary title="这次" row={result.current} /></div>
       {result.steps && <p>只在上次：{result.steps.onlyInEarlier.join('、') || '无'}；只在这次：{result.steps.onlyInCurrent.join('、') || '无'}</p>}
     </>}
+    <ProductionFeedbackDraft key={current.trim() + ':' + generation.trim()} projectId={projectId} instanceId={instanceId}
+      operationId={current.trim()} generation={generation.trim() || undefined} onEditingChange={setDraftEditing} />
   </details>;
 }
