@@ -49,6 +49,8 @@ export function DoorGripControl({ snapshot, shot, layer, suspended, onPreview }:
     const leaves = doorGripHands(rig);
     return leaves.length ? [{ id: row.id, label: row.name, leaves }] : [];
   });
+  const resolvedAxis = axes.some(mark => mark.id === axisId) ? axisId : axes.length === 1 ? axes[0]!.id : '';
+  const resolvedGrip = grips.some(mark => mark.id === gripId) ? gripId : grips.length === 1 ? grips[0]!.id : '';
   const hands = actors.find(row => row.id === actorId)?.leaves ?? [];
   const sources = shot.timelineEvents.flatMap(row => row.type === 'character-action' && row.layerId === actorId &&
     row.startMs <= frameTimeMs(phase.gripFrame, fps) && row.endMs >= frameTimeMs(phase.recoveryFrame, fps)
@@ -63,7 +65,7 @@ export function DoorGripControl({ snapshot, shot, layer, suspended, onPreview }:
     try {
       const { gripFrame, handoffFrame, releaseFrame, recoveryFrame } = phase;
       const plan = planDoorGrip(snapshot.project, { shotId: shot.id, doorLayerId: layer.id, actorLayerId: actorId,
-        sourceEventId: resolvedSource, handBoneId: handId, hingeMarkId: axisId, gripMarkId: gripId,
+        sourceEventId: resolvedSource, handBoneId: handId, hingeMarkId: resolvedAxis, gripMarkId: resolvedGrip,
         gripFrame, handoffFrame, releaseFrame, recoveryFrame });
       if (plan.status === 'constraint') { setError('第 ' + plan.frame + ' 帧：' + plan.message); return; }
       setStored({ snapshot, plan });
@@ -75,8 +77,8 @@ export function DoorGripControl({ snapshot, shot, layer, suspended, onPreview }:
       <Pick label="拉门角色" value={actorId} rows={actors} onSelect={id => { setActor(id); setHand(''); setSource(''); reset(); }} />
       <Pick label="手部末端" value={handId} rows={hands.map(bone => ({ id: bone.id, label: bone.name ?? bone.semanticSlot ?? '末端骨骼' }))}
         onSelect={id => { setHand(id); reset(); }} />
-      {axes.length > 1 && <Pick label="门轴" value={axisId} rows={axes.map(mark => ({ id: mark.id, label: mark.name }))} onSelect={id => { setAxis(id); reset(); }} />}
-      {grips.length > 1 && <Pick label="握点" value={gripId} rows={grips.map(mark => ({ id: mark.id, label: mark.name }))} onSelect={id => { setGrip(id); reset(); }} />}
+      {axes.length > 1 && <Pick label="门轴" value={resolvedAxis} rows={axes.map(mark => ({ id: mark.id, label: mark.name }))} onSelect={id => { setAxis(id); reset(); }} />}
+      {grips.length > 1 && <Pick label="握点" value={resolvedGrip} rows={grips.map(mark => ({ id: mark.id, label: mark.name }))} onSelect={id => { setGrip(id); reset(); }} />}
       {sources.length > 1 && <Pick label="原动作" value={resolvedSource} rows={sources} onSelect={id => { setSource(id); reset(); }} />}
       {actorId && !sources.length && <p>所选时间段需要被角色的原动作覆盖。</p>}
       <details><summary>交接时间</summary>
@@ -86,7 +88,7 @@ export function DoorGripControl({ snapshot, shot, layer, suspended, onPreview }:
           <Button variant="secondary" aria-label={label + '使用当前帧'} onClick={() => { setPhase(prev => ({ ...prev, [key]: current })); reset(); }}>用当前帧</Button>
         </div>)}
       </details>
-      <Button variant="secondary" disabled={!resolvedSource || !handId || !axisId || !gripId} onClick={inspect}>检查交接</Button>
+      <Button variant="secondary" disabled={!resolvedSource || !handId || !resolvedAxis || !resolvedGrip} onClick={inspect}>检查交接</Button>
       {plan && <>
         <span role="status">第 {plan.handoffFrame} 帧门带手 · 第 {plan.releaseFrame} 帧松手</span>
         {onPreview && <Button variant="secondary" onClick={() => { if (live()) onPreview(plan.project, frameTimeMs(plan.gripFrame, fps)); }}>原速预览交接</Button>}
