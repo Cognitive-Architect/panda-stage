@@ -590,17 +590,26 @@ it('previews a moved cue with one following sound and one locked sound, then com
   const start = { kind: 'start', expectedRevision: initial.revision, shotIds: [IDS.shot], goal: '只移接住，巴掌不动' };
   expect(run({ ...start, variants: [{ label: '越界', operations: [{ ...move, timeMs: project.shots[0]!.durationMs + 1 }, lock] }] }))
     .toMatchObject({ ok: false });
-  const plan = run({ ...start, variants: [{ label: '巴掌不动', operations: [lock, move] }] });
+  const handEdit = { name: 'audio.edit', shotId: IDS.shot, clipId: fixedId, edit: { kind: 'move', startMs: 575 } };
+  const plan = run({ ...start, variants: [
+    { label: '巴掌不动', operations: [lock, move] }, { label: '单独手挪巴掌', operations: [lock, move, handEdit] },
+  ] });
   if (!plan.ok) throw new Error(plan.message);
   const { setId } = plan.data;
-  const [row] = plan.data.candidates as { id: string }[];
-  expect(row).toMatchObject({ linkedSoundChanges: [{ clipId: followId, beforeMs: 515, afterMs: 765 }] });
+  const [row, handMoved] = plan.data.candidates as { id: string }[];
+  expect(handMoved).not.toHaveProperty('fixedSoundTimings');
+  expect(handMoved).toMatchObject({ directEdits: expect.arrayContaining([{ label: '巴掌', shotId: IDS.shot,
+    clipId: fixedId, beforeMs: 515, afterMs: 575 }]) });
+  expect(row).toMatchObject({ linkedSoundChanges: [{ clipId: followId, beforeMs: 515, afterMs: 765 }],
+    fixedSoundTimings: [{ shotId: IDS.shot, cueId, clipId: fixedId, label: '巴掌', atMs: 515 }] });
   const address = { setId, candidateId: row!.id };
   expect(run({ kind: 'preview', ...address, shotId: IDS.shot }).ok).toBe(true);
   const audioAt = (scene: Project) => scene.shots[0]!.audioClips.map(clip => [clip.id, clip.startMs]);
   expect(audioAt(shown!)).toEqual([[followId, 765], [fixedId, 515]]);
   expect(editorProjectStore.getSnapshot()).toBe(initial);
-  expect(run({ kind: 'confirm', ...address, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(run({ kind: 'confirm', ...address, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: {
+    changed: true, fixedSoundTimings: [{ shotId: IDS.shot, cueId, clipId: fixedId, atMs: 515 }],
+  } });
   const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
   expect(audioAt(saved)).toEqual([[followId, 765], [fixedId, 515]]);
   expect(saved.shots[0]!.effectCues?.[0]).toMatchObject({ id: cueId, lastDriverMs: 750, lockedAudioClipIds: [fixedId] });

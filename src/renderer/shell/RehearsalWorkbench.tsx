@@ -33,7 +33,7 @@ import { footContactObservation } from '../../domain/services/FootContactAlignme
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
-type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
 const impactLabel = ({ label, beforeMs, afterMs }: ImpactItem) =>
   beforeMs !== undefined && afterMs !== undefined && beforeMs !== afterMs ? `${label} ${beforeMs} → ${afterMs} ms` : label;
 type PickDetail = {
@@ -548,10 +548,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       <h3>{candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}</h3>
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
-        {!!candidate.followingEffects?.length && <details>
+        {Boolean(candidate.followingEffects?.length || candidate.fixedSoundTimings?.length) && <details>
           <summary>直接修改与联动</summary>
           <div>直接修改：{candidate.directEdits?.map(impactLabel).join('；') || '无'}</div>
-          <div>联动：{candidate.followingEffects.map(impactLabel).join('；')}</div>
+          <div>联动：{candidate.followingEffects?.map(impactLabel).join('；') || '无'}</div>
+          {!!candidate.fixedSoundTimings?.length && <div>时点不变：{candidate.fixedSoundTimings.map(item => `${item.label} · ${item.atMs} ms`).join('；')}</div>}
         </details>}
         <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
           const preview = await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });

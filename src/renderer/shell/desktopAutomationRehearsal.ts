@@ -203,9 +203,32 @@ function candidateImpact(before: Project, after: Project, changes: RehearsalChan
     }
     return [...rows.values()];
   };
+  const fixedSoundTimings = [];
+  for (const [shotId, oldShot] of ids) {
+    const shot = result.get(shotId);
+    if (!shot || oldShot === shot) continue;
+    for (const cue of shot.effectCues ?? []) {
+      const previous = oldShot.effectCues?.find(row => row.id === cue.id);
+      if (!previous) continue;
+      for (const clipId of cue.lockedAudioClipIds ?? []) {
+        if (previous.lastDriverMs === cue.lastDriverMs && previous.lockedAudioClipIds?.includes(clipId)) continue;
+        const prior = oldShot.audioClips.find(clip => clip.id === clipId);
+        const clip = shot.audioClips.find(row => row.id === clipId);
+        if (prior && clip && clip.startMs === prior.startMs && clip.endMs === prior.endMs) {
+          fixedSoundTimings.push({ shotId, cueId: cue.id, clipId, label: clip.name, atMs: clip.startMs });
+        }
+      }
+    }
+  }
   const followingEffects = labels(followingPaths);
   return { directPaths, followingPaths, directEdits: labels(directPaths), followingEffects,
-    linkedSoundChanges: followingEffects.filter(row => row.clipId !== undefined && row.beforeMs !== row.afterMs) };
+    linkedSoundChanges: followingEffects.filter(row => row.clipId !== undefined && row.beforeMs !== row.afterMs),
+    ...(fixedSoundTimings.length && { fixedSoundTimings }) };
+}
+
+function reportsCueImpact(candidate: Candidate) {
+  return candidate.followingPaths.length > 0 || candidate.changes.some(({ path: [, , owner] }) =>
+    owner && 'field' in owner && owner.field === 'effectCues');
 }
 
 function summary(candidate: Candidate, projectForImpact: Project) {
@@ -213,7 +236,7 @@ function summary(candidate: Candidate, projectForImpact: Project) {
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
-    ...(candidate.followingPaths.length ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
+    ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
     ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
   };
 }
@@ -1467,7 +1490,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
-          ...(candidate.followingPaths.length ? candidateImpact(current, rebased.project,
+          ...(reportsCueImpact(candidate) ? candidateImpact(current, rebased.project,
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),
