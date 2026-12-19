@@ -1243,7 +1243,7 @@ async function initialize(): Promise<void> {
       seriesProduction,
       seriesContinuity,
       seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
-      readLiveSeriesSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
           store: flaFrameSequenceService,

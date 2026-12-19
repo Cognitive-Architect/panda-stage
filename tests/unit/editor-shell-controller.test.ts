@@ -109,7 +109,7 @@ describe('EditorShell ProjectSessionController ownership', () => {
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });
 
-  it('deduplicates autosave snapshots and owns one onError source', async () => {
+  it('deduplicates autosave snapshots, waits for shared acknowledgement, and owns one onError source', async () => {
     const harness = createHarness();
     harness.store.open(
       'D:\\projects\\shell.pandastage',
@@ -119,8 +119,18 @@ describe('EditorShell ProjectSessionController ownership', () => {
 
     harness.session.activateAutosaveErrors(vi.fn());
     harness.session.activateAutosaveErrors(vi.fn());
-    await harness.session.syncAutosave(snapshot);
-    await harness.session.syncAutosave(snapshot);
+    let complete!: (response: { ok: true }) => void;
+    harness.update.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const queued = harness.session.syncAutosave(snapshot);
+    const observe = vi.fn();
+    const duplicate = harness.session.syncAutosave(snapshot).then(observe);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observe).not.toHaveBeenCalled();
+    complete({ ok: true });
+    await expect(queued).resolves.toEqual({ ok: true });
+    await duplicate;
+    await expect(harness.session.syncAutosave(snapshot)).resolves.toBeNull();
 
     expect(harness.onError).toHaveBeenCalledTimes(1);
     expect(harness.update).toHaveBeenCalledTimes(1);

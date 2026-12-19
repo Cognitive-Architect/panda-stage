@@ -251,11 +251,20 @@ export function useDesktopAutomation(state: EditorState): void {
           };
           const transport = state.readTransport?.();
           const shotId = snapshot ? shotStore.getCurrentShotId() : null;
-          bridge.respond({ requestId: request.requestId, result: { ok: true, data: { ...result.data, desktopAvailability,
+          const projectResult = { ok: true as const, data: { ...result.data, desktopAvailability,
             ...(transport ? { editor: { playback: transport.playback, previewOpen: transport.previewOpen,
               save: snapshot ? transport.save : null, shotId,
               playheadMs: shotId ? timelineUiStore.getSnapshot().currentTimeMs : null } } : {}),
-          } } });
+          } };
+          const respond = () => {
+            if (!disposed) bridge.respond({ requestId: request.requestId, result: projectResult });
+          };
+          // For an accepted durable submit, publish this exact editor revision
+          // to Main before acknowledging the scope query. This does not save it.
+          if (request.captureProductionBaseline && snapshot && state.syncAssetImport &&
+              !desktopAvailability.busy && !desktopAvailability.paused) {
+            void state.syncAssetImport(snapshot).then(respond, respond);
+          } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });
         }

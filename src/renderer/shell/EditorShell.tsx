@@ -433,12 +433,11 @@ export class EditorShellSession {
       this.pendingAdoptedRecovery?.snapshot === snapshot
         ? this.pendingAdoptedRecovery
         : null;
-    if (
-      snapshot === this.lastQueuedAutosaveSnapshot ||
-      (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null)
-    ) {
+    if (snapshot === this.lastQueuedAutosaveSnapshot) {
+      await this.autosaveUpdateQueue;
       return null;
     }
+    if (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null) return null;
     this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
     const request = {

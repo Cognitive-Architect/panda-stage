@@ -210,21 +210,23 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       }
       dependencies.set(unit.id, ancestors);
     }
-    const targetId = (write: DirectorUnitRevision) => {
+    // A root key can change interpolation throughout its track, which is the
+    // scope hashed by productionRevisionBaseline. Key time is not that scope.
+    const writeScope = (write: DirectorUnitRevision) => {
       const { shotId, target } = write;
       if (target.kind === 'shot-title') return digest([shotId, target.kind]);
       if (target.kind === 'dialogue-text') return digest([shotId, target.kind, target.dialogueId]);
-      return digest([shotId, target.kind, target.layerId, target.property, target.timeMs]);
+      return digest([shotId, target.kind, target.layerId, target.property]);
     };
     async function withoutVerifiedWrites(revision: DirectorUnitRevision, include: (id: string) => boolean) {
-      const wanted = targetId(revision);
+      const wanted = writeScope(revision);
       let baseline = project;
-      // Reverse authenticated exact-target writes on an in-memory projection
+      // Reverse authenticated writes in this baseline scope on an in-memory projection
       // only. The real current Project is never altered by restart inspection.
       for (const row of [...journal.units].reverse()) {
         if (!include(row.id)) continue;
         const write = revisions.get(row.id);
-        if (!write || targetId(write) !== wanted || row.state !== 'settled' ||
+        if (!write || writeScope(write) !== wanted || row.state !== 'settled' ||
             row.step?.status !== 'succeeded' || row.proof?.kind !== 'director' ||
             row.takeOwner !== productionRevisionTakeOwner(project, write) ||
             !await verifyProductionRecoveryProof(row.proof, baseline, receipt)) continue;

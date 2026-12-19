@@ -323,7 +323,7 @@ export async function startDesktopAutomation(options: {
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
-  readLiveSeriesSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
+  readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
   referenceFootContacts?: {
@@ -339,7 +339,7 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
-    exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveSeriesSnapshot });
+    exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveProjectSnapshot });
   const directorReviews = createDirectorReviewStore(options.userData);
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
@@ -583,7 +583,8 @@ export async function startDesktopAutomation(options: {
   // Desktop state establishes the real root; the observation service checks
   // the same revision against its synchronized Main snapshot before reading.
   function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number | undefined,
-    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }) => void) {
+    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }) => void,
+    captureProductionBaseline = false) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
     const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', 'Could not read the active Project scope.')), DESKTOP_AUTOMATION_TIMEOUT_MS);
@@ -591,7 +592,8 @@ export async function startDesktopAutomation(options: {
       onComplete: result => run(checkedProjectRoot(result, requested, revision)) });
     try {
       target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, { requestId, sessionId, deadlineMs,
-        appVersion: options.appVersion, command: { name: 'query', target: { kind: 'project' } } });
+        appVersion: options.appVersion, command: { name: 'query', target: { kind: 'project' } },
+        ...(captureProductionBaseline ? { captureProductionBaseline: true } : {}) });
     } catch {
       complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
     }
@@ -1557,13 +1559,19 @@ export async function startDesktopAutomation(options: {
                     : 'Nothing is proven eligible to continue. Check the original operation; no write was repeated.'));
                   return;
                 }
+                let recoveredSteps = evidence?.steps;
                 if (!journal && command.name === 'production.submit') {
                   if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
                     reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
                     return;
                   }
-                  const baseline = units.some(unit => 'revise' in unit)
-                    ? await savedProductionProject(scope.root, command.session.projectId) : undefined;
+                  // A disk save can still contain another take even when the
+                  // desktop request names a valid open instance and revision.
+                  const liveSnapshot = units.some(unit => 'revise' in unit)
+                    ? options.readLiveProjectSnapshot?.(scope.root) : undefined;
+                  const baseline = liveSnapshot?.project.id === command.session.projectId &&
+                    liveSnapshot.openInstanceId === command.session.instanceId &&
+                    liveSnapshot.revision === command.expectedRevision ? liveSnapshot.project : undefined;
                   journal = { version: 1, operationId, root: await productionRoot(scope.root), projectId: command.session.projectId,
                     signature: createHash('sha256').update(JSON.stringify([command.name, command.session, command.expectedRevision, command.script])).digest('hex'),
                     baseRevision: command.expectedRevision, plan: { units }, status: 'active',
@@ -1573,11 +1581,18 @@ export async function startDesktopAutomation(options: {
                       return { id: unit.id, state: 'pending', ...(baselineDigest ? { baselineDigest } : {}),
                         ...(takeOwner !== undefined ? { takeOwner } : {}) };
                     }) };
+                  for (const [index, unit] of units.entries()) {
+                    if ('revise' in unit && !journal.units[index]?.baselineDigest) {
+                      recoveredSteps ??= new Map();
+                      recoveredSteps.set(unit.id, { id: unit.id, status: 'blocked',
+                        message: 'The original editor target could not be verified. Check the target before starting a new operation for this unit.' });
+                    }
+                  }
                 }
                 if (!journal || expectedRevision === undefined) throw Error('Missing authorized production scope.');
                 journal.status = 'active';
                 const job: ProductionReceipt = { signature: journal.signature, session: command.session, revision: expectedRevision,
-                  submittedAt: performance.now(), recovery: journal, recoveredSteps: evidence?.steps };
+                  submittedAt: performance.now(), recovery: journal, recoveredSteps };
                 production.set(productionKey(operationId), job);
                 try { await recoveryStore.write(journal); }
                 catch (error) { production.delete(productionKey(operationId)); throw error; }
@@ -1590,7 +1605,8 @@ export async function startDesktopAutomation(options: {
                 recoveryReservations.delete(operationId);
               }
             })();
-          });
+          }, !journal && command.name === 'production.submit' && typeof command.script !== 'string' &&
+            'units' in command.script && command.script.units.some(unit => 'revise' in unit));
           return;
         }
         if (reserved) recoveryReservations.delete(operationId);

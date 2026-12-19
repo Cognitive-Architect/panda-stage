@@ -1621,6 +1621,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   productionSlotAliases: ProductionSlotAliasesSchema.optional(),
   productionMediaImport: z.literal(true).optional(),
   productionRecoveryRequestId: z.uuid().optional(),
+  captureProductionBaseline: z.literal(true).optional(),
   directEditOperationId: z.uuid().optional(),
   cameraBorrowReference: CameraBorrowReferenceSchema.optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
