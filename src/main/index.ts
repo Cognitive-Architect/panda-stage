@@ -28,6 +28,7 @@ import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
+import { ExportVisualCache } from './services/export-still-shot';
 import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './services/export-visual-intermediate';
 import { windowsSubtitleEnvironment } from './services/export-subtitle-environment';
 import { FileSystemService } from './services/FileSystemService';
@@ -375,10 +376,13 @@ async function initialize(): Promise<void> {
     hiddenWindowManager.invalidateVisualCache();
     visualIntermediate?.disable();
   });
+  // The observation service leases the same formal renderer. Share only its
+  // bounded, proven raster cache, never either service's job/output state.
+  const publishedVisuals = new ExportVisualCache();
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
-    (root, projectId, all) => idleRendering?.clearing(root, projectId, all));
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals);
   frameObservationJobs = createDesktopFrameObservationJobs(
-    new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter),
+    new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),

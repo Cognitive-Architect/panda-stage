@@ -292,7 +292,6 @@ export class ExportService {
   private foregroundRequest?: () => Promise<void>;
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
-  private readonly publishedVisuals = new ExportVisualCache();
   private readonly cacheBudget?: ExportCacheBudget;
   private cacheChange?: Promise<unknown>;
 
@@ -303,6 +302,7 @@ export class ExportService {
     private readonly mediaAdapter?: FullProbeMediaAdapter,
     private readonly visualIntermediate?: ExportVisualIntermediate,
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
+    private readonly publishedVisuals = new ExportVisualCache(),
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -310,7 +310,7 @@ export class ExportService {
   async manageExportCache(action: ExportCacheAction, root: string, projectId: string) {
     const budget = this.cacheBudget;
     const storage = this.visualIntermediate;
-    if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && this.activeJob)) return;
+    if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && (this.activeJob || this.foregroundOwnsRenderer))) return;
     const clear = action.kind === 'clear' && action.scope === 'all';
     if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
@@ -322,7 +322,11 @@ export class ExportService {
     };
     if (action.kind === 'inspect') return run();
     const pending = this.cacheChange = run();
-    try { return await pending; } finally { this.cacheChange = undefined; }
+    try { return await pending; }
+    finally {
+      this.cacheChange = undefined;
+      this.notifyRendererAvailable();
+    }
   }
 
   getActiveJobId(): string | null {
@@ -476,7 +480,7 @@ export class ExportService {
   }
 
   private notifyRendererAvailable(): void {
-    if (!this.reservesFrameRenderer()) void this.foregroundRequest?.();
+    if (!this.cacheChange && !this.reservesFrameRenderer()) void this.foregroundRequest?.();
   }
 
   private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
