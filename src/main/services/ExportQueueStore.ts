@@ -9,7 +9,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProjectSchema } from '../../domain';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
-import { deliveryProject } from '../../shared/export-delivery';
+import { deliveryPicture } from '../../shared/export-delivery';
 import { EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES, ExportPreparationCandidateSchema, type ExportPreparationCandidate } from '../../shared/export-preparation-types';
 import { QueueIndexSchema, type QueueIndex, type QueueSubmission } from '../../shared/export-queue';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -159,7 +159,7 @@ export class ExportQueueStore {
     // Keep the same schema order as formal preflight, even when a cut adds
     // optional fields to a dialogue already carrying a position override.
     const snapshot = request.edition ? { ...original,
-      project: ProjectSchema.parse(deliveryProject(original.project, request.edition)) } : original;
+      project: ProjectSchema.parse(deliveryPicture(original.project, request.edition)) } : original;
     await this.ensureRoot();
     if (snapshot.openInstanceId === null) throw new QueuePreparationError('PROJECT_SESSION_CHANGED');
     const files = new NodeExportPreparationFileStore(this.root);
@@ -195,7 +195,7 @@ export class ExportQueueStore {
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
         project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
             ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
-      { audioBus: request.series?.audioStem?.bus });
+      { audioBus: request.series?.audioStem?.bus, mutedRoles: request.edition?.mutedRoles });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
       }

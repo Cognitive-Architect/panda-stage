@@ -1,3 +1,4 @@
+import { DeliveryMutedRolesSchema } from './export-delivery';
 import { SeriesAudioBusSchema } from './series-audio-delivery';
 import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
@@ -427,6 +428,7 @@ export const ExportPreparationCandidateSchema = z
       .strict(),
     mediaScope: z.literal('audio-only').optional(),
     audioBus: SeriesAudioBusSchema.optional(),
+    mutedRoles: DeliveryMutedRolesSchema.optional(),
     mediaManifest: z
       .array(ExportPreparationMediaManifestEntrySchema)
       .max(EXPORT_WORKBENCH_RESOURCE_BOUNDS.maximumFrozenEntries),

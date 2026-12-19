@@ -19,7 +19,7 @@ export function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioCl
     preparedAudio: dialogue.preparedAudio ?? null, audioDurationMode: dialogue.audioDurationMode ?? null,
     subtitle: { hidden: dialogue.subtitleHidden ?? false, styleId: dialogue.subtitleStyleId,
       inheritsStyle: dialogue.subtitleStyleInherits ?? false, localStyle: dialogue.subtitleLocalStyle ?? null,
-      anchorY: dialogue.subtitleAnchorY ?? null, window: dialogue.subtitleWindow ?? null },
+      anchorY: dialogue.subtitleAnchorY ?? null, window: dialogue.subtitleWindow ?? null, revealMs: dialogue.subtitleRevealMs ?? null },
   };
 }
 
@@ -82,7 +82,7 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
     case 'subtitle':
       next = dialogues.update(project, { ...target, subtitleHidden: edit.hidden,
         ...(edit.style === 'inherit' ? { subtitleStyleInherits: true } : { subtitleStyleId: edit.style }),
-        subtitleLocalStyle: edit.localStyle, subtitleAnchorY: edit.anchorY, subtitleWindow: edit.window });
+        subtitleLocalStyle: edit.localStyle, subtitleAnchorY: edit.anchorY, subtitleWindow: edit.window, subtitleRevealMs: edit.revealMs });
       label = '修改对白字幕';
       break;
     case 'remove':

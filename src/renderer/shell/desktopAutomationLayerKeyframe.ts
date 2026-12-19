@@ -2,6 +2,7 @@ import {
   canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
+import { planOrdinaryLayerPopShake } from '../../domain/ordinary-layer-performance';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
@@ -13,6 +14,17 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   project: Project; label: string; value: Record<string, unknown>;
 } {
   const { shotId, layerId, edit } = command;
+  if (edit.kind === 'author-pop-shake') {
+    const plan = planOrdinaryLayerPopShake(project, shotId, layerId, edit);
+    const next = applyDesktopLayerKeyframe(project, { ...command, edit: { kind: 'upsert-many', keys: plan.keys } });
+    const withHold = plan.holdBeforeStart ? applyDesktopLayerKeyframe(next.project, {
+      ...command, edit: { kind: 'easing', ...plan.holdBeforeStart, curve: { kind: 'preset', easing: 'step' } },
+    }).project : next.project;
+    return { ...next, project: withHold, label: '生成图片弹入双抖演出', value: {
+      ...next.value, action: edit.kind, phases: plan.phases,
+    } };
+  }
+
   if (edit.kind === 'replace-authored' || edit.kind === 'upsert-many') {
     if (edit.kind === 'replace-authored') {
       const shot = project.shots.find(candidate => candidate.id === shotId);

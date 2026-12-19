@@ -302,6 +302,26 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20, actualOffsetMs: -frameTimeMs(20), clipId: audioClipId,
     }));
 
+    const summaryOf = (jobId: string) => run('rehearsal.frame.summary', { session, expectedRevision: revision,
+      shotId: IDS.shot, jobId, budget: { level: 'custom', maxImages: 1 } });
+    const renderingBeforeSummary = renderedTimes.length;
+    const auditedSummary = (await summaryOf(continuousId)).data;
+    expect(auditedSummary).toMatchObject({ imageReferences: 1, imageBytesReturned: 0, renderedFrames: 0, auditEvidence: {
+      candidates: expect.arrayContaining([expect.objectContaining({ candidateId: started.setId, geometryIncomplete: false,
+        soundReview: testAudio ? 'available-not-listened' : 'not-captured', findings: expect.arrayContaining([
+          expect.objectContaining({ code: 'off-canvas', evidence: 'geometry', frame: 32, layerIds: [IDS.layerChar], firstCertainInRange: true,
+            retainedFrame: true }),
+        ]) })]),
+      picture: { referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }],
+        unexamined: [], changes: [changedFrame], firstChangeCertainInRange: true },
+    } });
+    if (testAudio) expect(auditedSummary.auditEvidence.candidates[0]).toMatchObject({ soundClock: 'checked', findings: expect.arrayContaining([
+      expect.objectContaining({ code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20,
+        layerIds: [IDS.layerChar], clipId: audioClipId, retainedFrame: true }),
+    ]) });
+    expect(renderedTimes).toHaveLength(renderingBeforeSummary);
+    expect(JSON.stringify(auditedSummary)).not.toContain('.png');
+
     expect(continuous.candidates[1].alignment).toMatchObject({
       contacts: [{ markerId: landingId, shotId: IDS.shot, layerId: IDS.layerChar, source: { frame: 25, fps: 30 } }],
       alignedFrames: [{ frameIndex: 20, timeMs: frameTimeMs(20), deltaMs: 0 }, ...Array(18).fill(null)],
@@ -356,6 +376,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         ]) });
       expect(partial.candidates[1].audit.pictureEvidence).toMatchObject({
         unexamined: [{ startFrame: 23, endFrame: 23 }], changes: [changedFrame], firstChangeCertainInRange: false,
+      });
+      const partialSummary = (await summaryOf(partialId)).data;
+      expect(partialSummary.auditEvidence).toMatchObject({
+        candidates: expect.arrayContaining([expect.objectContaining({ candidateId: started.setId, geometryIncomplete: true,
+          findings: expect.arrayContaining([expect.objectContaining({ code: 'off-canvas', frame: 32, firstCertainInRange: false })]),
+        })]),
+        picture: { unexamined: [{ startFrame: 23, endFrame: 23 }], changes: [changedFrame], firstChangeCertainInRange: false },
       });
       expect(partial.candidates[0].frames[3].path).toBeNull();
       expect(partial.candidates[0].frames[4].path).toEqual(expect.any(String));
@@ -521,6 +548,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(one).toMatchObject({ imageReferences: 1, focusIncomplete: [33], groups: [{ frameIndex: 33, completeGroup: false }] });
     await expect(run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [40] })).rejects.toThrow(/连续观察范围/);
     expect(JSON.stringify(digest)).not.toContain('.png');
+    expect(digest).not.toHaveProperty('auditEvidence');
     expect(renderedTimes).toHaveLength(beforeDigest);
 
     const frameRead = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,

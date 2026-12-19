@@ -12,7 +12,6 @@ import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSplice
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
-import { applyDesktopLayerKeyframe } from './desktopAutomationLayerKeyframe';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -23,6 +22,7 @@ import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
   applyRehearsalChanges,
+  changedRehearsalLocks,
   matchesRehearsalChangeScope,
   rehearsalEventsConflict,
   rehearsalChanges,
@@ -43,11 +43,11 @@ type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
   followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; retained?: RehearsalDraft; combined?: true };
 
-type BatchRow = { id: string; label: string; operations?: Variant['operations']; cost: number; attempts: number;
+type BatchRow = { id: string; label: string; direction?: string; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
-type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']> };
+type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']>; edit: Editor['edit'] };
 
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
@@ -61,7 +61,7 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
-  batch?: { rows: BatchRow[]; signature: string; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
+  batch?: { rows: BatchRow[]; signature: string; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
@@ -115,10 +115,7 @@ function scheduleRehearsalBatchTurn() {
             action: { kind: 'batch-advance', setId: set.id, expectedRevision: set.revision, candidateIds },
           }, {
             current: live,
-            edit: (project, operation) => {
-              if (operation.name !== 'layer.keyframe') throw new Error('Only registered native keyframes may advance.');
-              return applyDesktopLayerKeyframe(project, operation).project;
-            },
+            edit: runner.edit,
             preview: () => false,
             commit: () => { throw new Error('Background rehearsal must never edit the formal Project.'); },
           });
@@ -206,9 +203,32 @@ function candidateImpact(before: Project, after: Project, changes: RehearsalChan
     }
     return [...rows.values()];
   };
+  const fixedSoundTimings = [];
+  for (const [shotId, oldShot] of ids) {
+    const shot = result.get(shotId);
+    if (!shot || oldShot === shot) continue;
+    for (const cue of shot.effectCues ?? []) {
+      const previous = oldShot.effectCues?.find(row => row.id === cue.id);
+      if (!previous) continue;
+      for (const clipId of cue.lockedAudioClipIds ?? []) {
+        if (previous.lastDriverMs === cue.lastDriverMs && previous.lockedAudioClipIds?.includes(clipId)) continue;
+        const prior = oldShot.audioClips.find(clip => clip.id === clipId);
+        const clip = shot.audioClips.find(row => row.id === clipId);
+        if (prior && clip && clip.startMs === prior.startMs && clip.endMs === prior.endMs) {
+          fixedSoundTimings.push({ shotId, cueId: cue.id, clipId, label: clip.name, atMs: clip.startMs });
+        }
+      }
+    }
+  }
   const followingEffects = labels(followingPaths);
   return { directPaths, followingPaths, directEdits: labels(directPaths), followingEffects,
-    linkedSoundChanges: followingEffects.filter(row => row.clipId !== undefined && row.beforeMs !== row.afterMs) };
+    linkedSoundChanges: followingEffects.filter(row => row.clipId !== undefined && row.beforeMs !== row.afterMs),
+    ...(fixedSoundTimings.length && { fixedSoundTimings }) };
+}
+
+function reportsCueImpact(candidate: Candidate) {
+  return candidate.followingPaths.length > 0 || candidate.changes.some(({ path: [, , owner] }) =>
+    owner && 'field' in owner && owner.field === 'effectCues');
 }
 
 function summary(candidate: Candidate, projectForImpact: Project) {
@@ -216,7 +236,7 @@ function summary(candidate: Candidate, projectForImpact: Project) {
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
-    ...(candidate.followingPaths.length ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
+    ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
     ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
   };
 }
@@ -271,6 +291,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string) {
+    if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
+      throw new Error('候选改动了导演锁定的内容。');
+    }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
     const followingPaths = changes.flatMap(change => inherited.has(pathKey(change.path)) ? [change.path] : []);
     const cost = JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256;
@@ -326,12 +349,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   function batchProgress(set: Set) {
     const rows = set.batch!.rows;
     return { setId: set.id, revision: set.revision, total: rows.length,
+      ...(set.batch!.lockedPaths && { lockedPaths: set.batch!.lockedPaths }),
       ...(set.batch!.autoStatus && { autoStatus: set.batch!.autoStatus }),
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
-  const batchRow = ({ id, label, status, attempts, error }: BatchRow) =>
-    ({ id, label, status, attempts, ...(error && { error }) });
+  const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
+    ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
@@ -595,21 +619,32 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length ||
           action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
           action.variants.some(variant => variant.operations.some(operation =>
-            operation.name !== 'layer.keyframe' || !action.shotIds.includes(operation.shotId)))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的图层关键帧。' };
+            (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
+              operation.name !== 'audio.place' && operation.name !== 'audio.edit') || !action.shotIds.includes(operation.shotId)))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '当前轻量批次只接收已声明镜头的普通图片关键帧、摄影机及音频编辑。' };
+      }
+      const { lockedPaths } = action;
+      if (lockedPaths && (pathKeys(lockedPaths).size !== lockedPaths.length ||
+          lockedPaths.some(path => {
+            const [root, shot] = path;
+            return !root || !('field' in root) || root.field !== 'shots' ||
+              !shot || !('id' in shot) || !action.shotIds.includes(shot.id) ||
+              readRehearsalValue(editor.current.project, path).value === undefined;
+          }))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '锁定路径必须唯一，并指向已声明镜头中的现有内容。' };
       }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
-      const rows: BatchRow[] = action.variants.map(({ label, operations }) => ({
-        id: crypto.randomUUID(), label, operations, cost: BATCH_ROW_COST + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
+      const rows: BatchRow[] = action.variants.map(({ label, direction, operations }) => ({
+        id: crypto.randomUUID(), label, direction, operations, cost: BATCH_ROW_COST + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature } };
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
       if (action.autoAdvance && editor.readLive) {
         set.batch!.autoStatus = 'running';
-        set.batch!.runner = { session, readLive: editor.readLive };
+        set.batch!.runner = { session, readLive: editor.readLive, edit: editor.edit };
       }
       sets.set(set.id, set);
       scheduleRehearsalBatchTurn();
@@ -683,6 +718,40 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (action.kind === 'batch-shortlist') {
+      if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
+      if (editor.current.revision !== set.revision) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
+      }
+      const limit = action.limit ?? 5;
+      const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
+      const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
+      const ready = set.batch.rows.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
+      const signatures = new Set<string>();
+      const directions = new Set<string>();
+      const firstByDirection = [], overflow = [];
+      let duplicates = 0, unchanged = 0;
+      for (const row of ready) {
+        const candidate = set.candidates.get(row.id);
+        if (!candidate?.changes.length) { unchanged++; continue; }
+        // Decide only on stored native differences; never instantiate a Project or request pixels.
+        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
+          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
+        const signature = bytesToHex(sha256(JSON.stringify(ordered)));
+        if (signatures.has(signature)) { duplicates++; continue; }
+        signatures.add(signature);
+        const entry = { id: row.id, label: row.label, version: candidate.version, ...(row.direction && { direction: row.direction }) };
+        if (!row.direction || directions.has(row.direction)) {
+          if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
+        } else {
+          directions.add(row.direction);
+          if (firstByDirection.length < limit) firstByDirection.push({ ...entry, reason:
+            row.direction && preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+        }
+      }
+      return result({ status: 'batch-shortlist', ...batchProgress(set), basis: 'declared-direction-and-exact-native-delta',
+        duplicates, unchanged, recommendations: [...firstByDirection, ...overflow].slice(0, limit) });
+    }
     if (action.kind === 'batch-status' || action.kind === 'batch-advance') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
       if (action.kind === 'batch-status') {
@@ -704,7 +773,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         row.attempts++;
         try {
           for (const operation of operations) {
-            if (operation.name !== 'layer.keyframe' || !set.base.shots.find(shot => shot.id === operation.shotId)
+            if (operation.name === 'layer.keyframe' && !set.base.shots.find(shot => shot.id === operation.shotId)
               ?.layers.some(layer => layer.id === operation.layerId && layer.source.kind === 'asset')) {
               throw new Error('此候选需要冻结镜头中的普通图片。');
             }
@@ -1404,6 +1473,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        if (set.batch?.lockedPaths) {
+          const conflicts = changedRehearsalLocks(current, rebased.project, set.batch.lockedPaths);
+          if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
+            message: '采纳会改动导演锁定的内容。' });
+        }
         if (repair) repairNativeDelta(current, rebased.project, repair.scope);
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
         if (dependencyConflicts.length) return result({
@@ -1450,7 +1524,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
-          ...(candidate.followingPaths.length ? candidateImpact(current, rebased.project,
+          ...(reportsCueImpact(candidate) ? candidateImpact(current, rebased.project,
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),

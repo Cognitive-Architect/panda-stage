@@ -8,6 +8,7 @@ import { LayerService, ProjectSchema, ShotService, type Project } from '../../sr
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { setShotCameraKey } from '../../src/domain/shot-camera';
 import { resolveProductPreviewAudios } from '../../src/renderer/shell/productPreviewAudio';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
@@ -91,13 +92,17 @@ it('extracts an unused candidate into a native preset and recipe without applyin
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
 
-it('rehearses a formal camera and an existing audio clip across two Shots without editing the formal Project before confirmation', () => {
+it.each(['start', 'start-batch', 'auto-batch'] as const)('rehearses camera and audio across two Shots before confirmation (%s)', async mode => {
+  const kind = mode === 'start' ? 'start' : 'start-batch';
   const authored = new ShotService().create(buildProject(), { name: '第二镜', durationMs: 3000 });
   const shotId = authored.shots.at(-1)!.id;
-  const assetId = randomUUID();
+  const assetId = randomUUID(), clipId = randomUUID();
   const project = ProjectSchema.parse({ ...authored, assets: [...authored.assets,
     { id: assetId, name: '脚步', kind: 'audio', relativePath: 'assets/step.wav', mimeType: 'audio/wav', durationMs: 1000,
-      metadata: { status: 'ready', warnings: [] } }] });
+      metadata: { status: 'ready', warnings: [] } }],
+    shots: authored.shots.map(shot => shot.id === IDS.shot ? { ...shot,
+      audioClips: [{ id: clipId, name: '原音效', role: 'sfx', assetId, offsetMs: 0, startMs: 0, endMs: 250, volume: 0.7 }],
+    } : shot) });
   editorProjectStore.open('camera-audio-rehearsal.pandastage', project);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const initial = editorProjectStore.getSnapshot()!;
@@ -107,17 +112,37 @@ it('rehearses a formal camera and an existing audio clip across two Shots withou
       deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
     return executeDesktopAutomation(request, candidate => { draft = candidate; return true; });
   };
-  const planned = run({ kind: 'start', expectedRevision: initial.revision, goal: '推镜后加脚步', shotIds: [IDS.shot, shotId],
+  const planId = randomUUID();
+  const plan = { kind, expectedRevision: initial.revision, goal: '推镜后加脚步', shotIds: [IDS.shot, shotId],
     variants: [{ label: '先紧后松', operations: [
       { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } },
       { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.35 } } },
+      { name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'volume', volume: 0.3 } },
       { name: 'audio.place', shotId, assetId, role: 'sfx', startMs: 500, endMs: 900 },
-    ] }] });
+    ] }] };
+  let candidateId: string;
+  const planned = kind === 'start-batch' ? run({ ...plan, planId, ...(mode === 'auto-batch' && { autoAdvance: true }) }) : run(plan);
   if (!planned.ok) throw new Error(planned.message);
   const setId = planned.data.setId;
-  const candidateId = (planned.data.candidates as Array<{ id: string }>)[0]!.id;
+  if (kind === 'start-batch') {
+    expect(run({ ...plan, planId: randomUUID(), shotIds: [IDS.shot] })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw new Error(page.message);
+    candidateId = (page.data.rows as Array<{ id: string }>)[0]!.id;
+    if (mode === 'auto-batch') {
+      expect(page.data).toMatchObject({ pending: 1, autoStatus: 'running' });
+      await vi.waitFor(() => expect(run({ kind: 'batch-status', setId })).toMatchObject({
+        ok: true, data: { ready: 1, failed: 0, autoStatus: 'completed', rows: [{ id: candidateId, status: 'ready', attempts: 1 }] },
+      }));
+    } else {
+      expect(run({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [candidateId] }))
+        .toMatchObject({ ok: true, data: { ready: 1, failed: 0, rows: [{ id: candidateId, status: 'ready', attempts: 1 }] } });
+    }
+  } else candidateId = (planned.data.candidates as Array<{ id: string }>)[0]!.id;
   expect(run({ kind: 'preview', setId, candidateId, shotId }).ok).toBe(true);
   expect(draft?.shots[0]!.camera).toMatchObject({ mode: 'manual', keys: expect.arrayContaining([expect.objectContaining({ zoom: 1.35 })]) });
+  expect(draft?.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.3 });
+  expect(initial.project.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.7 });
   const cue = draft?.shots.at(-1)?.audioClips[0];
   if (!cue) throw new Error('Expected the candidate-only audio clip.');
   expect(cue).toMatchObject({ assetId, startMs: 500, endMs: 900 });
@@ -128,6 +153,7 @@ it('rehearses a formal camera and an existing audio clip across two Shots withou
   const derivedId = (derived.data.candidate as { id: string }).id;
   expect(run({ kind: 'confirm', setId, candidateId: derivedId, expectedRevision: initial.revision }).ok).toBe(true);
   const saved = editorProjectStore.getSnapshot()!.project;
+  expect(saved.shots[0]?.audioClips[0]).toMatchObject({ id: clipId, volume: 0.3 });
   expect(saved.shots[0]!.camera).toEqual(draft?.shots[0]!.camera);
   expect(saved.shots.at(-1)!.audioClips[0]).toMatchObject({ assetId, startMs: 750, endMs: 1150 });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
@@ -539,6 +565,110 @@ it('auditions the two-frame landing follow before commit, refuses a stale lock, 
   expect(snap().project.shots[0]!.effectCues?.[0]?.audioClipIds).toEqual([clipId]);
 });
 
+it('previews a moved cue with one following sound and one locked sound, then commits once', () => {
+  const base = buildProject();
+  const assetId = randomUUID(), followId = randomUUID(), fixedId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
+  const audio = { id: assetId, name: '音效', kind: 'audio', relativePath: 'assets/cue.wav', mimeType: 'audio/wav',
+    durationMs: 1000, metadata: { status: 'ready', warnings: [] } };
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, audio], shots: base.shots.map(shot => ({
+    ...shot,
+    timelineMarkers: [{ id: markerId, name: '接住', timeMs: 500 }],
+    effectCues: [{ id: cueId, name: '接住', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [followId, fixedId] }],
+    audioClips: [followId, fixedId].map(id => ({ id, assetId, name: id === followId ? '接住' : '巴掌',
+      role: 'sfx', startMs: 515, endMs: 615, offsetMs: 0, volume: 1 })),
+  })) });
+  editorProjectStore.open('flash-cue-rehearsal.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { shown = candidate; return true; });
+  const move = { name: 'effects.marker.set', shotId: IDS.shot, markerId, title: '接住', timeMs: 750 };
+  const lock = { name: 'effects.audio.timing', shotId: IDS.shot, cueId, clipId: fixedId, mode: 'lock' };
+  const start = { kind: 'start', expectedRevision: initial.revision, shotIds: [IDS.shot], goal: '只移接住，巴掌不动' };
+  expect(run({ ...start, variants: [{ label: '越界', operations: [{ ...move, timeMs: project.shots[0]!.durationMs + 1 }, lock] }] }))
+    .toMatchObject({ ok: false });
+  const handEdit = { name: 'audio.edit', shotId: IDS.shot, clipId: fixedId, edit: { kind: 'move', startMs: 575 } };
+  const plan = run({ ...start, variants: [
+    { label: '巴掌不动', operations: [lock, move] }, { label: '单独手挪巴掌', operations: [lock, move, handEdit] },
+  ] });
+  if (!plan.ok) throw new Error(plan.message);
+  const { setId } = plan.data;
+  const [row, handMoved] = plan.data.candidates as { id: string }[];
+  expect(handMoved).not.toHaveProperty('fixedSoundTimings');
+  expect(handMoved).toMatchObject({ directEdits: expect.arrayContaining([{ label: '巴掌', shotId: IDS.shot,
+    clipId: fixedId, beforeMs: 515, afterMs: 575 }]) });
+  expect(row).toMatchObject({ linkedSoundChanges: [{ clipId: followId, beforeMs: 515, afterMs: 765 }],
+    fixedSoundTimings: [{ shotId: IDS.shot, cueId, clipId: fixedId, label: '巴掌', atMs: 515 }] });
+  const address = { setId, candidateId: row!.id };
+  expect(run({ kind: 'preview', ...address, shotId: IDS.shot }).ok).toBe(true);
+  const audioAt = (scene: Project) => scene.shots[0]!.audioClips.map(clip => [clip.id, clip.startMs]);
+  expect(audioAt(shown!)).toEqual([[followId, 765], [fixedId, 515]]);
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', ...address, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: {
+    changed: true, fixedSoundTimings: [{ shotId: IDS.shot, cueId, clipId: fixedId, atMs: 515 }],
+  } });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  expect(audioAt(saved)).toEqual([[followId, 765], [fixedId, 515]]);
+  expect(saved.shots[0]!.effectCues?.[0]).toMatchObject({ id: cueId, lastDriverMs: 750, lockedAudioClipIds: [fixedId] });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
+  run({ kind: 'release', setId });
+});
+
+it('rehearses an explicitly bound camera move and prop handoff without claiming unrelated keys', () => {
+  const markerId = randomUUID(), at = frameTimeMs(12), shifted = frameTimeMs(14);
+  const base = buildProject();
+  base.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  base.shots[0]!.timelineMarkers = [{ id: markerId, name: '接住', timeMs: at }];
+  const withParent = new LayerService().setParentKey(base, IDS.shot, IDS.layerAsset, at, IDS.layerChar);
+  const project = setShotCameraKey(setShotCameraKey(withParent, IDS.shot, 0, { zoom: 1 }), IDS.shot, at, { zoom: 1.4 });
+  editorProjectStore.open('flash-cue-compose.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { session, ...command },
+  }), candidate => { shown = candidate; return true; });
+  const rehearse = (action: object) => run({ name: 'rehearsal', action });
+  const binding = { name: 'effects.bind', shotId: IDS.shot, title: '手接道具同时推镜', driver: { kind: 'marker', id: markerId },
+    cameraKeyTimes: [at], parentKeys: [{ layerId: IDS.layerAsset, timeMs: at }] };
+  expect(run({ ...binding, cameraKeyTimes: [0], expectedRevision: initial.revision })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ ...binding, expectedRevision: initial.revision })).toMatchObject({ ok: true, data: { cue: {
+    cameraKeyTimes: [at], parentKeys: binding.parentKeys,
+  } } });
+  const saved = editorProjectStore.getSnapshot()!;
+  expect(run({ ...binding, expectedRevision: initial.revision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ ...binding, expectedRevision: saved.revision })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(saved);
+  const move = { name: 'effects.marker.set', shotId: IDS.shot, markerId, title: '接住', timeMs: shifted };
+  const trial = rehearse({ kind: 'start', expectedRevision: saved.revision, shotIds: [IDS.shot], goal: '联动已编辑的交接和运镜',
+    variants: [{ label: '接住推镜', operations: [move] }] });
+  if (!trial.ok) throw new Error(trial.message);
+  const { setId } = trial.data;
+  const [row] = trial.data.candidates as { id: string }[];
+  const address = { setId, candidateId: row!.id };
+  expect(rehearse({ kind: 'preview', ...address, shotId: IDS.shot }).ok).toBe(true);
+  expect(shown?.shots[0]?.effectCues?.[0]).toMatchObject({ cameraKeyTimes: [shifted],
+    parentKeys: [{ layerId: IDS.layerAsset, timeMs: shifted }] });
+  expect(editorProjectStore.getSnapshot()).toBe(saved);
+  expect(rehearse({ kind: 'confirm', ...address, expectedRevision: saved.revision })).toMatchObject({ ok: true, data: { changed: true } });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.camera?.keys.map(key => [key.timeMs, key.zoom])).toEqual([[0, 1], [shifted, 1.4]]);
+  expect(shot.layers.find(layer => layer.id === IDS.layerAsset)?.parentKeys).toMatchObject([{ timeMs: shifted, parentLayerId: IDS.layerChar }]);
+  expect(shot.effectCues?.[0]).toMatchObject({ cameraKeyTimes: [shifted],
+    parentKeys: [{ layerId: IDS.layerAsset, timeMs: shifted }] });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(saved.project);
+  rehearse({ kind: 'release', setId });
+});
+
 it('prepares 100 ordinary-image variations in one bounded set and resolves only requested rows', () => {
   const project = buildProject();
   const secondLayerId = randomUUID();
@@ -611,6 +741,85 @@ it('prepares 100 ordinary-image variations in one bounded set and resolves only 
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+  run({ kind: 'release', setId: planId });
+});
+
+it('shortlists prepared batch directions without rendering, repeating an exact edit or discarding other rows', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-batch-shortlist.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw new Error('Shortlisting must not render.'); });
+  const setId = randomUUID(), expectedRevision = initial.revision;
+  const variant = (label: string, direction: string | undefined, value: number, layerId: string = IDS.layerAsset) => ({ label, direction, operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': value } },
+  }] });
+  expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '五种表演方向', shotIds: [IDS.shot],
+    variants: [variant('未标方向', undefined, 5), variant('横向重复未标', undefined, 10), variant('横一', '横移', 10), variant('换名不换戏', '另名', 10), variant('横二', '横移', 20),
+      variant('纵向节奏', '停顿', 30), variant('无法准备', '失败版', 40, randomUUID()), variant('未准备', '待生成', 50)] }))
+    .toMatchObject({ ok: true, data: { pending: 8 } });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw new Error(page.message);
+  const [untagged, untaggedDuplicate, first, duplicate, alternate, pause, failed] = (page.data.rows as { id: string }[]).map(row => row.id);
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [untagged, untaggedDuplicate, first, duplicate, alternate, pause, failed] }))
+    .toMatchObject({ ok: true, data: { ready: 6, failed: 1, pending: 1 } });
+  const select = { kind: 'batch-shortlist', setId, preferredDirections: ['停顿'] };
+  expect(run({ ...select, limit: 2 })).toMatchObject({ ok: true, data: {
+    basis: 'declared-direction-and-exact-native-delta', ready: 6, duplicates: 2, failed: 1, pending: 1,
+    recommendations: [
+      { id: pause, direction: '停顿', reason: 'preferred-direction' }, { id: first, direction: '横移', reason: 'distinct-direction' },
+    ],
+  } });
+  expect(run({ ...select, limit: 4 })).toMatchObject({ ok: true, data: {
+    recommendations: [{ id: pause }, { id: first }, { id: alternate, reason: 'remaining-unique' }, { id: untagged, reason: 'remaining-unique' }],
+  } });
+  expect(run({ kind: 'batch-status', setId })).toMatchObject({ ok: true, data: { ready: 6, failed: 1, pending: 1 } });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  run({ kind: 'release', setId });
+});
+
+it('keeps director-locked paths unchanged across batch generation, derivation and application', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-locked-batch.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let shown: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { shown = candidate; return true; });
+  const planId = randomUUID(), expectedRevision = initial.revision;
+  const layerPath = [{ field: 'shots' }, { id: IDS.shot }, { field: 'layers' }, { id: IDS.layerAsset }];
+  const otherLayerId = randomUUID();
+  const edit = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 30 } } };
+  const camera = { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } };
+  const plan = { kind: 'start-batch', planId, expectedRevision, goal: '锁前景图，允许改镜头',
+    shotIds: [IDS.shot], lockedPaths: [layerPath], variants: [
+      { label: '非法改锁定图', operations: [edit] }, { label: '合法改镜头', operations: [camera] },
+    ] };
+  expect(run({ ...plan, planId: randomUUID(), lockedPaths: [[...layerPath.slice(0, -1), { id: otherLayerId }]] }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run(plan)).toMatchObject({ ok: true, data: { lockedPaths: [layerPath], pending: 2 } });
+  const page = run({ kind: 'batch-status', setId: planId });
+  if (!page.ok) throw new Error(page.message);
+  const [locked, allowed] = page.data.rows as { id: string }[];
+  expect(run({ kind: 'batch-advance', setId: planId, expectedRevision, candidateIds: [locked!.id, allowed!.id] }))
+    .toMatchObject({ ok: true, data: { ready: 1, failed: 1, rows: [
+      { id: locked!.id, status: 'failed', error: expect.stringContaining('锁定') }, { id: allowed!.id, status: 'ready' },
+    ] } });
+  expect(run({ kind: 'derive', setId: planId, candidateId: allowed!.id, variant: { label: '仍不能改锁定图', operations: [edit] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('锁定') });
+  expect(run({ kind: 'preview', setId: planId, candidateId: allowed!.id, shotId: IDS.shot }).ok).toBe(true);
+  expect(shown?.shots[0]?.camera?.mode).toBe('manual');
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  expect(run({ kind: 'confirm', setId: planId, candidateId: allowed!.id, expectedRevision }).ok).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]?.layers).toEqual(initial.project.shots[0]?.layers);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   run({ kind: 'release', setId: planId });
 });
 

@@ -125,11 +125,20 @@ export interface RehearsalObservationControlsProps {
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output, followTargets, adjacentShots, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
+  const [format, setFormat] = useState<'default' | '720p'>('default');
+  const [cropWidth, setCropWidth] = useState<number>();
+  const [cropHeight, setCropHeight] = useState<number>();
+  const output = format === '720p' ? { width: 1280, height: 720 } : defaultOutput;
+  const followWidth = cropWidth ?? Math.max(2, Math.round(output.width * .38));
+  const followHeight = cropHeight ?? Math.max(2, Math.round(output.height * .42));
+  const followInvalid = Boolean(followTargets?.length && (!Number.isInteger(followWidth) || followWidth < 2 || followWidth > output.width ||
+    !Number.isInteger(followHeight) || followHeight < 2 || followHeight > output.height));
+
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
   const requestOrder = useRef(0);
@@ -259,15 +268,12 @@ export function RehearsalObservationControls({
   }
 
   const selectedCandidates = [setId, ...chosen.map(candidate => candidate.id)];
-  const follow = followTargets?.length ? {
-    width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)),
-    targets: followTargets,
-  } : undefined;
+  const follow = followTargets?.length && !followInvalid ? { width: followWidth, height: followHeight, targets: followTargets } : undefined;
   const alignFootContactLayerId = contactLayers?.some(layer => layer.id === contactLayerId) ? contactLayerId : undefined;
   const priorRange = acceptedAction?.continuous;
   const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
   const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
-  const canReuseGroup = Boolean(receipt && !running && !invalid && chosen.length && acceptedAction?.shotId === shotId &&
+  const canReuseGroup = Boolean(receipt && !running && !invalid && !followInvalid && chosen.length && acceptedAction?.shotId === shotId &&
     priorRange && !priorRange.audit && overlapStart <= overlapEnd &&
     acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
     priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
@@ -279,7 +285,7 @@ export function RehearsalObservationControls({
       selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
 
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
-    if ((reuseOf && expired) || (!context && (invalid || (!audit && !chosen.length)))) return;
+    if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
     if (to < from) return;
@@ -367,7 +373,7 @@ export function RehearsalObservationControls({
         onChange={event => setContactLayerId(event.target.value)}><option value="">不对齐</option>
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
-      <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid}>连续对照</Button>
+      <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid || followInvalid}>连续对照</Button>
       {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
         复用原组画格
       </Button>}
@@ -395,6 +401,24 @@ export function RehearsalObservationControls({
       {adjacentShots?.next && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
     </div>
+    <details><summary>观察画面设置</summary>
+      <div className="rehearsal-continuous-controls">
+        <label>原景分辨率 <select value={format} disabled={busy}
+          onChange={event => setFormat(z.enum(['default', '720p']).parse(event.currentTarget.value))}>
+          <option value="default">{defaultOutput.width}×{defaultOutput.height}（默认）</option>
+          <option value="720p">1280×720</option>
+        </select></label>
+        {!!followTargets?.length && <>
+          <label>跟拍框宽 <input type="number" min={2} max={output.width} disabled={busy}
+            value={Number.isNaN(followWidth) ? '' : followWidth} onChange={event => setCropWidth(event.currentTarget.valueAsNumber)} /></label>
+          <label>跟拍框高 <input type="number" min={2} max={output.height} disabled={busy}
+            value={Number.isNaN(followHeight) ? '' : followHeight} onChange={event => setCropHeight(event.currentTarget.valueAsNumber)} /></label>
+          {(cropWidth !== undefined || cropHeight !== undefined) && <Button variant="secondary" disabled={busy}
+            onClick={() => { setCropWidth(undefined); setCropHeight(undefined); }}>跟拍框恢复默认</Button>}
+        </>}
+      </div>
+      {followInvalid && <span role="alert">跟拍框须在原景尺寸内，宽高至少 2 像素。</span>}
+    </details>
     {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
       {shownPreview.rows.map(row => <figure key={row.id}>
@@ -447,7 +471,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || noteInvalid || pictureInvalid ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>

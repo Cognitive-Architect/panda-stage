@@ -8,6 +8,8 @@ import type { FrozenExportInput } from '../../src/main/services/ExportPreparatio
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { matchSegmentSlots, planShotSegments, segmentSchedule } from '../../src/main/services/export-independent-mp4';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
@@ -42,6 +44,8 @@ it('shares pictures with a muted copy without ignoring speech timing, captions o
   const project = sample();
   const shot = project.shots[0]!;
   const assetId = randomUUID();
+  project.assets.push({ id: assetId, kind: 'audio', name: '问候', relativePath: 'voice.wav', mimeType: 'audio/wav',
+    durationMs: 1200, sha256: 'e'.repeat(64) });
   const clip = { id: randomUUID(), name: '问候', assetId, role: 'dialogue' as const, startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
   shot.audioClips = [clip];
   shot.dialogues[0]!.audioClipId = clip.id;
@@ -65,6 +69,50 @@ it('shares pictures with a muted copy without ignoring speech timing, captions o
   expect((await keys(candidate(false, 1280)))[0]).not.toBe(baseline[0]);
   shot.dialogues[0]!.text = '改字幕';
   expect((await keys(candidate(false)))[0]).not.toBe(baseline[0]);
+});
+
+it('separates cached pictures if the formal splice performance stops at zero clip gain', async () => {
+  const project = sample();
+  const [assetId, replacementId] = [randomUUID(), randomUUID()];
+  project.assets.push(...[assetId, replacementId].map((id, index) => ({
+    id, kind: 'audio' as const, name: '录音 ' + index, relativePath: index + '.wav',
+    mimeType: 'audio/wav', durationMs: 1200, sha256: (index ? 'd' : 'c').repeat(64),
+  })));
+  project.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
+  const shot = project.shots[0]!;
+  const dialogue = shot.dialogues[0]!;
+  const clip = { id: randomUUID(), name: '问候', assetId, role: 'dialogue' as const,
+    startMs: 0, endMs: 1200, offsetMs: 0, volume: 1 };
+  shot.audioClips = [clip];
+  dialogue.audioClipId = clip.id;
+  delete dialogue.autoSpeechDisabled;
+  const spliced = applyDialogueVoiceSplice(ProjectSchema.parse(project), {
+    shotId: shot.id, dialogueId: dialogue.id, label: '补录',
+    selected: { startMs: 300, endMs: 500 }, replacement: { assetId: replacementId, startMs: 100, endMs: 300 },
+  }, 'fixed');
+  const replacementClipId = spliced.shots[0]!.dialogues[0]!.voiceSplice!.replacementClipId;
+  const adjustGain = (volume: number) => {
+    const edited = structuredClone(spliced);
+    edited.shots[0]!.audioClips.find(clip => clip.id === replacementClipId)!.volume = volume;
+    return ProjectSchema.parse(edited);
+  };
+  const muted = adjustGain(0), quieter = adjustGain(0.2);
+  const mouth = (doc: Project) => evaluateExportShotAtTime(doc, doc.shots[0]!, 310)
+    .layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId;
+  expect(mouth(spliced)).toBe(IDS.assetChar2);
+  expect(mouth(quieter)).toBe(IDS.assetChar2);
+  expect(mouth(muted)).not.toBe(IDS.assetChar2);
+  const key = (project: Project) => {
+    const candidate = { project, projectId: project.id, projectRoot: '/example', dirtyAtCapture: false, cameraMode: 'static',
+      mediaManifest: project.assets.map(asset => ({ assetId: asset.id, kind: asset.kind, mimeType: asset.mimeType, sha256: 'a'.repeat(64) })),
+      renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
+    } as FrozenExportInput['candidate'];
+    const visual = visualManifest(candidate, project.shots, 'fonts');
+    if (visual.reason) throw new Error(visual.reason);
+    return frameCheckpointIdentity(candidate, visual, 'gpu', 'rgba', true);
+  };
+  expect(key(quieter)).toBe(key(spliced));
+  expect(key(muted)).not.toBe(key(spliced));
 });
 
 it('renders approved shots first in the background, retaining authored clocks, layout and reuse keys', async () => {

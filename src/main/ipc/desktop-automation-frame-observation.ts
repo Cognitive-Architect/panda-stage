@@ -483,9 +483,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     });
   }
 
-  function enqueueRender(owner: RenderRequest, start: () => Promise<void>): Promise<void> {
+  function enqueueRender(owner: RenderRequest, start: () => Promise<void>, position = -1): Promise<void> {
     return new Promise(resolve => {
-      waiting.set(owner, { start, resolve });
+      if (position >= 0 && position < waiting.size) {
+        // A validated replacement inherits the old waiting position without
+        // interrupting an active renderer or overtaking earlier requests.
+        const entries = [...waiting];
+        entries.splice(position, 0, [owner, { start, resolve }]);
+        waiting.clear();
+        for (const [request, entry] of entries) waiting.set(request, entry);
+      } else waiting.set(owner, { start, resolve });
       drainRenderQueue();
     });
   }
@@ -613,16 +620,33 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true };
   };
+  type RetainedContinuousFrames = ReturnType<typeof retainedContinuousFrames>;
+  const retainedAuditPicture = (batch: Batch, retained: ReadonlyMap<string, RetainedContinuousFrames>) => {
+    const rule = batch.audit?.rules.pictureComparison;
+    if (!rule || !batch.picturePairs || !batch.continuousFrames) return;
+    const a = retained.get(rule.referenceId), b = retained.get(rule.candidateId);
+    return summarizeRehearsalPixelPairs(rule, batch.continuousFrames, batch.picturePairs,
+      frame => Boolean(a?.has(frame) && b?.has(frame)));
+  };
+  const auditContinuousLane = (batch: Batch, id: string, available: RetainedContinuousFrames, soundtrack: boolean) => {
+    const continuous = batch.continuousRows?.get(id);
+    if (!batch.audit || !batch.continuousFrames || continuous?.finalShotFrame === undefined) return;
+    const samples: AuditSample[] = [...available].map(([frameIndex, { frame }]) => ({
+      frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
+      layerIds: frame.state.layers.map(layer => layer.layerId),
+      truncated: frame.state.truncated || frame.anomalies.length >= 24,
+      support: frame.auditSupportPoint,
+    }));
+    return rehearsalAuditReport({
+      shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames, finalShotFrame: continuous.finalShotFrame,
+      samples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) },
+      audioClock: continuous.auditAudio, soundtrack, noteSources: continuous.noteSources,
+    });
+  };
   const describeBatch = (batch: Batch, gui = false) => {
-    const pictureRule = batch.audit?.rules.pictureComparison;
-    const pictureRows = pictureRule && batch.picturePairs && batch.continuousFrames && (() => {
-      const a = retainedContinuousFrames(batch, pictureRule.referenceId);
-      const b = retainedContinuousFrames(batch, pictureRule.candidateId);
-      return summarizeRehearsalPixelPairs(pictureRule, batch.continuousFrames!, batch.picturePairs!,
-        frame => a.has(frame) && b.has(frame));
-    })();
     const retained = new Map(batch.continuousRows && batch.assessment.map(row =>
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
+    const pictureRows = retainedAuditPicture(batch, retained);
     const prefix = verifiedPrefix(batch, retained);
     let priorityFramesReady = true;
     const description = {
@@ -649,12 +673,6 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const continuous = batch.continuousRows?.get(id);
       if (continuous) {
         const available = retained.get(id)!;
-        const auditedSamples: AuditSample[] = batch.audit ? [...available].map(([frameIndex, { frame }]) => ({
-          frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
-          layerIds: frame.state.layers.map(layer => layer.layerId),
-          truncated: frame.state.truncated || frame.anomalies.length >= 24,
-          support: frame.auditSupportPoint,
-        })) : [];
         if (batch.priorityFrames?.some(frame => !available.has(frame))) priorityFramesReady = false;
         const missing: { startFrame: number; endFrame: number }[] = [];
         const frames = batch.continuousFrames!.map((frameIndex, offset) => {
@@ -675,11 +693,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return { contacts: continuous.contacts, ...alignFootContacts(reference, continuous.contacts,
             batch.continuousFrames!.map(frame => frameTimeMs(frame, batch.fps!)), [...available.keys()].filter(frame => frame !== null), batch.fps!) };
         })();
-        const audit = batch.audit && continuous.finalShotFrame !== undefined ? rehearsalAuditReport({
-          shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames!, finalShotFrame: continuous.finalShotFrame,
-          samples: auditedSamples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) },
-          audioClock: continuous.auditAudio, soundtrack: !!audioPath, noteSources: continuous.noteSources,
-        }) : undefined;
+        const audit = auditContinuousLane(batch, id, available, !!audioPath);
         return { id, version, label, ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
           ...(!gui && { frames }), missing, totalFrames: frames.length, completedFrames: available.size,
           ...(continuous.borrowedFrames && { reusedFrames: [...available].filter(([index, { job }]) =>
@@ -1181,6 +1195,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
       }
     }
+    const replacementPosition = replaced ? [...waiting.keys()].indexOf(replaced) : -1;
     if (replaced && cancelWaiting(replaced)) {
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaced.id;
@@ -1189,7 +1204,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     batch.completion = geometryOnly ? runCandidates(baseline) : enqueueRender(batch, async () => {
       activeBatch = batch;
       await runCandidates(baseline);
-    });
+    }, replacementPosition);
 
     async function runCandidates(frozenBaseline: Snapshot) {
       const workspace = makePreparation(budget, batch.frozenMedia);
@@ -1656,21 +1671,27 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const limit = budget.level === 'custom' ? budget.maxImages :
         { minimal: 4, economy: 6, balanced: 8, detailed: 24 }[budget.level];
       const lanes = batch.assessment.map(row => ({ id: row.id, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
+      const picture = retainedAuditPicture(batch, new Map(lanes.map(lane => [lane.id, lane.frames])));
+      const findingsPerLane = 6;
+      const auditedLanes = batch.audit ? lanes.flatMap(lane => {
+        const track = batch.continuousRows?.get(lane.id)?.soundtrack;
+        const audit = auditContinuousLane(batch, lane.id, lane.frames,
+          Boolean(!batch.invalidated && track && verifiedFrameReader(track.owner)(track.path)));
+        if (!audit) return [];
+        const findings = audit.findings.slice(0, findingsPerLane).map(finding => ({
+          ...finding, retainedFrame: lane.frames.has(finding.frame),
+        }));
+        return [{ candidateId: lane.id, geometryIncomplete: audit.geometryIncomplete,
+          supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
+          findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
+      }) : [];
+
       type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'evaluation-signal' | 'boundary' | 'sample';
       const order = new Map<number, Reason>();
       const nominate = (frame: number, reason: Reason) => { if (!order.has(frame)) order.set(frame, reason); };
       focusFrames.forEach(frame => nominate(frame, 'focus'));
       batch.priorityFrames?.forEach(frame => nominate(frame, 'priority'));
-      const pair = batch.audit?.rules.pictureComparison;
-      if (pair && batch.picturePairs) {
-        const left = lanes.find(lane => lane.id === pair.referenceId);
-        const right = lanes.find(lane => lane.id === pair.candidateId);
-        for (const frame of frames) {
-          if (left?.frames.has(frame) && right?.frames.has(frame) && batch.picturePairs.rows.get(frame)) {
-            nominate(frame, 'recorded-pixel-change');
-          }
-        }
-      }
+      picture?.changes.forEach(row => nominate(row.frame, 'recorded-pixel-change'));
       for (const frame of frames) {
         if (lanes.some(lane => lane.frames.get(frame)?.frame.anomalies.length)) nominate(frame, 'evaluation-signal');
       }
@@ -1713,6 +1734,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok({ jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
         imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
         scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
+        ...(batch.audit && { auditEvidence: { candidates: auditedLanes, picture } }),
         candidates: lanes.map(lane => ({
           id: lane.id, label: lane.label,
           available: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame))),

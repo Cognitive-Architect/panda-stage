@@ -88,21 +88,30 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
 <label>速度 <select id="speed"><option value="1">原速</option><option value=".5">半速</option><option value=".25">四分之一</option></select></label>
-<label><input type="checkbox" id="loop">循环</label>
+<label><input type="checkbox" id="loop">循环</label><span id="loop-range" hidden>
+<button id="mark-loop-start" type="button">设起点</button><button id="mark-loop-end" type="button">设终点</button>
+<button id="clear-loop-range" type="button">全段</button> <output id="loop-frames" aria-label="循环范围"></output></span>
 <label>同期声 <select id="listen"></select></label><span id="audio-status" role="status"></span><audio id="audio" preload="metadata"></audio>
 <label>位置 <input id="seek" type="range" min="0" value="0"></label><output id="frame"></output>
-<label><input type="checkbox" id="full">只看原景</label></header><main id="lanes"></main>
+<label><input type="checkbox" id="full">只看原景</label>
+<label id="overlay-control" hidden>同帧叠加 <select id="overlay"><option value="">关闭</option></select></label></header>
+<section id="overlay-pane" hidden aria-label="同帧叠加"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
+<main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
 const byId=id=>document.getElementById(id);
 const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full');
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
+const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=byId('overlay-picture'), overlayStatus=byId('overlay-status');
+const loop=byId('loop'), loopRange=byId('loop-range'), loopFrames=byId('loop-frames');
+byId('overlay-control').hidden=candidates.length<2;
 byId('clock-mode').hidden=!candidates.some(candidate=>candidate.alignment?.alignedFrames.some(Boolean));
 const alignedView=()=>viewClock.value==='aligned';
 if(reference?.aligned.some(Boolean))byId('clock-mode').hidden=false;
 const create=tag=>document.createElement(tag);
 for(const [i,candidate] of candidates.entries()){
   const option=create('option');option.textContent=candidate.label;option.value=String(i);listen.append(option);
+  if(i>0){const pair=create('option');pair.textContent=candidates[0].label+' / '+candidate.label;pair.value=String(i);overlay.append(pair);}
 }
 const silentOption=create('option');silentOption.value='mute';silentOption.textContent='静音';listen.append(silentOption);
 const referenceSection=reference?create('section'):null, referenceCanvas=reference?create('canvas'):null;
@@ -155,6 +164,12 @@ const columns=candidates.map(candidate=>{
 });
 const length=columns[0]?.frames.length??0;
 seek.max=String(Math.max(0,length-1));
+let loopStart=0, loopEnd=Math.max(0,length-1);
+const lastFrame=()=>loop.checked?loopEnd:length-1;
+function renderLoop(){
+  loopRange.hidden=!loop.checked||!length;
+  if(!loopRange.hidden)loopFrames.textContent='F'+columns[0].frames[loopStart].frameIndex+'–F'+columns[0].frames[loopEnd].frameIndex;
+}
 let index=0, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
@@ -179,6 +194,27 @@ function renderReference(){
   referenceStatus.textContent=(alignedView()&&!match?'未配对 · ':'')+(frame?'原 F'+frame.frameIndex+' · '+frame.sourceTimeMs.toFixed(1)+' ms'+
     (match?' · '+(match.deltaMs>=0?'+':'')+match.deltaMs+' ms':''):'参考原帧不可用');
 }
+function renderOverlay(){
+  overlayPane.hidden=!overlay.value;
+  if(overlayPane.hidden)return;
+  const a=columns[0]?.frames[index], b=columns[Number(overlay.value)]?.frames[index];
+  const first=a?.image, second=b?.image;
+  const unavailable=alignedView()?'切回真实时间可叠加同一帧。':
+    !a?.src||!b?.src||a.frameIndex!==b.frameIndex?'缺少同帧原景，不能叠加。':
+    !first?.complete||!second?.complete||!first.naturalWidth||!first.naturalHeight||!second.naturalWidth||!second.naturalHeight
+      ?'正在读取画格或画格不可用。':
+    first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight?'原景尺寸不同，不能叠加。':'';
+  overlayPicture.hidden=!!unavailable;overlayStatus.hidden=!unavailable;overlayStatus.textContent=unavailable;
+  if(unavailable)return;
+  const width=first.naturalWidth,height=first.naturalHeight;
+  if(overlayPicture.width!==width)overlayPicture.width=width;
+  if(overlayPicture.height!==height)overlayPicture.height=height;
+  const context=overlayPicture.getContext('2d');
+  context.clearRect(0,0,width,height);
+  context.drawImage(first,0,0);
+  context.globalAlpha=.5;
+  try{context.drawImage(second,0,0);}finally{context.globalAlpha=1;}
+}
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
@@ -190,7 +226,7 @@ function render(){
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if((wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&byId('loop').checked&&index>=length-2&&position<2)){
+      if((wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
     }
@@ -202,6 +238,7 @@ function render(){
       '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(available?'':' · '+status.textContent);
     if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
   }
+  renderOverlay();
 }
 function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
@@ -286,10 +323,15 @@ function tick(now,epoch){
   if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
     start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
   }
-  if(offset>=length&&!byId('loop').checked){move(length-1);return;}
-  const next=offset%length;
+  if(offset>=length&&!loop.checked){move(length-1);return;}
+  const wrapped=loop.checked&&offset>loopEnd;
+  // Restart audible playback at the marked entry, even after a late refresh.
+  // Only the silent clock can carry the remaining fraction into the next lap.
+  const next=loop.checked
+    ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
+    : offset;
   if(next!==index){index=next;render();}
-  if(offset>=length){
+  if(wrapped){
     if(audible){syncAudio();return;}
     // Subtract whole laps without losing the fractional part of this refresh.
     start-=offset-next;
@@ -298,15 +340,36 @@ function tick(now,epoch){
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
-  if(index===length-1)index=0;
+  if(loop.checked ? index<loopStart||index>=lastFrame() : index===lastFrame())index=loop.checked?loopStart:0;
   playing=true;play.textContent='暂停';render();syncAudio();
 };
+function setLoopBoundary(edge){
+  if(!loop.checked||!length)return;
+  const position=pendingSeek??index;
+  if(edge==='start'){
+    loopStart=position;
+    if(loopStart>loopEnd)loopEnd=length-1;
+  }else if(edge==='end'){
+    loopEnd=position;
+    if(loopEnd<loopStart)loopStart=0;
+  }else{loopStart=0;loopEnd=length-1;}
+  move(position);renderLoop();syncAudio();
+}
+loop.onchange=()=>{
+  renderLoop();
+  if(playing&&loop.checked&&(index<loopStart||index>loopEnd)){
+    index=loopStart;render();syncAudio();
+  }else render();
+};
+byId('mark-loop-start').onclick=()=>setLoopBoundary('start');
+byId('mark-loop-end').onclick=()=>setLoopBoundary('end');
+byId('clear-loop-range').onclick=()=>setLoopBoundary('all');
 byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
 seek.oninput=queueSeek;
 seek.onchange=()=>{move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
+full.onchange=render;overlay.onchange=renderOverlay;listen.onchange=syncAudio;byId('speed').onchange=syncAudio;
 for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();render();</script></html>`;
+syncAudio();renderLoop();render();</script></html>`;
 }

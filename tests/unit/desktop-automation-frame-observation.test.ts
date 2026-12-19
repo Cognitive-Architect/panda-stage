@@ -518,7 +518,7 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project);
   });
 
-  it('explicitly replaces only a queued observation in the same rehearsal scope', async () => {
+  it('preserves the validated replacement queue position and neighbouring observations', async () => {
     await fixture(async ({ request, root, observation, result, renderer, renders, readProject }) => {
       const setId = '10000000-0000-4000-8000-000000000125';
       const newId = '10000000-0000-4000-8000-000000000126';
@@ -529,6 +529,8 @@ describe('formal desktop frame observation', () => {
         jobId: secondJobId, candidateIds: [setId], output: request.output,
         continuous: { startFrame: 20, endFrame: 20 },
       };
+      const predecessor = { ...request, jobId: randomUUID(), samples: { kind: 'times' as const, timesMs: [250] } };
+      const successor = { ...request, jobId: randomUUID(), samples: { kind: 'times' as const, timesMs: [500] } };
       let unblock!: () => void;
       let markActive!: () => void;
       const active = new Promise<void>(resolve => { markActive = resolve; });
@@ -542,8 +544,10 @@ describe('formal desktop frame observation', () => {
       try {
         expect(observation.request(request, root).ok).toBe(true);
         await active;
+        expect(data(observation.request(predecessor, root))).toMatchObject({ phase: 'queued' });
         expect(data(observation.requestRehearsal(action, request.session, root, variants(setId))))
           .toMatchObject({ status: 'running', queued: true });
+        expect(data(observation.request(successor, root))).toMatchObject({ phase: 'queued' });
         const replacement = { ...action, jobId: newId,
           continuous: { startFrame: 21, endFrame: 21, replaceQueuedJobId: secondJobId } };
         const envelope = { name: 'rehearsal', session: request.session, action: replacement };
@@ -566,10 +570,13 @@ describe('formal desktop frame observation', () => {
         expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'running' });
         unblock();
         expect(await result(newId)).toMatchObject({ status: 'completed', completedCandidates: 1 });
-        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251, frameTimeMs(21, readProject().fps)]);
+        expect(await result(predecessor.jobId)).toMatchObject({ status: 'completed' });
+        expect(await result(successor.jobId)).toMatchObject({ status: 'completed' });
+        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251, 250, frameTimeMs(21, readProject().fps), 500]);
       } finally {
         unblock();
-        await observation.whenSettled(newId);
+        await Promise.all([observation.whenSettled(newId), observation.whenSettled(predecessor.jobId),
+          observation.whenSettled(successor.jobId)]);
       }
     });
   });

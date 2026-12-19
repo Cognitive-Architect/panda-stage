@@ -441,3 +441,46 @@ it.each(['completed', 'running'])('refreshes a missing priority still after a %s
     vi.unstubAllGlobals();
   }
 });
+
+it('lets the director request a 720p observation with the exact 440×520 follow window', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), layerId = crypto.randomUUID(), boneId = crypto.randomUUID();
+  const candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({
+    ok: true as const, data: { revision: 4, status: 'completed', playbackAvailable: false, candidates: [] },
+  }));
+  const field = (label: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label));
+  const button = () => [...host.querySelectorAll('button')].find(row => row.textContent === '连续对照')!;
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const setNumber = (label: string, value: string) => act(async () => {
+    const input = field(label)!.querySelector('input')!;
+    setValue.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '收腕' }], currentFrame: 121,
+      frameCount: 160, output: { width: 960, height: 540 }, followTargets: [{ layerId, boneId }], submit,
+    })));
+    const format = field('原景分辨率')!.querySelector('select')!;
+    await act(async () => { format.value = '720p'; format.dispatchEvent(new Event('change', { bubbles: true })); });
+    await setNumber('跟拍框宽', '440');
+    await setNumber('跟拍框高', '721');
+    expect(button().disabled).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
+    await setNumber('跟拍框高', '520');
+    await act(async () => button().click());
+    expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      output: { width: 1280, height: 720 },
+      continuous: expect.objectContaining({ priorityFrames: [121], follow: { width: 440, height: 520, targets: [{ layerId, boneId }] } }),
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
