@@ -272,6 +272,22 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
       startMs: 0, endMs: 500, title: '退一步' })).result).toMatchObject({ ok: true, data: { revision: before.revision + 2 } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
     expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('B');
+    const planId = randomUUID();
+    expect((await send({ kind: 'start-batch', planId, goal: '试一下普通图片的位移', shotIds: [IDS.shot],
+      variants: [{ label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] }],
+    })).result).toMatchObject({ ok: true, data: { setId: planId, revision: before.revision + 2, pending: 1 } });
+    const { result: batch } = await send({ kind: 'batch-status', setId: planId });
+    expect(batch).toMatchObject({ ok: true, data: { rows: [{ id: expect.any(String), status: 'pending' }] } });
+    expect((await send({ kind: 'batch-advance', setId: planId, candidateIds: [batch.data.rows[0].id] })).result)
+      .toMatchObject({ ok: true, data: { revision: before.revision + 2, ready: 1, pending: 0 } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect((await client.send(rename('C'), true)).result).toMatchObject({ ok: true, data: { revision: before.revision + 3 } });
+    expect((await send({ kind: 'batch-status', setId: planId })).result)
+      .toMatchObject({ ok: true, data: { revision: before.revision + 2, ready: 1 } });
+    expect((await send({ kind: 'start-batch', planId: randomUUID(), goal: '新修订上的试拍', shotIds: [IDS.shot],
+      variants: [{ label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] }],
+    })).result).toMatchObject({ ok: true, data: { revision: before.revision + 3, pending: 1 } });
+    expect((await send({ kind: 'release', setId: planId })).result.ok).toBe(true);
   } finally {
     client.stop();
     wire.stop();

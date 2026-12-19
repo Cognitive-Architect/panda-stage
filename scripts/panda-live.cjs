@@ -124,7 +124,7 @@ function writeResult(output, result) {
   });
 }
 
-const rehearsalRevisionActions = new Set(['start', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
+const rehearsalRevisionActions = new Set(['start', 'start-batch', 'batch-advance', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
 
 function withBoundProject(request, bound) {
   if (!bound || 'session' in request || 'expectedRevision' in request || 'snapshot' in request ||
@@ -447,7 +447,9 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             }
           } else if (bound && parsed.useBoundProject) {
             if (answer.result.code === 'STALE_SESSION' || answer.result.code === 'REVISION_CONFLICT' || answer.result.outcomeUnknown) bound = undefined;
-            else if (answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
+            // A retained batch status reports its frozen base revision, not the editor's latest revision.
+            else if (!(request.name === 'rehearsal' && request.action?.kind === 'batch-status') &&
+                answer.result.ok && Number.isSafeInteger(answer.result.data?.revision)) bound.revision = answer.result.data.revision;
           }
         }
         response = { id, ...answer, ...(parsed.timings && first && answer.timing ?
