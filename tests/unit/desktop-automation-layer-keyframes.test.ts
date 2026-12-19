@@ -478,3 +478,73 @@ it('preserves a previous-frame authored horizontal key rather than silently chan
   expect(view.layer().shotMotion!.tracks.find(track => track.property === property)!.keys.find(key => key.timeMs === timeMs))
     .toMatchObject({ timeMs, value: 12, interpolationToNext: 'linear' });
 });
+
+it('previews and regenerates only the receipt-owned second shake after reopening native keys', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 7000 })) });
+  const target = { shotId: IDS.shot, layerId: IDS.layerAsset };
+  const view = workspace(project, target);
+  const x = 'transform.offsetX';
+  const xKey = (frame: number, value: number) => ({ kind: 'upsert', timeMs: frameTimeMs(frame), values: { [x]: value } });
+  expect(view.keyframe(xKey(90, -50)).ok).toBe(true);
+  const generated = view.keyframe({ kind: 'author-pop-shake', startFrame: 110,
+    waitFrames: 4, entranceFrames: 6, settleFrames: 2,
+    shakeFrames: 6, betweenShakesFrames: 4, holdFrames: 5, exitFrames: 6,
+    entryOffsetX: -700, overshootOffsetX: 25, firstShake: 9, secondShake: 8, exitOffsetX: 800 });
+  if (!generated.ok) throw new Error(generated.message);
+  expect(generated.data.secondShakeReceipt).toMatchObject({ projectId: project.id, ...target, repeat: 2, startFrame: 132, shakeFrames: 6 });
+  expect(view.keyframe(xKey(124, -37)).ok).toBe(true); // hand-edited first shake
+  expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(134), values: { 'transform.offsetY': 7 } }).ok).toBe(true);
+  const reopened = workspace(ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project))), target);
+  const receipt: unknown = JSON.parse(JSON.stringify(generated.data.secondShakeReceipt));
+  const before = reopened.snapshot();
+  const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+  const revision = { kind: 'revise-second-shake', receipt, amplitude: 18 };
+
+  for (const handEdit of [
+    xKey(134, -34), xKey(135, -40),
+    { kind: 'easing', timeMs: frameTimeMs(134), property: x, curve: { kind: 'preset', easing: 'ease-in' } },
+  ]) {
+    expect(reopened.keyframe(handEdit).ok).toBe(true);
+    const handEdited = reopened.snapshot();
+    expect(reopened.keyframe({ ...revision, preview: true })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(reopened.keyframe(revision)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(reopened.snapshot()).toBe(handEdited);
+    expect(editorProjectStore.undo()).toBe(true);
+  }
+
+  const current = reopened.snapshot();
+  const preview = reopened.keyframe({ ...revision, preview: true });
+  expect(preview).toMatchObject({ ok: true, data: { preview: true, changed: false, keys: [
+    { timeMs: frameTimeMs(134), expectedValues: { [x]: -42 }, values: { [x]: -32 } },
+    { timeMs: frameTimeMs(136), expectedValues: { [x]: -58 }, values: { [x]: -68 } },
+  ] } });
+  expect(reopened.snapshot()).toBe(current);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+  expect(reopened.keyframe(revision, current.revision - 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  const applied = reopened.keyframe(revision);
+  expect(applied).toMatchObject({ ok: true, data: { preview: false, changed: true } });
+  if (!applied.ok) throw new Error(applied.message);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+  expect(reopened.keyframe(revision)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+
+  const getTracks = (p: Project) => p.shots.find(shot => shot.id === target.shotId)!.layers
+    .find(layer => layer.id === target.layerId)!.shotMotion!.tracks;
+  const peaks = [frameTimeMs(134), frameTimeMs(136)];
+  const withoutRevisedPeaks = (p: Project) => getTracks(p).map(track => track.property === x
+    ? { ...track, keys: track.keys.filter(key => !peaks.includes(key.timeMs)) } : track);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(reopened.snapshot().project)));
+  expect(withoutRevisedPeaks(saved)).toEqual(withoutRevisedPeaks(before.project));
+  const shot = saved.shots.find(row => row.id === target.shotId)!;
+  const layer = shot.layers.find(row => row.id === target.layerId)!;
+  for (const [frame, value] of [[110, -750], [124, -37], [134, -32], [136, -68], [138, -50], [149, 750]]) {
+    const time = frameTimeMs(frame!);
+    expect(evaluateShotAtTime(shot, time, saved).layers.find(row => row.id === layer.id)!.x).toBeCloseTo(layer.x + value!, 5);
+    expect(evaluateExportShotAtTime(saved, shot, time).layers.find(row => row.id === layer.id)!.x).toBeCloseTo(layer.x + value!, 5);
+  }
+  expect(reopened.keyframe({ ...revision, receipt: applied.data.secondShakeReceipt })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(reopened.snapshot().project).toEqual(before.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(reopened.snapshot().project).toEqual(saved);
+});
