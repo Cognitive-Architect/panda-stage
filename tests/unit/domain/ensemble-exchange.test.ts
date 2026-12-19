@@ -62,6 +62,10 @@ it('uses native spacer and independent cut when borrowing only timing, without i
   expect(exchangeReceipt.pauseFrames).toBe(2);
   const right = project.shots.find(row => row.id === exchangeReceipt.cutShotId)!;
   const left = project.shots.find(row => row.id === shot.id)!;
+  expect(left.durationMs).toBe(frameTimeMs(22));
+  const cutOnly = applyEnsembleRecipe(ready, { shotId: shot.id, recipeId: captured.recipeId, startMs: 0,
+    slotBindings: {}, tempo: 1, strength: 1, spacing: 1, exchange: { kind: 'timing', pause: false, cut: true } });
+  expect(cutOnly.project.shots.find(row => row.id === shot.id)?.durationMs).toBe(frameTimeMs(22));
   const pauseOffset = captured.ensemble.exchange!.pauseFrame;
   expect(right.timelineEvents[0]!.startMs + left.durationMs).toBe(
     event.startMs + frameTimeMs(pauseOffset + 2) - frameTimeMs(pauseOffset));

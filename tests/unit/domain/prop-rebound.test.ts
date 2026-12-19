@@ -106,6 +106,15 @@ describe('formal staged prop rebound', () => {
     }
   });
 
+  it.each([false, true])('does not promise a landing on a plate moved by the candidate (animated parent %s)', dynamic => {
+    const source = fixture(), shot = source.shots[0]!;
+    const service = new LayerService();
+    const linked = dynamic ? service.setParentKey(source, shot.id, draft.plate.layerId, frameTimeMs(10), draft.layerId)
+      : service.setParent(source, shot.id, draft.plate.layerId, draft.layerId, 0);
+    expect(() => planPropRebound(linked, draft)).toThrow('候选后盘点已移动');
+    expect(linked.shots[0]!.layers.find(layer => layer.id === draft.layerId)?.shotMotion).toBeUndefined();
+  });
+
   it('proposes the smallest unlocked reduction without mutating the source when landing is too soon', () => {
     const source = fixture();
     const result = planPropRebound(source, { ...draft, landingFrame: 9, holdFrames: 3 });

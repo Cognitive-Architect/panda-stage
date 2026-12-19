@@ -32,18 +32,18 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
   if (input.table?.layerId === prop.id || input.plate.layerId === prop.id || input.table?.layerId === input.plate.layerId) {
     throw new Error('道具、桌面和目标盘必须指定不同图层。');
   }
-  const evaluated = (frame: number, layerId: string) => {
-    const sample = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, frameTimeMs(frame), project))
+  const evaluated = (frame: number, layerId: string, source = project, currentShot = shot) => {
+    const sample = projectShotDialogueVisual(source, currentShot, evaluateShotAtTime(currentShot, frameTimeMs(frame), source))
       .layers.find(row => row.id === layerId);
     if (!sample || !sample.visible || sample.parentSpaceUnavailable || sample.effectiveCameraSpace === 'screen') {
       throw new Error('指定物件在这一帧没有可用的场景坐标。');
     }
     return sample;
   };
-  const contact = (ref: Reference, frame: number) => {
-    const mark = shot.layers.find(row => row.id === ref.layerId)?.contactMarks?.find(row => row.id === ref.markId);
+  const contact = (ref: Reference, frame: number, source = project, currentShot = shot) => {
+    const mark = currentShot.layers.find(row => row.id === ref.layerId)?.contactMarks?.find(row => row.id === ref.markId);
     if (!mark) throw new Error('指定接触标记已不存在。');
-    const row = evaluated(frame, ref.layerId);
+    const row = evaluated(frame, ref.layerId, source, currentShot);
     const matrix = evaluatedLayerWorldMatrix(row);
     return { kind: mark.kind, start: pointThroughContactMatrix(matrix, mark.start),
       end: mark.end && pointThroughContactMatrix(matrix, mark.end), depth: row.effectiveDepth ?? 0 };
@@ -144,6 +144,20 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
     if (Math.hypot(matrix.tx - point.x, matrix.ty - point.y) > 1e-4) {
       throw new Error('现有控制改变了道具位置，无法保证指定接触或落点。');
     }
+  }
+  // Contact targets are evaluated on the same candidate as the prop. A
+  // target can be its descendant or change parent during the authored span.
+  const achieved = (ref: Reference, frame: number, line: boolean) => {
+    const support = contact(ref, frame, next, authoredShot);
+    const actor = evaluated(frame, prop.id, next, authoredShot);
+    const { tx: x, ty: y } = evaluatedLayerWorldMatrix(actor);
+    const expected = support.end ? line ? projectPointOnContactLine({ x, y }, support.start, support.end)
+      : midpoint(support.start, support.end) : support.start;
+    return sameDepth(support.depth, actor.effectiveDepth ?? 0) && Math.hypot(x - expected.x, y - expected.y) <= 1e-4;
+  };
+  if (!achieved(input.plate, input.landingFrame, false)) throw new Error('写入候选后盘点已移动，无法锁定实际落点；保留原版。');
+  if (input.table && contactFrame !== null && !achieved(input.table, contactFrame, true)) {
+    throw new Error('写入候选后桌面接触线已移动；保留原版。');
   }
   return { status: 'planned' as const, project: next, releaseFrame, landingFrame: input.landingFrame,
     contactFrame, apexFrame, landingPoint: target, keyFrames: [...samples.keys()],

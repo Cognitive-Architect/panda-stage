@@ -211,8 +211,9 @@ export function planEnsembleExchangeRun(project: Project, options: EnsembleRecip
     let cutShotId: string | undefined;
     if (config.cut) {
       if (exchange.cutFrame === undefined) throw new Error('此配方没有核实的切镜拍点。');
-      const offset = config.pause && exchange.cutFrame >= exchange.pauseFrame ? added : 0;
-      const split = planShotSplit(next, shot.id, frameTimeMs(frame(exchange.cutFrame) + offset), crypto.randomUUID());
+      // Captured cutFrame already includes the source pause. The inserted
+      // gap moves target content, not this original reference clock.
+      const split = planShotSplit(next, shot.id, frameTimeMs(frame(exchange.cutFrame)), crypto.randomUUID());
       if (split.issues.length || !split.rightId) throw new Error(split.issues.join('；') || '无法安全切镜。');
       next = split.project;
       cutShotId = split.rightId;
