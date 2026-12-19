@@ -10,6 +10,7 @@ import { editorialClock, editorialSequence, editorialView } from '../selectors/e
 import { editorialTimeForSource } from '../selectors/editorialTiming';
 import { mapProjectTime } from '../selectors/projectTime';
 import { prepareShotCamera } from '../shot-camera';
+import { shotWithRetainedInterpolation } from '../retained-shot-interpolation';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
@@ -40,7 +41,7 @@ function locate(project: Project, sequenceId: string, occurrenceId: string) {
 }
 
 function angleSamplers(project: Project, source: Shot, performance: Shot, angles: SceneCutReceipt['angles']) {
-  const samplers = new Map<SceneAngle, { read: ReturnType<typeof prepareShotCamera>; moves: boolean }>();
+  const samplers = new Map<SceneAngle, { read: ReturnType<typeof prepareShotCamera>; camera: Shot['camera']; effectiveKeys: readonly ShotCameraKey[]; moves: boolean }>();
   const lenses: { angle: SceneAngle; camera: Shot['camera'] }[] = [];
   const takeSet = project.shotTakes?.find(row => row.shotId === source.id);
   for (const angle of angles) {
@@ -54,9 +55,11 @@ function angleSamplers(project: Project, source: Shot, performance: Shot, angles
       throw new Error('反应或手部没有可用的已存机位；请选实有机位或列为补拍，不假造画面。');
     }
     lenses.push({ angle: angle.angle, camera: shot.camera });
-    samplers.set(angle.angle, { read: prepareShotCamera(project, shot, 'static'),
+    const effectiveKeys = shotWithRetainedInterpolation(shot).camera?.keys ?? [];
+    samplers.set(angle.angle, { camera: shot.camera, effectiveKeys,
+      read: prepareShotCamera(project, shot, 'static'),
       moves: shot.camera?.mode === 'hybrid' || shot.camera?.mode === 'speaker-focus' ||
-        (shot.camera?.mode === 'manual' && shot.camera.keys.length > 1) });
+        (shot.camera?.mode === 'manual' && effectiveKeys.length > 1) });
   }
   return { samplers, sourceCameraDigest: fingerprint({ width: project.width, height: project.height, lenses }) };
 }
@@ -78,6 +81,11 @@ function cameraTrack(project: Project, location: ReturnType<typeof locate>, angl
   }
   if (recipe.soundNotes?.some(row => row.sourceTimeMs < span.sourceInMs || row.sourceTimeMs >= span.sourceOutMs))
     throw new Error('声画错开记录必须属于选择的引用。');
+  if (!ordered.length) {
+    const lens = samplers.get(recipe.firstAngle);
+    if (!lens) throw new Error('请求的机位缺失；请改选现有机位或先补拍。');
+    return { track: lens.camera ?? { mode: 'static' as const, keys: [] }, ordered, sourceCameraDigest };
+  }
   const picks = [{ angle: recipe.firstAngle, sourceTimeMs: span.sourceInMs }, ...ordered];
   const before = existing && [{ angle: existing.receipt.firstAngle, sourceTimeMs: span.sourceInMs }, ...existing.receipt.cuts];
   const keys: ShotCameraKey[] = picks.flatMap(({ angle, sourceTimeMs }, index): ShotCameraKey[] => {
@@ -100,6 +108,30 @@ function cameraTrack(project: Project, location: ReturnType<typeof locate>, angl
     let last = pose(sourceTimeMs);
     const sampled: ShotCameraKey[] = [{ ...last, timeMs: keyTimeMs, interpolationToNext: 'step' }];
     if (!lens.moves) return sampled;
+    if (lens.camera?.mode === 'manual') {
+      const authored = lens.effectiveKeys;
+      const cutsCurve = (left: ShotCameraKey, right: ShotCameraKey, boundary: number, atEnd: boolean) => {
+        if (boundary <= left.timeMs || (atEnd ? boundary > right.timeMs : boundary >= right.timeMs)) return false;
+        const changes = left.centerX !== right.centerX || left.centerY !== right.centerY ||
+          left.zoom !== right.zoom || left.rotationDeg !== right.rotationDeg;
+        return changes && (left.interpolationToNext !== 'step' || !!left.curveToNext?.bezier);
+      };
+      // A cut inside a nonconstant curve needs the bounded evaluator. A complete
+      // curve, held pose, or constant segment can reuse the authored keys exactly.
+      if (!authored.some((right, i) => i > 0 && (
+        cutsCurve(authored[i - 1]!, right, sourceTimeMs, false) ||
+        cutsCurve(authored[i - 1]!, right, endMs, true)
+      ))) {
+        const nativeStart = authored.find(key => key.timeMs === sourceTimeMs);
+        const interior = authored.filter(key => key.timeMs > sourceTimeMs && key.timeMs < endMs);
+        const native = [...(nativeStart && keyTimeMs === sourceTimeMs ? [nativeStart] :
+          nativeStart ? [sampled[0]!, nativeStart] : [sampled[0]!]), ...interior];
+        // The next key belongs to another lens, so the last pose must hold.
+        const lastKey = native.at(-1)!;
+        native[native.length - 1] = { ...lastKey, interpolationToNext: 'step', curveToNext: undefined };
+        return native;
+      }
+    }
     const first = frameIndexForTimeMs(sourceTimeMs, project.fps);
     const endFrame = frameIndexForTimeMs(endMs, project.fps);
     if (endFrame - first > 720) throw new Error('移动机位段超过本次可保留的 720 帧；请先缩短该段再试。');

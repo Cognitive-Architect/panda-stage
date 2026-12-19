@@ -164,3 +164,32 @@ it('keeps a moving saved lens through the whole selected segment without alterin
   expect(plan.project.shots).toEqual(withMotion.shots);
   expect(loadSceneCutComparison(plan.project, plan.sequenceIds[0]).sharesOriginalAudioSchedule).toBe(true);
 });
+
+
+it('retains a 31-second authored lens without resampling or blocking the other two versions', () => {
+  const { base, input } = sceneCameraCutFixture();
+  const keys = [
+    { timeMs: 0, centerX: 640, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const },
+    { timeMs: 31000, centerX: 640, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const },
+  ];
+  const original = { ...base.shots[0]!, durationMs: 32000, camera: { mode: 'manual' as const, keys } };
+  const long = ProjectSchema.parse({ ...base, shots: [original, ...base.shots.slice(1)], editorialSequences:
+    base.editorialSequences?.map(sequence => ({ ...sequence, occurrences: sequence.occurrences.map(row =>
+      row.id === input.occurrenceId ? { ...row, sourceInMs: 0, sourceOutMs: 31000 } : row) })) });
+  const recipes = structuredClone(input);
+  recipes.variants[1].cuts = [{ sourceTimeMs: frameTimeMs(730), angle: 'reaction' }];
+  recipes.variants[2] = { ...recipes.variants[2], firstAngle: 'wide' };
+  const result = planSceneCuts(long, recipes);
+  expect(result.project.shots).toEqual(long.shots);
+  expect(loadSceneCutComparison(result.project, result.sequenceIds[0]).variants).toHaveLength(3);
+  for (const id of result.sequenceIds) {
+    const resolve = (sequenceId: string) => {
+      const view = editorialView(result.project, sequenceId);
+      return selectExportAudioGroups(view, resolveExportScope(view, { kind: 'sequence', sequenceId }));
+    };
+    expect(resolve(id)).toEqual(resolve(input.sourceSequenceId));
+  }
+  const uncut = editorialClock(editorialView(result.project, result.sequenceIds[2])).spans.find(
+    span => span.occurrence?.id === input.occurrenceId)!;
+  expect(uncut.shot.camera?.keys).toEqual(keys);
+});
