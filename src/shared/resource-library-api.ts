@@ -20,6 +20,10 @@ export const ResourceLibraryPatchSchema = ResourceLibraryEntrySchema.pick({
 }).partial();
 const MuseOpenHistory = z.strictObject({ kind: z.literal('muse-open-history'), range: MuseHistorySelectionSchema,
   frameMs: z.int().nonnegative() }).refine(row => row.frameMs >= row.range.startMs && row.frameMs < row.range.endMs);
+const MuseOpenLibraryUse = z.strictObject({
+  kind: z.literal('muse-open-library-use'), entryId: z.uuid(), versionId: z.uuid(),
+  shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().positive(),
+});
 const MuseSearch = z.strictObject({ kind: z.literal('muse-search'), search: MuseSearchRequestSchema });
 const Browse = z.strictObject({ kind: z.literal('browse'), filters: ResourceLibraryFiltersSchema.optional() });
 const Publish = z.strictObject({ kind: z.literal('publish'),
@@ -63,6 +67,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   Browse.extend(NativeScope),
   MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenHistory.safeExtend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  MuseOpenLibraryUse.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PublishResource.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Edit.extend(NativeScope),
@@ -73,13 +78,17 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   Inspect.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Upgrade.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
 ]);
-export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSchema>;
+// Native result navigation remains tied to the directory token from the
+// library dialog; do not add an app-launch command to the CLI operation schema.
+export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSchema> | z.infer<typeof MuseOpenLibraryUse>;
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)
+    .regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u) }),
   z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),
   z.strictObject({ status: z.literal('entry'), entry: ResourceLibraryEntrySchema }),
   z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema, sync: ResourceLibrarySyncPreviewSchema.optional() }),

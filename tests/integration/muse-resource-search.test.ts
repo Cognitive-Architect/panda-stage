@@ -12,7 +12,7 @@ import { LocalResourceLibraryService } from '../../src/main/services/LocalResour
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaToPngBuffer, decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
 import { MuseSearchResultSchema, type MuseSearchRequest } from '../../src/shared/muse-search-api';
-import { ResourceLibraryNativeRequestSchema, ResourceLibraryNativeResponseSchema } from '../../src/shared/resource-library-api';
+import { ResourceLibraryNativeRequestSchema, ResourceLibraryNativeResponseSchema, ResourceLibraryOperationSchema } from '../../src/shared/resource-library-api';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 
 it('keeps artwork and footfall comparisons separate, retains exact uses and exclusions, and does not merge same-byte sources (#1857)', async () => {
@@ -302,6 +302,44 @@ it('finds a portable part past 24 action uses and discloses unopened library ver
       const restored = await search(access, directory, current, { kind: 'continue', searchId: unavailable.searchId, filters });
       expect(restored.rows).toEqual(refined.rows);
       expect(restored.libraryVersionsUnavailable).toBe(0);
+
+      const actionResult = await search(access, directory, current, { kind: 'start', basis: {},
+        filters: { ...filters, include: ['旧季授权', '普通拍桌'] } });
+      const timed = actionResult.rows.flatMap(row => row.locator.scope === 'library' ? row.locator.uses : [])
+        .sort((a, b) => a.startMs - b.startMs);
+      expect(timed).toHaveLength(24);
+      const observed: number[] = [];
+      const inspectAccess: ResourceLibraryAccess = { ...access, readMuseLibraryUse: async (input, assertCurrent) => {
+        expect(input).toMatchObject({ root: resolved.projectRoot, project: { id: entry.versions[0]!.id }, shotId: sceneId });
+        await assertCurrent();
+        observed.push(input.timeMs);
+        return `data:image/png;base64,${pixel.toString('base64')}`;
+      } };
+      const scope = { projectRoot: workRoot, project, baseRevision: current.revision, openInstanceId: current.openInstanceId };
+      const operation = (use: typeof timed[number]) => ({
+        kind: 'muse-open-library-use' as const, entryId: entry.id, versionId: entry.versions[0]!.id,
+        shotId: use.shotId, layerId: use.layerId!, eventId: use.eventId!, startMs: use.startMs, endMs: use.endMs,
+      });
+      for (const use of [timed[0]!, timed.at(-1)!]) {
+        ResourceLibraryNativeRequestSchema.parse({ ...operation(use), libraryToken: randomUUID(), scope });
+        expect(ResourceLibraryOperationSchema.safeParse(operation(use)).success).toBe(false);
+        await expect(runLibraryOperation(inspectAccess, directory, operation(use), scope)).resolves.toEqual({ museFrame: `data:image/png;base64,${pixel.toString('base64')}` });
+      }
+      expect(observed).toEqual([0, Math.round(23 * 1000 / fixture.project.fps)]);
+      await expect(runLibraryOperation(inspectAccess, directory,
+        { ...operation(timed[0]!), eventId: timed.at(-1)!.eventId! }, scope)).rejects.toThrow('使用位置已变化');
+      const staleAccess: ResourceLibraryAccess = { ...inspectAccess, readMuseLibraryUse: async (_input, assertCurrent) => {
+        await rename(resolved.projectRoot, offline);
+        try { await assertCurrent(); return `data:image/png;base64,${pixel.toString('base64')}`; } finally { await rename(offline, resolved.projectRoot); }
+      } };
+      await expect(runLibraryOperation(staleAccess, directory, operation(timed[0]!), scope)).rejects.toThrow('库版本已变化');
+      const retiredAccess: ResourceLibraryAccess = { ...inspectAccess, readMuseLibraryUse: async (_input, assertCurrent) => {
+        await library.editEntry(directory, entry.id, { retired: true });
+        try { await assertCurrent(); return `data:image/png;base64,${pixel.toString('base64')}`; }
+        finally { await library.editEntry(directory, entry.id, { retired: false }); }
+      } };
+      await expect(runLibraryOperation(retiredAccess, directory, operation(timed[0]!), scope)).rejects.toThrow('库版本已变化');
+      expect((await projects.openReadOnly(workRoot)).project).toEqual(project);
     } finally {
       await rename(offline, resolved.projectRoot).catch(() => undefined);
     }

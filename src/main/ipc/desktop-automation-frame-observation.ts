@@ -1306,7 +1306,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? batches.get(jobId)?.completion; },
     request,
     requestRehearsal,
-    /** Main only: caller has revalidated a specific saved series source and frame. */
+    /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
       shotId: string; timeMs: number }): DesktopAutomationResult {
       const { jobId, root, sourceVersion, project, shotId, timeMs } = input;

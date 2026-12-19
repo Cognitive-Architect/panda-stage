@@ -768,6 +768,16 @@ async function initialize(): Promise<void> {
     pathService,
   });
   const resourceLibrary: ResourceLibraryAccess = {
+    readMuseLibraryUse: async (source, assertCurrent) => {
+      if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
+      const jobId = randomUUID();
+      const requested = frameObservationJobs.requestSaved({ ...source, jobId });
+      if (!requested.ok) throw new Error(requested.message);
+      const image = await frameObservationJobs.readSavedStill(jobId);
+      await assertCurrent();
+      if (!image) throw new Error('所选库中原帧不可用。');
+      return image;
+    },
     openMuseHistory: async ({ range, frameMs }, snapshot) => {
       if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
       const jobId = randomUUID();

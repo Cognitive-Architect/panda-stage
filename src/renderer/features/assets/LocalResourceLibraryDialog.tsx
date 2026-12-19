@@ -55,6 +55,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
+  const selectEntry = (entry: ResourceLibraryEntry, version = '') => {
+    invalidatePurge();
+    setImportMode('');
+    setSelected(entry.id);
+    setVersionId(version);
+    setEditName(entry.name);
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
@@ -289,11 +296,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           <ul aria-label="资源条目">
             {entries.map(item => <li key={item.id}>
               <Button variant="secondary" aria-pressed={selected === item.id} disabled={busy} onClick={() => {
-                invalidatePurge();
-                setImportMode('');
-                setSelected(item.id);
-                setVersionId('');
-                setEditName(item.name);
+                selectEntry(item);
               }}>{item.name}{item.retired ? '（已退役）' : ''}{item.favorite ? '（已收藏）' : ''}</Button>
               <span> {resourceNames[item.kind]}{item.category && item.category !== resourceNames[item.kind] ? ` · ${item.category}` : ''}</span>
             </li>)}
@@ -359,8 +362,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           </details>}
         </>}
         {catalog && <MuseSearchPanel key={catalog.libraryToken} snapshot={snapshot} libraryToken={catalog.libraryToken} scope={scope}
-          close={onClose} inspectLibrary={(entryId, version) => {
-            invalidatePurge(); setSelected(entryId); setVersionId(version); setSearch(''); setCategory(''); setTag(''); setTypeFilter(''); setFavoriteOnly(false);
+          close={onClose} librarySelection={`${selected}:${versionId}`} inspectLibrary={(entryId, version) => {
+            const target = catalog.entries.find(item => item.id === entryId && item.versions.some(row => row.id === version));
+            if (busy || !isCurrent() || !target) return;
+            selectEntry(target, version);
+            setSearch(''); setCategory(''); setTag(''); setTypeFilter(''); setFavoriteOnly(false);
           }} />}
         {installed.length > 0 && <details className="animation-key-selection">
           <summary>已安装角色</summary>
