@@ -44,6 +44,7 @@ type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJo
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
 const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
+const maxPriorityOvertakes = 3;
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
@@ -499,12 +500,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   const waiting = new Map<RenderRequest, { start: () => Promise<void>; resolve: () => void }>();
   let rendering = false;
   let disposed = false;
+  let priorityOvertakes = 0;
 
   function drainRenderQueue() {
     if (rendering || disposed) return;
-    const item = waiting.entries().next();
-    if (item.done) return;
-    const [owner, entry] = item.value;
+    const oldest = waiting.entries().next();
+    if (oldest.done) { priorityOvertakes = 0; return; }
+    let selected = oldest.value;
+    // Only promote a batch at a safe dispatch boundary. Limit consecutive
+    // promotions so repeated urgent requests cannot starve the oldest work.
+    if (priorityOvertakes < maxPriorityOvertakes) {
+      for (const entry of waiting) {
+        const [request] = entry;
+        if ('assessment' in request && request.priorityFrames?.length) {
+          selected = entry;
+          break;
+        }
+      }
+    }
+    priorityOvertakes = selected[0] === oldest.value[0] ? 0 : priorityOvertakes + 1;
+    const [owner, entry] = selected;
     waiting.delete(owner);
     rendering = true;
     const execute = async () => {
@@ -523,8 +538,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   function enqueueRender(owner: RenderRequest, start: () => Promise<void>, position = -1): Promise<void> {
     return new Promise(resolve => {
       if (position >= 0 && position < waiting.size) {
-        // A validated replacement inherits the old waiting position without
-        // interrupting an active renderer or overtaking earlier requests.
+        // A validated replacement inherits the old FIFO age. The next
+        // dispatch still applies the same bounded priority rule.
         const entries = [...waiting];
         entries.splice(position, 0, [owner, { start, resolve }]);
         waiting.clear();

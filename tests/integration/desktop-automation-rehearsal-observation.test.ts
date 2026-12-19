@@ -976,6 +976,40 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     await end;
     expect(nextLease.aborted).toBe(true);
     expect(captures).toHaveLength(4);
+
+    // With a real admitted observation holding the next renderer turn, no
+    // queued priority can interrupt it. At the boundary, FIFO ties and the
+    // older replacement still win when the promotion allowance is spent.
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const at = (frame: number, priority = false) => ({
+      ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: frame, endFrame: frame, ...(priority && { priorityFrames: [frame] }) },
+    });
+    const blocker = at(1), oldest = at(2), next = at(3), replacement = at(4);
+    await run('rehearsal', { session, action: blocker });
+    const thirdLease = await waiting;
+    for (const request of [oldest, next]) {
+      expect((await run('rehearsal', { session, action: request })).data).toMatchObject({ queued: true });
+    }
+    expect((await run('rehearsal', { session, action: { ...replacement,
+      continuous: { ...replacement.continuous, replaceQueuedJobId: oldest.jobId } } })).data)
+      .toMatchObject({ replacesJobId: oldest.jobId, queued: true });
+    expect((await run('job.status', { jobId: oldest.jobId })).data)
+      .toMatchObject({ status: 'cancelled', replacedByJobId: replacement.jobId });
+    const urgent = [5, 6, 7, 8].map(frame => at(frame, true));
+    for (const request of urgent) {
+      expect((await run('rehearsal', { session, action: request })).data).toMatchObject({ queued: true });
+    }
+    const cancelled = at(9, true);
+    await run('rehearsal', { session, action: cancelled });
+    expect((await run('job.cancel', { jobId: cancelled.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    expect(thirdLease.aborted).toBe(false);
+    expect(captures).toHaveLength(4);
+
+    const done = Promise.all([blocker, replacement, next, ...urgent].map(({ jobId }) => observation.whenSettled(jobId)));
+    unblock();
+    await done;
+    expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
     expect(editorProjectStore.getSnapshot()).toBe(before);
   } finally {
     observation.cancelActiveCapture();

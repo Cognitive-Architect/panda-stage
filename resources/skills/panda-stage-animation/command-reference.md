@@ -55,7 +55,7 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
 
-观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。 同会话、工程实例、修订和排练组下，候选身份／版本、帧范围、优先画格与成像配置完全一致的普通连续观察共享进行中的取帧；界面与 CLI 仍各用自己的 `jobId` 查询、读图和取消。取消只放弃该回执，最后一方取消才停止共用取帧。已有多个回执的排队任务不可整体替代；已完成结果仍走显式重用，审片、跟拍、对齐和重试不参与该合并。
+观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；在正式观察队列的下一次接续处，显式优先画格批次可先于普通等待项，同级按先来先做，连续最多三次优先超前后先做最早等待项。合法替换承袭原有等待位置，不中断已经开始的观察；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。 同会话、工程实例、修订和排练组下，候选身份／版本、帧范围、优先画格与成像配置完全一致的普通连续观察共享进行中的取帧；界面与 CLI 仍各用自己的 `jobId` 查询、读图和取消。取消只放弃该回执，最后一方取消才停止共用取帧。已有多个回执的排队任务不可整体替代；已完成结果仍走显式重用，审片、跟拍、对齐和重试不参与该合并。
 
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
