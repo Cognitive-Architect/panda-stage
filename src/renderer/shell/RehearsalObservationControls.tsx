@@ -25,6 +25,8 @@ const ObservationReceipt = z.object({
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
   queued: z.boolean().optional(),
+  priorityFrames: z.array(z.int().nonnegative()).optional(),
+  priorityFramesReady: z.boolean().optional(),
   sheetError: z.string().optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
@@ -34,6 +36,11 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+const PriorityPreview = z.object({
+  jobId: z.uuid(), frameIndex: z.int().nonnegative(), rows: z.array(z.object({
+    id: z.uuid(), label: z.string(), pngBase64: z.string(),
+  })).min(1).max(5),
+});
 
 const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
@@ -117,6 +124,9 @@ export function RehearsalObservationControls({
   const [contactLayerId, setContactLayerId] = useState('');
   const [history, setHistory] = useState<{ scope: string; entries: { action: ObserveRehearsalAction; receipt: Receipt }[] }>();
   const [busy, setBusy] = useState(false);
+  const [readingPriority, setReadingPriority] = useState(false);
+  const [priorityError, setPriorityError] = useState<{ scope: string; jobId: string; message: string }>();
+  const [preview, setPreview] = useState<{ scope: string; value: z.infer<typeof PriorityPreview> }>();
   const [error, setError] = useState<string>();
   const [supportKey, setSupportKey] = useState('');
   const [intentionalSlide, setIntentionalSlide] = useState(false);
@@ -227,6 +237,8 @@ export function RehearsalObservationControls({
       kind: 'observe', setId, shotId: context?.shot.id ?? shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: context ? [setId] : [setId, ...chosen.map(candidate => candidate.id)],
       continuous: { startFrame: from, endFrame: to, ...(rules && { audit: rules }),
+        ...(!context && Number.isInteger(currentFrame) && currentFrame >= from && currentFrame <= to
+          ? { priorityFrames: [currentFrame] } : {}),
         ...(!context && contactLayers?.some(layer => layer.id === contactLayerId) ? { alignFootContactLayerId: contactLayerId } : {}), ...(!context && followTargets?.length ? {
         follow: { width: Math.max(2, Math.round(output.width * .38)), height: Math.max(2, Math.round(output.height * .42)), targets: followTargets },
       } : {}) }, output,
@@ -237,6 +249,25 @@ export function RehearsalObservationControls({
     if (!acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, retryOf: acceptedAction.jobId } });
+  }
+
+  const priorityFrame = receipt?.priorityFramesReady ? receipt.priorityFrames?.[0] : undefined;
+  const shownPreview = preview?.scope === scope && preview.value.jobId === jobId ? preview.value : undefined;
+  async function showPriority() {
+    if (shownPreview) { setPreview(undefined); return; }
+    if (!jobId || priorityFrame === undefined || readingPriority) return;
+    setReadingPriority(true);
+    setPriorityError(undefined);
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'read-priority', jobId, session, expectedRevision: revision, frameIndex: priorityFrame,
+      });
+      if (!result.ok) { setPriorityError({ scope, jobId, message: result.message }); return; }
+      const value = PriorityPreview.parse(result.data);
+      if (value.jobId === jobId && value.frameIndex === priorityFrame) setPreview({ scope, value });
+    } catch {
+      setPriorityError({ scope, jobId, message: '优先画格暂时无法打开。' });
+    } finally { setReadingPriority(false); }
   }
 
   async function control(operation: 'open' | 'cancel') {
@@ -276,6 +307,9 @@ export function RehearsalObservationControls({
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
       {receipt && running && !receipt.queued && !receipt.candidates.length && <span role="status">已受理</span>}
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
+      {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
+        {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
+      </Button>}
       {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放对照</Button>}
       {receipt && !running && receipt.status !== 'completed' && <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {adjacentShots?.previous && <Button disabled={busy}
@@ -283,6 +317,13 @@ export function RehearsalObservationControls({
       {adjacentShots?.next && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.next!, edge: 'next' })}>查看后镜原版</Button>}
     </div>
+    {priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
+    {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
+      {shownPreview.rows.map(row => <figure key={row.id}>
+        <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + shownPreview.frameIndex} />
+        <figcaption>{row.label}</figcaption>
+      </figure>)}
+    </div>}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段固定骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>

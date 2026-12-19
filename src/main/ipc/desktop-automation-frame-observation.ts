@@ -1338,6 +1338,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     else activeBatch.cancelPreparation?.(active.id);
   }
 
+  function matchesObservationScope(batch: Batch, root: string, session: ObservationCommand['session'], expectedRevision: number) {
+    return batch.mode === 'continuous' && batch.scope.root === root && batch.revision === expectedRevision &&
+      batch.scope.session.sessionId === session.sessionId && batch.scope.session.projectId === session.projectId &&
+      batch.scope.session.instanceId === session.instanceId;
+  }
+
   type ReviewScope = { projectId: string; instanceId: number; beforeRevision: number;
     afterRevision: number; shotIds: readonly string[] };
   function reviewJob(jobId: string, scope: ReviewScope) {
@@ -1416,11 +1422,40 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const bytes = await readCapturedFrame(job, job.frames[0]!.path);
       return bytes && `data:image/png;base64,${bytes.toString('base64')}`;
     },
+    async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
+      frameIndex: number): Promise<DesktopAutomationResult> {
+      const batch = batches.get(jobId);
+      if (!batch?.priorityFrames?.includes(frameIndex) || !matchesObservationScope(batch, root, session, expectedRevision)) {
+        return fail('NOT_FOUND', '此观察不包含所选优先画格，或已不属于当前工程。');
+      }
+      const baseline = getSnapshot(root);
+      if (!baseline || baseline.revision !== expectedRevision || baseline.openInstanceId !== session.instanceId ||
+          baseline.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
+      const rows: { id: string; label: string; pngBase64: string }[] = [];
+      let remainingBytes = 12 * 1024 * 1024;
+      let remainingPixels = 8 * 1024 * 1024;
+      for (const row of batch.assessment) {
+        const captured = retainedContinuousFrames(batch, row.id).get(frameIndex);
+        if (!captured) return fail('NOT_FOUND', '这组优先画格尚未齐全或已失效。');
+        const expected = captured.job.owned?.files.get(captured.frame.path);
+        const pixels = captured.frame.width * captured.frame.height;
+        if (!expected || expected.size > BigInt(remainingBytes) || pixels > remainingPixels) {
+          return fail('UNAVAILABLE', '画格过大，请降低预览规格后重试。');
+        }
+        remainingPixels -= pixels;
+        const bytes = await readCapturedFrame(captured.job, captured.frame.path, batch);
+        if (!bytes) return fail('NOT_FOUND', '优先画格已不可读，请补取缺帧。');
+        remainingBytes -= bytes.length;
+        rows.push({ id: row.id, label: row.label, pngBase64: bytes.toString('base64') });
+      }
+      if (!sameSnapshot(getSnapshot(root), baseline) || batches.get(jobId) !== batch) {
+        return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
+      }
+      return ok({ jobId, frameIndex, rows });
+    },
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const batch = batches.get(jobId);
-      if (batch?.mode !== 'continuous' || batch.scope.root !== root || batch.revision !== expectedRevision ||
-          batch.scope.session.sessionId !== session.sessionId || batch.scope.session.projectId !== session.projectId ||
-          batch.scope.session.instanceId !== session.instanceId) {
+      if (!batch || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此排练观察不属于当前工程与版本。');
       }
       if (action === 'open') {

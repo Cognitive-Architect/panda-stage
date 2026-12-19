@@ -381,6 +381,17 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(priorityWork).toHaveLength(60);
     expect(priorityWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(27, project.fps)));
     expect(priorityResult.candidates.every((row: { completedFrames: number }) => row.completedFrames === 15)).toBe(true);
+    const stills = await observation.readPriorityFrame(prioritized.jobId, root, session, revision, 27);
+    if (!stills.ok) throw new Error(stills.message);
+    const pngs = stills.data.rows as { id: string; pngBase64: string }[];
+    expect(pngs.map(row => row.id)).toEqual(prioritized.candidateIds);
+    for (const row of pngs) expect(decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')))
+      .toMatchObject({ width: 2, height: 2 });
+    expect(stills.data).not.toHaveProperty('playbackPath');
+    expect(await observation.readPriorityFrame(prioritized.jobId, root, session, revision, 28)).toMatchObject({ ok: false });
+    expect(await observation.readPriorityFrame(prioritized.jobId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 27))
+      .toMatchObject({ ok: false });
+
 
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;

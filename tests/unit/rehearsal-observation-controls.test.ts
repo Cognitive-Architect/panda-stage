@@ -45,7 +45,7 @@ it('uses the Timeline F20–F38 range and the same missing F23 in the workbench 
     expect(button).toBeDefined();
     await act(async () => button!.click());
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      continuous: { startFrame: 20, endFrame: 38 },
+      continuous: { startFrame: 20, endFrame: 38, priorityFrames: [20] },
     }));
     expect(host.textContent).toContain('缺 F23');
 
@@ -172,6 +172,48 @@ it('takes another observation while the first is running and cancels only the se
     });
     expect(host.textContent).toContain('已受理，等待取帧');
     expect(button('停止取帧')).toBeDefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('opens scoped priority stills before playback is available', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [20],
+      priorityFramesReady: true, candidates: [{ id: candidateId, label: '候选 A', completedFrames: 1, totalFrames: 19, missing: [] }] },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+    })));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+    await act(async () => button('连续对照').click());
+    const action = submit.mock.calls[0]![0];
+    preload.invoke.mockResolvedValue({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
+      { id: setId, label: '原版', pngBase64: 'aGVsbG8=' },
+      { id: candidateId, label: '候选 A', pngBase64: 'aGVsbG8=' },
+    ] } });
+    expect(button('播放对照')).toBeUndefined();
+    await act(async () => button('查看 F20 对照').click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
+      operation: 'read-priority', jobId: action.jobId, session, expectedRevision: 4, frameIndex: 20,
+    });
+    expect([...host.querySelectorAll('img')].map(img => [img.alt, img.src])).toEqual([
+      ['原版 · F20', 'data:image/png;base64,aGVsbG8='], ['候选 A · F20', 'data:image/png;base64,aGVsbG8='],
+    ]);
+    await act(async () => button('收起优先画格').click());
+    expect(host.querySelector('img')).toBeNull();
   } finally {
     await act(async () => root.unmount());
     host.remove();

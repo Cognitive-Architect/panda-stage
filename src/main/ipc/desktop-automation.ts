@@ -310,8 +310,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'readPriorityFrame'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'readPriorityFrame'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -2766,7 +2766,11 @@ export async function startDesktopAutomation(options: {
       readObservationScope(window, requested, expectedRevision, resolve));
     if (!scoped.ok) return scoped;
     if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
-    const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, operation);
+    if (request.data.operation === 'read-priority') {
+      const outcome = await options.frameObservation?.readPriorityFrame?.(jobId, scoped.root, requested, expectedRevision, request.data.frameIndex);
+      return trustedSender(event) && outcome ? outcome : failure('UNAVAILABLE', '优先画格预览当前不可用。');
+    }
+    const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, request.data.operation);
     if (!outcome) return failure('UNAVAILABLE', '排练观察当前不可用。');
     if (operation !== 'open' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;

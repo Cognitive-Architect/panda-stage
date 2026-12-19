@@ -193,10 +193,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 
-export const RehearsalObservationControlSchema = z.strictObject({
-  operation: z.enum(['status', 'cancel', 'open']),
-  jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative(),
-});
+const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative() };
+export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
+  z.strictObject({ operation: z.enum(['status', 'cancel', 'open']), ...observationControlScope }),
+  z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
+]);
 export type RehearsalObservationControl = z.infer<typeof RehearsalObservationControlSchema>;
 
 /** Renderer-to-Main only; never included in a socket job receipt. */
