@@ -54,8 +54,15 @@ it('routes a packaged CLI request to the bundled client before initializing the 
     throw new Error(`Unexpected import: ${id}`);
   });
   const argv = ['Panda Stage.exe', '--panda-stage-cli', '--', '--session-file', sessionFile, 'state'];
-  runInNewContext(readFileSync(pkg.main, 'utf8'), { require: requirePackaged, process: { argv, resourcesPath } });
-  expect(run).toHaveBeenCalledWith(['--session-file', sessionFile, 'state']);
+  const stdout = { write: vi.fn() };
+  const stdin = { on: vi.fn() };
+  runInNewContext(readFileSync(pkg.main, 'utf8'), {
+    require: requirePackaged, process: { argv, resourcesPath, platform: 'win32', stdout, stdin },
+  });
+  expect(run).toHaveBeenCalledExactlyOnceWith(
+    ['--session-file', sessionFile, 'state'], stdout, stdin, expect.any(Function),
+  );
+  expect(requirePackaged).not.toHaveBeenCalledWith('node:child_process');
   expect(requirePackaged).not.toHaveBeenCalledWith('../dist-electron/main/index.js');
   await vi.waitFor(() => expect(app.exit).toHaveBeenCalledWith(1));
 });
