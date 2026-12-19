@@ -26,7 +26,7 @@ import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } fr
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
 import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable } from './SeriesRoughCutEvidence';
+import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
 const MAX_RECORD = 4_000_000;
@@ -43,7 +43,7 @@ const Receipt = z.strictObject({
   voicePickups: z.array(z.strictObject({ ordinal: z.number().int().min(1).max(4000), label: z.string().max(300),
     shotId: z.uuid().optional(), dialogueId: z.uuid().optional() })).max(64).optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).max(1000).optional(),
-  gaps: z.array(SeriesCutGapSchema).max(120).optional(), omittedGaps: z.number().int().nonnegative().optional(),
+  gaps: z.array(SeriesCutGapSchema).max(MAX_ROUGH_CUT_GAPS).optional(), omittedGaps: z.number().int().nonnegative().optional(),
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
@@ -62,18 +62,32 @@ const publicReceipt = ({ batchId, templateVersionId, episodes, planning }: Journ
 })) });
 
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>) {
-  const tracked = new Set(project.shots.filter(shot => shotIds.has(shot.id)).flatMap(shot => [
-    ...shot.audioClips.map(clip => clip.assetId),
-    ...shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : []),
-  ]));
-  const missing = new Set<string>();
-  const readable = await Promise.all(project.assets.filter(asset => tracked.has(asset.id)).map(async asset => {
-    if (await roughCutMediaReadable(root, asset.relativePath)) return asset.id;
-    if (asset.kind === 'audio' && await roughCutVoiceFileMissing(root, asset.relativePath)) missing.add(asset.id);
-    return null;
+  const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
+  const tracked = new Set<string>();
+  for (const shot of project.shots) {
+    if (!shotIds.has(shot.id)) continue;
+    const recordings = new Set(shot.dialogues.flatMap(line =>
+      line.voiceSplice?.clips.map(clip => clip.id) ?? (line.audioClipId ? [line.audioClipId] : [])));
+    for (const clip of shot.audioClips) if (recordings.has(clip.id)) tracked.add(clip.assetId);
+    for (const layer of shot.layers) if (layer.source.kind === 'asset') tracked.add(layer.source.assetId);
+  }
+  const assets = project.assets.filter(asset => tracked.has(asset.id));
+  await Promise.all(assets.filter(asset => asset.kind !== 'audio').map(async asset => {
+    if (await roughCutMediaReadable(root, asset.relativePath)) ids.add(asset.id);
   }));
-  const ids = new Set(readable);
-  return Object.assign((id: string) => ids.has(id), { missing: (id: string) => missing.has(id) });
+  // Hash each referenced recording once with at most one open stream per episode.
+  for (const asset of assets) {
+    if (asset.kind !== 'audio') continue;
+    const health = await inspectGenesisAsset(root, asset);
+    if (health === 'ready') ids.add(asset.id);
+    else if (health === 'damaged') damaged.add(asset.id);
+    // Normal path resolution can also return null for a disallowed path.
+    // Only confirmed ENOENT may authorize replacing a recorded clip.
+    else if (health === 'missing' && await roughCutVoiceFileMissing(root, asset.relativePath)) missing.add(asset.id);
+  }
+  return Object.assign((id: string) => ids.has(id), {
+    missing: (id: string) => missing.has(id), damaged: (id: string) => damaged.has(id),
+  });
 }
 
 async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
@@ -354,13 +368,18 @@ export class SeriesProductionService {
         const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
         const authored = new Set(source?.shots.map(shot => shot.shotId));
         const shotIds = project.shots.filter(shot => authored.has(shot.id)).map(shot => shot.id);
-        if (!shotIds.length) return { ...unverified, recovery };
-        const hasMedia = await roughCutMedia(document!.projectRoot, project, new Set(row.gaps?.flatMap(gap => gap.shotId ? [gap.shotId] : [])));
+        if (!source || !shotIds.length) return { ...unverified, recovery };
+        const targets = savedRoughCutGapTargets(project, row.gaps ?? [], source);
+        const hasMedia = await roughCutMedia(document!.projectRoot, project,
+          new Set(targets.flatMap(gap => gap.shotId ? [gap.shotId] : [])));
+        const gaps = checkSavedRoughCutGaps(project, targets, hasMedia,
+          source.roughCutPropFills?.filter(fill => fill.episodeId === row.episode.episodeId));
         return { ...info, recovery, cut: { kind: 'editable-rough-cut', projectId: project.id, projectRoot: document!.projectRoot,
           savedAt: project.updatedAt, shotIds }, coverage: row.gaps ? 'tracked' : 'unverified',
-          gaps: row.gaps ? checkSavedRoughCutGaps(project, row.gaps, hasMedia,
-            source?.roughCutPropFills?.filter(fill => fill.episodeId === row.episode.episodeId)) : [],
-          omittedGaps: row.omittedGaps ?? 0,
+          gaps: gaps.slice(0, MAX_ROUGH_CUT_GAPS),
+          // Historical omitted rows have no identities and may overlap current
+          // omitted voice checks. Do not count them twice.
+          omittedGaps: Math.max(row.omittedGaps ?? 0, gaps.length - MAX_ROUGH_CUT_GAPS),
           localProps: project.assets.flatMap(asset => asset.kind === 'image' && row.gaps?.some(gap => gap.kind === 'prop' &&
             normalizeSceneResourceName(gap.label) === normalizeSceneResourceName(asset.name))
             ? [{ id: asset.id, name: asset.name }] : []).slice(0, 100) };
@@ -409,7 +428,7 @@ export class SeriesProductionService {
           }) }];
       });
       const recordings = await Promise.all(project.assets.filter(asset => asset.kind === 'audio' && asset.durationMs &&
-        asset.metadata?.status !== 'error').map(async asset => await roughCutMediaReadable(row.projectRoot!, asset.relativePath)
+        asset.metadata?.status !== 'error' && !media.damaged(asset.id)).map(async asset => await roughCutMediaReadable(row.projectRoot!, asset.relativePath)
         ? { id: asset.id, name: asset.name } : null));
       return { ...publicReceipt(journal), editing: { episodeId: action.episodeId, savedAt: project.updatedAt, sourceId: source?.id,
         shots, recordings: recordings.filter(row => row !== null) } };

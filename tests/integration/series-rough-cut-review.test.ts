@@ -122,6 +122,25 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(reopenedVoiceB.shots[0]!.audioClips[0]!.assetId).toBe(voice.id);
 
     const ep2Saved = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
+    const ep2Dialogue = ep2Saved.shots[0]!.dialogues[0]!;
+    const ep2VoicePath = path.join(ep2Cut.projectRoot, voice.relativePath);
+    const ep2Bytes = await readFile(path.join(ep2Cut.projectRoot, 'project.json'));
+    expect(ep2Dialogue.audioClipId).toBeDefined();
+    expect(ep2!.gaps.find(item => item.dialogueId === ep2Dialogue.id)).toBeUndefined();
+    await rm(ep2VoicePath);
+    const recoveredWork = new SeriesProductionService(journal, projects);
+    const overviewLoss = await recoveredWork.command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(overviewLoss.review!.episodes[1]!.gaps.filter(item => item.dialogueId === ep2Dialogue.id))
+      .toEqual([expect.objectContaining({ status: 'missing', shotId: ep2Saved.shots[0]!.id,
+        detail: expect.stringContaining('可补录') })]);
+    const inspectLoss = await recoveredWork.command({ kind: 'inspect-episode', batchId: batch.batchId, episodeId: ep2!.episodeId });
+    expect(inspectLoss.editing!.shots[0]!.dialogues[0]).toMatchObject({
+      hasRecording: false, recordingIssue: expect.stringContaining('可补录'),
+    });
+    expect(await readFile(path.join(ep2Cut.projectRoot, 'project.json'))).toEqual(ep2Bytes);
+    await writeFile(ep2VoicePath, wav);
+    const overviewRestored = await recoveredWork.command({ kind: 'review-cuts', batchId: batch.batchId });
+    expect(overviewRestored.review!.episodes[1]!.gaps.find(item => item.dialogueId === ep2Dialogue.id)).toBeUndefined();
     await writeFile(path.join(ep2Cut.projectRoot, prop.relativePath), png);
     const position = { x: 321, y: 145 };
     const editProp = async (offset: number) => (await projects.save(ep2Cut.projectRoot, {
@@ -272,6 +291,13 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     const inspectVoice = () => work.command({ kind: 'inspect-episode', batchId: batch.batchId, episodeId: ep1!.episodeId });
     const voiceGap = async () => (await reviewVoice()).review!.episodes[0]!.gaps.find(item => item.dialogueId === gap.dialogueId);
     expect(await voiceGap()).toBeUndefined();
+    await writeFile(splicePath, Uint8Array.of(0x72));
+    expect(await voiceGap()).toMatchObject({ status: 'decision', detail: expect.stringContaining('损坏') });
+    const corruptInspect = (await inspectVoice()).editing!;
+    expect(corruptInspect.shots[0]!.dialogues[0]).toMatchObject({
+      hasRecording: true, recordingIssue: expect.stringContaining('损坏'),
+    });
+    expect(corruptInspect.recordings).not.toContainEqual(expect.objectContaining({ id: spliceAsset.id }));
     await rm(splicePath);
     expect(await voiceGap()).toMatchObject({ status: 'decision', detail: expect.stringContaining('保留其他录音') });
     expect((await inspectVoice()).editing!.shots[0]!.dialogues[0]).toMatchObject({ recordingIssue: expect.stringContaining('保留其他录音') });
@@ -286,6 +312,15 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
 
     const loneSaved = (await projects.save(ep1Cut.projectRoot, { ...beforeSplice, updatedAt: new Date().toISOString() })).project;
     expect((await work.command({ kind: 'preview-continue', value: requestRepair(loneSaved.updatedAt) })).continuation?.hasConflicts).toBe(true);
+    await writeFile(voiceAssetPath, Uint8Array.of(0x72));
+    expect(await voiceGap()).toMatchObject({ status: 'decision', detail: expect.stringContaining('损坏') });
+    const corruptBytes = await readFile(file);
+    const corruptRequest = requestRepair(loneSaved.updatedAt);
+    expect((await work.command({ kind: 'preview-continue', value: corruptRequest })).continuation?.hasConflicts).toBe(true);
+    await work.command({ kind: 'continue', value: corruptRequest });
+    await work.settled(batch.batchId);
+    expect(await readFile(file)).toEqual(corruptBytes);
+    expect(await readFile(voiceAssetPath)).toEqual(Buffer.from([0x72]));
     await rm(voiceAssetPath);
     expect(await voiceGap()).toMatchObject({ status: 'missing', detail: expect.stringContaining('可补录') });
     expect((await inspectVoice()).editing!.shots[0]!.dialogues[0]).toMatchObject({ hasRecording: false });

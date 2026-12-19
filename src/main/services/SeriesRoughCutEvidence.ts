@@ -1,5 +1,5 @@
 import { lstat } from 'node:fs/promises';
-import type { RoughCutPropFill } from '../../domain/models/genesisScriptSource';
+import type { GenesisScriptSource, RoughCutPropFill } from '../../domain/models/genesisScriptSource';
 import type { AudioClip, Dialogue, Shot } from '../../domain/models';
 import type { Project } from '../../domain/models/project';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
@@ -7,11 +7,13 @@ import type { ScriptPerformancePlan } from '../../domain/scene/scriptPerformance
 import type { SeriesCutGap } from '../../shared/series-production-api';
 import { resolveProjectAssetPath } from './project-asset-path';
 
+export const MAX_ROUGH_CUT_GAPS = 120;
+
 export function captureRoughCutGaps(plan: ScriptPerformancePlan) {
   const result: SeriesCutGap[] = [];
   let omitted = 0;
   const add = (gap: SeriesCutGap) => {
-    if (result.length < 120) result.push({ ...gap, label: gap.label.slice(0, 500) });
+    if (result.length < MAX_ROUGH_CUT_GAPS) result.push({ ...gap, label: gap.label.slice(0, 500) });
     else omitted++;
   };
   for (const scene of plan.scenePlan.blocks) {
@@ -85,7 +87,10 @@ export async function roughCutVoiceFileMissing(root: string, relativePath: strin
   return false;
 }
 
-export type RoughCutMediaEvidence = ((id: string) => boolean) & { missing?: (id: string) => boolean };
+export type RoughCutMediaEvidence = ((id: string) => boolean) & {
+  missing?: (id: string) => boolean;
+  damaged?: (id: string) => boolean;
+};
 
 type VoiceEvidence = { state: 'playable' | 'silent' | 'repairable' | 'conflict'; detail?: string; clip?: AudioClip };
 
@@ -104,6 +109,9 @@ export function roughCutVoiceEvidence(project: Project, shot: Shot, line: Dialog
       clip.offsetMs + clip.endMs - clip.startMs > media.durationMs + 1)
       return { state: 'conflict', detail: '录音未按有效对白音轨落位。' };
     if (!hasMedia(media.id)) {
+      if (hasMedia.damaged?.(media.id)) return { state: 'conflict', detail: line.voiceSplice
+        ? '部分录音文件已损坏或不符原件，请在对白工具核对，保留其他录音。'
+        : '录音文件已损坏或不符原件，请在对白工具核对。' };
       const shared = shot.dialogues.some(other => other.id !== line.id &&
         (other.audioClipId === clip.id || other.voiceSplice?.clips.some(item => item.id === clip.id)));
       const locked = shot.effectCues?.some(cue => cue.lockedAudioClipIds?.includes(clip.id));
@@ -114,6 +122,29 @@ export function roughCutVoiceEvidence(project: Project, shot: Shot, line: Dialog
     }
   }
   return { state: 'playable' };
+}
+
+/** Preserve the recorded checklist and also inspect the live take of every
+ * surviving line owned by the saved script. A healthy line was not a gap
+ * when the journal was created; that cannot suppress new media loss. */
+export function savedRoughCutGapTargets(project: Project, recorded: readonly SeriesCutGap[], source: GenesisScriptSource) {
+  const targets = [...recorded];
+  const key = (shotId: string, dialogueId: string) => shotId + ':' + dialogueId;
+  const voiceKeys = new Set(recorded.flatMap(gap => gap.kind === 'voice' && gap.shotId && gap.dialogueId
+    ? [key(gap.shotId, gap.dialogueId)] : []));
+  for (const owned of source.shots) {
+    const shot = project.shots.find(item => item.id === owned.shotId);
+    if (!shot) continue;
+    const ownedIds = new Set(owned.dialogues.map(row => row.dialogueId));
+    for (const line of shot.dialogues) {
+      const identity = key(shot.id, line.id);
+      if (ownedIds.has(line.id) && !voiceKeys.has(identity)) {
+        voiceKeys.add(identity);
+        targets.push({ kind: 'voice', status: 'unchecked', shotId: shot.id, dialogueId: line.id, label: line.text.slice(0, 500) });
+      }
+    }
+  }
+  return targets;
 }
 
 export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCutGap[], hasMedia: RoughCutMediaEvidence = () => true,
