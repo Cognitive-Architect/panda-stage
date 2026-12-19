@@ -93,12 +93,21 @@ function sample(project: Project, binding: Binding, evidence: z.infer<typeof Ser
     visible: evaluated.visible, parentLayerId: resolveLayerParentBindingAtTime(layer, evidence.timeMs)?.parentLayerId ?? null,
   };
 }
+/** An explicitly bound appearance overrides its assembly default. Resolve
+ * before filtering by identity so one saved appearance cannot prove two roles. */
+function matchingLayerBindings(project: Project, bindings: readonly Binding[], episodeId: string,
+  shot: Project['shots'][number], layer: Project['shots'][number]['layers'][number]) {
+  const matching = bindings.filter(binding => binding.episodeId === episodeId && matchesLayer(project, binding, shot, layer));
+  const exact = matching.filter(binding => binding.kind === 'character' && binding.objectId === layer.id);
+  return exact.length ? exact : matching;
+}
+
 function matchingEvidenceBinding(project: Project, bindings: readonly Binding[], episodeId: string, identityId: string,
   evidence: z.infer<typeof SeriesEvidenceSchema>) {
   const shot = project.shots.find(row => row.id === evidence.shotId);
   const layer = shot?.layers.find(row => row.id === evidence.layerId);
-  return shot && layer && bindings.find(binding => binding.episodeId === episodeId && binding.identityId === identityId &&
-    matchesLayer(project, binding, shot, layer));
+  return shot && layer && matchingLayerBindings(project, bindings, episodeId, shot, layer)
+    .find(binding => binding.identityId === identityId);
 }
 
 function overlappingCharacterBinding(project: Project, left: Binding, right: Binding) {
@@ -172,8 +181,8 @@ function compareProjections(series: Series,
       const shot = side.project.shots.find(item => item.id === side.evidence.shotId);
       const layer = shot?.layers.find(item => item.id === side.projection.parentLayerId);
       if (!shot || !layer) return undefined;
-      const matches = new Set(series.bindings.filter(item => item.episodeId === side.context.episodeId &&
-        matchesLayer(side.project, item, shot, layer)).map(item => item.identityId));
+      const matches = new Set(matchingLayerBindings(side.project, series.bindings, side.context.episodeId,
+        shot, layer).map(item => item.identityId));
       return matches.size === 1 ? matches.values().next().value : undefined;
     };
     const leftParent = mapParent(left), rightParent = mapParent(right);
@@ -1213,9 +1222,9 @@ export function createDesktopAutomationSeries(options: {
     if (index < 0) return wrap({ status: 'shot-unavailable', currentSource });
     const shot = targetProject.shots[index]!;
     const boundLayer = (episode: Episode, project: Project, input: typeof shot, identityId: string) => {
-      const bindings = series.bindings.filter(item => item.episodeId === episode.episodeId && item.identityId === identityId);
       const layers = input.layers.flatMap(layer => {
-        const binding = bindings.find(row => matchesLayer(project, row, input, layer));
+        const binding = matchingLayerBindings(project, series.bindings, episode.episodeId, input, layer)
+          .find(row => row.identityId === identityId);
         return binding ? [{ binding, layerId: layer.id }] : [];
       });
       return layers.length === 1 ? layers[0] : undefined;
@@ -1365,20 +1374,26 @@ export function createDesktopAutomationSeries(options: {
     if (!old || !bindingExists(project, old) || known && known.kind !== 'character') return reject('原角色绑定或目标身份已失效。');
     const moved: Binding = { ...old, identityId: command.toIdentityId,
       label: known?.label ?? identities.find(row => row.identityId === command.toIdentityId)?.label ?? command.toLabel };
-    if (bindings.some(binding => binding !== old && binding.identityId !== moved.identityId && overlappingCharacterBinding(project, moved, binding))) {
-      return reject('该装配与其他绑定范围重叠，不能猜测归属。请改用确切且不重叠的出场实例。');
+    if (bindings.some(binding => binding !== old && binding.objectId === moved.objectId)) {
+      return reject('同一装配或出场已有另一直接绑定，请先核对该对象的明确归属。');
     }
-    const remaining = bindings.filter(binding => binding !== old && binding.identityId === old.identityId);
+    // Keep the other (appearance/assembly) half of an explicit split. The
+    // effective occurrence scope is disjoint even for old redundant bindings.
+    const effectiveAfter = bindings.map(binding => binding === old ? moved : binding);
     const candidates = series.facts.filter(fact => fact.context.episodeId === episode.episodeId && fact.context.identityId === old.identityId && !fact.identityReview);
     const impact = candidates.flatMap<{
       factId: string; topic: string; status: 'move' | 'needs-choice'; evidence?: z.infer<typeof SeriesEvidenceSchema>; value?: string;
     }>(fact => {
       if (isEngineering(fact)) {
         const { evidence, projection } = fact.state;
-        const trusted = (binding: Binding) => JSON.stringify(sample(project, binding, evidence)) === JSON.stringify(projection);
-        const moves = trusted(old), stays = remaining.some(trusted);
-        if (stays && !moves) return [];
-        if (moves && !stays) return [{ factId: fact.id, topic: fact.context.topic, status: 'move' as const, evidence }];
+        const trusted = (identityId: string, choices: readonly Binding[]) => {
+          const selected = matchingEvidenceBinding(project, choices, episode.episodeId, identityId, evidence);
+          return selected && JSON.stringify(sample(project, selected, evidence)) === JSON.stringify(projection);
+        };
+        if (trusted(old.identityId, bindings)) {
+          if (trusted(old.identityId, effectiveAfter)) return [];
+          if (trusted(moved.identityId, effectiveAfter)) return [{ factId: fact.id, topic: fact.context.topic, status: 'move' as const, evidence }];
+        }
       }
       return [{ factId: fact.id, topic: fact.context.topic, status: 'needs-choice' as const,
         ...(isEngineering(fact) ? { evidence: fact.state.evidence } : { value: 'value' in fact.state ? fact.state.value : undefined }) }];

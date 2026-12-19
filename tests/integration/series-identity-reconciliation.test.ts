@@ -44,6 +44,10 @@ it('reopens native series identity bindings, separates a mistaken twin by saved 
       project = placed.project;
       targets.push({ characterId, shotId, layerId: placed.layer.id });
     }
+    project = new ShotService().create(project, { name: '同装配的另一场', durationMs: 1000 });
+    const fallbackShot = project.shots.at(-1)!;
+    const fallback = new LayerService().createFromAdaptiveCharacter(project, fallbackShot.id, targets[0]!.characterId, { x: 453, y: 236 });
+    project = fallback.project;
     await service.save(projectRoot, project);
     const original = await readFile(path.join(projectRoot, 'project.json'));
     const originalAsset = await readFile(path.join(projectRoot, 'assets', 'assembly-0.svg'));
@@ -133,6 +137,47 @@ it('reopens native series identity bindings, separates a mistaken twin by saved 
     expect(await data({ action: 'identity-list', episodeId: 'ep' })).toMatchObject({
       identities: expect.arrayContaining([{ identityId: 'twin', label: '双胞胎' }]), unresolved: [],
     });
+    // Old stores can contain the same identity at both levels in either order.
+    // Exact occurrence wins regardless of insertion order, and a split only
+    // carries saved facts whose effective identity really changed.
+    for (const direction of ['appearance', 'assembly'] as const) {
+      const seriesId = 'overlap-' + direction;
+      const command = async (value: Spec) => {
+        const response = await run({ name: 'series.continuity', seriesId, ...value });
+        if (!response.ok) throw Error(response.message);
+        return response.data;
+      };
+      await command({ action: 'link-episode', episode: { episodeId: 'ep', projectId: project.id, projectRoot,
+        productionOrder: 1, label: '本集', story: { start: 0, end: 1000 } } });
+      const first = targets[0]!, objects = [first.characterId, first.layerId];
+      if (direction === 'assembly') objects.reverse();
+      for (const objectId of objects) {
+        await command({ action: 'bind-appearance', episodeId: 'ep', identityId: 'lead', label: '江小渔', objectId });
+      }
+      const boundFacts = [['exact', first.shotId, first.layerId], ['default', fallbackShot.id, fallback.layer.id]] as const;
+      for (const [factId, shotId, layerId] of boundFacts) {
+        await command({ action: 'capture', context, factId, evidence: { shotId, layerId, timeMs: 0 } });
+      }
+      run = newSession();
+      const move = { episodeId: 'ep', fromIdentityId: 'lead', toIdentityId: 'guest', toLabel: '来客',
+        objectId: direction === 'appearance' ? first.layerId : first.characterId };
+      const preview = await command({ action: 'preview-identity-split', ...move });
+      const changedFact = direction === 'appearance' ? 'exact' : 'default';
+      const preservedFact = direction === 'appearance' ? 'default' : 'exact';
+      expect(preview.impact).toEqual([expect.objectContaining({ factId: changedFact, status: 'move' })]);
+      await command({ action: 'apply-identity-split', ...move, expectedImpact: String(preview.expectedImpact) });
+      run = newSession();
+      expect(await command({ action: 'query', identityIds: ['lead'] })).toMatchObject({
+        facts: [{ id: preservedFact, evidenceStatus: 'verified' }],
+      });
+      expect(await command({ action: 'query', identityIds: ['guest'] })).toMatchObject({
+        facts: [{ id: changedFact, evidenceStatus: 'verified' }],
+      });
+      const row = boundFacts.find(([factId]) => factId === changedFact)!;
+      expect(await run({ name: 'series.continuity', seriesId, action: 'capture', context, factId: 'wrong-owner',
+        evidence: { shotId: row[1], layerId: row[2], timeMs: 0 } })).toMatchObject({ ok: false });
+    }
+
     // If the projector can still read a cached DTO but native file versions
     // cannot be checked, a mutation must not treat two unavailable stamps as equal.
     const filename = path.join(projectRoot, 'project.json');
