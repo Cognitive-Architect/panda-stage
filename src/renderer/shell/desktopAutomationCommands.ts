@@ -706,7 +706,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
       const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);
       if (command.name === 'prop.handoff.plan') {
-        const previewed = command.previewInEditor && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
+        const previewed = command.previewInEditor === true && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
           command.shotId, receipt.split || receipt.transfer ? 'project' : 'shot');
         return { ok: true, data: { ...receipt, status: 'planned', previewed, revision: current.revision } };
       }

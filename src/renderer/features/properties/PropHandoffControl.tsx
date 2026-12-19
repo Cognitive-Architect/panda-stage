@@ -43,11 +43,11 @@ export function PropHandoffControl(props: Props) {
 type SavedTiming = NonNullable<ReturnType<typeof readHandoffTiming>>;
 const handKey = (value: PropHandoff['first']) => value.actorId + ':' + value.handId;
 
-function handoffDraftTiming(at: number, last: number, release: number[], switchLead: boolean, cut: boolean, saved?: SavedTiming) {
+function handoffDraftTiming(at: number, last: number, release: number[], switchLead: boolean, newAdjacent: boolean, saved?: SavedTiming) {
   return {
     graspFrames: saved ? [saved.first.graspFrame, saved.second.graspFrame] : [at, at + 1],
     ...(switchLead && { leadSwitchFrame: saved?.leadSwitchFrame ?? at + 2 }),
-    flightEndFrame: saved?.flightEndFrame ?? (cut ? last : Math.min(last, at + Math.max(...release) + 4)),
+    flightEndFrame: newAdjacent ? last : saved?.flightEndFrame ?? Math.min(last, at + Math.max(...release) + 4),
   };
 }
 
@@ -96,7 +96,10 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     if (!first || !second) { setError('请选择两人的手。'); return; }
     const playhead = frameIndexForTimeMs(currentTimeMs);
     const at = originalStart ?? playhead;
-    const last = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs));
+    const newAdjacent = !lockedCut && settings.cut;
+    // Adjacent cuts use the last visible frame, not a frame exactly at the exclusive end.
+    const end = newAdjacent ? shot.durationMs - 1 : shot.durationMs;
+    const last = frameIndexForTimeMs(lastValidFrameTime(end));
     const next = snapshot.project.shots[snapshot.project.shots.findIndex(row => row.id === shot.id) + 1];
     const copies = next?.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId && row.id !== next.backgroundLayerId);
     const copy = copies?.length === 1 ? copies[0] : undefined;
@@ -110,7 +113,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       ...(lockedCut.carriedPosition && { carry: true as const }),
     } : !lockedCut && settings.cut && next && copy ? { shotId: next.id, propId: copy.id, afterFrame: last,
       ownerId: resolveLayerParentBindingAtTime(copy, 0).parentLayerId ?? null, ...(settings.carry && { carry: true as const }) } : undefined;
-    const timing = handoffDraftTiming(at, last, settings.release, settings.switchLead, !!cut, saved);
+    const timing = handoffDraftTiming(at, last, settings.release, settings.switchLead, newAdjacent, saved);
     const grip = (hand: typeof first, i: number) => ({ actorId: hand.actorId, handId: hand.handId,
       markId: settings.marks[i] || marks[i]!.id, graspFrame: timing.graspFrames[i]!, releaseFrame: at + settings.release[i]! });
     const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);

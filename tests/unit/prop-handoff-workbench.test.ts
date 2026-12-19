@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { ProjectSchema } from '../../src/domain/models/project';
+import { ShotService } from '../../src/domain/services/ShotService';
 import { planPropHandoff } from '../../src/domain/services/PropHandoffService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { PropHandoffControl } from '../../src/renderer/features/properties/PropHandoffControl';
@@ -59,6 +60,50 @@ it.each([false, true])('keeps F4 ownership while rearranging releases after proj
     expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await act(async () => root.unmount());
+    editor.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([[800, 19], [625, 14]])('extends only the new adjacent continuation to the last visible frame at %i ms', async (durationMs, last) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = handoffFixture();
+    const bounded = new ShotService().setDuration(project, shotId, durationMs);
+    const staged = new ShotService().duplicate(bounded, shotId);
+    const right = staged.shots[staged.shots.findIndex(row => row.id === shotId) + 1]!;
+    const ordinary = planPropHandoff(staged, shotId, input);
+    editor.open('/adjacent-handoff.pandastage', ProjectSchema.parse(JSON.parse(JSON.stringify(ordinary.project))));
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    timelineUiStore.seek(frameTimeMs(1), durationMs);
+    const snapshot = editor.getEditingSnapshot()!;
+    const shot = snapshot.project.shots.find(row => row.id === shotId)!;
+    const layer = shot.layers.find(row => row.id === input.propId)!;
+    await act(() => root.render(createElement(PropHandoffControl, { snapshot, shot, layer, suspended: false })));
+    const button = (label: string) => [...container.querySelectorAll('button')].find(row => row.textContent === label)!;
+    const check = async (label: string) => {
+      const item = [...container.querySelectorAll('label')].find(row => row.textContent?.includes(label))!;
+      await act(() => item.querySelector('input')!.click());
+    };
+    await check('核对下一镜飞出衔接');
+    await check('在下一镜未编排的同道具写入飞出接续');
+    await act(() => button('从播放头检查握持与脱手').click());
+    expect(container.querySelector('output')?.textContent, container.querySelector('[role=alert]')?.textContent).toContain('下一镜衔接已核对');
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    await act(() => button('采纳交接').click());
+    const after = editor.getEditingSnapshot()!.project;
+    const updated = after.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)!;
+    expect(updated.contactPasses).toEqual(expect.arrayContaining([expect.objectContaining({
+      handoffLink: expect.objectContaining({ kind: 'adjacent', frame: last, rightShotId: right.id }),
+      handoffTiming: expect.objectContaining({ flightEndFrame: last, leadSwitchFrame: 4, first: input.first, second: input.second }),
+    })]));
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(() => root.unmount());
     editor.clear();
     container.remove();
     vi.unstubAllGlobals();

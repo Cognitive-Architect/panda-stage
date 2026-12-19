@@ -33,16 +33,17 @@ it('previews both release orders, applies only the accepted cut, and preserves e
     editor.open(root, (await projects.openReadOnly(root)).project);
     const before = editor.getSnapshot()!;
     const sessionId = randomUUID(), preview = vi.fn(() => true);
-    const run = (name: 'prop.handoff.plan' | 'prop.handoff.apply', reversed = false) =>
+    const run = (name: 'prop.handoff.plan' | 'prop.handoff.apply', reversed = false, requestPreview = true) =>
       executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
         appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
         command: { name, session: { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId() },
           expectedRevision: before.revision, shotId, input: reversed ? { ...input, editorialCut,
             first: { ...input.first, releaseFrame: 10 }, second: { ...input.second, releaseFrame: 7 } } : { ...input, editorialCut },
-          ...(name === 'prop.handoff.plan' && { previewInEditor: true }) },
+          ...(name === 'prop.handoff.plan' && requestPreview && { previewInEditor: true }) },
       }), preview);
     expect(run('prop.handoff.plan')).toMatchObject({ ok: true, data: { status: 'planned', previewed: true } });
     expect(run('prop.handoff.plan', true)).toMatchObject({ ok: true, data: { status: 'planned', previewed: true } });
+    expect(run('prop.handoff.plan', false, false)).toMatchObject({ ok: true, data: { status: 'planned', previewed: false } });
     expect(preview).toHaveBeenCalledTimes(2);
     expect(editor.getSnapshot()).toBe(before);
     expect(run('prop.handoff.apply', true)).toMatchObject({ ok: true, data: { status: 'applied' } });
