@@ -42,6 +42,8 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 
 在 Windows 上先打开要核对的工程，从工具抽屉复制当前会话文件的路径。在仓库运行 `node scripts/verify-installed-automation-stream.cjs "<实际安装目录>" "<当前会话文件>"`。脚本只读取会话和工程，不修改工程；它调用安装目录中的 `panda-live.cmd`，收到第一条对应回执才发送第二条，两条都不靠关闭 stdin。成功时记录两个请求号、是否复用连接及退出码，不打印会话文件或项目内容。验证脚本本身用 Node.js；启动被测客户端时只给 Windows 系统目录的 PATH，并清掉继承的 Node/Electron 调试环境，不让本机 Node 替代随包入口。开发态测试和模拟打包入口的测试不能代替这一步。
 
+F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账号。分别对真实发行目录及 NSIS 安装目录运行 `node scripts/verify-installed-automation-stream.cjs "<被测目录>" --cold`，每次先确认测试账号没有活跃会话。脚本先通过随包入口检查空会话，再启动不指定会话的 `stream`。首条回执须证明本次启动器启动了同一已就绪编辑器；第二条用同一连接查询 `state` 的能力，确认仍无工程打开。两条异号回执都在 stdin 开着时返回，最后 EOF 干净退出。报告含启动到就绪毫秒数，不含会话、路径和工程内容。发现已有会话则停止，不关任何窗口；新启动的桌面也留给测试者检查、手动关闭。冷测后再按上段在明确选中的工程跑热测。脚本使用本机 Node 作测试驱动，但被测进程仅用随包入口和系统 PATH；这不是无外置 Node 的实际机器验收替代。
+
 ## 工程、查询和人工接管
 
 - 对同一已捕获工程的多段查询，使用 `query` 的可选 `snapshot: {sessionId, projectId, instanceId, revision?}`。带 revision 时，任何版本变化都会返回 `REVISION_CONFLICT`，而不是返回新版本的某一页；不带 revision 仍检查工程、会话与实例。按明确工程绑定后，stream 也可用 `useBoundProject: true` 查询已绑定快照。

@@ -18,6 +18,12 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
+async function readJsonLine(lines: AsyncIterator<string>) {
+  const next = await lines.next();
+  if (next.done || typeof next.value !== 'string') throw new Error('The desktop stream closed before its reply.');
+  return JSON.parse(next.value);
+}
+
 it('reads a fragmented UTF-8 command, then a complete command on the same connection', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-fragments-'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -41,9 +47,9 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       socket.write(packet.subarray(split, -1));
       await new Promise(resolve => setTimeout(resolve, 15));
       socket.write(packet.subarray(-1));
-      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id, result: { ok: true } });
+      expect(await readJsonLine(lines)).toMatchObject({ id, result: { ok: true } });
       socket.write(frame(nextId, { name: 'session.info' }));
-      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id: nextId, result: { ok: true } });
+      expect(await readJsonLine(lines)).toMatchObject({ id: nextId, result: { ok: true } });
     } finally {
       socket.destroy();
     }
@@ -150,7 +156,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
   const require = createRequire(import.meta.url);
   const { packagedProbeEnvironment } = require('../../scripts/verify-installed-automation-stream.cjs') as {
-    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile: string): Record<string, string>;
+    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile?: string): Record<string, string>;
   };
   const launcher = 'C:/Panda Stage/resources/automation/panda-live.cmd';
   const sessionFile = 'C:/Test Session/session.json';
@@ -163,6 +169,8 @@ it('probes the shipped Windows launcher without resolving installed Node or inhe
     SystemRoot: 'C:\\Windows', TEMP: 'C:\\Windows\\Temp', PATH: 'C:\\Windows\\System32;C:\\Windows',
     PANDA_STREAM_PROBE_LAUNCHER: launcher, PANDA_STREAM_PROBE_SESSION: sessionFile,
   });
+  expect(packagedProbeEnvironment({ SystemRoot: 'C:\\Windows', PANDA_STREAM_PROBE_SESSION: 'stale' }, launcher))
+    .not.toHaveProperty('PANDA_STREAM_PROBE_SESSION');
 });
 
 it('returns two correlated replies before EOF through the packaged bootstrap and waits for a clean exit', async () => {
@@ -211,6 +219,57 @@ it('returns two correlated replies before EOF through the packaged bootstrap and
   }
 }, 20_000);
 
+it('accepts a cold verification only for the launcher-started, ready desktop with no Project', async () => {
+  const { verifyColdStream } = createRequire(import.meta.url)('../../scripts/verify-installed-automation-stream.cjs') as {
+    verifyColdStream(launch: (mode: 'sessions' | 'stream') => ReturnType<typeof spawn>): Promise<object>;
+  };
+  // These are deliberately fake launcher receipts. The startup state machine
+  // and the Windows release/installer itself are separate verification layers.
+  const launch = (kind: 'cold' | 'already-live' | 'reused' | 'different-session' | 'open-project') => {
+    const invocations: string[] = [];
+    const run = verifyColdStream(mode => {
+      invocations.push(mode);
+      const fixture = mode === 'sessions'
+        ? "console.log(JSON.stringify({ok:true,data:{sessions:" + (kind === 'already-live' ? '[{sessionId:"running"}]' : '[]') + "}}));"
+        : `
+          const assert = require('node:assert/strict');
+          const input = require('node:readline').createInterface({input:process.stdin});
+          const identity = { sessionId: 'local-fixture', protocol: ${DESKTOP_AUTOMATION_PROTOCOL}, appVersion: 'test' };
+          let read = 0;
+          input.on('line', (line) => {
+            const request = JSON.parse(line);
+            assert.deepEqual(request.command, ++read === 1 ? { name: 'session.info' } :
+              { name: 'capabilities', prefix: 'state', limit: 1 });
+            const data = read === 1 ? { ...identity, stream: true, editorReady: true } : {
+              ...identity, sessionId: ${JSON.stringify(kind === 'different-session' ? 'another-session' : 'local-fixture')},
+              commands: [{ name: 'state', registered: true, availability: ${JSON.stringify(kind === 'open-project'
+                ? { status: 'available' } : { status: 'blocked', reason: 'NO_PROJECT' })} }],
+            };
+            const timing = { reusedConnection: read === 2,
+              ...(read === 1 ? { startupToReadyMs: 103, startedEditor: ${JSON.stringify(kind === 'reused' ? false : true)} } : {}) };
+            console.log(JSON.stringify({ id: request.id, result: { ok: true, data }, timing }));
+          });
+          input.on('close', () => assert.equal(read, 2));
+        `;
+      return spawn(process.execPath, ['-e', fixture], { stdio: ['pipe', 'pipe', 'ignore'] });
+    });
+    return { run, invocations };
+  };
+  const cold = launch('cold');
+  await expect(cold.run).resolves.toEqual({ noLiveSessionsAtPreflight: true, startedEditor: true, editorReady: true,
+    openedProject: false, startupToReadyMs: 103, exitCode: 0, replies: [
+      { id: 'session-a', ok: true, stdinOpen: true, reusedConnection: false },
+      { id: 'capability-b', ok: true, stdinOpen: true, reusedConnection: true },
+    ] });
+  expect(cold.invocations).toEqual(['sessions', 'stream']);
+  const active = launch('already-live');
+  await expect(active.run).rejects.toThrow('requires no live desktop session');
+  expect(active.invocations).toEqual(['sessions']);
+  await expect(launch('reused').run).rejects.toThrow('did not prove it started this editor');
+  await expect(launch('different-session').run).rejects.toThrow('identity changed');
+  await expect(launch('open-project').run).rejects.toThrow('no Project opened');
+}, 20_000);
+
 it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundled stream and reuses the live editor on the next invocation', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-start-'));
   const dir = path.join(home, 'Panda Stage');
@@ -250,17 +309,15 @@ it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundl
     const run = runDesktopAutomationCli(args, output, input, start, process.platform === 'win32' ? undefined : mockGate);
     try {
       if (!streaming) {
-        const response = await lines.next();
+        const response = await readJsonLine(lines);
         expect(await run).toBe(1);
-        return JSON.parse(response.value);
+        return response;
       }
       const responses = [];
       for (const [id, command] of [['one', { name: 'session.info' }], ['two', { name: 'query', target: { kind: 'project' } }]]) {
         input.write(JSON.stringify({ id, command, timings: true }) + '\n');
-        const line = await lines.next();
-        expect(line.done).toBe(false);
+        const response = await readJsonLine(lines);
         expect(input.writableEnded).toBe(false);
-        const response = JSON.parse(line.value);
         expect(response, JSON.stringify(response)).toMatchObject({ id, result: { ok: true }, timing: { reusedConnection: id === 'two' } });
         responses.push(response);
       }
@@ -280,8 +337,12 @@ it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundl
     const observed = await Promise.race([whileStarting.then(() => 'premature'), new Promise(resolve => setTimeout(() => resolve('waiting'), 300))]);
     ready = true;
     expect(observed).toBe('waiting');
-    await Promise.all([parallel, whileStarting]);
-    await readRun(['stream'], true);
+    const [concurrent, joining] = await Promise.all([parallel, whileStarting]);
+    const starters = [...concurrent, joining].filter(replies => replies[0].timing.startedEditor === true);
+    expect(starters).toHaveLength(1);
+    expect(starters[0]![1].timing).not.toHaveProperty('startedEditor');
+    const reused = await readRun(['stream'], true);
+    expect(reused[0].timing).not.toHaveProperty('startedEditor');
     expect(start).toHaveBeenCalledTimes(1);
     const other = await openWire(dir, () => { throw new Error('ambiguous selection must not dispatch'); });
     try {
@@ -342,7 +403,7 @@ it('returns bounded parallel reads by ID without overtaking bind or writes', asy
   const reader = createInterface({ input: child.stdout });
   const lines = reader[Symbol.asyncIterator]();
   const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
-  const next = async () => JSON.parse((await lines.next()).value);
+  const next = () => readJsonLine(lines);
   try {
     // An opted-in write is rejected at framing and never reaches Main.
     send({ id: 'invalid', parallelRead: true, command: { name: 'shot.rename', shotId, title: '不可写' } });

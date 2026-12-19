@@ -902,7 +902,7 @@ async function awaitPackagedStreamSession(initial, discoverSessions, startEditor
           message: 'The desktop session changed while starting. Select the intended editor explicitly; no command was sent.' };
         if (session.editorReady !== false) return { ok: true, session };
       } else if (session?.processId === pid && session?.editorReady === true) {
-        return { ok: true, session };
+        return { ok: true, session, startedEditor: true };
       }
       if (!session && !gate && !selectedId) {
         gate = await acquireStartupGate();
@@ -939,7 +939,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
     throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
   }
   const discoveryStarted = performance.now();
-  let descriptor;
+  let descriptor, startedEditor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
   } else {
@@ -954,6 +954,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
       const ready = await awaitPackagedStreamSession(sessions, discoverSessions, startEditor, acquireStartupGate);
       if (!ready.ok) return ready;
       chosen = ready.session;
+      startedEditor = ready.startedEditor;
     }
     if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
       ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
@@ -962,6 +963,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'stream') {
     return runStream(descriptor, () => findLiveSessions(options), input, output, {
       discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
+      ...(startedEditor && { startedEditor: true }),
     });
   }
   let params = {};
