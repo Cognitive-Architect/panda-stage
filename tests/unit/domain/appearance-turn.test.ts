@@ -9,7 +9,7 @@ describe('bounded native appearance turn', () => {
   it('changes actual art without touching source definition, contact, camera or the authored pose; can move the same pair', () => {
     const { project, input, shotId } = appearanceTurnFixture();
     const plan = planAppearanceTurn(project, shotId, input);
-    expect(plan).toMatchObject({ status: 'planned', maxFootPx: 0, maxHeadingDeg: 0 });
+    expect(plan).toMatchObject({ status: 'planned', maxFootPx: 0, gazeStatus: 'verified', maxHeadingDeg: 0 });
     if (plan.status !== 'planned') throw new Error('fixture angle missing');
     expect(plan.maxGripPx).toBeLessThan(0.1);
     expect(plan.project.characters).toEqual(project.characters);
@@ -70,6 +70,29 @@ describe('bounded native appearance turn', () => {
         .toThrow('绑定效果或对白');
       expect(linked.shots.find(row => row.id === shotId)?.effectCues?.[0]).toBe(cue);
     }
+  });
+
+  it('keeps valid contact results but does not verify gaze when only the torso remains visible during the turn', () => {
+    const { project, input, shotId } = appearanceTurnFixture();
+    const original = project.characters.find(character => character.mode === 'adaptive-parts' && character.skins?.some(skin => skin.id === input.skinId));
+    const headPartId = original?.mode === 'adaptive-parts'
+      ? original.bones?.find(bone => bone.id === input.look.headBoneId)?.partId : undefined;
+    if (!headPartId) throw new Error('fixture head missing');
+    const fixture = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id === input.layerId ? { ...layer,
+        characterPartOverrides: { [headPartId]: { opacity: 0 } },
+      } : layer),
+    })), characters: project.characters.map(character => {
+      if (character.mode !== 'adaptive-parts' || !character.skins?.some(skin => skin.id === input.skinId)) return character;
+      const bodyPartId = character.parts.find(part => !character.bones!.some(bone => bone.partId === part.partId))!.partId;
+      return { ...character, skins: character.skins.map(skin => {
+        if (skin.id !== input.skinId) return skin;
+        const headImage = skin.partImages![headPartId]!;
+        return { ...skin, partImages: { ...skin.partImages, [bodyPartId]: headImage } };
+      }) };
+    }) });
+    expect(planAppearanceTurn(fixture, shotId, { ...input, look: { ...input.look, turnedAxisDeg: 70 } }))
+      .toMatchObject({ status: 'planned', maxFootPx: 0, gazeStatus: 'needs-review', maxHeadingDeg: null });
   });
 
   it('rejects a side image on an invisible head and a hand/foot pivot with no visible drawn limb', () => {

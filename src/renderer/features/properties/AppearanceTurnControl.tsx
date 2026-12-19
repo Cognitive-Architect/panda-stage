@@ -97,6 +97,7 @@ export function AppearanceTurnControl({ snapshot, shot, layer, suspended, onPrev
       {result?.status === 'missing-angle' && <p role="status">{result.guidance.join('；')}。</p>}
       {result?.status === 'planned' && <>
         <output>{result.skinName} · {result.switchFrame} → {result.endFrame} 帧 · 支撑和握点已核对</output>
+        {result.gazeStatus === 'needs-review' && <p role="status">视线待核：部分时刻缺少可见头部图像，未验证头向。</p>}
         {onPreview && <Button variant="secondary" onClick={() => {
           if (stillLive()) onPreview(result.project, frameTimeMs(result.switchFrame - 1));
         }}>从换向前一帧预览</Button>}

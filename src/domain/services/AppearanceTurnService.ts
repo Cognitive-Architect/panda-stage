@@ -113,7 +113,7 @@ export function planAppearanceTurn(project: Project, shotId: string, raw: Appear
   };
   if (new Set(input.supports.map(row => row.boneId)).size !== input.supports.length) throw new Error('支撑脚不可重复。');
   const feet = input.supports.map(row => explicit(row.boneId, ['foot.L', 'foot.R'], true));
-  explicit(input.look.headBoneId, ['head'], false);
+  const headBone = explicit(input.look.headBoneId, ['head'], false);
   const hand = explicit(input.grip.handBoneId, ['hand.L', 'hand.R'], true);
   if (!hand.partId || feet.some(foot => !foot.partId)) throw new Error('手脚骨骼都需要对应的真实可见部件。');
   const prop = shot.layers.find(row => row.id === input.grip.propLayerId);
@@ -165,6 +165,7 @@ export function planAppearanceTurn(project: Project, shotId: string, raw: Appear
   const gripAtTime = (time: number) => point(evaluatedLayerWorldMatrix(sample(candidate, nextShot, time)(prop.id)), grip.start);
   let maxFootPx = 0, maxGripPx = Math.max(distance(gripAtTime(at - 1), gripAtTime(at)),
     distance(gripAtTime(end - 1), gripAtTime(end))), maxHeadingDeg = 0;
+  let gazeNeedsReview = false;
   const samples = new Set([before, at, end]);
   for (let frame = input.switchFrame - 1; frame < input.endFrame; frame++) {
     samples.add(frameTimeMs(frame));
@@ -201,6 +202,11 @@ export function planAppearanceTurn(project: Project, shotId: string, raw: Appear
       maxFootPx = Math.max(maxFootPx, distance(foot, contact.anchor),
         distance(contact.anchor, point(evaluatedLayerWorldMatrix(ground), contact.local)));
     }
+    if (!headBone.partId || !parts.some(part => part.source.kind === 'adaptive-part' &&
+      part.source.characterPartId === headBone.partId && visibleAsset(candidate, part))) {
+      gazeNeedsReview = true;
+      continue;
+    }
     const head = coordinate(node, input.look.headBoneId);
     const aim = find(input.look.targetLayerId);
     if (!sameDepth(node, aim)) throw new Error('视线目标与头部不在校准的同一舞台平面。');
@@ -217,5 +223,6 @@ export function planAppearanceTurn(project: Project, shotId: string, raw: Appear
   }
   return { status: 'planned' as const, project: candidate, switchEventId, restoreEventId,
     switchFrame: input.switchFrame, endFrame: input.endFrame, fromSkinId: fromSkin, skinId: chosen.id, skinName: chosen.name,
-    maxFootPx, maxGripPx, maxHeadingDeg, sampledCount: samples.size };
+    maxFootPx, maxGripPx, gazeStatus: gazeNeedsReview ? 'needs-review' as const : 'verified' as const,
+    maxHeadingDeg: gazeNeedsReview ? null : maxHeadingDeg, sampledCount: samples.size };
 }
