@@ -2,7 +2,21 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
+
+const preload = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  api: undefined as Window['pandaStage'] | undefined,
+}));
+vi.mock('electron', () => ({
+  contextBridge: { exposeInMainWorld: (name: string, api: Window['pandaStage']) => {
+    if (name === 'pandaStage') preload.api = api;
+  } },
+  ipcRenderer: { invoke: preload.invoke },
+  webUtils: {},
+}));
+await import('../../src/preload/index');
 
 it('uses the Timeline F20–F38 range and the same missing F23 in the workbench and Agent request', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -60,14 +74,15 @@ it('shows a first retained audit hint and sends exact original and candidate ide
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), layerId = crypto.randomUUID(), boneId = crypto.randomUUID();
   const candidateId = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
-  const jumpToAudit = vi.fn();
-  const location = { timeMs: 1333, layerIds: [layerId] };
+  preload.invoke.mockResolvedValue({ ok: true, data: { status: 'previewed' } });
+  const jumpToAudit = vi.fn<NonNullable<Parameters<typeof RehearsalObservationControls>[0]['jumpToAudit']>>();
+  const location = { timeMs: 1333, layerIds: [layerId], clipId: crypto.randomUUID() };
   const audit = {
     shotId, requested: { startFrame: 20, endFrame: 38 }, outsideSelection: [{ startFrame: 39, endFrame: 70 }],
     retainedFrames: [{ startFrame: 20, endFrame: 38 }], missingFrames: [], geometryLayerIds: [layerId],
     geometryIncomplete: false, supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured',
     soundClock: 'not-requested', findings: [{
-      code: 'off-canvas', evidence: 'geometry', frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
+      code: 'contact-sound-clock', evidence: 'authored-clock', actualOffsetMs: 120, expectedOffsetMs: 0, frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
     }], omittedFindings: 0, authoredNotes: [],
   };
   const submit = vi.fn(async () => ({
@@ -98,6 +113,14 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId);
     await act(async () => jumps[1]!.click());
     expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId);
+    const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
+    await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
+      action: { kind: 'preview', setId, candidateId: selected, shotId,
+        auditLocation: { ...locator, revision: observedRevision } },
+    })).resolves.toMatchObject({ ok: true });
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, {
+      name: 'rehearsal', session, action: { kind: 'preview', setId, candidateId, shotId, auditLocation: { ...location, revision: 5 } },
+    });
   } finally {
     await act(async () => root.unmount());
     host.remove();

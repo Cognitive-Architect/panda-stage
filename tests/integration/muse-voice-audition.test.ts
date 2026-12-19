@@ -82,6 +82,8 @@ it('lists separately tagged local samples, then opens original-picture blind pai
   expect(rows.map(row => row.label)).toEqual(['盲听 A', '盲听 B', '盲听 C']);
   expect(JSON.stringify(result)).not.toContain(first.sample.id);
   expect(raw({ kind: 'compare', setId, candidateIds: [rows[0]!.id], includeValues: true }).ok).toBe(false);
+  expect(run({ kind: 'preview', setId, candidateId: rows[0]!.id, shotId: lead.shotId,
+    auditLocation: { timeMs: 250, revision, layerIds: [] } })).toMatchObject({ status: 'previewed' });
   expect(raw({ kind: 'voice-audition-reveal', setId, candidateId: rows[0]!.id }).ok).toBe(false);
   const combos = [];
   for (const row of rows) {

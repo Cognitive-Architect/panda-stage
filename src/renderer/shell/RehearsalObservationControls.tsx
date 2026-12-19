@@ -67,7 +67,9 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
       {finding.firstCertainInRange ? '窗口首见 ' : '留档首见 '}F{finding.frame} · {AUDIT_LABEL[finding.code]}
       {finding.distance !== undefined && ' · 舞台位移 ' + finding.distance.toFixed(1) + ' px'}
       {finding.actualOffsetMs !== undefined && ' · 排程偏移 ' + finding.actualOffsetMs + ' ms，预期 ' + finding.expectedOffsetMs + ' ms'}
-      {jump && <Button variant="secondary" onClick={() => jump(finding)}>回跳</Button>}
+      {jump && <Button variant="secondary" onClick={() => jump({
+        timeMs: finding.timeMs, layerIds: finding.layerIds, clipId: finding.clipId,
+      })}>回跳</Button>}
     </li>)}</ul>
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
