@@ -5,6 +5,7 @@ import { SHOT_MIN_DURATION_MS } from '../constants';
 import { occurrenceId, trimCompositionAudioOccurrence } from '../composition-audio-occurrences';
 import { evaluateAnimationEase, insertAnimationTrackSample, sliceAnimationCurve } from '../evaluate-animation-core';
 import type { EditorialOccurrence } from '../models/editorialSequence';
+import type { Dialogue } from '../models/dialogue';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
@@ -82,7 +83,14 @@ function sliceShot(shot: Shot, start: number, end: number, allocate: () => strin
     if (b < a || b === a && (line.startMs !== line.endMs || line.startMs < start || line.startMs >= end)) return [];
     const sa = line.subtitleWindow && Math.max(line.subtitleWindow.startMs, start);
     const sb = line.subtitleWindow && Math.min(line.subtitleWindow.endMs, end);
+    const shift = <T extends { startMs: number; endMs: number }>(value: T): T =>
+      ({ ...value, startMs: value.startMs - start, endMs: value.endMs - start });
+    const splice = line.voiceSplice;
+    const voiceSplice = splice ? { ...splice, original: shift(splice.original),
+      originalTiming: shift(splice.originalTiming), appliedTiming: shift(splice.appliedTiming), clips: splice.clips.map(shift),
+      changedStartMs: splice.changedStartMs - start, changedEndMs: splice.changedEndMs - start } : undefined;
     return [{ ...line, startMs: a - start, endMs: b - start, audioClipId: line.audioClipId && audioIds.has(line.audioClipId) ? line.audioClipId : undefined,
+      ...(voiceSplice ? { voiceSplice } : {}),
       subtitleWindow: sa !== undefined && sb !== undefined && sb > sa ? { startMs: sa - start, endMs: sb - start } : undefined }];
   });
   const dialogueIds = new Set(dialogues.map(row => row.id));
@@ -123,6 +131,13 @@ function sliceShot(shot: Shot, start: number, end: number, allocate: () => strin
   });
 }
 
+function spliceBounds(line: Dialogue) {
+  const splice = line.voiceSplice!;
+  const ranges = [line, splice.original, splice.originalTiming, splice.appliedTiming, ...splice.clips];
+  return { startMs: Math.min(splice.changedStartMs, ...ranges.map(range => range.startMs)),
+    endMs: Math.max(splice.changedEndMs, ...ranges.map(range => range.endMs)) };
+}
+
 export function planShotSplit(project: Project, shotId: string, cutMs: number, operationId: string) {
   const source = project.shots.find(shot => shot.id === shotId);
   if (!source) throw new Error('找不到源镜头。');
@@ -131,7 +146,11 @@ export function planShotSplit(project: Project, shotId: string, cutMs: number, o
     .map(row => ({ sequenceId: sequence.id, title: sequence.name, occurrenceId: row.id, sourceInMs: row.sourceInMs,
       sourceOutMs: row.sourceOutMs, result: row.sourceOutMs <= cutMs ? 'left' : row.sourceInMs >= cutMs ? 'right' : 'both' })));
   const issues: string[] = [];
-  if (source.dialogues.some(line => line.voiceSplice)) issues.push('请先撤回本镜头的局部对白换录，再拆分镜头。');
+  if (source.dialogues.some(line => {
+    if (!line.voiceSplice) return false;
+    const range = spliceBounds(line);
+    return range.startMs < cutMs && cutMs < range.endMs;
+  })) issues.push('拆分点穿过局部换录或其原录音范围。请把切点移到完整对白之外。');
   if (project.shotSplitReceipts?.some(row => row.id === operationId)) issues.push('该拆分操作已经有记录。');
   if ((project.shotSplitReceipts?.length ?? 0) >= 24) issues.push('请先合并一个已有拆分，释放可恢复记录空间。');
   if (project.shotFinals?.some(record => record.shotId === shotId)) issues.push('镜头已定稿，请先解除定稿。');

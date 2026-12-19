@@ -6,6 +6,9 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema } from '../../src/domain';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
+import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
+import { resolveEditorialAudioMix, selectEditorialAudioBus, selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
+import { planShotSplit } from '../../src/domain/services/ShotStructureService';
 import { applyDialogueVoiceSplice, planDialogueVoiceSplice, revertDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { applyMouthPoseDraft, selectMouthPoseGeneration, setManualMouthPose } from '../../src/domain/services/mouthPoses';
 import { selectDialoguePerformanceBySpeakerLayer } from '../../src/domain/selectors/dialogue-speaker';
@@ -125,7 +128,27 @@ it.skipIf(!hasFfmpeg)('uses formal WAV renders for fixed/ripple without moving t
       await adapter.renderObservationSoundtrack(audioMix, output, AbortSignal.timeout(10_000));
       return readFile(output);
     }
+    const originalClipId = project.shots[0]!.dialogues[0]!.audioClipId!;
+    const occurrences = [randomUUID(), randomUUID()].map(id => ({ id, shotId, sourceInMs: 0, sourceOutMs: 800 }));
+    const sequenceId = randomUUID();
     const fixed = applyDialogueVoiceSplice(project, input, 'fixed');
+    const repeated = ProjectSchema.parse({ ...fixed, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+      id: sequenceId, name: '保住第二次沉默', occurrences,
+      audioMix: { mutedNativeClipIds: [occurrenceId(occurrences[1]!.id, [], originalClipId)] },
+    }] });
+    await service.save(projectRoot, repeated);
+    const repeatedReopened = (await service.openReadOnly(projectRoot)).project;
+    const stem = selectEditorialAudioBus(selectExportAudioGroups(repeatedReopened), 'dialogue')[0]!.clips;
+    const stemPlan = buildFormalExportAudioMixPlan(1600, stem.map(clip => ({ clipId: clip.id, assetId: clip.assetId, role: clip.role, startMs: clip.startMs,
+      endMs: clip.endMs, offsetMs: clip.offsetMs, volume: clip.volume,
+      sourcePath: path.join(projectRoot, assets.find(row => row.id === clip.assetId)!.relativePath) })));
+    const stemPath = path.join(temporary, 'twice-dialogue.wav');
+    await adapter.renderObservationSoundtrack(stemPlan, stemPath, AbortSignal.timeout(10000));
+    const recorded = await readFile(stemPath);
+    expect(pcmAt(recorded, 150)).toBeGreaterThan(500);
+    expect(pcmAt(recorded, 950)).toBe(0);
+    expect(pcmAt(recorded, 1150)).toBe(0);
+    expect(pcmAt(recorded, 1450)).toBe(0);
     const ripple = applyDialogueVoiceSplice(project, input, 'ripple');
     const foreignCueLock = ProjectSchema.parse({ ...ripple, shots: [{ ...ripple.shots[0]!, effectCues: [{
       ...edgeCue, driver: { kind: 'marker', id: project.shots[0]!.timelineMarkers![0]!.id }, lastDriverMs: 1000,
@@ -177,3 +200,52 @@ it.skipIf(!hasFfmpeg)('uses formal WAV renders for fixed/ripple without moving t
     for (const [index, asset] of assets.entries()) expect(await readFile(path.join(projectRoot, asset.relativePath))).toEqual(recordings[index]?.bytes);
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }, 30_000);
+
+it('keeps repeated occurrence silence after splice and permits a split beyond the entire recoverable line', () => {
+  const base = buildProject();
+  const dialogue = new DialogueService();
+  const firstId = randomUUID(), secondId = randomUUID(), sequenceId = randomUUID(), firstAsset = randomUUID(), secondAsset = randomUUID();
+  const assets = [firstAsset, secondAsset].map((id, index) => ({ id, kind: 'audio' as const, name: '对白',
+    relativePath: `assets/take-${index}.wav`, mimeType: 'audio/wav', sha256: String(index + 1).repeat(64), durationMs: 2000 }));
+  let project = ProjectSchema.parse({ ...base, assets: [...base.assets, ...assets] });
+  project = dialogue.create(project, { shotId: IDS.shot, characterId: IDS.character, text: '不许动！', pointTimeMs: 100 });
+  const dialogueId = project.shots[0]!.dialogues[0]!.id;
+  project = dialogue.setTiming(project, { shotId: IDS.shot, dialogueId, startMs: 100, endMs: 1000 });
+  project = dialogue.bindAudio(project, { shotId: IDS.shot, dialogueId, assetId: firstAsset, sourceStartMs: 0, sourceEndMs: 900 });
+  const native = project.shots[0]!.audioClips[0]!.id;
+  project = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '原位与静音重复', occurrences: [firstId, secondId].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })),
+    audioMix: { mutedNativeClipIds: [occurrenceId(secondId, [], native)] },
+  }] });
+  const edit = { shotId: IDS.shot, dialogueId, label: '重录中间一词', selected: { startMs: 250, endMs: 550 },
+    replacement: { assetId: secondAsset, startMs: 0, endMs: 200 } };
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(applyDialogueVoiceSplice(project, edit, 'fixed'))));
+  const mix = resolveEditorialAudioMix(saved)!;
+  const audible = mix.clips.map(clip => [clip.startMs, clip.endMs, clip.assetId]);
+  expect(audible).toEqual([[100, 250, firstAsset], [250, 450, secondAsset], [550, 1000, firstAsset]]);
+  expect(mix.mutedNativeClipIds).toHaveLength(3);
+  expect(selectEditorialAudioBus(selectExportAudioGroups(saved), 'dialogue')[0]!.clips).toEqual(mix.clips);
+  expect(resolveEditorialAudioMix(revertDialogueVoiceSplice(saved, IDS.shot, dialogueId))!.mutedNativeClipIds)
+    .toEqual([occurrenceId(secondId, [], native)]);
+
+  const before = revertDialogueVoiceSplice(saved, IDS.shot, dialogueId);
+  const late = dialogue.editBoundAudio(dialogue.setTiming(before, { shotId: IDS.shot, dialogueId, startMs: 900, endMs: 1800 }),
+    { shotId: IDS.shot, dialogueId, startMs: 900, sourceStartMs: 0, sourceEndMs: 900 });
+  const moved = applyDialogueVoiceSplice(late, { ...edit, selected: { startMs: 1050, endMs: 1350 } }, 'fixed');
+  expect(planShotSplit(moved, IDS.shot, 1200, randomUUID()).issues).toEqual([expect.stringContaining('切点移到完整对白之外')]);
+  const right = planShotSplit(moved, IDS.shot, 600, randomUUID());
+  expect(right.issues).toEqual([]);
+  const part = right.project.shots.find(shot => shot.id === right.rightId)!;
+  const preserved = part.dialogues[0]!;
+  expect(preserved.id).not.toBe(dialogueId);
+  expect(preserved.voiceSplice).toMatchObject({
+    originalTiming: { startMs: 300, endMs: 1200 }, changedStartMs: 450, changedEndMs: 750,
+    clips: [{ startMs: 300, endMs: 450 }, { startMs: 450, endMs: 650 }, { startMs: 750, endMs: 1200 }],
+  });
+  expect(part.audioClips.map(clip => clip.id)).toEqual(preserved.voiceSplice!.clips.map(clip => clip.id));
+  const recovered = revertDialogueVoiceSplice(right.project, part.id, preserved.id);
+  expect(recovered.shots.find(shot => shot.id === part.id)!.audioClips).toMatchObject([{ startMs: 300, endMs: 1200, assetId: firstAsset }]);
+  const left = planShotSplit(saved, IDS.shot, 1250, randomUUID());
+  expect(left.issues).toEqual([]);
+  expect(left.project.shots[0]!.dialogues[0]!.voiceSplice).toEqual(saved.shots[0]!.dialogues[0]!.voiceSplice);
+});

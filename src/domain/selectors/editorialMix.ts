@@ -86,6 +86,18 @@ export function resolveEditorialAudioMix(project: Project) {
   const found = cache.get(project);
   if (found) return found;
   const clock = editorialClock(project), mix = sequence.audioMix;
+  const requestedMute = new Set(mix?.mutedNativeClipIds);
+  if (requestedMute.size) for (const span of clock.spans) {
+    const occurrence = span.occurrence;
+    if (!occurrence) continue;
+    for (const { voiceSplice } of span.shot.dialogues) {
+      if (!voiceSplice || !requestedMute.has(occurrenceId(occurrence.id, [], voiceSplice.original.id))) continue;
+      // The pre-splice silence belongs to this appearance, not the source
+      // Shot or other appearances sharing the recording. Derive all owned
+      // segment IDs on the resolved take; undo naturally removes the aliases.
+      for (const clip of voiceSplice.clips) requestedMute.add(occurrenceId(occurrence.id, [], clip.id));
+    }
+  }
   const voices: Voice[] = clock.spans.flatMap(span => editorialAudioForSpan(project, span).flatMap(clip => {
     const shift = span.startMs + (clip.role === 'dialogue' ? span.occurrence?.dialogueOffsetMs ?? 0 : 0);
     const absolute = { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
@@ -100,7 +112,6 @@ export function resolveEditorialAudioMix(project: Project) {
     voices.push({ clip, bus: row.bus, fade: { inMs: row.fadeInMs ?? 0, outMs: row.fadeOutMs ?? 0 } });
   }
   const solo = buses.some(bus => mix?.buses?.[bus]?.solo);
-  const requestedMute = new Set(mix?.mutedNativeClipIds);
   const mutedNativeClipIds = new Set<string>();
   const filtered = voices.filter(row => {
     const included = !mix?.buses?.master?.mute && !mix?.buses?.[row.bus]?.mute &&
