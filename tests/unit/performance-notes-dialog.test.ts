@@ -43,7 +43,11 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
   try {
     await render('action-a', 1);
     await act(async () => {
-      const select = host.querySelector('select')!;
+      const actionLabel = [...host.querySelectorAll('label')].find(label =>
+        [...label.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim() === '动作'));
+      const select = actionLabel?.querySelector('select');
+      expect(select).toBeDefined();
+      if (!select) throw new Error('找不到动作选择器');
       select.value = selection.eventId;
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
