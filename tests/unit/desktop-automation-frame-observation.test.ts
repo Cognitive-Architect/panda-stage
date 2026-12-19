@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -428,6 +429,40 @@ describe('formal desktop frame observation', () => {
     const geometry = reply.geometry as { reach: { observations: { protrusionPx: number }[] } };
     for (const row of geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
     expect(render).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps a queued comparison source under receipt pressure and releases it when done (%s)', async cancel => {
+    await fixture(async ({ observation, request, root, renderer, result }) => {
+      expect(observation.request(request, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      const comparisonId = '10000000-0000-4000-8000-000000000136';
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const render = renderer.renderFrame;
+      renderer.renderFrame = async incoming => { await hold; return render(incoming); };
+      const geometryQuery = () => observation.request({ ...request, jobId: randomUUID(),
+        delivery: 'geometry', output: undefined }, root);
+      try {
+        expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
+        expect(data(observation.request({ ...request, jobId: comparisonId, compareToJobId: jobId }, root)))
+          .toMatchObject({ status: 'running', phase: 'queued' });
+        for (let index = 0; index < 10; index++) expect(geometryQuery().ok).toBe(true);
+        expect(data(observation.inspect({ name: 'job.status', jobId }))).toMatchObject({ status: 'completed' });
+        if (cancel) {
+          expect(data(observation.inspect({ name: 'job.cancel', jobId: comparisonId }))).toMatchObject({ status: 'cancelled' });
+          expect(await result(comparisonId)).toMatchObject({ status: 'cancelled' });
+        }
+        release();
+        await result(secondJobId);
+        if (!cancel) expect(await result(comparisonId)).toMatchObject({ status: 'completed',
+          comparison: { priorRetained: true } });
+        expect(geometryQuery().ok).toBe(true);
+        expect(observation.inspect({ name: 'job.status', jobId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      } finally {
+        release();
+        await observation.whenSettled(comparisonId);
+      }
+    });
   });
 
   it('explicitly replaces only a queued observation in the same rehearsal scope', async () => {

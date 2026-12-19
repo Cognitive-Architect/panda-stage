@@ -686,10 +686,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(reviewGroups?.length && { reviewGroups }) };
   };
 
+  const comparisonUses = new Map<Job, number>();
+  const comparisonExpired = new WeakSet<Job>();
   const retire = (job: Job) => {
+    if (comparisonUses.has(job)) {
+      comparisonExpired.add(job);
+      return;
+    }
     if (job.expiry) clearTimeout(job.expiry);
     jobs.delete(job.id);
     void clearObservation(job);
+  };
+  const releaseComparisonSource = (source: Job) => {
+    const count = comparisonUses.get(source) ?? 0;
+    if (count > 1) comparisonUses.set(source, count - 1);
+    else {
+      comparisonUses.delete(source);
+      if (comparisonExpired.has(source)) retire(source);
+    }
   };
   const retainedJobs = new WeakMap<Job, number>();
   const retainedSoundtracks = new WeakMap<Soundtrack, number>();
@@ -732,14 +746,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
   };
   const makeRoom = (needed = 1, prior?: Job, priorBatch?: Batch) => {
-    const fixed = [...jobs.values()].filter(job => job === prior || job.status === 'running').length
+    const fixed = [...jobs.values()].filter(job => job === prior || job.status === 'running' || comparisonUses.has(job)).length
       + [...batches.values()].reduce((sum, batch) => sum +
         (batch === priorBatch || batch.status === 'running' ? batch.assessment.length : 0), 0);
     if (fixed + needed > maxReceipts) return false;
     const used = () => jobs.size + [...batches.values()].reduce((sum, batch) => sum + batch.assessment.length, 0);
     while (used() + needed > maxReceipts) {
       const oldestBatch = [...batches.values()].find(batch => batch !== priorBatch && batch.status !== 'running');
-      const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running');
+      const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running' && !comparisonUses.has(job));
       if (oldestBatch) retireBatch(oldestBatch);
       else if (oldest) retire(oldest);
       else return false;
@@ -916,7 +930,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparisonKey = JSON.stringify([saved ? 'saved-project' : 'open-project', cmd.session.projectId, cmd.session.instanceId, cmd.shotId, times,
       cmd.cameraMode ?? 'static', renderSettings, region, cmd.layerIds ? [...cmd.layerIds].sort() : undefined]);
     const prior = cmd.compareToJobId ? jobs.get(cmd.compareToJobId) : undefined;
-    if (cmd.compareToJobId && (prior?.status !== 'completed' || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
+    if (cmd.compareToJobId && (prior?.status !== 'completed' || comparisonExpired.has(prior) || !prior.frames?.length || prior.comparisonKey !== comparisonKey)) {
       return fail('INVALID_REQUEST', 'Comparison requires a retained completed observation on the same Project, Shot, samples, and capture settings.');
     }
     if (!makeRoom(1, prior)) return fail('UNAVAILABLE', 'The observation queue has reached its resource limit.');
@@ -935,7 +949,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       job.expiry.unref();
     } else {
       jobs.set(job.id, job);
-      job.completion = enqueueRender(job, async () => {
+      // Pin the exact base from admission through cancellation or settlement,
+      // not just during the synchronous receipt capacity check.
+      if (prior) comparisonUses.set(prior, (comparisonUses.get(prior) ?? 0) + 1);
+      const completion = enqueueRender(job, async () => {
         if ((!saved && !sameSnapshot(getSnapshot(projectRoot), snapshot)) ||
             (prior && jobs.get(prior.id) !== prior)) {
           job.status = 'failed';
@@ -947,6 +964,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         active = job;
         await run(job, projectRoot, snapshot, cmd, times, prior);
       });
+      job.completion = prior ? completion.finally(() => releaseComparisonSource(prior)) : completion;
     }
     return ok(describe(job));
   }
