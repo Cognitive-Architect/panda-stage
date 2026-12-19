@@ -7,8 +7,9 @@ import { resolveCharacterActionSourceSample } from '../character-action-source-t
 import { resolveEffectiveRig, activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
-import { ProjectSchema, type Project, type Shot } from '../models';
+import { ProjectSchema, type Project, type Shot, type Layer } from '../models';
 import { CharacterActionEventSchema } from '../models/character-performance-event';
+import type { AdaptivePartsCharacter } from '../models/character';
 import type { CharacterActionEvent } from '../models/timeline-event';
 import type { FootContact } from '../models/effectCue';
 import { ReferencePhaseEvidenceSchema, type ReferencePhasePick } from '../models/referencePhase';
@@ -43,6 +44,48 @@ function readAddress(project: Project, address: Address) {
     throw new UnavailablePhase('两端必须是同侧同次、已核对且落在动作内的事件；未配对时保留原版。');
   }
   return { shot, layer, actor, event, start: { ...start, contact: start.footContact }, end: { ...end, contact: end.footContact } };
+}
+
+const transformFields = ['rotationDeg', 'offsetX', 'offsetY', 'scaleX', 'scaleY'] as const;
+
+function hasControllerConflict(rig: AdaptivePartsCharacter, layer: Layer, parts: ReadonlySet<string>,
+  bones: ReadonlySet<string> | null, startMs: number, endMs: number): boolean {
+  const activeIds = new Set([...Object.keys(layer.controllerValues ?? {}),
+    ...(layer.controllerTracks ?? []).map(track => track.controllerId)]);
+  if (!activeIds.size) return false;
+  const boneById = new Map(rig.bones?.map(bone => [bone.id, bone]));
+  const affectedBones = new Set(bones ?? []);
+  for (const bone of rig.bones ?? []) if (bone.partId && parts.has(bone.partId)) affectedBones.add(bone.id);
+  for (const skin of rig.vectorSkins ?? []) if (parts.has(skin.partId)) {
+    for (const id of skin.boneIds) affectedBones.add(id);
+  }
+  for (const skin of rig.bitmapSkins ?? []) if (parts.has(skin.partId)) {
+    for (const binding of skin.bindBones) affectedBones.add(binding.boneId);
+  }
+  for (const id of affectedBones) {
+    const parent = boneById.get(id)?.parentBoneId;
+    if (parent) affectedBones.add(parent);
+  }
+  return (rig.controllers ?? []).some(controller => {
+    if (!activeIds.has(controller.id)) return false;
+    const writesSelectedTransform = controller.samples.some(sample =>
+      Object.entries(sample.parts ?? {}).some(([id, values]) =>
+        parts.has(id) && transformFields.some(property => values[property] !== undefined)) ||
+      Object.entries(sample.bones ?? {}).some(([id, values]) =>
+        affectedBones.has(id) && transformFields.some(property => values[property] !== undefined)));
+    if (!writesSelectedTransform) return false;
+    // The formal evaluator holds controller key values outside the keyed
+    // interval. An out-of-range key alone cannot prove there is no driver.
+    // Only explicit controller-unbound time ranges disable it.
+    let next = startMs;
+    for (const range of (layer.controllerUnboundRanges ?? []).filter(row => row.controllerId === controller.id)
+      .sort((left, right) => left.startMs - right.startMs)) {
+      if (range.startMs > next) break;
+      next = Math.max(next, range.endMs);
+      if (next >= endMs) return false;
+    }
+    return next < endMs;
+  });
 }
 
 function checkedPhase(project: Project, pick: ReferencePhasePick) {
@@ -129,8 +172,7 @@ function checkedPhase(project: Project, pick: ReferencePhasePick) {
       descendants?.has(track.boneId) && authoredBones?.has(track.boneId) !== false &&
       event.mask?.properties?.includes(track.property) !== false) === true;
   });
-  if (layeredPartLocks || otherTargets || target.actor.controllers?.length && Object.keys(target.layer.controllerValues ?? {}).length ||
-    (target.layer.controllerTracks ?? []).length) {
+  if (layeredPartLocks || otherTargets || hasControllerConflict(rig, target.layer, parts, descendants, startMs, endMs)) {
     unsupported('目标阶段含手修关键帧、控制器或其他叠加动作，保留原有编辑。');
   }
   if ((target.event.priority ?? 0) >= 1000) unsupported('原动作已占最高混合层；请另选可覆盖时段。');

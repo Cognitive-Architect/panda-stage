@@ -10,7 +10,7 @@ import type { ReferencePhasePick } from '../../src/domain/models/referencePhase'
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { duplicateCharacterActionForInstance, resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues } from '../../src/domain/services/CharacterActionCopyService';
-import { referencePhaseStillUsable } from '../../src/domain/services/ReferencePhaseSpliceService';
+import { referencePhaseStillUsable, spliceReferencePhase } from '../../src/domain/services/ReferencePhaseSpliceService';
 import { CharacterMotionService } from '../../src/domain/services/CharacterMotionService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DesktopRehearsalSchema } from '../../src/shared/desktop-automation-api';
@@ -167,4 +167,36 @@ it('splices differently clocked heel and settle into one native rehearsal withou
     });
     expect(patched.characters[0]!.actions?.find(row => row.id === actionC)).toEqual(project.characters[0]!.actions?.find(row => row.id === actionC));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+it('retains unrelated upper-body controls while guarding active controllers that write the selected phase', () => {
+  const { project, picks } = fixture(randomUUID());
+  const controllerId = randomUUID();
+  const controlled = (controlledPart: string, unbound = false) => ProjectSchema.parse({
+    ...project, characters: project.characters.map(actor => ({ ...actor, controllers: [{
+      id: controllerId, name: '上身控制', dimension: '1d', xRange: { min: 0, max: 1, defaultValue: 0 }, priority: 0,
+      samples: [
+        { id: randomUUID(), x: 0, parts: { [controlledPart]: { offsetY: 12 } } },
+        { id: randomUUID(), x: 1, parts: { [controlledPart]: { offsetY: 44 } } },
+      ],
+    }] })), shots: project.shots.map(shot => shot.id !== IDS.shot ? shot : { ...shot, layers: shot.layers.map(layer => ({
+      ...layer, controllerTracks: [{ controllerId, axis: 'x', keys: [
+        // A controller holds beyond its first/last authored key: this key
+        // comes later than the phase but it still controls the selected time.
+        { timeMs: 500, value: 1, interpolationToNext: 'linear' },
+      ] }], ...(unbound ? { controllerUnboundRanges: [{ controllerId, startMs: 83, endMs: 417 }] } : {}),
+    })) }),
+  });
+  const upperControl = controlled(upper.partId);
+  const variant = spliceReferencePhase(upperControl, picks[0]!);
+  if (!('project' in variant)) throw new Error(variant.reason);
+  const evaluate = (value: Project) => evaluateShotAtTime(value.shots[0]!, 250, value).layers.find(row => row.id === IDS.layerChar);
+  const moved = (value: Project) => evaluate(value)?.animationValues?.find(row =>
+    row.target.kind === 'character-part' && row.target.partId === upper.partId && row.property === 'transform.offsetY')?.value;
+  expect(moved(upperControl)).toBe(44);
+  expect(moved(variant.project)).toBe(44);
+  expect(variant.project.shots[0]!.layers[0]!.controllerTracks).toEqual(upperControl.shots[0]!.layers[0]!.controllerTracks);
+  expect(spliceReferencePhase(controlled(part.partId), picks[0]!)).toMatchObject({ reason: expect.stringMatching(/控制器/) });
+  expect(spliceReferencePhase(controlled(part.partId, true), picks[0]!)).toHaveProperty('project');
 });
