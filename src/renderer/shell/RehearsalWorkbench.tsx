@@ -121,19 +121,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const validInput = Boolean(text.trim()) &&
     (!selectedPart || Number.isFinite(inputNumber)) &&
     (!selectedContact || Number.isSafeInteger(inputNumber) && inputNumber >= 0 && frameTimeMs(inputNumber) < shot.durationMs);
-  const footBones = shot.layers.flatMap(layer => {
+  const followBoneGroups = shot.layers.flatMap(layer => {
     if (layer.source.kind !== 'character') return [];
     const { characterId } = layer.source;
     const actor = characters.find(candidate => candidate.id === characterId);
-    if (actor?.mode !== 'adaptive-parts') return [];
-    return (actor.bones ?? []).flatMap(bone => {
-      const name = bone.name ?? bone.semanticSlot ?? '';
-      return /foot|toe|heel|ankle|脚|足|踝|前掌/iu.test(name + ' ' + (bone.semanticSlot ?? ''))
-        ? [{ layerId: layer.id, boneId: bone.id, key: layer.id + ':' + bone.id, label: layer.name + ' / ' + name }] : [];
-    });
+    if (actor?.mode !== 'adaptive-parts' || !actor.bones?.length) return [];
+    return [{ label: layer.name, key: layer.id, bones: actor.bones.map((bone, index) => ({
+      layerId: layer.id, boneId: bone.id, key: layer.id + ':' + bone.id,
+      label: bone.name || bone.semanticSlot || '骨点 ' + (index + 1),
+    })) }];
   });
   const [followKeys, setFollowKeys] = useState<string[]>([]);
-  const followTargets = footBones.filter(bone => followKeys.includes(bone.key))
+  const followTargets = followBoneGroups.flatMap(group => group.bones).filter(bone => followKeys.includes(bone.key))
     .map(({ layerId, boneId }) => ({ layerId, boneId }));
   const frameCount = exportFrameIndexAtOrAfter(shot.durationMs);
   const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
@@ -626,12 +625,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </section>}
     </section>}
     {session && setId && candidates.length > 0 && frameCount > 0 && <>
-      {footBones.length > 0 && <label>跟拍脚部
-        <select multiple size={Math.min(4, footBones.length)} value={followKeys} onChange={event =>
-          setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
-          {footBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+      {followBoneGroups.length > 0 && <details><summary>跟拍骨点</summary>
+        <select aria-label="跟拍骨点（最多选四个）" multiple size={Math.min(4, followBoneGroups.reduce((count, group) => count + group.bones.length, 0))}
+          value={followKeys} onChange={event => setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
+          {followBoneGroups.map(group => <optgroup label={group.label} key={group.key}>
+            {group.bones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+          </optgroup>)}
         </select>
-      </label>}
+      </details>}
       <RehearsalObservationControls key={setId} setId={setId} shotId={shot.id} revision={revision}
         session={session} candidates={candidates} currentFrame={currentFrame} frameCount={frameCount}
         output={{ width: 960, height: 540 }} followTargets={followTargets}
