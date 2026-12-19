@@ -158,3 +158,57 @@ it('finds a uniquely named native shot past the initial visual budget on start a
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+it('matches the eleventh real action use and the twenty-first layer name before applying caps', async () => {
+  const fixture = buildBoneFixture(2);
+  const base = fixture.project.shots[0]!;
+  const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+  const actionId = randomUUID(), distractorId = randomUUID(), wantedEventId = randomUUID();
+  const track = { partId: fixture.partIds[0]!, property: 'transform.offsetX' as const,
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 10, interpolationToNext: 'linear' }] };
+  const actions = [{ id: actionId, name: '拍桌', kind: 'layered', tracks: [track] },
+    { id: distractorId, name: '餐厅走路', kind: 'layered', tracks: [track] }];
+  const sourceLayer = base.layers.find(layer => layer.id === fixture.layerId)!;
+  const shotList = Array.from({ length: 11 }, (_, index) => ({
+    ...base, id: randomUUID(), name: index === 10 ? '餐厅' : '办公室 ' + index,
+    backgroundLayerId: null,
+    layers: index === 10 ? [sourceLayer, ...Array.from({ length: 20 }, (_, layerIndex) => ({
+      ...sourceLayer, id: randomUUID(), zIndex: sourceLayer.zIndex + layerIndex + 1,
+      name: layerIndex === 19 ? '红色杯子' : '普通图层 ' + layerIndex,
+    }))] : [sourceLayer],
+    timelineEvents: [{ id: index === 10 ? wantedEventId : randomUUID(), type: 'character-action',
+      layerId: fixture.layerId, actionId, startMs: 0, endMs: 500 }],
+  }));
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-muse-search-exact-'));
+  try {
+    const service = new ProjectService();
+    const root = path.join(folder, 'work.pandastage');
+    const doc = await service.create(root, { name: '检索验收' });
+    const project = ProjectSchema.parse({ ...fixture.project, id: doc.project.id, shots: shotList,
+      characters: fixture.project.characters.map(row => row.id === actor.id ? { ...actor, actions } : row) });
+    await service.save(root, project);
+    const current = { projectRoot: root, project: (await service.openReadOnly(root)).project, revision: 7, openInstanceId: 1 };
+    const search = createMuseResourceSearch();
+    const access = { library: new LocalResourceLibraryService(service), readSnapshot: () => current, museSearch: search,
+      resources: { selectSourceProject: async () => { throw Error('Search must not import'); } } } satisfies ResourceLibraryAccess;
+    const filters = (include: string[]) => ({ include, exclude: [], order: 'text' as const });
+    const initial = await search(access, folder, current, { kind: 'start', basis: {}, filters: filters(['拍桌']) });
+    expect(initial.rows).toHaveLength(11);
+    for (const query of [['拍桌', '餐厅'], ['红色杯子']]) {
+      for (const request of [
+        { kind: 'start' as const, basis: {}, filters: filters(query) },
+        { kind: 'continue' as const, searchId: initial.searchId, filters: filters(query) },
+      ]) {
+        const result = MuseSearchResultSchema.parse(await search(access, folder, current, request));
+        expect(result.rows).toEqual([expect.objectContaining(query.length === 2
+          ? { name: '拍桌', kind: 'character-action', locator: expect.objectContaining({
+            uses: [expect.objectContaining({ eventId: wantedEventId, shotId: shotList[10]!.id })],
+          }) }
+          : { name: '餐厅', kind: 'whole-shot', labels: expect.arrayContaining(['红色杯子']),
+            locator: expect.objectContaining({ objectId: shotList[10]!.id }) })]);
+      }
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});

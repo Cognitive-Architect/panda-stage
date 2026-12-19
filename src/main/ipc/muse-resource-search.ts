@@ -53,8 +53,8 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
   const visuals = new Map<string, Use[]>();
   const actors = new Map<string, Use[]>();
   const observedParts = new Map<string, Map<string, { source: { kind: 'image' | 'fla-graphic'; id: string }; uses: Use[] }>>();
-  const actionUses = new Map<string, Use[]>();
-  const imageAtLayerFrame = new Map<string, string>();
+  const usedActions = new Set<string>();
+  const actions = new Map(project.characters.map(actor => [actor.id, new Map(actor.actions?.map(action => [action.id, action]))]));
   const memo = <T>(map: Map<string, T[]>, key: string, row: T) => {
     const rows = map.get(key) ?? [];
     if (rows.length < 10) rows.push(row); else truncated = true;
@@ -98,6 +98,7 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
     sampledFrames += times.length;
     if (times.length < candidates.length) truncated = true;
     const layers = new Map(shot.layers.map(row => [row.id, row]));
+    const imageAtLayerFrame = new Map<string, string>();
     for (const timeMs of times) {
       const frame = evaluateShotAtTime(shot, timeMs, project);
       for (const view of frame.layers) {
@@ -108,7 +109,7 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
         const visual = resolveLayerVisualParts(project, shot, view, timeMs, undefined, { omitTemporalEffects: true });
         const representative = visual.parts.filter(part => !!part.assetId && part.visible !== false && part.opacity !== 0)
           .sort((a, b) => b.localRect.width * b.localRect.height - a.localRect.width * a.localRect.height)[0];
-        if (representative?.assetId) imageAtLayerFrame.set(JSON.stringify([shot.id, layer.id, timeMs]), representative.assetId);
+        if (representative?.assetId) imageAtLayerFrame.set(JSON.stringify([layer.id, timeMs]), representative.assetId);
         for (const part of visual.parts) {
           if (part.visible === false || part.opacity === 0) continue;
           if (part.assetId) memo(visuals, part.assetId, usage);
@@ -127,12 +128,21 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
         }
       }
     }
+    // Formal Action events have exact ranges. Filter them before consuming
+    // result capacity; frame sampling only contributes optional appearance.
     for (const event of shot.timelineEvents) {
       const layer = layers.get(event.layerId);
-      if (event.type === 'character-action' && layer?.source.kind === 'character')
-        memo(actionUses, JSON.stringify([layer.source.characterId, event.actionId]), {
-          shotId: shot.id, shotName: shot.name, layerId: layer.id, layerKind: layer.source.kind, eventId: event.id, startMs: event.startMs, endMs: event.endMs,
-        });
+      if (event.type !== 'character-action' || layer?.source.kind !== 'character') continue;
+      const actor = characters.get(layer.source.characterId);
+      const action = actions.get(layer.source.characterId)?.get(event.actionId);
+      if (!actor || !action) continue;
+      usedActions.add(JSON.stringify([actor.id, action.id]));
+      const labels = [actor.name, shot.name];
+      if (filters && !matchesText([action.name, ...labels], filters)) continue;
+      const use = { shotId: shot.id, shotName: shot.name, layerId: layer.id, layerKind: layer.source.kind,
+        eventId: event.id, startMs: event.startMs, endMs: event.endMs };
+      add('character-action', event.id, action.name, labels, [use],
+        imageAtLayerFrame.get(JSON.stringify([layer.id, event.startMs])), rhythmMarks(shot, use));
     }
     for (const cue of shot.effectCues ?? []) {
       const time = cue.lastDriverMs;
@@ -140,7 +150,7 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
       add('interaction', cue.id, cue.name, [shot.name, subject ? subject.name : '场景联动'],
         [{ shotId: shot.id, shotName: shot.name, layerId: subject ? subject.id : undefined, layerKind: subject ? subject.source.kind : undefined, startMs: time, endMs: time, frameMs: time }]);
     }
-    add('whole-shot', shot.id, shot.name, shot.layers.map(row => row.name).slice(0, 20),
+    add('whole-shot', shot.id, shot.name, shot.layers.map(row => row.name),
       [{ shotId: shot.id, shotName: shot.name, startMs: 0, endMs: shot.durationMs }]);
   }
   for (const actor of project.characters) {
@@ -166,14 +176,8 @@ function collectCurrent(project: Project, root: string, filters?: MuseSearchRequ
     }
     add('character', actor.id, actor.name, [], use, actor.mode === 'single-image' ? actor.baseAssetId : undefined);
     for (const action of actor.actions ?? []) {
-      const occurrences = actionUses.get(JSON.stringify([actor.id, action.id])) ?? [];
-      // Keep elapsed beat evidence attached to the exact occurrence, never
-      // average the same named action across unrelated uses.
-      if (occurrences.length) for (const use of occurrences) {
-        const marks = use.layerId && rhythmMarks(project.shots.find(row => row.id === use.shotId), { ...use, layerId: use.layerId });
-        add('character-action', use.eventId!, action.name, [actor.name, use.shotName], [use],
-          imageAtLayerFrame.get(JSON.stringify([use.shotId, use.layerId, use.startMs])), marks || undefined);
-      } else add('character-action', JSON.stringify([actor.id, action.id]), action.name, [actor.name], []);
+      if (!usedActions.has(JSON.stringify([actor.id, action.id])))
+        add('character-action', JSON.stringify([actor.id, action.id]), action.name, [actor.name], []);
     }
   }
   for (const asset of project.assets) if (asset.kind !== 'video') add(asset.kind, asset.id, asset.name,
@@ -289,6 +293,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       for (const group of groups) if (group[i]) all.push(group[i]!);
     const rows: MuseSearchRow[] = [];
     let sampled = 0;
+    const terms = filters.include.map(fold);
     for (const hit of all) {
       const { media, marks, ...row } = hit;
       let appearance: MuseSearchRow['appearance'] = { mode: 'not-measured', reason: '未比对外观；文字和标签不是图像证据。' };
@@ -311,7 +316,10 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       const rhythm: MuseSearchRow['rhythm'] = timing !== undefined ? {
         mode: 'marked-gaps', score: timing, reason: '依据当前使用区间已标注的落脚间距；不把步态名称、姿势或服装当作节拍证据。',
       } : { mode: 'not-measured', reason: '没有可比的已核对落脚间距；未推测姿势或动作相似。' };
-      rows.push({ ...row, appearance, rhythm, matches: filters.include });
+      const matchedLabels = row.kind === 'whole-shot' && row.labels.length > 20 && terms.length
+        ? row.labels.filter(label => terms.some(term => fold(label).includes(term))) : [];
+      const labels = row.kind === 'whole-shot' ? [...new Set([...matchedLabels, ...row.labels.slice(0, 20)])].slice(0, 20) : row.labels;
+      rows.push({ ...row, labels, appearance, rhythm, matches: filters.include });
     }
     rows.sort((a, b) => (filters.order === 'text' ? 0 : (b[filters.order].score ?? -1) - (a[filters.order].score ?? -1)) ||
       a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
