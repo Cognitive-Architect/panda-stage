@@ -54,6 +54,7 @@ type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
+  liveComicCue?: true;
   explicitBatchArtwork?: true;
   castingOnly?: true;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
@@ -390,6 +391,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
     ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue'))
+      throw new Error('喜剧节拍请从当前镜头另开现场排练。');
     const explicitArtwork = set.batch || set.explicitBatchArtwork;
     if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
       throw new Error('轻量批次换源只支持明确指定的普通图片图层。');
@@ -606,14 +609,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length || action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Declare existing unique Shots.' };
       }
+      const comicCue = action.variants.some(variant => variant.operations.some(op => op.name === 'shot.comic-cue'));
+      if (comicCue && (action.shotIds.length !== 1 || action.variants.some(variant =>
+          variant.operations.length !== 1 || variant.operations[0]?.name !== 'shot.comic-cue')))
+        return { ok: false, code: 'INVALID_REQUEST', message: '同组喜剧节拍只比较同一镜头的独立完整演法。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map() };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }) };
       const limitations: string[] = [];
-      const hasLocalSteps = action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
+      const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
       for (const variant of action.variants) {
         try {
@@ -700,6 +707,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     if (action.kind === 'resume') {
       const draft = editor.verifiedDraft;
+      if (draft?.liveComicCue)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '喜剧节拍依赖原现场对白与音轨；请用当前版本重新试演。' };
       if (!draft || draft.id !== action.draftId || draft.projectId !== session.projectId) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'The desktop has not verified this draft for the active Project.' };
       }
@@ -1058,9 +1067,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(allImages.length > 128 ? { omittedImageCount: allImages.length - images.length } : {}),
         ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
+        ...(set.liveComicCue ? { liveComicCue: true } : {}),
         ...(set.repair || set.repairReadOnly ? { repairReadOnly: true } : {}),
       });
     };
+    if (set.liveComicCue && (action.kind === 'combine' || action.kind === 'derive' || action.kind === 'retain' ||
+        action.kind === 'confirm' && action.directorNote))
+      return { ok: false, code: 'INVALID_REQUEST', message: '喜剧节拍须整段在当前工程采纳；不拆开切入／恢复，也不生成跨版本草稿或分项导演回执。' };
+    if (set.liveComicCue && set.revision !== editor.current.revision && action.kind !== 'release')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '原现场已改动，请重新核对对白和音效后再试演。' };
     switch (action.kind) {
       case 'repair-derive': {
         if (!repair || !repairPermits(repair.scope.tier, 'trial'))

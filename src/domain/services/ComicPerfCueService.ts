@@ -1,0 +1,71 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import type { ComicPerfCue } from '../models/comicPerfCue';
+import { ProjectSchema, type Project } from '../models/project';
+import { assertShotEditable } from '../models/shotFinal';
+import type { TimelineEvent } from '../models/timeline-event';
+import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { upsertExpressionEventAtTime } from './ExpressionEventService';
+
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects }: ComicPerfCue,
+  createId = () => crypto.randomUUID()): Project {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
+  assertShotEditable(project, shotId);
+  const muted = new Set(muteEffects);
+  if ([...muted].some(id => !shot.audioClips.some(clip => clip.id === id && clip.role === 'sfx') ||
+      shot.dialogues.some(line => line.audioClipId === id) ||
+      shot.effectCues?.some(effect => effect.lockedAudioClipIds?.includes(id) || effect.driver.kind === 'audio' && effect.driver.id === id))) {
+    throw new Error('只能静音选中的非对白音效，保留锁定音效与联动的触发源。');
+  }
+  let next = project;
+  if (target && cue) {
+    const line = shot.dialogues.find(row => row.id === cue.dialogueId);
+    const found = line?.text.indexOf(cue.token) ?? -1;
+    if (!line || found < 0 || line.text.indexOf(cue.token, found + 1) >= 0)
+      throw new Error('触发字必须只在选中的对白中出现一次；不猜测旁白或录音时刻。');
+    // A manually authored frame offset, not a phoneme/word alignment promise.
+    const first = firstExportFrameTimeAtOrAfter(line.startMs, project.fps);
+    const beginFrame = frameIndexForTimeMs(first, project.fps) + cue.offsetFrames;
+    const startMs = frameTimeMs(beginFrame, project.fps);
+    const endMs = frameTimeMs(beginFrame + cue.durationFrames, project.fps);
+    if (startMs < line.startMs || startMs >= line.endMs || endMs <= startMs || endMs >= shot.durationMs)
+      throw new Error('触发帧必须位于所选对白内，恢复帧必须仍在镜头内。');
+    const layer = shot.layers.find(row => row.id === target.layerId);
+    if (!layer || layer.locked || layer.id === shot.backgroundLayerId || layer.source.kind === 'composition')
+      throw new Error('不能覆盖已锁定、背景或子合成层。');
+    if (shot.timelineEvents.some(event => event.layerId === layer.id && event.type === target.kind &&
+        event.startMs >= startMs && event.startMs <= endMs))
+      throw new Error('该区间含同一通道的手修，不覆盖。');
+    const stateAt = (source: Project, at: number) => evaluateShotAtTime(source.shots.find(row => row.id === shotId)!, at, source)
+      .layers.find(row => row.id === layer.id);
+    const restore = stateAt(project, endMs);
+    if (!restore) throw new Error('无法核对恢复前的图层状态。');
+    if (target.kind === 'expression') {
+      if (!restore.currentExpressionId) throw new Error('原表情未能独立恢复；请改用单独图层的显隐演法。');
+      // Reuse the formal Expression service, including expression ownership.
+      next = upsertExpressionEventAtTime(next, shotId, layer.id, target.expressionId, startMs, createId);
+      next = upsertExpressionEventAtTime(next, shotId, layer.id, restore.currentExpressionId, endMs, createId);
+      if (stateAt(next, startMs)?.currentExpressionId !== target.expressionId ||
+          stateAt(next, endMs)?.currentExpressionId !== restore.currentExpressionId)
+        throw new Error('正式采样未能精确切入与恢复该表情。');
+    } else {
+      if (layer.source.kind !== 'asset' || !project.assets.some(asset => asset.id ===
+        (layer.source.kind === 'asset' ? layer.source.assetId : undefined) && asset.kind === 'image') ||
+        layer.maskTargets || shot.layers.some(row => row.maskTargets?.includes(layer.id) || row.parentLayerId === layer.id ||
+          row.parentKeys?.some(key => key.parentLayerId === layer.id)) ||
+        shot.effectCues?.some(effect => effect.layerIds.includes(layer.id) || effect.anchorLayerId === layer.id || effect.sourceLayerId === layer.id))
+        throw new Error('显隐演法只接收独立普通图片，不改动角色、遮罩、附属物或联动。');
+      const event = (timeMs: number, visible: boolean): TimelineEvent => ({
+        id: createId(), type: 'visibility', layerId: layer.id, startMs: timeMs, endMs: timeMs, visible,
+      });
+      next = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
+        ...row, timelineEvents: [...row.timelineEvents, event(startMs, target.visible), event(endMs, restore.visible)],
+      }) });
+      if (stateAt(next, startMs)?.visible !== target.visible || stateAt(next, endMs)?.visible !== restore.visible)
+        throw new Error('正式采样未能精确切入与恢复该显隐。');
+    }
+  }
+  return muted.size ? ProjectSchema.parse({ ...next, shots: next.shots.map(row => row.id !== shotId ? row : {
+    ...row, audioClips: row.audioClips.map(clip => muted.has(clip.id) ? { ...clip, muted: true } : clip),
+  }) }) : next;
+}

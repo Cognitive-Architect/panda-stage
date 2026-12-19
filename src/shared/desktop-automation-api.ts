@@ -1,4 +1,6 @@
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
+import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
+import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -856,6 +858,7 @@ const characterSteps = z.strictObject({ name: z.literal('character.steps.apply')
 });
 
 export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
+  z.strictObject({ name: z.literal('shot.comic-cue'), shotId: z.uuid(), input: ComicPerfCueSchema }),
   ...EditSchema.options, layerKeyframeStep, ShotRenameSchema, audioPlaceStep, audioEditStep, cameraEditStep,
   layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
@@ -1200,6 +1203,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
+      reverse: z.literal(true).optional(), preview: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('select'), expectedRevision: TimeMsSchema, sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('save'), expectedRevision: TimeMsSchema, sequence: EditorialSequenceSchema }),

@@ -1,0 +1,14 @@
+import { z } from 'zod';
+import { IdSchema } from './common';
+
+export const ComicPerfCueSchema = z.strictObject({
+  cue: z.strictObject({ dialogueId: IdSchema, token: z.string().trim().min(1).max(64),
+    offsetFrames: z.int().min(0).max(1440), durationFrames: z.int().min(1).max(1440) }).optional(),
+  target: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('expression'), layerId: IdSchema, expressionId: IdSchema }),
+    z.strictObject({ kind: z.literal('visibility'), layerId: IdSchema, visible: z.boolean() }),
+  ]).optional(),
+  muteEffects: z.array(IdSchema).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
+}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects),
+  'Choose an explicit dialogue cue for a visual beat, or the effects to mute.');
+export type ComicPerfCue = z.infer<typeof ComicPerfCueSchema>;
