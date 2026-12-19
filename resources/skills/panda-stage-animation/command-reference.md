@@ -108,4 +108,6 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - Pass the matching `flaJobId` to `library.preview` for retained inspection evidence. Never infer rig or motion capability from symbol counts. `series.continuity` records explicitly linked series facts and evidence; a story inference is not an authored fact.
 - To mark an actual revision as a director review unit, supply `directorNote` when confirming a rehearsal candidate. Confirm saved-state independently before delivery. Use `director.review` to inspect its recorded difference or reverse only that unit on the same Project/root; preserve later independent edits and report conflicts. This is not a rendered before/after artifact.
 
+已用 `effects.bind` 关联的接戏动作（或普通时间标记）可用 `effects.retime.plan` 传 `shotId,cueId,targetTimeMs,expectedRevision` 查看随动、锁定声音与冲突；`effects.retime.apply` 在同一修订重新校验后一次采用，保留其他合法内容。工作台「特效时间标记与关联」可在播放头查看影响、试播并采用。重排使用现有图层、动作、交接键和音轨，不复制表演或素材；有对白锚点或专门接触求解的范围沿用其原编辑入口。
+
 Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用编辑器；无会话时启动同包编辑器并等待就绪，不自动打开工程。若有多个会话，先用 `sessions` 列出，再用 `--session <ID>` 明确选择；显式指定的会话找不到时不会启动或改绑。

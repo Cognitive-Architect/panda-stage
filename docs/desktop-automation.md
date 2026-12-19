@@ -100,6 +100,8 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 
 可用 `effects.bind` 把已编辑的道具交接键（`parentKeys:[{layerId,timeMs}]`）和非起始手动运镜关键帧（`cameraKeyTimes:[timeMs]`）同时绑到一个节拍。明确绑定后，再在排练变体里试移节拍，所绑定的前景、道具归属键和运镜按正式规则联动，不接管别的关联或带对白锚点的运镜。
 
+已用 `effects.bind` 关联的接戏动作（或普通时间标记）可用 `effects.retime.plan` 传 `shotId,cueId,targetTimeMs,expectedRevision` 查看随动、锁定声音与冲突；`effects.retime.apply` 在同一修订重新校验后一次采用，保留其他合法内容。工作台「特效时间标记与关联」可在播放头查看影响、试播并采用。重排使用现有图层、动作、交接键和音轨，不复制表演或素材；有对白锚点或专门接触求解的范围沿用其原编辑入口。
+
 普通对白可设置逐字字幕：检查器「字幕时间」或 `dialogue.edit` 的 `edit:{kind:"subtitle",revealMs:350}`（1–10000 毫秒，`null` 关闭）。首个字符随字幕出现，按完整字形推进；较短字幕窗口会提前展开完，留至少约两成时长阅读。预览和烧录成片沿同一字幕时钟；不改对白或配音时间，也不改导入的 SRT 字幕轨。
 
 已有关联的喜剧节拍也可先留版：`rehearsal.start / derive` 的变体可用 `effects.marker.set`（必填既有 `markerId`）挪普通时间标记，并用 `effects.audio.timing`（`cueId / clipId / mode`）让某条声音跟随、固定或解除关联。先比较并试听实际联动，确认后一次采纳；不会把固定声音跟着挪。 回执的 `fixedSoundTimings` 和排练面板列出本次受影响关联中确实没有前后移时的固定音轨；单独手改过时点的声音不列在这里。落脚仍用专门的落脚入口；选用的事件标记和关联须先存在。
