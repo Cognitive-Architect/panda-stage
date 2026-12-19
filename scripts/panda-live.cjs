@@ -168,6 +168,11 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       if (stopped) return;
       const status = result.data?.status;
       if (!result.ok) return await notify('unavailable', result);
+      // A verified restart envelope is actionable, but no work is running.
+      // Preserve the eligible/conditional units and release the watch without dispatching them.
+      if (command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) {
+        return await notify('interrupted', result);
+      }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result);
       if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });

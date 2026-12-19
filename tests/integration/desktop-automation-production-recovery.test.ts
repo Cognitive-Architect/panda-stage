@@ -1,8 +1,10 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it } from 'vitest';
 import { DialogueService } from '../../src/domain';
@@ -66,7 +68,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   const run = await desktopAutomationSocket(path.join(dir, descriptor));
   const { data } = await run('session.info');
   const session = () => ({ sessionId: data.sessionId, projectId, instanceId: editorProjectStore.getProjectInstanceId() });
-  return { close, run, session };
+  return { close, run, session, descriptor: path.join(dir, descriptor) };
 }
 const revisionUnit = (id: string, target: object, value: string | number, dependsOn?: string[]) => ({
   id, dependsOn, revise: { goal: id, shotId: IDS.shot, target, select: 'first',
@@ -230,6 +232,77 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
       .rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
   } finally {
     wire.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('hands a reopened durable receipt to a fresh CLI watcher without resuming it', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-restart-watch-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  let cli: ChildProcessWithoutNullStreams | undefined;
+  try {
+    const doc = await projects.create(path.join(dir, 'production.pandastage'), { name: '断线续作' });
+    editorProjectStore.open(doc.projectRoot, doc.project);
+    const operationId = randomUUID();
+    const store = createProductionRecoveryStore(dir);
+    await store.write({ version: 1, operationId, signature: 'interrupted watcher fixture',
+      root: await productionRoot(doc.projectRoot), projectId: doc.project.id, baseRevision: 0, status: 'stopped',
+      plan: { units: [
+        { id: 'finished', script: '镜头：已核对' },
+        { id: 'opening', script: '镜头：开场' },
+        { id: 'follow', dependsOn: ['opening'], script: '镜头：续镜' },
+      ] },
+      units: [
+        { id: 'finished', state: 'settled', proof: { kind: 'no-change' }, step: { id: 'finished', status: 'succeeded' } },
+        { id: 'opening', state: 'pending' }, { id: 'follow', state: 'pending' },
+      ],
+    });
+    const before = await store.read(operationId);
+    wire = await openRecoveryWire(dir, doc.project.id);
+    const old = wire.session();
+    wire.close();
+    editorProjectStore.clear();
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const project = editorProjectStore.getSnapshot()!.project;
+    const dispatched: string[] = [];
+    wire = await openRecoveryWire(dir, doc.project.id, {
+      executeScript: command => {
+        dispatched.push(String(command.script));
+        return { ok: false, code: 'COMMAND_FAILED', message: 'Watching must not dispatch production.' };
+      },
+    });
+    expect(wire.session()).not.toEqual(old);
+    cli = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', wire.descriptor, 'stream']);
+    const lines = createInterface({ input: cli.stdout })[Symbol.asyncIterator]();
+    const send = (id: string, command: object) => cli!.stdin.write(JSON.stringify({ id, command }) + '\n');
+    const next = async () => {
+      const row = await lines.next();
+      if (row.done) throw Error('CLI closed before reporting the receipt.');
+      return JSON.parse(row.value);
+    };
+    const watch = (session: ReturnType<typeof wire.session>) =>
+      ({ name: 'watch', status: { name: 'production.status', session, operationId }, timeoutMs: 1000 });
+    send('stale', watch(old));
+    expect(await next()).toMatchObject({ id: 'stale', result: { ok: true } });
+    expect(await next()).toMatchObject({ id: 'stale', event: 'receipt', state: 'unavailable',
+      result: { ok: false, code: 'STALE_SESSION' } });
+
+    send('takeover', watch(wire.session()));
+    expect(await next()).toMatchObject({ id: 'takeover', result: { ok: true } });
+    expect(await next()).toMatchObject({ id: 'takeover', event: 'receipt', state: 'interrupted', result: { ok: true,
+      data: { operationId, status: 'interrupted', durable: true, eligible: ['opening', 'follow'], conditional: ['follow'],
+        units: [{ id: 'finished', state: 'verified' }, { id: 'opening', state: 'pending' }, { id: 'follow', state: 'pending' }] },
+    } });
+    send('release', { name: 'unwatch', watchId: 'takeover' });
+    expect(await next()).toMatchObject({ id: 'release', result: { ok: true, data: { released: false } } });
+    expect(await store.read(operationId)).toEqual(before);
+    expect(dispatched).toEqual([]);
+    expect(editorProjectStore.getSnapshot()!.project).toBe(project);
+  } finally {
+    cli?.kill();
+    wire?.close();
     editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
