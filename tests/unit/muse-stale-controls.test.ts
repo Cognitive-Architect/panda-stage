@@ -2,6 +2,9 @@
 import { act, createElement, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { ActionWorkbenchContext, type CharacterAppearanceLaunch } from '../../src/renderer/features/actions/actionWorkbench';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { frameIndexForTimeMs } from '../../src/domain/timeline/frame-grid';
 import { KneeAuditionControl } from '../../src/renderer/features/properties/KneeAuditionControl';
 import { DialogueVoiceSpliceControls } from '../../src/renderer/features/dialogue/DialogueVoiceSpliceControls';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
@@ -10,11 +13,11 @@ import { shotStore } from '../../src/renderer/stores/shotStore';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import type { Dialogue } from '../../src/domain/models';
 
-const callbacks = vi.hoisted(() => ({ knee: vi.fn(), voice: vi.fn() }));
-vi.mock('../../src/renderer/features/characters/applyVerifiedKneePatch', () => ({ applyVerifiedKneePatch: callbacks.knee }));
-vi.mock('../../src/domain/services/KneeAuditionService', () => ({ planKneeAudition: () => ({
+const callbacks = vi.hoisted(() => ({ knee: vi.fn(), voice: vi.fn(), plan: vi.fn(() => ({
   status: 'compatible', actualBendDeg: 32, drawOrder: 2, skinned: false,
-}) }));
+} as Record<string, unknown>)) }));
+vi.mock('../../src/renderer/features/characters/applyVerifiedKneePatch', () => ({ applyVerifiedKneePatch: callbacks.knee }));
+vi.mock('../../src/domain/services/KneeAuditionService', () => ({ planKneeAudition: callbacks.plan }));
 vi.mock('../../src/renderer/shell/desktopAutomationDialogueSplice', () => ({ prepareVerifiedDialogueSplice: callbacks.voice }));
 vi.mock('../../src/renderer/shell/ProductPreviewOverlay', () => ({ ProductPreviewOverlay: () => null }));
 
@@ -88,6 +91,29 @@ it('does not restore a detached or no-longer-editable dialogue after its media r
     allowed = false;
     await act(() => resolve({ ...snapshot.project, name: 'unwanted stale dialogue' }));
     expect(store.getEditingSnapshot()).toBe(snapshot);
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+  });
+});
+
+it('opens the formal whole-image option only for the exact unresolved knee target', async () => {
+  await editorHarness(async (fixture, paint, click, host) => {
+    const snapshot = store.getSnapshot()!, shot = snapshot.project.shots.find(row => row.id === fixture.shotId)!;
+    const layer = shot.layers.find(row => row.id === fixture.layerId)!;
+    callbacks.plan.mockReturnValueOnce({ status: 'approximate', reason: '缺小腿', fallback: [],
+      frame: frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs) });
+    const open = vi.fn<(target: CharacterAppearanceLaunch) => void>();
+    await paint(createElement(ActionWorkbenchContext.Provider, { value: { openLibrary: vi.fn(),
+      openCharacterAppearance: open, openPreset: vi.fn(), previewPreset: vi.fn(), quickApply: vi.fn(), stagePick: null } },
+    createElement(KneeAuditionControl, { snapshot, shot, layer, suspended: false })));
+    await act(() => { host.querySelector('details')!.open = true; });
+    await click('在播放头核对动作与补图');
+    await click('用整图替代这次出场（非单帧）');
+    expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ shotId: shot.id, layerId: layer.id }));
+    const target = open.mock.calls[0]![0];
+    expect(target.wholeFallback?.isCurrent()).toBe(true);
+    await act(() => selectionStore.setSelectedLayerIds([], null));
+    expect(target.wholeFallback?.isCurrent()).toBe(false);
+    expect(store.getSnapshot()).toBe(snapshot);
     expect(store.history.getSnapshot().undoCount).toBe(0);
   });
 });

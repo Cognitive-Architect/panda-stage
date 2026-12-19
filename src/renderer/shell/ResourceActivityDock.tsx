@@ -1,3 +1,4 @@
+import type { CharacterAppearanceLaunch } from '../features/actions/actionWorkbench';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import type { CreateGenesisActor } from '../features/characters/createGenesisActor';
 import {
@@ -62,7 +63,7 @@ export interface ResourceCommands {
   openAssetLibrary?(): void;
   importAssets(kind: 'files' | 'fla' | 'project'): void;
   openActionLibrary(): void;
-  openCharacterAppearance(target: { shotId: string; layerId: string; characterId: string }): void;
+  openCharacterAppearance(target: CharacterAppearanceLaunch): void;
 }
 
 export interface ResourceActivityDockProps {
@@ -148,7 +149,7 @@ export function ResourceActivityDock({
   }, [activeActivity]);
   const [assetView, setAssetView] =
     useState<AssetWorkspaceView>('browser');
-  const [appearanceLaunch, setAppearanceLaunch] = useState<{ shotId: string; layerId: string; characterId: string }>();
+  const [appearanceLaunch, setAppearanceLaunch] = useState<CharacterAppearanceLaunch>();
   const [characterView, setCharacterView] =
     useState<CharacterWorkspaceView>('list');
   const [flaCharacterImportAttempt, setFlaCharacterImportAttempt] =
@@ -324,7 +325,7 @@ export function ResourceActivityDock({
     openCharacterAppearance(target) {
       if (flaCharacterImportCommittingRef.current) return;
       leaveCharacterActivity(() => {
-        if (flaCharacterImportCommittingRef.current) return;
+        if (flaCharacterImportCommittingRef.current || target.wholeFallback?.isCurrent() === false) return;
         setActiveActivity('characters');
         setCharacterView('list');
         setAppearanceLaunch(target);

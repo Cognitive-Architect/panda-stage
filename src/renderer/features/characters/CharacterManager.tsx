@@ -1,3 +1,4 @@
+import type { CharacterAppearanceLaunch } from '../actions/actionWorkbench';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
 import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
@@ -141,7 +142,7 @@ export function visibleCharacterThumbnails(
 }
 
 export interface CharacterManagerProps {
-  appearanceLaunch?: { shotId: string; layerId: string; characterId: string };
+  appearanceLaunch?: CharacterAppearanceLaunch;
   onConsumeAppearanceLaunch?: () => void;
   libraryBrowseState?: React.RefObject<CharacterLibraryBrowseState | null>;
   snapshot: EditorProjectSnapshot | null;
@@ -296,7 +297,7 @@ export function CharacterManager({
   const [status, setStatus] = useState('');
   const [appearanceSwap, setAppearanceSwap] = useState<{
     characterId: string; snapshot: EditorProjectSnapshot; instanceId: number; returnFocusTo: HTMLElement | null;
-    shotId: string | null; layerId: string | null; fromStage?: boolean;
+    shotId: string | null; layerId: string | null; fromStage?: boolean; wholeFallback?: CharacterAppearanceLaunch['wholeFallback'];
   } | null>(null);
   const appearanceSwapRef = useRef(appearanceSwap);
   const closeAppearanceSwap = (): void => {
@@ -314,13 +315,15 @@ export function CharacterManager({
     onConsumeAppearanceLaunch?.();
     const current = editorProjectStore.getSnapshot();
     const instanceId = editorProjectStore.getProjectInstanceId();
-    const { shotId, layerId, characterId } = appearanceLaunch;
+    const { shotId, layerId, characterId, wholeFallback } = appearanceLaunch;
+    if (wholeFallback && !wholeFallback.isCurrent()) return;
     const layer = current?.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
     const character = current?.project.characters.find(item => item.id === characterId);
     if (!current || current !== snapshot || instanceId === null || layer?.source.kind !== 'character' ||
-        layer.source.characterId !== characterId || layer.locked || !character || !characterAppearanceSlots(character).length) return;
-    const returnFocusTo = document.querySelector<HTMLElement>('[data-testid="canvas-object-toolbar"] [aria-label="更换角色外观"], [data-testid="canvas-object-toolbar"] [aria-label="对象操作"]');
-    const attempt = { characterId, shotId, layerId, snapshot: current, instanceId, returnFocusTo, fromStage: true };
+        layer.source.characterId !== characterId || layer.locked || !character ||
+        (wholeFallback ? character.mode !== 'adaptive-parts' : !characterAppearanceSlots(character).length)) return;
+    const returnFocusTo = wholeFallback?.returnFocusTo ?? document.querySelector<HTMLElement>('[data-testid="canvas-object-toolbar"] [aria-label="更换角色外观"], [data-testid="canvas-object-toolbar"] [aria-label="对象操作"]');
+    const attempt = { characterId, shotId, layerId, snapshot: current, instanceId, returnFocusTo, fromStage: true, wholeFallback };
     appearanceSwapRef.current = attempt;
     setAppearanceSwap(attempt);
   }, [appearanceLaunch, onConsumeAppearanceLaunch, snapshot, view]);
@@ -328,6 +331,7 @@ export function CharacterManager({
   const chooseAppearanceProject = genesis?.chooseAppearance ? async () => {
     const attempt = appearanceSwapRef.current;
     if (!attempt) throw new Error('换源窗口已关闭。');
+    if (attempt.wholeFallback) throw new Error('请先将整图导入当前工程，再用于这次出场。');
     return genesis.chooseAppearance!({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
       openInstanceId: attempt.instanceId, baseRevision: attempt.snapshot.revision, forAppearance: true });
   } : undefined;
@@ -336,6 +340,13 @@ export function CharacterManager({
     const changed = () => new Error('项目或替换目标已变化，请重新打开兼容换源。');
     if (!attempt || attempt.characterId !== input.characterId) throw changed();
     const guard = { snapshot: attempt.snapshot, projectInstanceId: attempt.instanceId, onStale: changed };
+    const assertLive = () => {
+      if (appearanceSwapRef.current !== attempt || attempt.wholeFallback?.isCurrent() === false) throw changed();
+      editorProjectStore.assertSnapshotCurrent(guard);
+    };
+    if (attempt.wholeFallback && (sourceToken || input.rigAppearance !== 'whole' || input.scope?.kind !== 'instance' ||
+        input.scope.shotId !== attempt.shotId || input.scope.layerId !== attempt.layerId)) throw changed();
+    assertLive();
     if (sourceToken) {
       if (!genesis?.applyAppearance) throw new Error('此环境不支持跨项目换源。');
       const reply = await genesis.applyAppearance({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
@@ -350,10 +361,8 @@ export function CharacterManager({
     }
     const plan = planCharacterAppearance(attempt.snapshot.project, input);
     assertCharacterAppearanceConfirmed(plan);
-    await validateCharacterAppearanceFiles(attempt.snapshot, input, () => {
-      if (appearanceSwapRef.current !== attempt) throw changed();
-      editorProjectStore.assertSnapshotCurrent(guard);
-    });
+    await validateCharacterAppearanceFiles(attempt.snapshot, input, assertLive);
+    assertLive();
     editorProjectStore.editProject(() => plan.project, {
       label: '角色兼容换源', guard,
     });
@@ -1196,9 +1205,9 @@ export function CharacterManager({
         <CharacterAppearanceSwapDialog key={appearanceSwap.characterId} snapshot={appearanceSwap.snapshot}
           character={appearanceCharacter} thumbnails={thumbnails} assets={imageAssets}
           initialShotId={appearanceSwap.shotId} initialLayerId={appearanceSwap.layerId}
-          preferInstance={appearanceSwap.fromStage} returnFocusTo={appearanceSwap.returnFocusTo}
+          preferInstance={appearanceSwap.fromStage} wholeFallback={!!appearanceSwap.wholeFallback} returnFocusTo={appearanceSwap.returnFocusTo}
           onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap}
-          onChooseProject={chooseAppearanceProject} />
+          onChooseProject={appearanceSwap.wholeFallback ? undefined : chooseAppearanceProject} />
       ) : null}
       {view === 'list' &&
       flaCharacterImportAttempt &&

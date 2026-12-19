@@ -39,9 +39,14 @@ export function readActionPresetDrag(data: DataTransfer): ActionPresetId | undef
   return undefined;
 }
 
+export type CharacterAppearanceLaunch = {
+  shotId: string; layerId: string; characterId: string;
+  wholeFallback?: { isCurrent: () => boolean; returnFocusTo: HTMLElement };
+};
+
 export interface ActionWorkbench {
   openLibrary(): void;
-  openCharacterAppearance?(target: { shotId: string; layerId: string; characterId: string }): void;
+  openCharacterAppearance?(target: CharacterAppearanceLaunch): void;
   openTool?(tool: CreativeToolId, layerId?: string): boolean;
   openPreset(presetId: ActionPresetId, layerId?: string, startMs?: number): boolean;
   previewPreset(presetId: ActionPresetId): string | undefined;

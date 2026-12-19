@@ -1,3 +1,4 @@
+import { useActionWorkbench } from '../actions/actionWorkbench';
 import { applyVerifiedKneePatch } from '../characters/applyVerifiedKneePatch';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { selectionStore } from '../../stores/selectionStore';
@@ -17,6 +18,7 @@ type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspen
   onPreview?: (project: Project, startMs: number) => void; onOpenAlternatePose?: (target: KneePoseHandoff) => void };
 export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPreview, onOpenAlternatePose }: Props) {
   const { currentTimeMs } = useTimelineUi();
+  const workbench = useActionWorkbench();
   const [side, setSide] = useState<'L' | 'R'>('L');
   const [angle, setAngle] = useState(32);
   const [donor, setDonor] = useState('');
@@ -80,6 +82,16 @@ export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPrevie
           }
           onOpenAlternatePose?.({ snapshot, instance, shotId: shot.id, layerId: layer.id, frame: draft.input.frame });
         }}>在该帧试用已存身体姿势</Button>}
+        {workbench?.openCharacterAppearance && instance !== null && <Button variant="secondary" onClick={event => {
+          if (!live() || !draft) return;
+          const isCurrent = () => editorProjectStore.getEditingSnapshot() === snapshot &&
+            editorProjectStore.getProjectInstanceId() === instance && shotStore.getCurrentShotId() === shot.id &&
+            selectionStore.getSelectedLayerId() === layer.id &&
+            frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs) === draft.input.frame;
+          if (!isCurrent()) { setMessage('播放头或选区已变化，请重新核对这一帧。'); return; }
+          workbench.openCharacterAppearance?.({ shotId: shot.id, layerId: layer.id, characterId: character.id,
+            wholeFallback: { isCurrent, returnFocusTo: event.currentTarget } });
+        }}>用整图替代这次出场（非单帧）</Button>}
         <label>单帧占位图片<select value={placeholder.assetId}
           onChange={event => setPlaceholder({ ...placeholder, assetId: event.currentTarget.value })}>
           <option value="">选择已有图片</option>
