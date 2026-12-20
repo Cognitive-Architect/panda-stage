@@ -106,7 +106,8 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
 
     const first = await connect();
     const start = (api: Awaited<ReturnType<typeof connect>>, selection: RepairScope = scope) => api.call({ kind: 'repair-start', scope: selection });
-    const derive = (api: Awaited<ReturnType<typeof connect>>, setId: string) => api.call({ kind: 'repair-derive', setId, attempt });
+    const derive = (api: Awaited<ReturnType<typeof connect>>, setId: string, heelLiftDeg = attempt.heelLiftDeg) =>
+      api.call({ kind: 'repair-derive', setId, attempt: { ...attempt, heelLiftDeg } });
     const manual = await start(first, { ...scope, tier: 'trial', durableLocalBudget: undefined, maxAttempts: 3 });
     expect(await derive(first, manual.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     const tracked = await start(first);
@@ -125,13 +126,13 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     await expect(second.socket('rehearsal', { session: first.session, action: { kind: 'repair-derive',
       setId: tracked.setId, attempt, expectedRevision: first.expectedRevision } })).rejects.toThrow();
     loseReply = true;
-    await expect(derive(second, reopened.setId)).rejects.toThrow('controlled lost result');
+    await expect(derive(second, reopened.setId, 12)).rejects.toThrow('controlled lost result');
     loseReply = false;
 
-    const third = await connect();
+    let third = await connect();
     const remaining = await start(third);
     expect(remaining).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 3 } });
-    expect(await derive(third, remaining.setId)).toMatchObject({ status: 'repair-candidate' });
+    expect(await derive(third, remaining.setId, 12)).toMatchObject({ status: 'repair-candidate' });
     expect(await derive(third, remaining.setId)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap' });
     expect(await start(third)).toMatchObject({ durableBudget: { consumed: 3, known: 2, limit: 3 } });
     const oldCaller = await start(third, { ...scope, durableLocalBudget: undefined });
@@ -157,8 +158,13 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
       durableBudget: { consumed: 1, known: 1, limit: 3, stopped: 'no-gain' },
     });
     const repeated = await start(third, scopeAt(3));
-    expect(await derive(third, repeated.setId)).toMatchObject({ status: 'repair-candidate' });
-    expect(await derive(third, repeated.setId)).toMatchObject({ status: 'repair-stopped', reason: 'oscillation',
+    const repeatCandidate = await derive(third, repeated.setId);
+    expect(repeatCandidate).toMatchObject({ status: 'repair-candidate' });
+    expect(repeatCandidate).not.toHaveProperty('curveFingerprint');
+    third = await connect();
+    const sameSuspicion = await start(third, scopeAt(3));
+    expect(sameSuspicion.setId).not.toBe(repeated.setId);
+    expect(await derive(third, sameSuspicion.setId)).toMatchObject({ status: 'repair-stopped', reason: 'oscillation',
       durableBudget: { consumed: 2, known: 2, stopped: 'oscillation' } });
     const uncertain = await start(third, scopeAt(4));
     const uncertainCandidate = await derive(third, uncertain.setId);
@@ -174,6 +180,8 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     const originalCandidate = await readProof(reviewedDirectory, '1.result');
     expect(await readProof(reviewedDirectory, '1.review')).toEqual({ attemptId: originalCandidate.attemptId,
       candidateId: candidate.candidate.id, reason: 'no-gain', source: 'director-judgment' });
+    expect(await readProof(repeatedDirectory, '1.result')).toMatchObject({ outcome: 'candidate',
+      curveFingerprint: expect.stringMatching(/^v1:[0-9a-f]{64}$/u) });
     expect(await readProof(repeatedDirectory, '2.result')).toMatchObject({ outcome: 'stopped',
       terminalStop: { reason: 'oscillation', source: 'native-repeated-motion' } });
 
@@ -181,7 +189,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     // native renderer has already judged A; hold its response before Main settles.
     const raceScope = scopeAt(5);
     const setA = await start(third, raceScope), setB = await start(third, raceScope);
-    const candidateA = await derive(third, setA.setId), candidateB = await derive(third, setB.setId);
+    const candidateA = await derive(third, setA.setId), candidateB = await derive(third, setB.setId, 12);
     const candidateBId = candidateB.candidate.id;
     await third.socket('rehearsal', { session: third.session, action: { kind: 'preview',
       setId: setB.setId, candidateId: candidateBId, shotId: raceScope.shotId } });
@@ -198,7 +206,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
       expect(nativeDerives).toBe(deriveCount);
       expect((await start(third, raceScope)).durableBudget).toMatchObject({ consumed: 2, known: 2 });
       const unrelated = await start(third, scopeAt(1));
-      expect(await derive(third, unrelated.setId)).toMatchObject({ status: 'repair-candidate',
+      expect(await derive(third, unrelated.setId, 12)).toMatchObject({ status: 'repair-candidate',
         durableBudget: { consumed: 2, known: 2 } });
     } finally { deliver(); }
     expect(await pendingStop).toMatchObject({ status: 'repair-stopped', reason: 'no-gain',
@@ -210,7 +218,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     // fails; no durable stop or new attempt may be fabricated from that failure.
     const failingScope = scopeAt(6);
     const failedA = await start(third, failingScope), failedB = await start(third, failingScope);
-    const failedCandidateA = await derive(third, failedA.setId), failedCandidateB = await derive(third, failedB.setId);
+    const failedCandidateA = await derive(third, failedA.setId), failedCandidateB = await derive(third, failedB.setId, 12);
     const failedDirectory = await location(6);
     const failedReviewPath = path.join(failedDirectory, '1.review');
     const writeReal = commitPrimitives.writeDurableJsonFile;
@@ -227,7 +235,8 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
         repairApproval: true, authorizeSharedImpact: true, acceptPartialMedia: true })).rejects.toThrow('尚未确认保存');
       await expect(start(third, failingScope)).rejects.toThrow('尚未确认保存');
       expect([nativeConfirms, nativeDerives]).toEqual([confirmCount, deriveCount]);
-      expect(await durable.read(failedDirectory)).toEqual({ consumed: 2, known: 2 });
+      expect(await durable.read(failedDirectory)).toEqual({ consumed: 2, known: 2,
+        curveFingerprints: [expect.any(String), expect.any(String)] });
     } finally { refusedWrite.mockRestore(); }
 
     const fourth = await connect();
@@ -247,7 +256,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     expect(nativeDerives).toBe(previousDispatches);
     const retryUncertain = await start(fourth, scopeAt(4));
     expect(retryUncertain.durableBudget).not.toHaveProperty('stopped');
-    expect(await derive(fourth, retryUncertain.setId)).toMatchObject({ status: 'repair-candidate',
+    expect(await derive(fourth, retryUncertain.setId, 12)).toMatchObject({ status: 'repair-candidate',
       durableBudget: { consumed: 2, known: 2 } });
     const manualAfterStop = await start(fourth, { ...scopeAt(2), tier: 'trial', durableLocalBudget: undefined });
     expect(await derive(fourth, manualAfterStop.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });

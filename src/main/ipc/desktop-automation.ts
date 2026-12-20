@@ -15,7 +15,7 @@ import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-
 import { RehearsalAdoptionProofSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
-import type { MainRepairBudget } from '../../shared/rehearsal-repair-api';
+import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
@@ -354,6 +354,10 @@ export async function startDesktopAutomation(options: {
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
   const repairBudget = createRepairBudgetStore(options.userData);
+  function repairBudgetCounts({ consumed, known, stopped }: Awaited<ReturnType<typeof repairBudget.read>>) {
+    return { consumed, known, ...(stopped && { stopped }) };
+  }
+
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
     limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
   // One transient evidence/commit permission per exact marker in this Main.
@@ -2558,7 +2562,7 @@ export async function startDesktopAutomation(options: {
                     if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
                   }
                   return result;
-                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { kind: 'start', ...status, limit });
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { kind: 'start', ...repairBudgetCounts(status), limit });
                 return;
               }
               if (!follow || !tracked) return;
@@ -2569,7 +2573,7 @@ export async function startDesktopAutomation(options: {
               }
               const stop = (status: Awaited<ReturnType<typeof repairBudget.read>>) => ({ ok: true as const, data: {
                 status: 'repair-stopped', reason: status.stopped ?? 'attempt-cap', attempts: status.consumed,
-                durableBudget: { ...status, limit: tracked.limit },
+                durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit },
               } });
               if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
               const release = acquireRepairScope(directory);
@@ -2607,7 +2611,7 @@ export async function startDesktopAutomation(options: {
                       return unconfirmedRepairStop();
                     }
                   }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-                  { kind: 'checked', action: 'review', setId: follow.setId, ...status, limit: tracked.limit }, release);
+                  { kind: 'checked', action: 'review', setId: follow.setId, ...repairBudgetCounts(status), limit: tracked.limit }, release);
                   return;
                 }
                 const reservation = await repairBudget.reserve(directory, tracked.limit);
@@ -2626,11 +2630,17 @@ export async function startDesktopAutomation(options: {
                   const candidate = z.object({ id: z.uuid() }).safeParse(result.data.candidate);
                   const candidateId = outcome === 'candidate' && result.data.setId === follow.setId && candidate.success
                     ? candidate.data.id : undefined;
-                  const terminalStop = outcome === 'stopped' && result.data.setId === follow.setId && result.data.reason === 'oscillation'
+                  const { curveFingerprint: internalFingerprint, ...publicData } = result.data;
+                  const fingerprint = RepairCurveFingerprintSchema.safeParse(internalFingerprint);
+                  const repeats = outcome === 'stopped' && result.data.setId === follow.setId && result.data.reason === 'oscillation';
+                  if (repeats && (!fingerprint.success || !reservation.budget.curveFingerprints.includes(fingerprint.data)))
+                    return failure('COMMAND_FAILED', '未核对到同一处已确认的重复曲线。');
+                  const terminalStop = repeats
                     ? { reason: 'oscillation' as const, source: 'native-repeated-motion' as const } : undefined;
                   if (terminalStop) unconfirmedRepairStops.add(directory);
-                  const settled = outcome && (outcome !== 'candidate' || candidateId)
-                    ? await repairBudget.settle(directory, reservation, { outcome, candidateId, terminalStop }).catch(() => undefined)
+                  const settled = outcome && (outcome !== 'candidate' || candidateId && fingerprint.success)
+                    ? await repairBudget.settle(directory, reservation, { outcome, candidateId, terminalStop,
+                      ...(candidateId && fingerprint.success && { curveFingerprint: fingerprint.data }) }).catch(() => undefined)
                     : undefined;
                   if (terminalStop) {
                     if (!settled?.stopped) return unconfirmedRepairStop();
@@ -2639,8 +2649,8 @@ export async function startDesktopAutomation(options: {
                   if (settled && candidateId) tracked.candidates.set(candidateId, reservation);
                   if (settled?.stopped) return stop(settled);
                   const status = settled ?? reservation.budget;
-                  return { ...result, data: { ...result.data, attempts: status.consumed,
-                    durableBudget: { ...status, limit: tracked.limit } } };
+                  return { ...result, data: { ...publicData, attempts: status.consumed,
+                    durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
                 }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
                 { kind: 'reserved', setId: follow.setId, ...reservation.budget, limit: tracked.limit }, release);
               } finally {
@@ -2962,9 +2972,9 @@ export async function startDesktopAutomation(options: {
               if (status.stopped) {
                 release();
                 return { ok: true, data: { status: 'repair-stopped', reason: status.stopped,
-                  attempts: status.consumed, durableBudget: { ...status, limit: tracked.limit } } };
+                  attempts: status.consumed, durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
               }
-              permit = { kind: 'checked', action: 'confirm', setId, ...status, limit: tracked.limit };
+              permit = { kind: 'checked', action: 'confirm', setId, ...repairBudgetCounts(status), limit: tracked.limit };
             }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {

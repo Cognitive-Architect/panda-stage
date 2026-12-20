@@ -19,10 +19,12 @@ export const RepairScopeSchema = z.strictObject({
   'Durable attempt accounting applies only to explicitly authorized continuous repair.');
 export const DurableRepairStopSchema = z.enum(['no-gain', 'worse', 'oscillation']);
 export type DurableRepairStop = z.infer<typeof DurableRepairStopSchema>;
+export const RepairCurveFingerprintSchema = z.string().regex(/^v1:[0-9a-f]{64}$/u);
 const BudgetCounts = { stopped: DurableRepairStopSchema.optional(), consumed: z.int().min(0).max(3), known: z.int().min(0).max(3), limit: z.int().min(1).max(3) };
 export const MainRepairBudgetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('start'), ...BudgetCounts }),
-  z.strictObject({ kind: z.literal('reserved'), setId: z.uuid(), ...BudgetCounts }),
+  z.strictObject({ kind: z.literal('reserved'), setId: z.uuid(), ...BudgetCounts,
+    curveFingerprints: z.array(RepairCurveFingerprintSchema).max(3) }),
   z.strictObject({ kind: z.literal('checked'), action: z.enum(['review', 'confirm']), setId: z.uuid(), ...BudgetCounts }),
 ]);
 export type MainRepairBudget = z.infer<typeof MainRepairBudgetSchema>;

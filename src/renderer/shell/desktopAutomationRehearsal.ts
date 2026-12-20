@@ -85,7 +85,7 @@ type Set = {
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
-  repair?: { scope: RepairScope; started: number; attempts: number; observedCurves: Map<string, true>;
+  repair?: { scope: RepairScope; started: number; attempts: number; curveBasis?: string; observedCurves: Map<string, true>;
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
@@ -657,6 +657,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const set: Set = { id: crypto.randomUUID(), goal: '只复查获准的单次脚部支撑', shotIds: [action.scope.shotId],
         base: editor.current.project, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: true }, candidates: new Map(),
         repair: { scope: budget ? { ...action.scope, maxAttempts: budget.limit } : action.scope, started: Date.now(), attempts: budget?.consumed ?? 0, stopped: budget?.stopped, observedCurves: new Map(), previewed: new Map() } };
+      if (budget && context.layer.source.kind === 'character') {
+        const actorId = context.layer.source.characterId;
+        const actor = set.base.characters.find(row => row.id === actorId);
+        // Bind the compact evidence to the authored Shot and actor, not the
+        // temporary candidate IDs, whole Project revision, or retry limit.
+        set.repair!.curveBasis = bytesToHex(sha256(stableReceiptJson([context.shot, actor, action.scope.sourceEventId,
+          action.scope.footBoneId, set.base.fps, set.base.width, set.base.height])));
+      }
       const original = makeCandidate(set, '原版 · 不改动', set.base, []);
       sets.set(set.id, set);
       return result({ status: 'repair-ready', setId: set.id, revision: set.revision, source: { shotId: action.scope.shotId,
@@ -1569,14 +1577,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }] });
           const native = repairNativeDelta(set.base, candidate.project, repair.scope);
           const signature = JSON.stringify(native);
-          if (repair.observedCurves.has(signature) || Date.now() - repair.started >= repair.scope.maxElapsedMs) {
-            repair.stopped = repair.observedCurves.has(signature) ? 'oscillation' : 'time-cap';
+          const curveFingerprint = tracked && repair.curveBasis
+            ? 'v1:' + bytesToHex(sha256(stableReceiptJson([repair.curveBasis, native]))) : undefined;
+          // A durable reservation contains only settled attempts; an uncertain
+          // response still costs one try but cannot prove repeated motion.
+          const repeated = tracked ? !!curveFingerprint && permit?.kind === 'reserved' && permit.curveFingerprints.includes(curveFingerprint)
+            : repair.observedCurves.has(signature);
+          if (repeated || Date.now() - repair.started >= repair.scope.maxElapsedMs) {
+            repair.stopped = repeated ? 'oscillation' : 'time-cap';
             set.candidates.delete(candidate.id);
-            return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, ...repairReceipt() });
+            return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped,
+              ...(repeated && curveFingerprint && { curveFingerprint }), ...repairReceipt() });
           }
-          repair.observedCurves.set(signature, true);
+          if (!tracked) repair.observedCurves.set(signature, true);
           return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
-            verdict: 'needs-human-review', ...repairReceipt() });
+            ...(curveFingerprint && { curveFingerprint }), verdict: 'needs-human-review', ...repairReceipt() });
         } catch (cause) {
           if (candidate) set.candidates.delete(candidate.id);
           if (!(cause instanceof FootContactRehearsalLimit)) throw cause;

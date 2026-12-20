@@ -2,14 +2,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import type { DurableRepairStop } from '../../shared/rehearsal-repair-api';
+import { RepairCurveFingerprintSchema, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Slot = z.strictObject({ attemptId: z.uuid() });
 const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
   candidateId: z.uuid().optional(),
+  curveFingerprint: RepairCurveFingerprintSchema.optional(),
   terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
-}).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped'));
+}).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
+  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)));
 const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: z.enum(['no-gain', 'worse']),
   source: z.literal('director-judgment') });
 export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
@@ -44,11 +46,11 @@ export function createRepairBudgetStore(userData: string) {
       const review = await readBoundedJsonFile(reviewed(directory, index), 512, Reviewed, 'Local repair review');
       if (review && (review.attemptId !== result?.attemptId || review.candidateId !== result?.candidateId || result.outcome !== 'candidate'))
         throw new Error('Repair review does not match its candidate.');
-      return { claimed: Boolean(claim), known: Boolean(result), stopped: result?.terminalStop?.reason ?? review?.reason };
+      return { claimed: Boolean(claim), known: Boolean(result), curveFingerprint: result?.curveFingerprint, stopped: result?.terminalStop?.reason ?? review?.reason };
     }));
     const stopped: DurableRepairStop | undefined = claims.find(row => row.stopped)?.stopped;
     return { consumed: claims.filter(row => row.claimed).length, known: claims.filter(row => row.known).length,
-      ...(stopped && { stopped }) };
+      ...(stopped && { stopped }), curveFingerprints: claims.flatMap(row => row.curveFingerprint ? [row.curveFingerprint] : []) };
   }
   async function insert<T>(value: T, targetPath: string) {
     await writeDurableJsonFile(value, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
