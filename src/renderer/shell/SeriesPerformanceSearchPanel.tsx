@@ -1,0 +1,70 @@
+import { useState } from 'react';
+import type { DesktopSeriesCommand, SeriesPerformanceSearchRow, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import { Button } from '../ui';
+
+const statuses = { verified: '可核对', stale: '来源内容已变化', unavailable: '本机读不到原件', mismatched: '原工程身份不符' } as const;
+const scopeLabels = { series: '本系列', work: '仅本集' } as const;
+type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
+
+export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId }: {
+  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string;
+}) {
+  const [input, setInput] = useState('');
+  const [result, setResult] = useState<Result>();
+  const [still, setStill] = useState<{ png: string; label: string }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const terms = input.split(/[,，\s]+/u).map(word => word.trim()).filter(Boolean);
+  const base = { name: 'series.continuity', seriesId, episodeId } as const;
+
+  async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' }>,
+    label?: string) {
+    setBusy(true); setError(''); setStill(undefined);
+    if (command.action === 'search-performances') setResult(undefined);
+    try {
+      const response = await window.pandaStage.project.seriesPerformance({ editor, command });
+      if (!response.ok) throw new Error(response.message);
+      if (command.action === 'search-performances') setResult(response.data as Result);
+      else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setBusy(false); }
+  }
+
+  return <details>
+    <summary>按剧情用途或角色找回已获准表演</summary>
+    <form onSubmit={event => { event.preventDefault(); if (!busy && terms.length > 0 && terms.length <= 6)
+      void run({ ...base, action: 'search-performances', terms }); }}>
+      <label>剧情用途或角色<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
+        onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined); }}/></label>
+      <Button type="submit" disabled={busy || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
+    </form>
+    {result && !result.rows.length && <p>没有找到可显示的记录。可改用剧情用途、角色名或其他说法查找。</p>}
+    {result?.nextSourceOffset != null && <p>本次只核对一批作品，还有其他来源。</p>}
+    {error && <p role="alert">{error}</p>}
+    {result && <ul>{result.rows.map(row => {
+      const source = row.source;
+      const context = source?.context;
+      const label = source && source.actorName + ' · ' + source.layerName + ' · ' + source.shotName;
+      return <li key={JSON.stringify([row.sourceEpisodeId, row.resourceRecordId, row.scope, context?.occurrence.token])}>
+        <p>{row.episodeLabel} · {row.purpose || row.reason || '已认可表演'} · {scopeLabels[row.scope]} · {statuses[row.status]}</p>
+        <p>{row.reason} · 适用条件：{row.conditions}</p>
+        {source && <><p>{label} · {source.actionName} · {source.startMs}–{source.endMs} ms
+          {source.identities.length === 1 ? ` · 系列角色：${source.identities[0]!.label}` : ''}</p>
+          <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
+          {context ? <>
+            <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
+              {context.authoredAudio.length ? '音轨 ' + context.authoredAudio.map(clip => clip.name + (clip.muted ? '（静音）' : '')).join('、') : '本区间无镜头音轨'}
+              （未试听）。</p>
+            <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
+              occurrence: context.occurrence, timeMs: context.occurrence.startMs, jobId: crypto.randomUUID() }, label)}>回看这次出镜首帧</Button>
+          </> : <p>只有角色表演获准或整镜已变化，不能查看机位、音轨和整镜原帧。</p>}
+        </>}
+      </li>;
+    })}</ul>}
+    {result?.nextOffset != null && <Button variant="secondary" disabled={busy}
+      onClick={() => void run({ ...base, action: 'search-performances', terms, offset: result.nextOffset!, sourceOffset: result.sourceOffset })}>下一页</Button>}
+    {result?.nextSourceOffset != null && <Button variant="secondary" disabled={busy}
+      onClick={() => void run({ ...base, action: 'search-performances', terms, sourceOffset: result.nextSourceOffset! })}>继续查下一批作品</Button>}
+    {still && <figure><img src={still.png} alt={still.label} width={384}/><figcaption>{still.label}</figcaption></figure>}
+  </details>;
+}

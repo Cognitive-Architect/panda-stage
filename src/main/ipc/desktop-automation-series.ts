@@ -8,12 +8,13 @@ import { borrowedActionContentHash } from '../../domain/services/BorrowedCharact
 import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { evaluateManualCamera } from '../../domain/shot-camera';
 import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -24,7 +25,7 @@ import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type Se
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
-import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
+import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
@@ -449,7 +450,8 @@ export function createDesktopAutomationSeries(options: {
     const parsed = workbench && raw.action === 'voice-audition' ? WorkbenchVoiceAuditionSchema.safeParse(raw) : DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
-    if (command.action === 'query' || command.action === 'prepare-performance-handoff' ||
+    if (command.action === 'query' || command.action === 'search-performances' || command.action === 'observe-performance' ||
+      command.action === 'prepare-performance-handoff' ||
       command.action === 'preview-performance-handoff' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
@@ -560,6 +562,8 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
           (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
           return reject('请在当前已保存的分集中核对组合。');
+      } else if (command.action === 'search-performances' || command.action === 'observe-performance') {
+        if (command.episodeId !== activeEpisode.episodeId) return reject('只能查找当前分集获准访问的表演。');
       } else if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff') {
         if (command.episodeId !== activeEpisode.episodeId || editor?.dirty) return reject('请在当前已保存的分集中准备或预览交接。');
       } else if (!forTarget) {
@@ -771,6 +775,11 @@ export function createDesktopAutomationSeries(options: {
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
     if (command.action === 'query') return query(series, command);
+    if (command.action === 'search-performances') {
+      const result = await searchPerformances(series, command);
+      return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
+    }
+    if (command.action === 'observe-performance') return observePerformance(series, command, workbench);
     if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff')
       return performanceHandoff(series, command);
     if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
@@ -899,7 +908,7 @@ export function createDesktopAutomationSeries(options: {
         const scope = command.action === 'approve-resource' ? command.approval.scope : undefined;
         if (scope?.kind === 'work' && !series.episodes.some(item => item.episodeId === scope.episodeId)) return reject('Approval scope must identify a linked work.');
         const episode = series.episodes.find(item => item.episodeId === resource.episodeId);
-        const saved = episode && await verify(episode);
+        const saved = episode && await pinnedPerformanceEpisode(episode);
         const reviewed = command.action === 'review-performance' ? resource.selection : command.approval.performance;
         if (resource.selection && !samePerformance(resource.selection, reviewed)) return reject('Review the exact recorded selection before approving.');
         if (!saved || saved.status !== 'verified' || resourceEvidence(saved.project, resource).status !== 'verified') {
@@ -911,15 +920,20 @@ export function createDesktopAutomationSeries(options: {
           return reject('The approved occurrence no longer matches the current saved and open performance.');
         }
         const definitionHash = resource.sourcePin?.definitionHash;
+        const shot = reviewed && saved.project.shots.find(row => row.id === reviewed.shotId);
+        const sceneContextHash = shot && (command.action === 'review-performance' || command.expectedSceneContextHash)
+          ? approvedSceneEvidence(saved.project, shot, saved.version) : undefined;
         if (command.action === 'review-performance') {
           if (!performanceHash || !definitionHash) return reject('Record a formal saved occurrence before reviewing.');
-          return ok({ resourceRecordId: resource.id, selection: reviewed, definitionHash, performanceHash });
+          return ok({ resourceRecordId: resource.id, selection: reviewed, definitionHash, performanceHash, sceneContextHash });
         }
         if ((command.expectedDefinitionHash && command.expectedDefinitionHash !== definitionHash) ||
           (reviewed && (command.expectedPerformanceHash !== performanceHash || command.expectedDefinitionHash !== definitionHash))) {
           return reject('The saved resource or occurrence changed since it was reviewed.');
         }
-        const approval = { ...command.approval, performanceHash };
+        if (command.expectedSceneContextHash && command.expectedSceneContextHash !== sceneContextHash)
+          return reject('整镜上下文已变化，请重新查看后再允许回看。');
+        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash };
         const match = (row: Approval) => sameScope(row.scope, approval.scope) && row.performance?.usage === approval.performance?.usage;
         const prior = approval.performance ? resource.scopedApprovals?.find(match) : resource.approval;
         if (fingerprint(prior ?? null) !== fingerprint(approval)) {
@@ -1044,6 +1058,151 @@ export function createDesktopAutomationSeries(options: {
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
       jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs });
+  }
+
+  function approvedSceneEvidence(project: Project, shot: Project['shots'][number], version: string) {
+    return fingerprint([version, savedAssemblyEvidence(project, shot)]);
+  }
+
+  function scopedApproval(scope: Approval['scope'], targetId: string) {
+    return scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetId;
+  }
+
+  function searchableApprovals(resource: Resource, targetId: string) {
+    if (!resource.sourcePin || resource.kind !== 'character-action' ||
+        resource.recommendationExclusions?.some(scope => scopedApproval(scope, targetId))) return [];
+    return approvalsOf(resource).flatMap(approval => {
+      const range = approval.performance;
+      const hash = approval.performanceHash;
+      return range?.usage === 'example' && hash && scopedApproval(approval.scope, targetId)
+        ? [{ approval, range, hash }] : [];
+    });
+  }
+  type SearchableApproval = ReturnType<typeof searchableApprovals>[number];
+
+  function savedPerformanceToken(inSeries: Series, target: Episode, episode: Episode, resource: Resource,
+    approved: SearchableApproval, version: string) {
+    return fingerprint([inSeries.id, target.episodeId, target.projectId, episode.episodeId, episode.projectId,
+      resource.id, resource.sourcePin, approvalContent(approved.approval), version]);
+  }
+
+  async function pinnedPerformanceEpisode(episode: Episode) {
+    const root = await realpath(episode.projectRoot).catch(() => undefined);
+    const before = root && await projectFileVersion(root).catch(() => undefined);
+    const verified = await verify(episode);
+    if (verified.status !== 'verified') return verified;
+    return before && verified.root === root && before === await projectFileVersion(root).catch(() => undefined)
+      ? { ...verified, version: before } : { status: 'unavailable' as const };
+  }
+
+  async function searchPerformances(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'search-performances' }>) {
+    const target = inSeries.episodes.find(row => row.episodeId === command.episodeId);
+    if (!target || (await verify(target)).status !== 'verified') return reject('请选择可核对的已关联分集。');
+    const fold = (text: string) => text.normalize('NFKC').toLowerCase();
+    const terms = command.terms.map(fold);
+    const matches = (labels: string[]) => terms.every(term => labels.some(value => fold(value).includes(term)));
+    const byEpisode = new Map(inSeries.episodes.map(episode => [episode.episodeId, episode]));
+    const authorized = inSeries.resources.flatMap(resource => {
+      const episode = byEpisode.get(resource.episodeId);
+      const approvals = searchableApprovals(resource, target.episodeId);
+      return episode && approvals.length ? [{ episode, resource, approvals }] : [];
+    });
+    const sourceOffset = command.sourceOffset ?? 0;
+    const sourceIds = [...new Set(authorized.map(row => row.episode.episodeId))].sort();
+    const window = new Set(sourceIds.slice(sourceOffset, sourceOffset + 24));
+    const nextSourceOffset = sourceOffset + window.size < sourceIds.length ? sourceOffset + window.size : null;
+    const pins = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+    const rows: SeriesPerformanceSearchRow[] = [];
+    const offset = command.offset ?? 0;
+    const pageSize = 12;
+    let found = 0;
+    for (const { episode, resource, approvals } of authorized) {
+      if (!window.has(episode.episodeId)) continue;
+      let pending = pins.get(episode.episodeId);
+      if (!pending) {
+        pending = pinnedPerformanceEpisode(episode);
+        pins.set(episode.episodeId, pending);
+      }
+      const verified = await pending;
+      for (const approved of approvals) {
+        const { approval, range, hash } = approved;
+        const baseRow = { sourceEpisodeId: episode.episodeId, episodeLabel: episode.label, projectId: episode.projectId,
+          resourceRecordId: resource.id, purpose: resource.suitability, reason: approval.note ?? '', conditions: range.conditions,
+          sourceRecordedAt: resource.sourcePin!.projectUpdatedAt,
+          scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const };
+        const labels = [baseRow.purpose, baseRow.reason, baseRow.conditions, episode.label];
+        let status: SeriesPerformanceSearchRow['status'] = verified.status;
+        let source: SeriesPerformanceSearchRow['source'];
+        if (verified.status === 'verified' && 'project' in verified) {
+          const { project } = verified;
+          const shot = project.shots.find(item => item.id === range.shotId);
+          const layer = shot?.layers.find(item => item.id === range.layerId);
+          const actorId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+          const actor = project.characters.find(item => item.id === actorId);
+          const action = actor?.actions?.find(item => item.id === resource.resourceId);
+          if (!shot || !layer || !actor || !action ||
+              resourceEvidence(project, resource).status !== 'verified' || performanceEvidence(project, resource, range) !== hash) status = 'stale';
+          else {
+            const identities = matchingCharacterBindings(inSeries.bindings, episode.episodeId, actor.id, layer.id)
+              .map(({ identityId, label }) => ({ identityId, label }));
+            labels.push(shot.name, layer.name, actor.name, action.name, ...identities.map(item => item.label));
+            const { shotId, layerId, eventId, startMs, endMs } = range;
+            source = { currentSavedAt: project.updatedAt, shotName: shot.name, layerName: layer.name, actorName: actor.name, characterId: actor.id,
+              actionName: action.name, identities, startMs, endMs,
+              expressionEventCount: shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id &&
+                event.startMs < endMs && event.endMs > startMs).length };
+            if (approval.sceneContextHash && approval.sceneContextHash === approvedSceneEvidence(project, shot, verified.version)) {
+              source.context = { manualCameraAtStart: evaluateManualCamera(shot, startMs),
+                authoredAudio: shot.audioClips.filter(clip => clip.startMs < endMs && clip.endMs > startMs).slice(0, 12)
+                  .map(clip => ({ clipId: clip.id, name: clip.name, role: clip.role, muted: !!clip.muted || clip.volume === 0 })),
+                occurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+                  token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) } };
+            }
+          }
+        }
+        if (!matches(labels)) continue;
+        if (found++ < offset) continue;
+        if (rows.length >= pageSize) return ok({ rows, nextOffset: offset + pageSize, sourceOffset, nextSourceOffset });
+        rows.push({ ...baseRow, status, ...(source ? { source } : {}) });
+      }
+    }
+    return ok({ rows, nextOffset: null, sourceOffset, nextSourceOffset });
+  }
+
+  async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
+    workbench?: WorkbenchPerformanceScope) {
+    const selected = command.occurrence;
+    if (command.timeMs < selected.startMs || command.timeMs >= selected.endMs)
+      return reject('请选择保存片段范围内的时刻。');
+    const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
+    const episode = inSeries.episodes.find(item => item.episodeId === selected.sourceEpisodeId);
+    if (!target || !episode || (await verify(target)).status !== 'verified') return reject('无法核对已关联分集。');
+    const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId },
+      async (project, root) => {
+        if (workbench && !matchedEditor(workbench)) return false;
+        // Recheck live approval after opening the source, not only when the
+        // query ran. A previously returned locator cannot survive withdrawal.
+        const current = (await read()).series.find(item => item.id === inSeries.id);
+        const currentTarget = current?.episodes.find(item => item.episodeId === target.episodeId);
+        const currentSource = current?.episodes.find(item => item.episodeId === episode.episodeId);
+        const resource = current?.resources.find(item => item.id === selected.resourceRecordId && item.episodeId === episode.episodeId);
+        const version = await projectFileVersion(root).catch(() => undefined);
+        if (!current || !currentTarget || currentTarget.projectId !== target.projectId || !samePath(currentTarget.projectRoot, target.projectRoot) ||
+            !currentSource || currentSource.projectId !== episode.projectId || !samePath(currentSource.projectRoot, root) || !resource || !version ||
+            resourceEvidence(project, resource).status !== 'verified') return false;
+        const shot = project.shots.find(row => row.id === selected.shotId);
+        if (!shot) return false;
+        const sceneContextHash = approvedSceneEvidence(project, shot, version);
+        const approvedContext = searchableApprovals(resource, currentTarget.episodeId).some(approved =>
+          approved.approval.sceneContextHash === sceneContextHash && samePerformance(approved.range, selected) &&
+          performanceEvidence(project, resource, approved.range) === approved.hash &&
+          savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
+        return approvedContext && await verifySavedAssemblyMedia(project, root, selected.shotId);
+      });
+    if (!workbench || !observed.ok) return observed;
+    const png = await options.frameObservation?.readSavedStill?.(command.jobId);
+    if (!matchedEditor(workbench)) return reject('工程已切换，重新打开场记。');
+    return png ? ok({ png }) : reject('保存的画面暂不可用，仍可阅读获准说明。');
   }
 
   async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,

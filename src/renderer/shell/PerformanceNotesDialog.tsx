@@ -1,3 +1,4 @@
+import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
 import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
 import { SeriesIdentityPanel } from './SeriesIdentityPanel';
@@ -19,7 +20,7 @@ import './performance-notes-dialog.css';
 type Selection = { seriesId: string; episodeId: string; label: string };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
 type Recommendation = { resourceRecordId: string; approval: Approval; excludedInCurrentWork?: boolean };
-type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number };
+type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; sceneContextHash?: string };
 type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
 type Removal = { historyHash: string; historyIndex?: number; approvalCount: number; actualUseCount: number; canClear: boolean };
 
@@ -88,6 +89,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [reasonAuthor, setReasonAuthor] = useState('');
   const [conditions, setConditions] = useState('');
   const [comparisonId, setComparisonId] = useState('');
+  const [shareScene, setShareScene] = useState(false);
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
   const [scope, setScope] = useState<'series' | 'work' | 'style'>('series');
   const [style, setStyle] = useState('');
@@ -180,6 +182,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     setEnd(selected ? String(selected.endMs) : '');
     setRemoval(undefined);
     setReviewed(undefined);
+    setShareScene(false);
     setRecords(undefined);
   }
 
@@ -211,11 +214,17 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         use: { episodeId, shotId: shot.id, layerId: event.layerId, eventId: event.id } });
       if (operation === 'review') {
         const result = await invoke({ ...base, action: 'review-performance', resourceRecordId });
-        setReviewed({ resourceRecordId, revision, definitionHash: result.definitionHash as string, performanceHash: result.performanceHash as string });
+        setReviewed({ resourceRecordId, revision, definitionHash: result.definitionHash as string,
+          performanceHash: result.performanceHash as string,
+          sceneContextHash: typeof result.sceneContextHash === 'string' ? result.sceneContextHash : undefined });
+        setShareScene(false);
       }
       if (operation === 'approve' && reviewed && reviewCurrent) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
-          expectedPerformanceHash: reviewed.performanceHash, approval: { director: director.trim(), note: reason.trim(),
+          expectedPerformanceHash: reviewed.performanceHash,
+          ...(shareScene && scope !== 'style' && usage === 'example' && reviewed.sceneContextHash
+            ? { expectedSceneContextHash: reviewed.sceneContextHash } : {}),
+          approval: { director: director.trim(), note: reason.trim(),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
             performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
               ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
@@ -270,6 +279,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
+      <SeriesPerformanceSearchPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} />
       <SeriesAssemblyPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision, shotId])}
         project={snapshot.project} shotId={shotId} editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesIdentityPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
@@ -310,6 +321,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>范围<select value={scope} onChange={e => setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series')}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option>
             </select></label>
+            {scope !== 'style' && usage === 'example' && reviewCurrent && !!reviewed?.sceneContextHash &&
+              <label><input type="checkbox" checked={shareScene} onChange={e => setShareScene(e.target.checked)}/>
+                同时允许在该范围回看已核对整镜及机位、音轨线索</label>}
             {scope === 'style' && <>
               <label>风格<input maxLength={256} value={style} onChange={e => setStyle(e.target.value)}/></label>
               <label>本次选择<input maxLength={256} placeholder="这次要达到的目的（选填）" value={stylePurpose}
