@@ -23,9 +23,9 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
   const [deliveryBatchId, setDeliveryBatchId] = useState('');
   const incompleteDeliveryInput = (!!deliveryJobId.trim() || !!deliveryBatchId.trim()) &&
     (!episodeId || !deliveryJobId.trim() || !deliveryBatchId.trim());
-  const refresh = async (includeDelivery = true) => {
+  const refresh = async (includeDelivery = true, sceneEpisodeId?: string) => {
     setReview(undefined);
-    const result = await invoke({ kind: 'review-cuts', batchId,
+    const result = await invoke({ kind: 'review-cuts', batchId, sceneEpisodeId,
       operations: operationId.trim() && episodeId ? [{ episodeId, operationId: operationId.trim() }] : undefined,
       deliveries: includeDelivery && episodeId && deliveryJobId.trim() && deliveryBatchId.trim()
         ? [{ episodeId, jobId: deliveryJobId.trim(), deliveryBatchId: deliveryBatchId.trim() }] : undefined });
@@ -51,6 +51,20 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
       <ul>{review.episodes.map(row => <li key={row.episodeId}>
         {row.name} · {row.cut ? '已保存可编辑粗剪，不是母版' : '未核对到粗剪'}
         {row.cut && <button type="button" onClick={() => onOpen(row.cut!.projectRoot)}>打开粗剪</button>}
+        {row.cut && <button type="button" disabled={busy} onClick={() => void refresh(false, row.episodeId)}>逐场核对当前剪辑</button>}
+        {row.sceneCoverage && <>
+          <p>已保存当前剪辑的剧本场次与原生对白依据，未试听。{(row.sceneCoverage.omittedScenes + row.sceneCoverage.omittedOccurrences) > 0 &&
+            `另有 ${row.sceneCoverage.omittedScenes} 个场次、${row.sceneCoverage.omittedOccurrences} 次已列场次的出镜未展示。`}</p>
+          <ul>{row.sceneCoverage.scenes.map(scene => <li key={scene.shotId}>{scene.label} · {{
+            'missing-shot': '原镜缺失', 'off-cut': '已保存但不在当前剪辑', 'on-cut': '在当前剪辑', 'gap-only': '当前剪辑只有预留空段',
+          }[scene.status]}
+          {!!scene.occurrences.length && <ul>{scene.occurrences.map(appearance =>
+            <li key={appearance.occurrenceId ?? appearance.startMs}>{appearance.startMs}–{appearance.endMs} ms · {{
+              positioned: `${appearance.positionedLines} 句录音已落位`, pending: `${appearance.pendingLineIds.length + appearance.omittedPendingLines} 句待补或待核对`,
+              'no-scripted-lines': '此出镜未排入剧本对白', 'take-unavailable': '指定演法不可用', gap: '剪辑预留空段',
+            }[appearance.voice]}</li>)}</ul>}
+          </li>)}</ul>
+        </>}
         {row.recovery === 'verify-first' && <p>上次保存待核对，不重复运行。</p>}
         {row.recovery === 'resume-local' && <p>还有未开始的本地分集，可用原批次恢复。</p>}
         {row.coverage === 'unverified' && <p>缺项未逐项核对。</p>}

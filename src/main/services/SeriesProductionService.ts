@@ -33,7 +33,7 @@ import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-d
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
 import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
+import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
 const MAX_RECORD = 4_000_000;
@@ -130,11 +130,10 @@ async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: Re
   return unsupported.length ? { count: unsupported.length, paths: unsupported.slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
 }
 
-async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>) {
+async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
   const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
   const tracked = new Set<string>();
-  for (const shot of project.shots) {
-    if (!shotIds.has(shot.id)) continue;
+  for (const shot of new Set([...project.shots.filter(shot => shotIds.has(shot.id)), ...occurrenceShots])) {
     const recordings = new Set(shot.dialogues.flatMap(line =>
       line.voiceSplice?.clips.map(clip => clip.id) ?? (line.audioClipId ? [line.audioClipId] : [])));
     for (const clip of shot.audioClips) if (recordings.has(clip.id)) tracked.add(clip.assetId);
@@ -511,14 +510,17 @@ export class SeriesProductionService {
         const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
         const authored = new Set(source?.shots.map(shot => shot.shotId));
         const shotIds = project.shots.filter(shot => authored.has(shot.id)).map(shot => shot.id);
-        if (!source || !shotIds.length) return { ...unverified, recovery };
+        if (!source) return { ...unverified, recovery };
+        const sceneSelection = action.sceneEpisodeId === row.episode.episodeId ? roughCutSceneSelection(project, source) : undefined;
         const targets = savedRoughCutGapTargets(project, row.gaps ?? [], source);
         const hasMedia = await roughCutMedia(document!.projectRoot, project,
-          new Set(targets.flatMap(gap => gap.shotId ? [gap.shotId] : [])));
+          new Set(targets.flatMap(gap => gap.shotId ? [gap.shotId] : [])), sceneSelection?.spans.map(span => span.shot));
+        const sceneCoverage = sceneSelection ? readRoughCutSceneCoverage(project, sceneSelection, hasMedia) : undefined;
+        if (!shotIds.length) return { ...unverified, recovery, ...(sceneCoverage && { sceneCoverage }) };
         const gaps = checkSavedRoughCutGaps(project, targets, hasMedia,
           source.roughCutPropFills?.filter(fill => fill.episodeId === row.episode.episodeId));
         return { ...info, recovery, cut: { kind: 'editable-rough-cut', projectId: project.id, projectRoot: document!.projectRoot,
-          savedAt: project.updatedAt, shotIds }, coverage: row.gaps ? 'tracked' : 'unverified',
+          savedAt: project.updatedAt, shotIds }, ...(sceneCoverage && { sceneCoverage }), coverage: row.gaps ? 'tracked' : 'unverified',
           gaps: gaps.slice(0, MAX_ROUGH_CUT_GAPS),
           omittedGaps: Math.max(0, gaps.length - MAX_ROUGH_CUT_GAPS),
           // Older totals have no kind breakdown. Report their uncertainty

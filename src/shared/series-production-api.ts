@@ -111,7 +111,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), batchId: z.uuid(), episodeId: z.uuid(), projectId: z.uuid(), projectRoot: Location }),
-  z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(),
+  z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(), sceneEpisodeId: z.uuid().optional(),
     operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional(),
     deliveries: z.array(OriginalSeriesDeliveryQuerySchema).max(12).refine(rows =>
       new Set(rows.map(row => row.jobId)).size === rows.length, '原交付任务不能重复核对。').optional() }),
@@ -150,12 +150,28 @@ export const SeriesCutGapSchema = z.strictObject({
   substituteAssetId: z.uuid().optional(), position: z.strictObject({ x: z.number(), y: z.number() }).optional(),
 });
 export type SeriesCutGap = z.infer<typeof SeriesCutGapSchema>;
+const SeriesSceneCoverage = z.strictObject({
+  clock: z.literal('saved-active-cut'), audioReview: z.literal('not-listened'), sequenceId: z.uuid().optional(),
+  omittedScenes: z.number().int().nonnegative(), omittedOccurrences: z.number().int().nonnegative(),
+  scenes: z.array(z.strictObject({
+    shotId: z.uuid(), label: z.string(), status: z.enum(['missing-shot', 'off-cut', 'on-cut', 'gap-only']),
+    occurrences: z.array(z.strictObject({
+      occurrenceId: z.uuid().optional(), takeId: z.uuid().optional(),
+      startMs: z.number().int().nonnegative(), endMs: z.number().int().nonnegative(),
+      sourceInMs: z.number().int().nonnegative(), sourceOutMs: z.number().int().nonnegative(),
+      voice: z.enum(['positioned', 'pending', 'no-scripted-lines', 'take-unavailable', 'gap']),
+      positionedLines: z.number().int().nonnegative(), pendingLineIds: z.array(z.uuid()).max(24),
+      omittedPendingLines: z.number().int().nonnegative(),
+    })).max(240),
+  })).max(120),
+});
+export type SeriesSceneCoverage = z.infer<typeof SeriesSceneCoverage>;
 const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
   episodeId: z.uuid(), name: z.string(), state: EpisodeResult.shape.state,
   recovery: z.enum(['resume-local', 'verify-first', 'not-pending']),
   cut: z.strictObject({ projectRoot: z.string(), projectId: z.uuid(), savedAt: z.string(),
     kind: z.literal('editable-rough-cut'), shotIds: z.array(z.uuid()).min(1) }).optional(),
-  coverage: z.enum(['tracked', 'unverified']),
+  coverage: z.enum(['tracked', 'unverified']), sceneCoverage: SeriesSceneCoverage.optional(),
   gaps: z.array(SeriesCutGapSchema), omittedGaps: z.number().int().nonnegative().optional(),
   historicalOmittedGaps: z.number().int().nonnegative().optional(),
   localProps: z.array(z.strictObject({ id: z.uuid(), name: z.string() })).optional(),
