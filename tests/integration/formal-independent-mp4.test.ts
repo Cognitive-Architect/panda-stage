@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
-import { AudioClipService, ProjectSchema } from '../../src/domain';
+import { AudioClipService, LayerMotionService, ProjectSchema } from '../../src/domain';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -179,13 +179,16 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
   }
 }, 45_000);
 
-it('keeps fractional shot cuts and reuses unaffected RGBA segments around an interpolated character key', async () => {
+it.each(['value-only', 'retime-with-audio'] as const)(
+  'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
+  const retime = mode === 'retime-with-audio';
   const root = await mkdtemp(path.join(tmpdir(), 'panda-shot-segments-'));
   try {
     const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
       ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const ffmpegPath = path.isAbsolute(executable) ? executable : (await run('which', [executable])).stdout.trim();
     const adapter = new FFmpegAdapter({
-      ffmpegPath: path.isAbsolute(executable) ? executable : (await run('which', [executable])).stdout.trim(),
+      ffmpegPath,
       ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
         ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
     });
@@ -194,7 +197,14 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
     });
     const base = buildProject();
     const first = { ...base.shots[0]!, durationMs: 1041 };
-    const secondId = randomUUID();
+    const secondId = randomUUID(), tailId = randomUUID();
+    const totalFrames = retime ? 139 : 127;
+    const audioAssetId = randomUUID(), clipId = randomUUID();
+    const audioPath = path.join(root, 'tail.wav');
+    if (retime) await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i',
+      'sine=frequency=615:duration=0.2', '-ac', '2', audioPath], { timeout: 5000 });
+    const audioBytes = retime ? Uint8Array.from(await readFile(audioPath)) : undefined;
+    const audioHash = audioBytes ? createHash('sha256').update(audioBytes).digest('hex') : undefined;
     const character = first.layers.find(layer => layer.source.kind === 'character')!;
     // The green channel below is a moving frame marker. Represent its motion
     // in the project too, so each frame genuinely needs a different drawing.
@@ -202,16 +212,35 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
         keys: [0, lastKeyMs].map(timeMs => ({ timeMs, value: timeMs / 40, interpolationToNext: 'linear' })) }] },
     });
-    const make = (value: number) => ProjectSchema.parse({ ...base, shots: [{ ...first, layers: movingMarker(1000) }, {
-      ...first, id: secondId, durationMs: 4250, layers: movingMarker(4208).map(layer => layer !== character ? layer : {
-        ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
-          keys: [{ timeMs: 0, value: 0 }, { timeMs: 4000, value: 0 }, { timeMs: 4125, value }]
-            .map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
-      }),
-    }] });
+    const make = (value: number) => {
+      const project = ProjectSchema.parse({ ...base,
+        assets: [...base.assets, ...(retime ? [{ id: audioAssetId, kind: 'audio', name: '固定落脚声',
+          relativePath: 'assets/tail.wav', mimeType: 'audio/wav', durationMs: 200, sha256: audioHash }] : [])],
+        shots: [{ ...first, layers: movingMarker(1000) }, {
+          ...first, id: secondId, durationMs: 4250,
+          audioClips: retime ? [{ id: clipId, name: '固定落脚声', assetId: audioAssetId, role: 'sfx',
+            startMs: 4025, endMs: 4225, offsetMs: 0, volume: 1 }] : first.audioClips,
+          layers: movingMarker(4208).map(layer => layer !== character ? layer : {
+            ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+              keys: (retime
+                ? [{ timeMs: 0, value: 0 }, { timeMs: 4000, value: 90 }, { timeMs: 4083, value: 0 }]
+                : [{ timeMs: 0, value: 0 }, { timeMs: 4000, value: 0 }, { timeMs: 4125, value }])
+                .map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
+          }),
+        }, ...(retime ? [{ ...first, id: tailId, name: '未改的片尾镜头', durationMs: 500,
+          layers: movingMarker(458) }] : [])] });
+      // At 24 fps these are native author frames 98 and 101; the only
+      // edited key is the return pose. The same audio clip remains absolute.
+      return retime && value ? new LayerMotionService().retimeKey(project, {
+        shotId: secondId, layerId: character.id, fromTimeMs: 4083, toTimeMs: 4208,
+      }) : project;
+    };
     const width = 16, height = 16, fps = 24;
     const png = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4) });
-    const media = base.assets.map(asset => ({ assetId: asset.id, kind: 'image', mimeType: 'image/png', bytes: png }));
+    const media = [
+      ...base.assets.map(asset => ({ assetId: asset.id, kind: 'image' as const, mimeType: 'image/png' as const, bytes: png })),
+      ...(audioBytes ? [{ assetId: audioAssetId, kind: 'audio' as const, mimeType: 'audio/wav' as const, bytes: audioBytes }] : []),
+    ];
     const mediaManifest = media.map(({ bytes, ...entry }) =>
       ({ ...entry, sha256: createHash('sha256').update(bytes).digest('hex') }));
     const deliver = async (name: string, value: number, cache: string, idle = false) => {
@@ -237,7 +266,8 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       const input = { media, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
-        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false, videoBitrateKbps: 6500 }, 'mp4'),
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
+          audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
       if (idle) {
         const events = vi.fn();
@@ -256,27 +286,49 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       const estimate = await service.estimateReuse(input.candidate);
       expect(captures).toEqual([]);
       const result = await service.startFormalExport(input, async () => {}).completion;
-      const decoded = (await run(executable, ['-v', 'error', '-i', targetPath, '-f', 'framemd5', '-'])).stdout;
-      return { captures, result, decoded, estimate };
+      const decoded = (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'])).stdout;
+      const audio = retime ? (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:a:0', '-f', 'framemd5', '-'])).stdout : undefined;
+      return { captures, result, decoded, estimate, audio, project };
     };
     vi.stubEnv('PANDA_STAGE_EXPORT_H264_ENCODER', '');
     const cold = await deliver('cold', 0, 'reuse');
-    expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames: 127, encoderInputFrames: 127, encodedReuseFrames: 0 });
-    expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: 127 });
+    expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames, encoderInputFrames: totalFrames, encodedReuseFrames: 0 });
+    expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: totalFrames });
     const changed = await deliver('changed', 90, 'reuse');
-    expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: 121,
+    expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: totalFrames - 6,
       ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127, reason: 'no-indexed-match' }] });
     expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);
     expect(changed.result.exportStats).toMatchObject({ renderedByShot: { [first.id]: 0, [secondId]: 6 },
-      encodedReuseFrames: 121, encoderInputFrames: 6, fallbacks: [] });
+      encodedReuseFrames: totalFrames - 6, encoderInputFrames: 6, fallbacks: [] });
     const fresh = await deliver('fresh', 90, 'fresh');
-    expect(fresh.captures).toHaveLength(127);
+    expect(fresh.captures).toHaveLength(totalFrames);
     expect(changed.decoded).toEqual(fresh.decoded);
     expect(changed.decoded).not.toEqual(cold.decoded);
-    const warmed = await deliver('after-save', 90, 'idle', true);
-    expect(warmed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 0 });
-    expect(warmed.captures).toEqual([]);
-    expect(warmed.decoded).toEqual(fresh.decoded);
+    if (retime) {
+      const videoRows = (data: string) => data.split('\n').filter(line => /^0,/u.test(line));
+      const before = videoRows(cold.decoded), after = videoRows(changed.decoded);
+      expect(after).toHaveLength(totalFrames);
+      expect(after.slice(0, 121)).toEqual(before.slice(0, 121));
+      expect(after.slice(121, 127)).not.toEqual(before.slice(121, 127));
+      expect(after.slice(127)).toEqual(before.slice(127));
+      expect(changed.result.exportStats?.renderedByShot?.[tailId]).toBe(0);
+      const oldShot = cold.project.shots[1]!, retimedShot = changed.project.shots[1]!;
+      expect(retimedShot.audioClips).toEqual(oldShot.audioClips);
+      expect(retimedShot.layers.find(layer => layer.id === character.id)?.shotMotion?.tracks[0]?.keys.map(key => key.timeMs))
+        .toEqual([0, 4000, 4208]);
+      expect(changed.result.probe).toMatchObject({ frameCount: totalFrames, hasAudio: true, audioCodecName: 'aac', audioChannels: 2 });
+      expect(changed.result.exportStats).toMatchObject({ publishedMs: expect.any(Number), elapsedMs: expect.any(Number) });
+      const waveform = (await run(ffmpegPath, ['-v', 'error', '-i', changed.result.outputPath,
+        '-map', '0:a:0', '-f', 's16le', '-'], { encoding: 'buffer', maxBuffer: 2 * 1024 * 1024, timeout: 5000 })).stdout;
+      expect(waveform.some((byte: number) => byte !== 0)).toBe(true);
+      expect(changed.audio).toEqual(cold.audio);
+      expect(changed.audio).toEqual(fresh.audio);
+    } else {
+      const warmed = await deliver('after-save', 90, 'idle', true);
+      expect(warmed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 0 });
+      expect(warmed.captures).toEqual([]);
+      expect(warmed.decoded).toEqual(fresh.decoded);
+    }
   } finally {
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
