@@ -220,7 +220,8 @@ it('explicitly keeps a native Project draft across a server restart without expo
     for (const phase of phaseNames) expect(phases[phase]).toBeGreaterThanOrEqual(0);
     expect(phaseNames.reduce((sum, phase) => sum + phases[phase], 0)).toBeLessThanOrEqual(timedConfirm.timing.mainMs);
     const confirmed = timedConfirm.result.data;
-    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String) });
+    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String),
+      directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(editorProjectStore.getSnapshot()!.project).toMatchObject({ name: later.name, shots: [{ name: '候选镜头', camera: { mode: 'manual' } }] });
     const changedImage = { ...asset, sha256: createHash('sha256').update(newPng).digest('hex') };
     await writeFile(assetFile, newPng);

@@ -10,6 +10,12 @@ import {
 } from '../../domain/services/RehearsalChanges';
 import { directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
+/** Durable JSON omits optional native object fields whose values are undefined.
+ * Keep live Project objects untouched and validate the exact stored delta. */
+export function nativeReceiptChanges(changes: readonly unknown[]): unknown {
+  return JSON.parse(JSON.stringify(changes));
+}
+
 export function prepareDirectorReview(
   before: Project,
   after: Project,
@@ -31,7 +37,7 @@ export function prepareDirectorReview(
       return link && impact.sharedSceneIds.includes(link.sharedSceneId);
     }));
   const receipt = DirectorReceiptSchema.parse({
-    id: revision?.id ?? crypto.randomUUID(), title, shotIds, changes,
+    id: revision?.id ?? crypto.randomUUID(), title, shotIds, changes: nativeReceiptChanges(changes),
     ...(revision && { revisionOf: revision.revisionOf }),
     ...(impact && { sharedScope, sharedShotIds: impact.affectedShotIds, coupledSceneShotIds }),
   });

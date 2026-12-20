@@ -36,6 +36,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   const requests: Record<string, unknown>[] = [];
   let statusPolled!: () => void;
   const observationPolled = new Promise<void>(resolve => { statusPolled = resolve; });
+  let directorReceipt: unknown;
   vi.stubGlobal('pandaStage', { desktopAutomation: {
     // The normal workbench polls this bridge for Main's observation receipts.
     rehearsalObservationControl: async () => {
@@ -53,11 +54,23 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
       if (command.action) requests.push(command.action);
       if (command.action?.kind === 'preview' && holdPreview) await holdPreview;
-      return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
-        sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', command,
+      const request = { sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test', command };
+      let rehearsalConfirmationId: unknown;
+      if (command.action?.kind === 'confirm') {
+        const prepared = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+          ...request, prepareRehearsalConfirmation: true,
+        }), () => false);
+        expect(prepared).toMatchObject({ ok: true, data: { status: 'confirmation-draft-ready',
+          retainedDraft: expect.objectContaining({ retainedForConfirmation: true }) } });
+        if (prepared.ok) rehearsalConfirmationId = prepared.data.confirmationId;
+      }
+      const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        ...request, ...(typeof rehearsalConfirmationId === 'string' && { rehearsalConfirmationId }),
       }), (preview, _shot, _range, geometry) => {
         previews.push(preview); previewBases.push(geometry?.readOnlySource); return true;
       });
+      if (command.action?.kind === 'confirm' && result.ok) directorReceipt = result.data.directorReceipt;
+      return result;
     },
   } });
   const node = document.createElement('div');
@@ -189,6 +202,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       await click('预览');
       await click('采纳');
       expect(editor.getSnapshot()!.revision).toBe(initial.revision + 1);
+      expect(directorReceipt).toMatchObject({ title: expect.stringContaining('排练采纳'), shotIds: [fixture.shotId] });
       expect(editor.history.getSnapshot().undoCount).toBe(1);
       expect(editor.getSnapshot()!.project.shots[0]!.layers.filter(row => row.source.kind === 'control')).toHaveLength(2);
       await act(async () => { expect(editor.undo()).toBe(true); });

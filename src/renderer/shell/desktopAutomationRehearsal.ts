@@ -17,7 +17,7 @@ import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehe
 import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
-import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
+import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -400,6 +400,53 @@ function withSources<T extends AttributedChange>(changes: readonly T[], origin: 
   });
 }
 
+/** Attribute a native root move only when its exact source and destination
+ * survived as whole key deltas. Never infer a move from a matching value. */
+function directRootMove(before: Project, after: Project, operation: Variant['operations'][number]): AttributedChange[] {
+  if (before === after || operation.name !== 'layer.keyframe' || operation.edit.kind !== 'move') return [];
+  const changes = rehearsalChanges(before, after, [operation.shotId]);
+  const { layerId, edit: { fromTimeMs, toTimeMs } } = operation;
+  const frames = new Map<string, Set<number>>();
+  for (const change of changes) {
+    const location = directorRootKeyLocator(change.path);
+    if (!location || location.layerId !== layerId || !('timeMs' in change.path.at(-1)!) ||
+        (location.timeMs === fromTimeMs ? change.before === undefined || change.after !== undefined :
+          location.timeMs !== toTimeMs || change.before !== undefined || change.after === undefined)) return [];
+    const pair = frames.get(location.track) ?? new Set<number>();
+    frames.set(location.track, pair.add(location.timeMs));
+  }
+  if (!frames.size || [...frames.values()].some(pair => pair.size !== 2)) return [];
+  const retimeBundle = crypto.randomUUID();
+  return changes.map(change => ({ ...change, retimeBundle }));
+}
+
+function completeRootMoveOrigins(changes: readonly AttributedChange[], origin: readonly AttributedChange[]) {
+  const actual = new Map(changes.map(change => [pathKey(change.path), change]));
+  const bundles = new Map<string, AttributedChange[]>();
+  for (const source of origin) if (source.retimeBundle) {
+    const rows = bundles.get(source.retimeBundle) ?? [];
+    rows.push(source);
+    bundles.set(source.retimeBundle, rows);
+  }
+  const exact = new Set<string>();
+  for (const [id, rows] of bundles) {
+    const roots = rows.flatMap(row => {
+      const located = directorRootKeyLocator(row.path);
+      return located && 'timeMs' in row.path.at(-1)! &&
+        (row.before === undefined) !== (row.after === undefined) ? [{ located, removal: row.after === undefined }] : [];
+    });
+    if (roots.length < 2 || roots.length !== rows.length || roots.some(({ located, removal }) =>
+      !roots.some(other => other.removal !== removal && other.located.shotId === located.shotId &&
+        other.located.layerId === located.layerId && other.located.track === located.track))) continue;
+    if (rows.every(row => {
+      const final = actual.get(pathKey(row.path));
+      return final && stableReceiptJson(final.before) === stableReceiptJson(row.before) &&
+        stableReceiptJson(final.after) === stableReceiptJson(row.after);
+    })) exact.add(id);
+  }
+  return exact;
+}
+
 /** Retain only immutable source + native delta, not the materialized Project.
  * This helper must not receive the expanded Project in its getter closure. */
 function compactCandidate(base: Project, options: RehearsalScopeOptions, fields: Omit<Candidate, 'project'>): Candidate {
@@ -537,9 +584,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('一次排练变体只接受一项带声音决定的移拍。可从已有候选继续派生，再单独调整其他细节。');
     }
     const base = parent?.project ?? set.base;
+    const moves: AttributedChange[] = [];
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
-        return editor.edit(next, operation);
+        const updated = editor.edit(next, operation);
+        moves.push(...directRootMove(next, updated, operation));
+        return updated;
       } catch (error) {
         if (!(error instanceof Error) || !variant.operations.some(step => step.name === 'layer.controller.create-and-bind')) throw error;
         throw new Error(`候选「${variant.label}」第 ${index + 1} 项（${operation.name}）：${error.message}`, { cause: error });
@@ -577,8 +627,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, followed,
         artworkVersions, compactId, batchArtwork, { shotId: explicitRetime.shotId, digest });
     }
+    const complete = moves.length ? completeRootMoveOrigins(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), moves) : new Set<string>();
+    const origin = [...parent?.changes ?? [], ...moves.filter(move => complete.has(move.retimeBundle!))];
     if (project === direct && !parent?.followingPaths.length) {
-      return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }
     const explicit = changeKeys(rehearsalChanges(base, direct, set.shotIds, set.scopeOptions));
     const inherited = pathKeys(parent?.followingPaths ?? []);
@@ -587,7 +639,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const key = pathKey(change.path);
       if (!explicit.has(key)) inherited.add(key);
     }
-    return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, inherited, artworkVersions, compactId, batchArtwork);
+    return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, inherited, artworkVersions, compactId, batchArtwork);
   }
 
   try {
@@ -1460,7 +1512,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         goal: set.goal, label: candidate.label, shotIds: set.shotIds,
         ...(set.scopeOptions.allowSharedDefinitions ? { allowSharedDefinitions: true } : {}),
         ...(set.scopeOptions.allowSharedScenes ? { allowSharedScenes: true } : {}),
-        changes, source: { candidateId: candidate.id, candidateVersion: candidate.version },
+        changes: nativeReceiptChanges(changes), source: { candidateId: candidate.id, candidateVersion: candidate.version },
         ...(candidate.followingPaths.length ? {
           followingPaths: changes.filter(change => classified.has(pathKey(change.path))).map(change => change.path),
         } : {}),
@@ -2121,33 +2173,52 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
             ...(proof && { adoptionProof: proof }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
+        const namedReview = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
             adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
-        const preparedReceipt = title && rebased.project !== current
-          ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
-        const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
-          ...(deferred && { deferredRehearsalBeats: deferred }),
-          ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
-          changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
-            // A direct adoption has a known source too, but only promote actual,
-            // exact authored keys. Do not advertise unpicked or inseparable paths.
-            const key = directorRootKeyLocator(change.path);
-            const field = change.path.at(-1);
-            if (candidate.combined || change.sources?.length || !key || !field || !('field' in field) ||
-                field.field !== 'value' || typeof change.before !== 'number' || typeof change.after !== 'number' ||
-                candidate.changes.some(source => {
-                  if (source.before !== undefined && source.after !== undefined) return false;
-                  const sibling = directorRootKeyLocator(source.path);
-                  return sibling?.shotId === key.shotId && sibling.layerId === key.layerId && sibling.track === key.track;
-                }) ||
-                !candidate.changes.some(source => pathKey(source.path) === pathKey(change.path) &&
-                  JSON.stringify(source.after) === JSON.stringify(change.after))) return change;
-            return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
-              label: candidate.label, path: change.path }] };
-          }) }, current, rebased.project, candidate.followingPaths);
-        if (directorReceipt && new TextEncoder().encode(JSON.stringify(directorReceipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
-          throw new Error('Split the combined review into smaller selections before confirming.');
+        // Comic Cue deliberately has no reusable Director receipt; ordinary,
+        // stance and other native confirmations use the same durable history.
+        const title = namedReview ?? (!set.liveComicCue ? '排练采纳 · ' + candidate.label : undefined);
+        const prepareReview = (reviewTitle: string) => {
+          const preparedReceipt = prepareDirectorReview(current, rebased.project, set.shotIds, reviewTitle, set.scopeOptions);
+          const exactRootMoves = !candidate.combined
+            ? completeRootMoveOrigins(preparedReceipt.changes, candidate.changes) : new Set<string>();
+          const receipt = recordDirectorSourceSelections({ ...preparedReceipt,
+            ...(deferred && { deferredRehearsalBeats: deferred }),
+            ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
+            changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
+              // A direct adoption has a known source too, but only promote actual,
+              // exact authored keys. Do not advertise unpicked or inseparable paths.
+              const key = directorRootKeyLocator(change.path);
+              const field = change.path.at(-1);
+              const fullMove = !!change.retimeBundle && exactRootMoves.has(change.retimeBundle);
+              if (candidate.combined || change.sources?.length || !key || !field || !fullMove && (!('field' in field) ||
+                  field.field !== 'value' || typeof change.before !== 'number' || typeof change.after !== 'number' ||
+                  candidate.changes.some(source => {
+                    if (source.before !== undefined && source.after !== undefined) return false;
+                    const sibling = directorRootKeyLocator(source.path);
+                    return sibling?.shotId === key.shotId && sibling.layerId === key.layerId && sibling.track === key.track;
+                  }) ||
+                  !candidate.changes.some(source => pathKey(source.path) === pathKey(change.path) &&
+                    JSON.stringify(source.after) === JSON.stringify(change.after)))) return change;
+              return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
+                label: candidate.label, path: change.path }] };
+            }) }, current, rebased.project, candidate.followingPaths);
+          if (new TextEncoder().encode(JSON.stringify(receipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
+            throw new Error('Split the combined review into smaller selections before confirming.');
+          }
+          return receipt;
+        };
+        let directorReceipt: ReturnType<typeof prepareReview> | undefined;
+        let defaultReviewUnavailable = false;
+        if (title && rebased.project !== current) {
+          try { directorReceipt = prepareReview(title); }
+          catch (error) {
+            if (namedReview) throw error;
+            // Advisory automatic receipts cannot make a previously valid
+            // confirmation fail. Do not catch or alter the native edit below.
+            defaultReviewUnavailable = true;
+          }
         }
         const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
@@ -2157,6 +2228,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),
+          ...(defaultReviewUnavailable && revision !== editor.current.revision ? { directorReviewStatus: 'unavailable',
+            warning: '已采纳；未能留存可单独撤回的导演回执。' } : {}),
         });
       }
       case 'extract-motion': {

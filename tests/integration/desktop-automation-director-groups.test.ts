@@ -440,12 +440,45 @@ it('finds an exactly adopted ordinary key and withdraws it after reopening witho
       variants: [{ label: '挪动旧键', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
         edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } }] }] });
     const moved = rehearsal({ kind: 'confirm', setId: moving.setId, candidateId: (moving.candidates as Array<{ id: string }>)[0]!.id,
-      expectedRevision: beforeMove.revision, directorNote: '收腿延后' });
+      expectedRevision: beforeMove.revision });
     const movedReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(moved.directorReceipt)!;
-    expect(directorReviewLocators(movedReceipt).map(locator => locator.timeMs).sort()).toEqual([500, 750]);
-    expect(directorSelections(movedReceipt)).toEqual([]);
-    expect(reverseDirectorReview(editor.getSnapshot()!.project, movedReceipt).project.shots)
-      .toEqual(beforeMove.project.shots);
+    expect(movedReceipt.title).toBe('排练采纳 · 挪动旧键');
+    await reviewStore.save(project.id, root, movedReceipt);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.clear();
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const persistedMove = await createDirectorReviewStore(directory).get(project.id, root, movedReceipt.id);
+    expect(directorReviewLocators(persistedMove).map(locator => locator.timeMs).sort()).toEqual([500, 750]);
+    const picks = directorSelections(persistedMove);
+    expect(picks).toHaveLength(1);
+    expect(picks[0]?.rootKeys?.map(key => key.timeMs).sort()).toEqual([500, 750]);
+    const { candidateId: movedId, candidateVersion: movedVersion, selectionId: movedSelection } = picks[0]!;
+    const localSelection = { candidateId: movedId, candidateVersion: movedVersion, selectionId: movedSelection };
+    const applyMoveInverse = (action: object) => ok(run({ name: 'director.review', expectedRevision: editor.getSnapshot()!.revision,
+      action: { kind: 'reverse', reviewId: persistedMove.id, selection: localSelection, ...action } }, persistedMove));
+    const authorAt = (timeMs: number, value: number) => ok(run({ ...key(IDS.shot, IDS.layerAsset, value),
+      edit: { kind: 'upsert', timeMs, values: { 'transform.offsetX': value } }, expectedRevision: editor.getSnapshot()!.revision }));
+    authorAt(500, 73);
+    expect(applyMoveInverse({ preview: true })).toMatchObject({ status: 'preview', wouldChange: false,
+      keyConflicts: [{ location: { shotId: IDS.shot, timeMs: 500 } }] });
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'conflict' });
+    expect(editor.undo()).toBe(true);
+    authorAt(750, 77);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'conflict' });
+    expect(editor.undo()).toBe(true);
+    authorAt(875, 82);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: true });
+    const locallyReverted = editor.getSnapshot()!.project;
+    expect(locallyReverted.shots[1]).toEqual(beforeMove.project.shots[1]);
+    expect(locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerChar))
+      .toMatchObject({ source: { expressionId: IDS.expressionAngry } });
+    const nativeKeys = locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks
+      .find(track => track.property === 'transform.offsetX')?.keys;
+    expect(nativeKeys).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 10 }),
+      expect.objectContaining({ timeMs: 875, value: 82 })]));
+    expect(nativeKeys?.some(key => key.timeMs === 750)).toBe(false);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: false });
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
   } finally {
     editor.clear();
     await rm(directory, { recursive: true, force: true });
