@@ -10,17 +10,26 @@ import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { buildBoneFixture, withBones, withClip } from './boneTreeFixtures';
 
-export function handoffFixture() {
+export function handoffFixture(options?: { withSupportPart: true }) {
   const id = () => crypto.randomUUID();
-  const base = buildBoneFixture(3);
+  const base = buildBoneFixture(options?.withSupportPart ? 4 : 3);
   const root = id(), shoulder = id(), arm = id(), hand = id();
   const marks = [id(), id()];
+  const supportBone = options?.withSupportPart ? id() : undefined;
+  const thigh = id(), shin = id();
   const bones: CharacterBone[] = [
     { id: root, restLocal: { x: 500, y: 280, rotationDeg: 0 }, parentBoneId: null },
-    { id: shoulder, name: '肩', restLocal: { x: -60, y: 0, rotationDeg: 0 }, parentBoneId: root },
+    { id: shoulder, name: '肩', restLocal: { x: -60, y: 0, rotationDeg: 0 }, parentBoneId: root,
+      ...(supportBone ? { partId: base.partIds[1]! } : {}) },
     { id: arm, name: '前臂', restLocal: { x: 70, y: 45, rotationDeg: 0 }, parentBoneId: shoulder, minDeg: -120, maxDeg: 120 },
     { id: hand, name: '右手', semanticSlot: 'hand.R', restLocal: { x: 85, y: -20, rotationDeg: 0 },
       parentBoneId: arm, partId: base.partIds[2]!, length: 30 },
+    ...(supportBone ? [
+      { id: thigh, parentBoneId: root, restLocal: { x: 12, y: 30, rotationDeg: 0 } },
+      { id: shin, parentBoneId: thigh, restLocal: { x: 14, y: 60, rotationDeg: 0 } },
+      { id: supportBone, parentBoneId: shin, semanticSlot: 'foot.L' as const,
+        restLocal: { x: -6, y: 75, rotationDeg: 0 }, partId: base.partIds[3]! },
+    ] : []),
   ];
   const avatar = withClip(withBones(base.project, base.characterId, bones), base.shotId, base.layerId);
   const placed = new LayerService().createFromAdaptiveCharacter(avatar, base.shotId, base.characterId, { x: 656, y: 450 });
@@ -51,5 +60,5 @@ export function handoffFixture() {
   ].reduce((current, fix) => boneService.applyBonePose(current,
     { shotId: shot.id, layerId: fix.layerId, boneId: arm, timeMs: fix.timeMs, autoKey: true },
     { 'transform.rotationDeg': fix.value }), project);
-  return { project: manual, shotId: shot.id, input };
+  return { project: manual, shotId: shot.id, input, supportBone, sleevePart: base.partIds[1]!, handPart: base.partIds[2]! };
 }
