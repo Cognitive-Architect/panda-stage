@@ -15,7 +15,7 @@ import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import { planSeriesEpisode, seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
-import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema,
+import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema,
   type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
@@ -164,24 +164,78 @@ export class SeriesProductionService {
     return result;
   }
 
+  private presetFile(id: string) { return path.join(this.directory, 'presets', validId.parse(id).toLowerCase() + '.json'); }
+  private async loadPreset(id: string, seriesId: string) {
+    const preset = await readBoundedJsonFile(this.presetFile(id), 4096, SeriesProductionPresetSchema, 'Series production preset');
+    if (preset && (preset.id !== id || preset.scope.kind === 'series' && preset.scope.seriesId !== seriesId))
+      throw new Error('该制作预设不属于当前系列。');
+    return preset;
+  }
+
   async command(action: SeriesBatchAction): Promise<SeriesBatchReceipt> {
+    if (action.kind === 'save-preset' || action.kind === 'read-preset') {
+      if (!path.isAbsolute(action.templateRoot)) throw new Error('请给出模板绝对路径。');
+      const spec = (await this.projects.readSeriesTemplate(action.templateRoot)).seriesTemplate!.spec;
+      const id = action.kind === 'save-preset' ? action.preset.id : action.presetId;
+      const preset = await this.lock('preset:' + id.toLowerCase(), async () => {
+        const stored = await this.loadPreset(id, spec.seriesId);
+        if (action.kind === 'read-preset') {
+          if (!stored) throw new Error('制作预设不存在。');
+          return stored;
+        }
+        const requested = SeriesProductionPresetSchema.parse(action.preset);
+        if (requested.scope.kind === 'series' && requested.scope.seriesId !== spec.seriesId)
+          throw new Error('该制作预设不属于当前系列。');
+        if (stored && digest(stored) !== digest(requested))
+          throw new Error('制作预设 ID 已存在，请另存新预设。');
+        if (!stored) {
+          const targetPath = this.presetFile(id);
+          try {
+            await writeDurableJsonFile(requested, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+              maxBytes: 4096, label: 'Series production preset', replaceExisting: false });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            const winner = await this.loadPreset(id, spec.seriesId);
+            if (!winner || digest(winner) !== digest(requested))
+              throw new Error('制作预设 ID 已存在，请另存新预设。', { cause: error });
+            return winner;
+          }
+        }
+        return stored ?? requested;
+      });
+      return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
+    }
     if (action.kind === 'submit' || action.kind === 'plan') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
         throw new Error('请给出模板和分集存放目录的绝对路径。');
       if (request.brief?.source === 'saved-episodes') throw new Error('此计划应从已保存的原批次读取。');
-      const inspect = (template: Project) => request.brief ? assessSeriesProduction(request.brief,
-        template.seriesTemplate!.spec.slots, [...request.episodes].sort((a, b) => a.episode.productionOrder - b.episode.productionOrder).map(row => {
-          try {
-            return inspectPlannedEpisode(template, row);
-          } catch (error) {
-            return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
-              shots: [], notices: [message(error)], resourceNeeds: [], productionPolicy: row.productionPolicy } };
-          }
-        })) : undefined;
+      const inspect = async (template: Project) => {
+        const spec = template.seriesTemplate!.spec;
+        const preset = request.presetId ? await this.loadPreset(request.presetId, spec.seriesId) : undefined;
+        if (request.presetId && !preset) throw new Error('制作预设不存在。');
+        const episodes = preset ? request.episodes.map(row => ({
+          ...row, productionPolicy: row.productionPolicy ?? preset.choices.productionPolicy,
+        })) : request.episodes;
+        const brief = request.brief ? SeriesProductionBriefSchema.parse({
+          ...request.brief,
+          freedom: request.brief.freedom ?? preset?.choices.freedom,
+          deliverables: request.brief.deliverables ?? preset?.choices.deliverables,
+        }) : undefined;
+        const planning = brief ? assessSeriesProduction(brief, spec.slots,
+          [...episodes].sort((a, b) => a.episode.productionOrder - b.episode.productionOrder).map(row => {
+            try {
+              return inspectPlannedEpisode(template, row);
+            } catch (error) {
+              return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
+                shots: [], notices: [message(error)], resourceNeeds: [], productionPolicy: row.productionPolicy } };
+            }
+          })) : undefined;
+        return { episodes, planning };
+      };
       if (action.kind === 'plan') {
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
-        return { batchId: request.batchId, templateVersionId: template.seriesTemplate!.spec.versionId, episodes: [], planning: inspect(template) };
+        return { batchId: request.batchId, templateVersionId: template.seriesTemplate!.spec.versionId, episodes: [], planning: (await inspect(template)).planning };
       }
       const journal = await this.lock(request.batchId, async () => {
         const existing = await this.read(request.batchId), fingerprint = digest(request);
@@ -191,9 +245,9 @@ export class SeriesProductionService {
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
-        const planning = inspect(template);
-        const byId = new Map(request.episodes.map(row => [row.episode.episodeId, row]));
-        const ranked = planning ? planning.episodes.map(plan => byId.get(plan.episodeId)!) : request.episodes;
+        const { episodes: effective, planning } = await inspect(template);
+        const byId = new Map(effective.map(row => [row.episode.episodeId, row]));
+        const ranked = planning ? planning.episodes.map(plan => byId.get(plan.episodeId)!) : effective;
         const episodes: Receipt[] = ranked.map((row, index) => {
           const stale = row.episode.templateVersionId !== undefined && row.episode.templateVersionId !== templateVersionId;
           return { ...row, episode: planning ? { ...row.episode, productionOrder: index + 1 } : row.episode,

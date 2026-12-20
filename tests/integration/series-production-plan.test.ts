@@ -166,3 +166,82 @@ it('keeps three independent preparation policies when time pressure or temporary
   });
   expect(assessSeriesProduction(pressure, [], rows, now).episodes.map(row => row.name)).toEqual(['0', '1', '2']);
 });
+
+it('reuses immutable local production choices across reopen without carrying over task authority or past work', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-presets-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '本机样例', { name: '本机样例' });
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const saveTemplate = (name: string, spec = series) => projects.saveAsTemplate({ projectRoot: pilot.projectRoot,
+      project: pilot.project, revision: 0, parentDirectory: root, templateName: name, series: spec });
+    const template = await saveTemplate('系列样例');
+    const different = await saveTemplate('其他系列', { ...series, seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID() });
+    const templateRoot = template.projectRoot;
+    const journal = path.join(root, 'journal');
+    const main = new SeriesProductionService(journal, projects);
+    const personal = { id: randomUUID(), name: '创作者选择', scope: { kind: 'personal' as const },
+      choices: { freedom: 'adaptable' as const, deliverables: ['final-delivery' as const], productionPolicy: 'deadline' as const } };
+    const scoped = { id: randomUUID(), name: '系列风格', scope: { kind: 'series' as const, seriesId: series.seriesId },
+      choices: { freedom: 'faithful' as const, deliverables: ['editable-cut' as const], productionPolicy: 'quality' as const } };
+    const save = { kind: 'save-preset' as const, templateRoot, preset: scoped };
+    expect(SeriesBatchReceiptSchema.parse(await main.command(save)).preset).toEqual(scoped);
+    expect(await main.command(save)).toMatchObject({ preset: scoped });
+    expect(await main.command({ ...save, preset: personal })).toMatchObject({ preset: personal });
+    await expect(main.command({ ...save, preset: { ...scoped, name: '误覆盖' } })).rejects.toThrow('另存');
+    const restarted = new SeriesProductionService(journal, projects);
+    const contestedId = randomUUID();
+    const competing = [{ ...scoped, id: contestedId }, { ...personal, id: contestedId }];
+    const contenders = [main, restarted];
+    const race = await Promise.allSettled(contenders.map((service, index) => service.command({ ...save, preset: competing[index]! })));
+    expect(race.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const winner = race.findIndex(result => result.status === 'fulfilled');
+    expect(await restarted.command({ kind: 'read-preset', templateRoot, presetId: contestedId }))
+      .toMatchObject({ preset: competing[winner] });
+    if (winner === 0) await expect(restarted.command({ kind: 'read-preset', templateRoot: different.projectRoot,
+      presetId: contestedId })).rejects.toThrow('系列');
+    const duplicate = { ...personal, id: randomUUID() };
+    expect(await Promise.all(contenders.map(service => service.command({ ...save, preset: duplicate }))))
+      .toEqual(contenders.map(() => ({ batchId: duplicate.id, templateVersionId: series.versionId, episodes: [], preset: duplicate })));
+    expect((await readdir(path.join(journal, 'presets'))).every(file => file.endsWith('.json'))).toBe(true);
+    expect(await restarted.command({ kind: 'read-preset', templateRoot: different.projectRoot, presetId: personal.id }))
+      .toMatchObject({ preset: personal });
+    await expect(restarted.command({ kind: 'read-preset', templateRoot: different.projectRoot, presetId: scoped.id })).rejects.toThrow('系列');
+
+    const brief = { source: 'authorized-text' as const, goal: '制作样片', mustKeep: [], priority: { kind: 'rough-cuts' as const },
+      budget: { cost: { currency: 'CNY', limit: 100 }, calls: { limit: 9 } } };
+    const makeEpisode = (name: string, order: number) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+        productionOrder: order, storyStart: order - 1, storyEnd: order, resourceMode: 'frozen' as const },
+      input: { script: '镜头：开始\n时长：2s', allowPartial: true },
+    });
+    const value = { batchId: randomUUID(), parentDirectory: root, templateRoot, presetId: scoped.id, brief,
+      episodes: [makeEpisode('第一集', 1), { ...makeEpisode('第二集', 2), productionPolicy: 'balanced' as const }] };
+    const action = { kind: 'plan' as const, value };
+    const socket = { name: 'series.production', sessionId: randomUUID(), action };
+    expect(DesktopAutomationSocketCommandSchema.safeParse(socket).success).toBe(true);
+    for (const extra of [{ serviceAccount: 'previous' }, { allowUpload: true }, { credentials: { secret: 'test-only' } },
+      { paidGeneration: true }, { publish: true }, { budget: brief.budget }, { media: ['/tmp/input.png'] }]) {
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ ...socket, action: { ...save,
+        preset: { ...scoped, choices: { ...scoped.choices, ...extra } } } }).success).toBe(false);
+    }
+    const plan = SeriesBatchReceiptSchema.parse(await restarted.command(action)).planning;
+    expect(plan).toMatchObject({ brief: { freedom: 'faithful', deliverables: ['editable-cut'], budget: brief.budget }, external: 'paused',
+      episodes: [{ productionPolicy: 'quality' }, { productionPolicy: 'balanced' }] });
+    await expect(restarted.command({ kind: 'plan', value: { ...value, brief: { ...brief, source: 'saved-episodes' } } })).rejects.toThrow();
+    const one = { ...value, batchId: randomUUID(), presetId: personal.id, episodes: [makeEpisode('独立一集', 1)],
+      brief: { ...brief, deliverables: ['preview' as const], budget: {} } };
+    await restarted.command({ kind: 'submit', value: one });
+    await restarted.settled(one.batchId);
+    const completed = await restarted.command({ kind: 'status', batchId: one.batchId });
+    expect(completed.planning).toMatchObject({ brief: { freedom: 'adaptable', deliverables: ['preview'], budget: {} }, external: 'paused' });
+    expect(completed.episodes[0]).toMatchObject({ productionPolicy: 'deadline', state: 'completed' });
+    const before = await readFile(path.join(completed.episodes[0]!.projectRoot!, 'project.json'));
+    const legacy = await restarted.command({ kind: 'plan', value: { ...one, presetId: undefined,
+      brief: { ...one.brief, freedom: 'faithful' }, episodes: [makeEpisode('不选预设', 1)] } });
+    expect(legacy.planning).toMatchObject({ brief: { freedom: 'faithful' }, episodes: [{ productionPolicy: 'balanced' }] });
+    expect(await restarted.command({ kind: 'status', batchId: one.batchId })).toEqual(completed);
+    expect(await readFile(path.join(completed.episodes[0]!.projectRoot!, 'project.json'))).toEqual(before);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

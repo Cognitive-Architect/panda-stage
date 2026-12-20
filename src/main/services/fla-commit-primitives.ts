@@ -15,7 +15,7 @@
  * never writes a file.
  */
 
-import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { z } from 'zod';
 import type { ImageAsset, Project } from '../../domain';
@@ -217,6 +217,7 @@ export interface DurableJsonWriteOptions<T> {
   readonly maxBytes: number;
   readonly label: string;
   readonly flag?: 'w' | 'wx';
+  readonly replaceExisting?: boolean;
   readonly beforeWrite?: (value: T) => void | Promise<void>;
   readonly afterSync?: (value: T) => void | Promise<void>;
 }
@@ -244,8 +245,13 @@ export async function writeDurableJsonFile<T>(
     await handle.close();
     handle = null;
     await options.afterSync?.(value);
-    await rename(options.temporaryPath, options.targetPath);
-    temporaryExists = false;
+    if (options.replaceExisting === false) {
+      // Publish a fully synced file without replacing an independently claimed target.
+      await link(options.temporaryPath, options.targetPath);
+    } else {
+      await rename(options.temporaryPath, options.targetPath);
+      temporaryExists = false;
+    }
   } finally {
     await handle?.close().catch(() => undefined);
     if (temporaryExists) {
