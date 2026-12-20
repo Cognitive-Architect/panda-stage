@@ -223,6 +223,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 作品里同一源镜多次出镜时，用 `editorial.cue-retime.plan/apply` 的 `sequenceId,occurrenceId,cueId,deltaFrames,expectedRevision,session` 仅改选中的一次；`deltaFrames` 按作品时钟上的工程编辑帧格计算，不是 30/60 fps 等另选导出规格的帧数。计划回执 `fps`、编辑帧、实际源时刻和原生声音联动；采纳返回新 `takeId` 及 `previousTakeId`，同会话一次撤销。重开后可用作品序列编辑只恢复该出镜的原演法，不改源镜。适用于正常正放与正向变速下的原生接点、事件及有明确策略的跟随声；跨切点、改时后的关联声音或事件进入转场重叠、越出裁切、已有观众信息接点或不兼容关联时保留原演法。锁定项的源时间不动，此入口不重放原片。
 
+同一打开工程接回多个排练候选时，兼容的原生变更仍按当前修订合入一笔历史。旧候选的机位与人工改过的表情，或旧候选的表情与已经调整的机位，在同一镜头会返回 `framing-context-changed`。保留当前编辑和旧版以供比较；从当前版本重新试演，由导演明确决定。旧候选不会通过重新留存变成当前版。这是复核提示，不判定具体画面已经裁掉脸。
+
 ## 系列场记
 
 「对白属性 → 局部换录与原速比较」只使用已导入的本地录音，不调用合成服务。圈定镜头内的半开目标区间、填写字词/呼吸标签，再选替录素材和它自己的源时间区间。Agent 用带会话与工程修订的 `dialogue.voice.splice.plan` 对照同一 `selection {label,selected:{startMs,endMs},replacement:{assetId,startMs,endMs},protectedSilences?}`。固定版不移动句尾，过长则明确提示截尾，较短留下静默；顺延版只调整本句后半与适用的自动字幕时钟，不移动其他对白、镜头、音乐或事件。手动字幕范围、说话对象及口型手修保留。选版若侵入下一句、受保护静默或影响已绑定的开门/音效触发点，就不应用。对画、音乐和音效相对位置的影响以真实原速预览为准，不自动猜词或挪播放点。

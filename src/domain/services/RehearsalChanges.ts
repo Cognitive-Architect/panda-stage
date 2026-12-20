@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { referencePhaseStillUsable } from './ReferencePhaseSpliceService';
 import type { Project } from '../models/project';
 import type { AnimationInterpolationSchema } from '../models/animationKeys';
@@ -290,6 +292,58 @@ export function rehearsalSharedSceneDependencyConflicts(base: Project, current: 
     if (!definition || !equal(materializeSharedSceneIntoShot(shot, definition), shot)) result.add(shot.id);
   }
   return [...result].map(id => [{ field: 'shots' }, { id }, { field: 'sharedSceneLink' }]);
+}
+
+interface RehearsalFramingBaseline {
+  shotId: string;
+  camera: string;
+  face: string;
+}
+
+function framingContext(project: Project, shot: Shot): RehearsalFramingBaseline {
+  const layers = shot.layers.flatMap(layer => {
+    if (layer.source.kind !== 'character') return [];
+    const { characterId, expressionId } = layer.source;
+    const actor = project.characters.find(item => item.id === characterId);
+    const appearance = layer.characterAppearance;
+    const binding = actor?.mode === 'adaptive-parts' ? actor.faceBinding : undefined;
+    const faceParts = new Set(binding ? [binding.targetPartId, ...binding.replacePartIds] : []);
+    const partFace = [...faceParts].map(id => [id, appearance?.partImages?.[id], layer.characterPartOverrides?.[id],
+      actor?.mode === 'adaptive-parts' ? actor.parts.find(part => part.partId === id) : undefined]);
+    const motion = layer.shotMotion?.tracks.filter(track => track.target.kind === 'character-node' &&
+      (track.target.nodeId === 'face' || track.target.nodeId.startsWith('part:') && faceParts.has(track.target.nodeId.slice(5))));
+    return [{ layerId: layer.id, characterId, expressionId, motion: motion?.length ? motion : undefined, binding, partFace,
+      placement: actor?.mode === 'composite' ? actor.facePlacement : undefined,
+      expressions: actor?.expressions, defaultExpressionId: actor?.defaultExpressionId,
+      mouth: [actor?.mouthOpenAssetId, actor && 'mouthOpenVisualSource' in actor ? actor.mouthOpenVisualSource : undefined],
+      privateFace: [appearance?.expressionImages, appearance?.mouthOpenAssetId, appearance?.whole, appearance?.skinId, appearance?.rigless] }];
+  });
+  return { shotId: shot.id, camera: bytesToHex(sha256(JSON.stringify(shot.camera ?? null))),
+    face: bytesToHex(sha256(JSON.stringify([layers, shot.timelineEvents.filter(event => event.type === 'expression' || event.type === 'mouth-cue')]))) };
+}
+
+export function rehearsalFramingBaseline(project: Project, shotIds: readonly string[]) {
+  return project.shots.filter(shot => shotIds.includes(shot.id)).map(shot => framingContext(project, shot));
+}
+
+// Distinct native addresses need not be visually independent. Old drafts
+// without a reviewed context can still preview, but cannot silently adopt a
+// camera/face edit or reinterpret the current context as their old baseline.
+export function rehearsalFramingContextConflicts(base: Project, current: Project, rebased: Project, shotIds: readonly string[],
+  retainedBaseline?: readonly RehearsalFramingBaseline[]) {
+  if (current === rebased) return [];
+  return shotIds.flatMap(id => {
+    const first = base.shots.find(row => row.id === id);
+    const live = current.shots.find(row => row.id === id);
+    const next = rebased.shots.find(row => row.id === id);
+    if (!live || !next || live === next && live.camera === next.camera && current.characters === rebased.characters) return [];
+    const prior = retainedBaseline ? retainedBaseline.find(row => row.shotId === id)
+      : first && framingContext(base, first);
+    const liveContext = framingContext(current, live);
+    const nextContext = framingContext(rebased, next);
+    return (liveContext.camera !== nextContext.camera && (!prior || prior.face !== liveContext.face) ||
+      liveContext.face !== nextContext.face && (!prior || prior.camera !== liveContext.camera)) ? [id] : [];
+  });
 }
 
 export interface RehearsalChangeScopeFilter {

@@ -31,6 +31,8 @@ import {
   matchesRehearsalChangeScope,
   rehearsalEventsConflict,
   rehearsalChanges,
+  rehearsalFramingContextConflicts,
+  rehearsalFramingBaseline,
   rehearsalSharedSceneDependencyConflicts,
   readRehearsalValue,
   rebaseSharedCollection,
@@ -1317,6 +1319,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // source references can still be retained, but historical rebuilding
       // across conflicts then needs a smaller retained range.
       const keepBaseline = JSON.stringify(baselineShots).length * 4 <= MAX_REHEARSAL_DRAFT_BYTES / 2;
+      const framingBaseline = set.retainedOrigin ? set.retainedOrigin.framingBaseline
+        : rehearsalFramingBaseline(set.base, set.shotIds);
       const classified = pathKeys(candidate.followingPaths);
       return RehearsalDraftSchema.parse({
         version: 1, id: draftId, projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion,
@@ -1329,6 +1333,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : {}),
         ...(candidate.retimeBaseline?.length ? { retimeBaseline: candidate.retimeBaseline } : {}),
         ...(keepBaseline ? { baselineShots } : {}),
+        ...(framingBaseline?.length ? { framingBaseline } : {}),
         ...(images.length ? { images } : {}),
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
         ...(set.batch || set.explicitBatchArtwork ? { explicitBatchArtwork: true } : {}),
@@ -1855,6 +1860,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const anchored = historical ? { project: candidate.project, conflicts: [] } :
           applyRehearsalChanges(baseline, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
         if (anchored.conflicts.length) return result({ status: 'conflict', conflicts: anchored.conflicts, revision: editor.current.revision });
+        const framingReview = set.retainedOrigin ? [] : rehearsalFramingContextConflicts(set.base, current, anchored.project, set.shotIds);
+        if (framingReview.length) return result({ status: 'conflict', reason: 'framing-context-changed',
+          shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
+          message: '同一镜头的表情和机位已有并行变更。保留旧候选用于比较，从当前版本重新试演后再决定是否采纳。' });
         const changes = withSources(rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions), candidate.changes);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
         const draft = retainedDraft(candidate, changes, action.draftId ?? crypto.randomUUID(), false, baseline);
@@ -1893,6 +1902,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           message: 'Source media changed after retention. Review the candidate with the current media before committing it.' });
         const rebased = applyRehearsalChanges(current, candidate.changes, set.scopeOptions);
         if (rebased.conflicts.length) return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
+        const framingReview = rehearsalFramingContextConflicts(set.base, current, rebased.project, set.shotIds,
+          set.retainedOrigin ? set.retainedOrigin.framingBaseline ?? [] : undefined);
+        if (framingReview.length) return result({ status: 'conflict', reason: 'framing-context-changed',
+          shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
+          message: '同一镜头的表情和机位已有并行变更。保留旧候选用于比较，从当前版本重新试演后再决定是否采纳。' });
         if (set.batch?.lockedPaths) {
           const conflicts = changedRehearsalLocks(current, rebased.project, set.batch.lockedPaths);
           if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
