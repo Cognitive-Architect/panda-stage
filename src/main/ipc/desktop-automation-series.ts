@@ -25,7 +25,7 @@ import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type Se
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
-import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
+import { assemblyHash, compareAssembly, inspectSavedAssembly, locateSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
@@ -456,7 +456,7 @@ export function createDesktopAutomationSeries(options: {
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
       command.action === 'identity-list' || command.action === 'preview-identity-split' ||
-      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' ||
+      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' || command.action === 'locate-assembly' ||
       (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
@@ -558,7 +558,7 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
         if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
       } else if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
           (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
           return reject('请在当前已保存的分集中核对组合。');
@@ -632,7 +632,7 @@ export function createDesktopAutomationSeries(options: {
       });
     }
     if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
       const active = series.episodes.find(row => row.episodeId === command.episodeId);
       if (!active) return reject('当前分集未关联系列。');
       const rows = series.assemblies ?? [];
@@ -659,6 +659,25 @@ export function createDesktopAutomationSeries(options: {
         return before && checked.status === 'verified' && checked.root === root && before === await projectFileVersion(root).catch(() => undefined)
           ? { ...checked, version: before } : undefined;
       };
+      if (command.action === 'locate-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
+        if (!prior || !source || !captured) return reject('找不到所选组合或备选演法。');
+        const timeMs = command.timeMs ?? captured.selection.contactMs;
+        if (timeMs < captured.selection.startMs || timeMs >= captured.selection.endMs) return reject('请选择场记时段内的回拍位置。');
+        const reference = { recordId: prior.id, recordStatus: prior.status, episodeId: source.episodeId,
+          projectId: source.projectId, standIn: captured.selection.standIn ?? null, reason: captured.reason, wroteProject: false };
+        const current = await readPinned(source);
+        if (!current) return ok({ ...reference, locationStatus: 'source-unavailable' });
+        const location = locateSavedAssembly(current.project, captured.selection, timeMs);
+        if (!location) return ok({ ...reference, locationStatus: 'location-unavailable' });
+        const shot = current.project.shots.find(row => row.id === location.shotId)!;
+        const evidenceStatus = savedAssemblyEvidence(current.project, shot) !== captured.projection.evidenceHash ? 'changed'
+          : await verifySavedAssemblyMedia(current.project, current.root, shot.id) ? 'matching' : 'media-unavailable';
+        if (current.version !== await projectFileVersion(current.root).catch(() => undefined) || (workbench && !matchedEditor(workbench)))
+          return reject('核对期间工程已变更，请重试。');
+        return ok({ ...reference, locationStatus: 'located', location, evidenceStatus, requiresMatchingOpenProject: true });
+      }
       if (command.action === 'observe-assembly') {
         const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
         const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];

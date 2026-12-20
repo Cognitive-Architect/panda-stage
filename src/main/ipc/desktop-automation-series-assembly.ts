@@ -5,6 +5,8 @@ import type { Asset, Project, Shot } from '../../domain/models';
 import { evaluatePreparedShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../../domain/layer-parent-space';
 import { prepareShot } from '../../domain/prepared-shot';
+import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { editorialSourceTime, editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { resolveLayerVisualParts } from '../../domain/selectors/visualParts';
 import { assessCastingAudition } from '../../domain/services/CastingAuditionEvidence';
 import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
@@ -42,7 +44,27 @@ export async function verifySavedAssemblyMedia(project: Project, root: string, s
   return true;
 }
 
+export function locateSavedAssembly(project: Project, choice: AssemblySelection, timeMs = choice.contactMs) {
+  const shot = project.shots.find(row => row.id === choice.shotId);
+  if (!shot || choice.endMs > shot.durationMs || timeMs < choice.startMs || timeMs >= choice.endMs ||
+      !shot.layers.some(row => row.id === choice.actorLayerId && row.source.kind === 'character') ||
+      !shot.layers.some(row => row.id === choice.propLayerId && row.id !== shot.backgroundLayerId)) return undefined;
+  const local = { shotId: shot.id, shotName: shot.name, actorLayerId: choice.actorLayerId, propLayerId: choice.propLayerId,
+    startMs: choice.startMs, endMs: choice.endMs, timeMs };
+  const pin = choice.occurrence;
+  if (!pin) return { ...local, clock: 'shot-local' as const };
+  if (!editorialSequence(project, pin.sequenceId)) return undefined;
+  const span = editorialClock(editorialView(project, pin.sequenceId)).spans.find(row => row.occurrence?.id === pin.occurrenceId);
+  // Assembly evidence currently samples the base Shot. An inactive Take must
+  // never be described as that same performance.
+  if (!span || span.shot !== shot || choice.startMs < span.sourceInMs || choice.endMs > span.sourceOutMs) return undefined;
+  const projected = editorialTimeForSource(span, timeMs);
+  const projectTimeMs = projected < span.endMs && editorialSourceTime(span, projected) === timeMs ? projected : null;
+  return { ...local, clock: 'shot-local' as const, occurrence: { ...pin, projectTimeMs } };
+}
+
 export async function inspectSavedAssembly(project: Project, root: string, choice: AssemblySelection, library: RetirementLookup) {
+  if (!locateSavedAssembly(project, choice)) return null;
   const shot = project.shots.find(row => row.id === choice.shotId);
   const actorLayer = shot?.layers.find(row => row.id === choice.actorLayerId);
   const prop = shot?.layers.find(row => row.id === choice.propLayerId);

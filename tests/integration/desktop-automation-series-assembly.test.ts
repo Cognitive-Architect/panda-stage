@@ -37,7 +37,8 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
     recording.writeUInt32LE(16, 16); recording.writeUInt16LE(1, 20); recording.writeUInt16LE(1, 22);
     recording.writeUInt32LE(8000, 24); recording.writeUInt32LE(16000, 28); recording.writeUInt16LE(2, 32);
     recording.writeUInt16LE(16, 34); recording.write('data', 36); recording.writeUInt32LE(8000, 40); recording.writeInt16LE(123, 44);
-    const altShotId = randomUUID();
+    const altShotId = randomUUID(), sequenceId = randomUUID(), firstOccurrence = randomUUID();
+    const repeatOccurrence = randomUUID(), alternativeOccurrence = randomUUID();
     async function setup(root: string, id: string, restaurantScene: boolean) {
       const assets = project.assets.map(asset => ({ ...asset, relativePath: `assets/${asset.id}.png`, sha256: hash(png),
         ...(restaurantScene ? { importedImageOrigin: { projectId: office.project.id, assetId: asset.id, version: hash(png) } } : {}) }));
@@ -62,6 +63,11 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
         } : row),
         shots: restaurantScene ? [take] : [take, { ...take, id: altShotId, name: '落选走位',
           layers: take.layers.map(row => row.id === layerId ? { ...row, x: row.x + 35 } : row) }],
+        ...(restaurantScene ? {} : { activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '夜戏', occurrences: [
+          { id: firstOccurrence, shotId, sourceInMs: 0, sourceOutMs: 1000 },
+          { id: repeatOccurrence, shotId, sourceInMs: 0, sourceOutMs: 750 },
+          { id: alternativeOccurrence, shotId: altShotId, sourceInMs: 0, sourceOutMs: 750 },
+        ] }] }),
       });
       for (const item of assets) stored = recordPartSourceEvidence(stored, item.id, item.sha256,
         { use: 'project-use', decision: 'allowed', basis: `Local project permission ${id}` });
@@ -131,10 +137,15 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
       await data({ action: 'link-episode', episode: { episodeId, projectId: saved.id, projectRoot: root,
         label: episodeId, productionOrder: index, story: { start: index * 100, end: index * 100 + 99 } } });
     }
-    const inspect = await data({ action: 'inspect-assembly', episodeId: 'office', selection }, 'office', true);
-    const save = { action: 'save-assembly', episodeId: 'office', selection, recordId: 'office-cast', reviewHash: inspect.reviewHash,
+    const pinned = { ...selection, occurrence: { sequenceId, occurrenceId: repeatOccurrence }, standIn: 'offscreen-handoff' };
+    expect((await send({ action: 'inspect-assembly', episodeId: 'office', selection: {
+      ...pinned, occurrence: { sequenceId, occurrenceId: alternativeOccurrence },
+    } })).ok).toBe(false);
+    const inspect = await data({ action: 'inspect-assembly', episodeId: 'office', selection: pinned }, 'office', true);
+    const save = { action: 'save-assembly', episodeId: 'office', selection: pinned, recordId: 'office-cast', reviewHash: inspect.reviewHash,
       director: 'creator', reason: '保留原声和表演节奏', conditions: '只用于上述场景及获许可部件', approve: true,
-      alternatives: [{ selection: { ...selection, shotId: altShotId }, reason: '碰不到桌边' }] };
+      alternatives: [{ selection: { ...selection, shotId: altShotId,
+        occurrence: { sequenceId, occurrenceId: alternativeOccurrence }, standIn: 'occlusion' }, reason: '碰不到桌边' }] };
     expect(await data(save, 'office', true)).toMatchObject({ wroteProject: false });
     expect((await send(save, 'office', true)).ok).toBe(false);
     run = make(); // process continuity reopens from disk
@@ -142,6 +153,16 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
     expect(await data({ action: 'list-assemblies', episodeId: 'restaurant' })).toMatchObject({ assemblies: [
       { id: 'office-cast', status: 'approved', alternatives: [{ reason: '碰不到桌边' }] },
     ] });
+    const locator = { action: 'locate-assembly', episodeId: 'restaurant', recordId: 'office-cast' };
+    expect(await data(locator, 'restaurant', true)).toMatchObject({ locationStatus: 'located', evidenceStatus: 'matching',
+      episodeId: 'office', projectId: source.id, standIn: 'offscreen-handoff', wroteProject: false,
+      location: { shotId, actorLayerId: layerId, propLayerId: prop.id, timeMs: selection.contactMs,
+        occurrence: { sequenceId, occurrenceId: repeatOccurrence, projectTimeMs: 1000 + selection.contactMs } } });
+    expect(await data({ ...locator, alternativeIndex: 0 })).toMatchObject({ locationStatus: 'located', standIn: 'occlusion',
+      reason: '碰不到桌边', location: { shotId: altShotId,
+        occurrence: { sequenceId, occurrenceId: alternativeOccurrence, projectTimeMs: 1750 + selection.contactMs } } });
+    expect((await send({ ...locator, timeMs: selection.endMs })).ok).toBe(false);
+    expect(requestSaved).not.toHaveBeenCalled();
     const comparison = { action: 'inspect-assembly', episodeId: 'restaurant', selection, recordId: 'office-cast' };
     const pending = await data(comparison, 'restaurant', true);
     expect(pending).toMatchObject({ conditionsHash: expect.any(String),
@@ -173,7 +194,7 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
       recommendation: expect.arrayContaining([expect.objectContaining({ kind: 'voice', status: 'confirm-conditions' }), expect.objectContaining({ kind: 'action', status: 'retest' })]),
     });
     const restaurantReview = await data(comparison, 'restaurant', true);
-    await data({ ...save, episodeId: 'restaurant', recordId: 'restaurant-cast', reviewHash: restaurantReview.reviewHash, alternatives: [] }, 'restaurant');
+    await data({ ...save, episodeId: 'restaurant', selection, recordId: 'restaurant-cast', reviewHash: restaurantReview.reviewHash, alternatives: [] }, 'restaurant');
     expect((await send({ action: 'withdraw-assembly', episodeId: 'restaurant', recordId: 'office-cast' }, 'restaurant', true)).ok).toBe(false);
     await data({ action: 'withdraw-assembly', episodeId: 'office', recordId: 'office-cast' });
     run = make();
@@ -182,6 +203,17 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
     expect((await data({ action: 'list-assemblies', episodeId: 'restaurant' })).assemblies).toHaveLength(2);
     expect(await Promise.all([officeRoot, restaurantRoot].map(root => readFile(path.join(root, 'project.json'))))).toEqual(originals);
     expect(await readFile(path.join(restaurantRoot, 'assets/voice.wav'))).toEqual(recording);
+    expect(await data(locator)).toMatchObject({ recordStatus: 'withdrawn', locationStatus: 'located' });
+    const pinnedSequence = source.editorialSequences![0]!;
+    await service.save(officeRoot, ProjectSchema.parse({ ...source, editorialSequences: [{ ...pinnedSequence,
+      occurrences: pinnedSequence.occurrences.filter(item => item.id !== repeatOccurrence) }] }));
+    const missing = await data(locator);
+    expect(missing).toMatchObject({ locationStatus: 'location-unavailable' });
+    expect(missing).not.toHaveProperty('location'); // Same Shot still has a different occurrence; never substitute it.
+    await writeFile(path.join(officeRoot, 'project.json'), originals[0]!);
+    const officeImage = source.assets.find(row => prop.source.kind === 'asset' && row.id === prop.source.assetId)!;
+    await writeFile(path.join(officeRoot, officeImage.relativePath), Buffer.from('changed'));
+    expect(await data(locator)).toMatchObject({ locationStatus: 'located', evidenceStatus: 'media-unavailable' });
     const image = target.assets.find(row => prop.source.kind === 'asset' && row.id === prop.source.assetId)!;
     await writeFile(path.join(restaurantRoot, image.relativePath), Buffer.from('changed'));
     expect(await data(comparison, 'restaurant', true)).toMatchObject({ recommendation: expect.arrayContaining([

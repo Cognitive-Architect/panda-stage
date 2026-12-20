@@ -7,6 +7,18 @@ import { Button } from '../ui';
 const labels = { actor: '演员', scene: '布景', prop: '道具', action: '动作', voice: '声音' };
 const statuses = { retain: '可沿用', retest: '只重试此项', replace: '仅更换此项', 'check-rights': '先核对使用条件', 'confirm-conditions': '待人工确认适用条件' };
 
+const standIns = { 'repair-part': '补件', 'borrow-hand': '借手', 'close-up': '特写', 'offscreen-handoff': '画外递入',
+  occlusion: '遮挡', cut: '切镜' } satisfies Record<NonNullable<AssemblySelection['standIn']>, string>;
+
+function locatorMessage(data: Record<string, unknown>): string {
+  if (data.locationStatus === 'source-unavailable') return '来源工程不可用；保留原场记。';
+  if (data.locationStatus !== 'located') return '原出镜、实例或时段已经不存在；不会跳到同名镜头。';
+  const location = data.location as { shotName: string; timeMs: number; occurrence?: { projectTimeMs: number | null } };
+  const at = location.occurrence?.projectTimeMs;
+  const evidence = data.evidenceStatus === 'media-unavailable' ? ' 原件不可核对。' : data.evidenceStatus === 'changed' ? ' 保存内容已经改变。' : '';
+  return `${data.episodeId} · ${location.shotName} · 镜头 ${location.timeMs} ms${typeof at === 'number' ? ` / 成片 ${at} ms` : ''}。${evidence}`;
+}
+
 function AssemblyFields({ project, initialShot, onChoose }: {
   project: Project; initialShot: string | null; onChoose(value: AssemblySelection | undefined): void;
 }) {
@@ -16,6 +28,10 @@ function AssemblyFields({ project, initialShot, onChoose }: {
   const [dialogueId, setDialogue] = useState('');
   const [contact, setContact] = useState({ kind: 'table-slam' as 'table-slam' | 'kneel' | 'grip', partId: '', markId: '', confirmed: false });
   const [clock, setClock] = useState({ start: '', contact: '', end: '' });
+  const [pin, setPin] = useState<{ occurrence: string; standIn?: AssemblySelection['standIn'] }>({ occurrence: '' });
+  const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.flatMap((item, index) =>
+    item.shotId === shotId ? [{ key: `${sequence.id}/${item.id}`, sequenceId: sequence.id, occurrenceId: item.id,
+      label: `${sequence.name} · 第 ${index + 1} 段` }] : []));
   const shot = project.shots.find(row => row.id === shotId);
   const events = shot?.timelineEvents.filter(row => row.type === 'character-action') ?? [];
   const event = events.find(row => row.id === eventId);
@@ -26,7 +42,8 @@ function AssemblyFields({ project, initialShot, onChoose }: {
   const actorId = actorLayer?.source.kind === 'character' ? actorLayer.source.characterId : undefined;
   const actor = project.characters.find(row => row.id === actorId);
   const marks = candidateProps.find(row => row.id === propLayerId)?.contactMarks ?? [];
-  function update(nextEvent: string, nextProp: string, nextDialogue: string, range: typeof clock, calibration = contact) {
+  function update(nextEvent: string, nextProp: string, nextDialogue: string, range: typeof clock, calibration = contact, point = pin) {
+    const occurrence = occurrences.find(row => row.key === point.occurrence);
     const chosen = events.find(row => row.id === nextEvent);
     const startMs = Number(range.start), contactMs = Number(range.contact), endMs = Number(range.end);
     onChoose(chosen && nextProp && nextDialogue && range.start && range.end && range.contact &&
@@ -34,13 +51,24 @@ function AssemblyFields({ project, initialShot, onChoose }: {
       startMs >= chosen.startMs && endMs <= chosen.endMs && startMs < contactMs && contactMs < endMs && endMs - startMs <= 5000
       ? { shotId, eventId: nextEvent, actorLayerId: chosen.layerId, propLayerId: nextProp, dialogueId: nextDialogue,
         startMs, contactMs, endMs,
+        ...(point.standIn ? { standIn: point.standIn } : {}),
+        ...(occurrence ? { occurrence: { sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId } } : {}),
         ...(calibration.confirmed && calibration.partId && calibration.markId ? { calibration: { kind: calibration.kind, partId: calibration.partId,
           markId: calibration.markId, humanConfirmed: true as const } } : {}) } : undefined);
   }
   return <>
     <label>镜头<select value={shotId} onChange={e => {
-      setShot(e.target.value); setContact({ ...contact, partId: '', markId: '', confirmed: false }); setEvent(''); setProp(''); setDialogue(''); setClock({ start: '', contact: '', end: '' }); onChoose(undefined);
+      setShot(e.target.value); setPin({ occurrence: '' }); setContact({ ...contact, partId: '', markId: '', confirmed: false }); setEvent(''); setProp(''); setDialogue(''); setClock({ start: '', contact: '', end: '' }); onChoose(undefined);
     }}><option value="">选择已保存镜头</option>{project.shots.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+    {occurrences.length > 0 && <label>出镜<select value={pin.occurrence} onChange={e => {
+      const next = { ...pin, occurrence: e.target.value };
+      setPin(next); update(eventId, propLayerId, dialogueId, clock, contact, next);
+    }}><option value="">只记录镜头本身</option>{occurrences.map(row => <option key={row.key} value={row.key}>{row.label}</option>)}</select></label>}
+    <label>替代演法<select value={pin.standIn ?? ''} onChange={e => {
+      const value = e.target.value;
+      const next = { ...pin, standIn: value in standIns ? value as NonNullable<AssemblySelection['standIn']> : undefined };
+      setPin(next); update(eventId, propLayerId, dialogueId, clock, contact, next);
+    }}><option value="">不注明</option>{Object.entries(standIns).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
     <label>演员与动作<select value={eventId} onChange={e => {
       const id = e.target.value; setEvent(id); setDialogue(''); setContact({ ...contact, partId: '', confirmed: false });
       const row = events.find(item => item.id === id);
@@ -100,15 +128,17 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
   const [conditions, setConditions] = useState('');
   const [review, setReview] = useState<{ projection: AssemblyProjection; reviewHash: string; recommendation?: AssemblyComparison; trial?: AssemblyActionTrial; conditionsHash?: string }>();
   const [png, setPng] = useState('');
+  const [location, setLocation] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const base = { name: 'series.continuity' as const, seriesId, episodeId };
   const record = rows?.find(row => row.id === selected);
   const enabled = !!selection && !dirty && !busy;
-  async function act(operation: 'list' | 'inspect' | 'confirm-conditions' | 'record' | 'approve' | 'withdraw' | 'observe', timeMs?: number, alternativeIndex?: number) {
+  async function act(operation: 'list' | 'inspect' | 'confirm-conditions' | 'record' | 'approve' | 'withdraw' | 'observe' | 'locate', timeMs?: number, alternativeIndex?: number) {
     if (busy) return;
     setBusy(true); setError('');
     if (operation === 'observe') setPng('');
+    if (operation === 'locate' || operation === 'record' || operation === 'approve' || operation === 'withdraw') setLocation('');
     async function invoke(command: Parameters<typeof window.pandaStage.project.seriesPerformance>[0]['command']) {
       const result = await window.pandaStage.project.seriesPerformance({ editor, command });
       if (!result.ok) throw new Error(result.message);
@@ -118,6 +148,11 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
       if ((operation === 'inspect' || operation === 'confirm-conditions') && selection) {
         setReview(await invoke({ ...base, action: 'inspect-assembly', selection, recordId: selected || undefined,
           confirmedConditionsHash: operation === 'confirm-conditions' ? review?.conditionsHash : undefined }) as typeof review);
+        return;
+      }
+      if (operation === 'locate' && record) {
+        const data = await invoke({ ...base, action: 'locate-assembly', recordId: record.id, alternativeIndex });
+        setLocation(locatorMessage(data));
         return;
       }
       if (operation === 'observe' && record && timeMs !== undefined) {
@@ -147,7 +182,7 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
     <summary>演员、布景、桌椅、动作与原声的组合场记</summary>
     {error && <p role="alert">{error}</p>}
     <p>从已保存实演记录版本和取舍。换场先检查已有项，不自动复制、改造、重新选角或传出素材。</p>
-    <label>找回旧组合<select value={selected} disabled={busy} onChange={e => { select(e.target.value); setReview(undefined); setPng(''); }}>
+    <label>找回旧组合<select value={selected} disabled={busy} onChange={e => { select(e.target.value); setReview(undefined); setPng(''); setLocation(''); }}>
       <option value="">新建组合</option>
       {rows?.map(row => <option key={row.id} value={row.id}>{row.episodeId} · {row.reason} · {row.status === 'approved' ? '已认可' : row.status === 'withdrawn' ? '已撤认' : '只记录'}</option>)}
     </select></label>
@@ -155,14 +190,17 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
       <p>{record.director}：{record.reason}。适用条件：{record.conditions}</p>
       <ul>{record.projection.parts.map(part => <li key={part.kind}>{labels[part.kind]}：{part.label}（{part.version.slice(0, 8)}）</li>)}</ul>
       {record.trial && <p>保存的技术观察：{record.trial.reason}</p>}
-      <p>实演区间 {record.selection.startMs}–{record.selection.endMs} ms。</p>
+      <p>{record.selection.standIn && `替代演法：${standIns[record.selection.standIn]}。 `}实演区间 {record.selection.startMs}–{record.selection.endMs} ms。</p>
+      <Button disabled={busy} onClick={() => void act('locate')}>查看补拍位置</Button>
       <Button disabled={busy} onClick={() => void act('observe', record.selection.contactMs)}>回看保存的接触帧</Button>
       {record.alternatives.map((row, index) => <div key={index}><p>落选：{row.reason}（{row.projection.parts.find(part => part.kind === 'actor')?.label}）</p>
         {row.trial && <p>保存的技术观察：{row.trial.reason}</p>}
+        <Button disabled={busy} onClick={() => void act('locate', undefined, index)}>查看备选位置</Button>
         <Button disabled={busy} onClick={() => void act('observe', row.selection.contactMs, index)}>回看落选实演</Button></div>)}
       {record.status !== 'withdrawn' && record.episodeId === episodeId &&
         <Button disabled={busy} onClick={() => void act('withdraw')}>撤认，保留历史</Button>}
     </>}
+    {location && <p role="status">{location}</p>}
     {png && <img src={png} alt="已保存的实演画面" width={384} />}
     <AssemblyFields project={project} initialShot={shotId} onChoose={value => { choose(value); setReview(undefined); }} />
     <Button disabled={!enabled} onClick={() => void act('inspect')}>{record ? '对照本场，只检查变化项' : '核对组合版本'}</Button>
