@@ -506,8 +506,17 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
     frameTimeMs(cut.afterFrame + 1) < source.durationMs || frameTimeMs(cut.afterFrame) >= source.durationMs) {
     throw new Error('请选择实际切镜边界和紧邻镜头的同一鸡腿素材。');
   }
+  const assetId = copy.source.assetId;
+  const assertSingleVisible = (shot: Shot, sampled: ReturnType<typeof pose>, side: string) => {
+    const copies = new Set(shot.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId).map(row => row.id));
+    if (sampled.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id)).length !== 1) {
+      throw new Error(side + '必须只有一个可见的道具实例。');
+    }
+  };
   const time = frameTimeMs(cut.afterFrame);
-  const left = visible(pose(project, source, time), prop);
+  const before = pose(project, source, time);
+  const left = visible(before, prop);
+  assertSingleVisible(source, before, '切镜前');
   let revised = project;
   let target = next;
   if (cut.carry) {
@@ -529,11 +538,7 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
   }
   const at = pose(revised, target, 0);
   const right = visible(at, copy);
-  const assetId = copy.source.assetId;
-  const copies = new Set(target.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId).map(row => row.id));
-  if (at.filter(row => row.visible && copies.has(row.id)).length !== 1) {
-    throw new Error('切镜后必须只有一个可见的道具实例。');
-  }
+  assertSingleVisible(target, at, '切镜后');
   const leftOwner = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, time).parentLayerId;
   const rightOwner = resolveLayerParentBindingAtTime(copy, 0).parentLayerId;
   const leftActor = source.layers.find(row => row.id === leftOwner);

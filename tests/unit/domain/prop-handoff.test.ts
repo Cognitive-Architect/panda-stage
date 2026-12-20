@@ -82,6 +82,14 @@ describe('local prop handoff', () => {
     expect(() => planPropHandoff(copied, shotId, { ...input, cut })).toThrow('不接续');
     const plan = planPropHandoff(copied, shotId, { ...input, cut: { ...cut, carry: true } });
     expect(plan.transfer).toMatchObject({ propId, carried: true });
+    const originalProp = source.layers.find(row => row.id === input.propId)!;
+    const withCopy = (opacity: number) => ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
+      ...row, layers: [...row.layers, { ...originalProp, id: randomUUID(), opacity }],
+    }) });
+    expect(() => planPropHandoff(withCopy(1), shotId, { ...input, cut: { ...cut, carry: true } }))
+      .toThrow('切镜前必须只有一个可见的道具实例');
+    expect(planPropHandoff(withCopy(0), shotId, { ...input, cut: { ...cut, carry: true } }).transfer)
+      .toMatchObject({ propId, carried: true });
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
     const target = reopened.shots.find(row => row.id === next.id)!;
     const observe = (frame: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(target, frameTimeMs(frame), reopened)
