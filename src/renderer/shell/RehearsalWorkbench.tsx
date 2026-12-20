@@ -1,7 +1,7 @@
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, locateLiveEditorialReview } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -236,6 +236,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('暂时不能打开当前序列播放器。'); return;
     }
     setError('');
+  }
+
+  function jumpToDirectorKey(key: Parameters<typeof liveDirectorKeyOccurrences>[1], appearance: LiveDirectorKeyOccurrence, observedRevision: number) {
+    const current = editorProjectStore.getSnapshot();
+    const exact = current?.revision === observedRevision && liveDirectorKeyOccurrences(current.project, key).find(row =>
+      row.sequenceId === appearance.sequenceId && row.takeId === appearance.takeId &&
+      row.clue.occurrenceId === appearance.clue.occurrenceId && row.clue.frame === appearance.clue.frame);
+    if (!exact) {
+      setError('当前出镜已改动或不再包含该关键帧，未跳到其他出镜。'); return;
+    }
+    jumpToEditorialClue(exact.sequenceId, exact.clue, observedRevision, exact.takeId);
   }
 
   function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
@@ -757,7 +768,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
-    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat} />}
+    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
+      rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: key => liveDirectorKeyOccurrences(currentProject, key), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { animationTargetIdentity } from '../../src/domain/models/animationCore';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { bindEffectCue } from '../../src/domain/services/EffectCueService';
@@ -7,7 +8,7 @@ import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeSe
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { editorialReviewPosition, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
+import { editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from './domain/testProject';
 
 it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', () => {
@@ -98,4 +99,56 @@ it('does not allow warmup handoff if the captured root, instance or revision cha
   expect(matchesLiveEditorialPreview(source, { ...snapshot, revision: 10 }, 12)).toBe(false);
   expect(matchesLiveEditorialPreview(source, snapshot, 13)).toBe(false);
   expect(matchesLiveEditorialPreview(source, null, null)).toBe(false);
+});
+
+
+it('offers only a real current frame for the same authored key and explicitly distinct repeat IDs', () => {
+  const base = buildProject();
+  const [sequenceId, first, repeat, cropped, alternate, activeId, alternateId, gap, reverse, overlap] = Array.from({ length: 10 }, () => randomUUID());
+  const target = { kind: 'layer' as const, layerId: IDS.layerAsset };
+  const property = 'transform.offsetX';
+  const exact = { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500,
+    track: animationTargetIdentity(target) + '/' + property };
+  const authored = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    shots: base.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== exact.layerId ? layer : {
+      ...layer, shotMotion: { tracks: [{ target, property, keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs: 417, value: 30, interpolationToNext: 'linear' },
+        { timeMs: 500, value: 40, interpolationToNext: 'linear' },
+      ] }] },
+    }) })),
+    shotTakes: [{ shotId: IDS.shot, activeId, takes: [
+      { id: activeId, name: '当前演法', overrides: [] }, { id: alternateId, name: '另一套演法', overrides: [] },
+    ] }],
+    editorialSequences: [{ id: sequenceId, name: '两次同镜头', occurrences: [
+      { id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: repeat, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, rate: 2, takeId: activeId },
+      { id: cropped, shotId: IDS.shot, sourceInMs: 750, sourceOutMs: 2250 },
+      { id: alternate, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, takeId: alternateId },
+      { id: gap, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, exchange: { gap: true } },
+      { id: reverse, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, reverse: true },
+      { id: overlap, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, transitionIn: { kind: 'dissolve', durationMs: 600 } },
+    ] }],
+  });
+  // This empty pinned alternate still resolves the same root key/time in
+  // the generic Player. It must not qualify as the receipt's active take.
+  expect(locateLiveEditorialReview(authored, sequenceId!, IDS.shot, {
+    occurrenceId: alternate!, frame: 120, layerId: IDS.layerAsset, category: 'timing',
+    expectation: '核对独立演法', note: '空差异也是独立演法',
+  }, alternateId)).toMatchObject({ occurrenceId: alternate, timeMs: 5000, sourceTimeMs: 500 });
+  const options = liveDirectorKeyOccurrences(authored, exact);
+  expect(options).toMatchObject([
+    { sequenceId, clue: { occurrenceId: first, frame: 12 }, takeId: null },
+    { sequenceId, clue: { occurrenceId: repeat, frame: 54 }, takeId: activeId },
+  ]);
+  const chosen = options.find(row => row.clue.occurrenceId === repeat)!;
+  expect(locateLiveEditorialReview(authored, chosen.sequenceId, exact.shotId, chosen.clue, chosen.takeId))
+    .toMatchObject({ occurrenceId: repeat, timeMs: 2250, sourceTimeMs: 500 });
+  expect(liveDirectorKeyOccurrences(authored, { ...exact, timeMs: 417 })).toEqual([]); // output-grid floor isn't a live source key
+  expect(liveDirectorKeyOccurrences(authored, { ...exact, timeMs: 750 })).toEqual([]); // removed / never entered
+  expect(liveDirectorKeyOccurrences(authored, { ...exact, layerId: IDS.layerChar })).toEqual([]);
+  expect(liveDirectorKeyOccurrences({ ...authored, activeEditorialSequenceId: undefined }, exact)).toEqual([]);
+  expect(liveDirectorKeyOccurrences({ ...authored, shotTakes: [] }, exact)).toMatchObject([
+    { clue: { occurrenceId: first }, takeId: null },
+  ]);
 });

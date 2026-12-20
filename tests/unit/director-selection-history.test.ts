@@ -114,6 +114,11 @@ it.each([
 it('compares only the selected root value in this Shot and keeping it does not dispatch an edit', async () => {
   const shotId = crypto.randomUUID(), otherShot = crypto.randomUUID(), reviewId = crypto.randomUUID(), layerId = crypto.randomUUID();
   const session = { projectId: crypto.randomUUID(), sessionId: crypto.randomUUID(), instanceId: 3 };
+  const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), repeat = crypto.randomUUID();
+  const rootNavigation = { jump: vi.fn(), options: vi.fn(() => [first, repeat].map((occurrenceId, index) => ({
+    sequenceId, label: '出镜 ' + (index + 1), takeId: null,
+    clue: { occurrenceId, frame: 12 + index * 48, category: 'timing' as const, expectation: '关键帧', note: '当前剪辑' },
+  }))) };
   const choice = { candidateId: crypto.randomUUID(), candidateVersion: 1, selectionId: crypto.randomUUID() };
   const location = { shotId, layerId, timeMs: 500, track: 'layer:' + layerId + '/transform.x' };
   const otherRoot = { ...location, shotId: otherShot };
@@ -136,7 +141,7 @@ it('compares only the selected root value in this Shot and keeping it does not d
   const receiptChecks = createDirectorReceiptChecks(session.instanceId);
   const host = document.createElement('div');
   const root = createRoot(host);
-  const render = (revision: number) => root.render(createElement(DirectorSelectionHistory, { session, receiptChecks, revision, shotId, blocked: false }));
+  const render = (revision: number) => root.render(createElement(DirectorSelectionHistory, { session, receiptChecks, revision, shotId, blocked: false, rootNavigation }));
   const click = async (label: string) => {
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === label)!.click());
   };
@@ -158,6 +163,18 @@ it('compares only the selected root value in this Shot and keeping it does not d
     expect(comparison()?.textContent).toContain('500 ms');
     expect([...comparison()!.querySelectorAll('dd')].map(row => row.textContent)).toEqual(['0', '40', '10']);
     expect(host.textContent).not.toContain('确认撤回');
+    const jump = [...host.querySelectorAll('button')].find(row => row.textContent === '在选中出镜暂停')!;
+    expect(jump.disabled).toBe(true);
+    await act(async () => {
+      const select = host.querySelectorAll('select')[1]!;
+      select.value = repeat;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(jump.disabled).toBe(false);
+    await click('在选中出镜暂停');
+    expect(rootNavigation.jump).toHaveBeenCalledExactlyOnceWith(location, expect.objectContaining({
+      sequenceId, clue: expect.objectContaining({ occurrenceId: repeat, frame: 60 }),
+    }), 4);
     await click('保留当前值');
     expect(comparison()).toBeNull();
     expect(host.textContent).toContain('未写入');
@@ -165,6 +182,7 @@ it('compares only the selected root value in this Shot and keeping it does not d
     await click('预览撤回');
     await pick();
     expect(comparison()).not.toBeNull();
+    expect([...host.querySelectorAll('button')].find(row => row.textContent === '在选中出镜暂停')!.disabled).toBe(true);
     await act(async () => render(5));
     expect(comparison()).toBeNull();
     expect(send.mock.calls.every(([command]) => command.action.kind === 'list' ||

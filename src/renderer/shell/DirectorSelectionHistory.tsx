@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { z } from 'zod';
 import { MOTION_PROPERTY_LABELS } from '../../domain/user-motion-presets';
 import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import type { LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { Button } from '../ui';
 import { directorReceiptEditKey, directorReceiptScope, type DirectorReceiptChecks, type DirectorReviewEdit } from './directorReceiptChecks';
 
@@ -11,19 +12,24 @@ type Command = z.infer<typeof DesktopDirectorCommandSchema>;
 const rootKeyLocation = z.object({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.int().nonnegative(), track: z.string() });
 const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(z.unknown()),
   current: z.number().nullable(), previouslyAdopted: z.number(), proposed: z.number() });
-type Selection = DirectorSelection & { label?: string; rootKeys?: z.infer<typeof rootKeyLocation>[] };
+type RootKeyLocation = z.infer<typeof rootKeyLocation>;
+type Selection = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[] };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
-type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks; locateDeferredBeat?: (beat: RehearsalDeferredBeat, revision: number) => void };
+type RootNavigation = { options: (key: RootKeyLocation) => LiveDirectorKeyOccurrence[];
+  jump: (key: RootKeyLocation, appearance: LiveDirectorKeyOccurrence, revision: number) => void };
+type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean;
+  receiptChecks: DirectorReceiptChecks; rootNavigation?: RootNavigation;
+  locateDeferredBeat?: (beat: RehearsalDeferredBeat, revision: number) => void };
 type ReviewedPreview = { review: Review; scope: string; result: Preview; action: Edit };
 
 export function DirectorSelectionHistory(props: Props) {
   return <ShotSelectionHistory key={directorReceiptScope(props.session, props.shotId)} {...props} />;
 }
 
-function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat }: Props) {
+function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat, rootNavigation }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const running = useRef(false);
@@ -50,6 +56,10 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const selectedRoots = selection && preview?.result.selections.find(row =>
     directorSelectionKey(row) === directorSelectionKey(selection))?.rootKeys;
   const target = selectedRoots?.length === 1 && rootKeyLocation.safeParse(selectedRoots[0]).data;
+  const availableOccurrences = target && target.shotId === shotId && rootNavigation ? rootNavigation.options(target) : [];
+  const [pickedOccurrence, setPickedOccurrence] = useState<{ preview: ReviewedPreview; id: string }>();
+  const occurrence = pickedOccurrence && pickedOccurrence.preview === preview
+    ? availableOccurrences.find(row => row.clue.occurrenceId === pickedOccurrence.id) : undefined;
   const keyConflicts = preview?.result.keyConflicts;
   const comparisons = target && target.shotId === shotId && Array.isArray(keyConflicts) && keyConflicts.flatMap(raw => {
     const row = rootValueComparison.safeParse(raw).data;
@@ -89,6 +99,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   function invalidatePreview() {
     previewEpoch.current += 1;
     setPreview(undefined);
+    setPickedOccurrence(undefined);
   }
 
   function navigate(destination?: string) {
@@ -203,6 +214,17 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
             {preview.result.selections.map((source, index) => <option key={directorSelectionKey(source)}
               value={directorSelectionKey(source)}>{index + 1}. {source.label || '采纳项'} · v{source.candidateVersion}</option>)}
           </select></label>
+        </div>}
+        {target && availableOccurrences.length > 0 && <div className="rehearsal-workbench-row">
+          <label>在当前剪辑定位关键帧 <select value={occurrence?.clue.occurrenceId ?? ''} disabled={blocked || pending}
+            onChange={event => setPickedOccurrence({ preview, id: event.target.value })}>
+            <option value="">明确选择一次出镜</option>
+            {availableOccurrences.map(row => <option key={row.clue.occurrenceId} value={row.clue.occurrenceId}>{row.label}</option>)}
+          </select></label>
+          <Button variant="secondary" disabled={!occurrence || blocked || pending} onClick={() => {
+            if (occurrence) rootNavigation?.jump(target, occurrence, revision);
+          }}>在选中出镜暂停</Button>
+          <p>只定位当前剪辑，不推断当时在哪次出镜采纳。</p>
         </div>}
         {preview.result.conflicts.length > 0 && <p>有 {preview.result.conflicts.length} 处后来编辑与记录冲突，默认不写入。</p>}
         {comparison && propertyLabel && <section aria-label="单帧冲突对照">

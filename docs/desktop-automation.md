@@ -269,7 +269,7 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 确认前保留原 `setId`、候选 `id` 和 `version`，需要回访时用 `directorNote` 留正式回执。如果确认回包丢失，取得当前工程的会话、修订后调用 `director.review / confirmation {selection:{setId,candidateId,candidateVersion},afterReviewId?,limit?}`。它只补查原工程、原候选版，不发送采纳。先看 `matches`，按 `nextReviewId` 翻页；`not-proven` 不等于未采纳，不能据此重放。即使找到回执，`savedTargets:"match"` 也仅表示当前磁盘工程所列改动目标仍匹配；`not-verified` 可能是未保存或后来手修，`unverifiable` 是无法查证。客户端断开后，已派发的确认在原响应期限内仍可留档；期限外、无回执的旧版确认、未采纳的留存排练及已丢失的本机证据不会被当成成功。只在原工程根内可查，同 ID 的工程副本不能接管。
 
-排练的「采纳历史」与桌面命令共用已保存的回执。合版可预览一次选择：把 `reverse` 的 `preview:true` 回执里 `selections` 中 `candidateId`、`candidateVersion` 和存在时的 `selectionId` 原样传到 `reverse.selection`。默认遇冲突不动工程；显式 `preserveConflicts:true` 只反转其余安全部分，保留后来手修和耦合编辑。正式选择撤回和 `restore` 均需新 `operationId`；结果不明时带原操作、原 `operationId` 和原 `expectedRevision`，明确加 `receiptOnly:true` 补查，收到无记录时先重新预览，不重发写命令。恢复使用撤回返回的 `directorReviewId`，只逆转上次实际撤掉的差异，不重放整份原选择。无细分来源的旧记录仍以既有镜头分组为准。
+排练的「采纳历史」与桌面命令共用已保存的回执。合版可预览一次选择：把 `reverse` 的 `preview:true` 回执里 `selections` 中 `candidateId`、`candidateVersion` 和存在时的 `selectionId` 原样传到 `reverse.selection`。默认遇冲突不动工程；显式 `preserveConflicts:true` 只反转其余安全部分，保留后来手修和耦合编辑。正式选择撤回和 `restore` 均需新 `operationId`；结果不明时带原操作、原 `operationId` 和原 `expectedRevision`，明确加 `receiptOnly:true` 补查，收到无记录时先重新预览，不重发写命令。恢复使用撤回返回的 `directorReviewId`，只逆转上次实际撤掉的差异，不重放整份原选择。无细分来源的旧记录仍以既有镜头分组为准。 采纳历史选中单个仍存在的根运动关键帧后，可明确选择当前作品剪辑的一次实际出镜，并在对应画格打开暂停的播放器。只对照当前镜头和演法；裁掉、过渡混合、另固定演法、倒放或没有确切画格的位置不提供跳转。不推断历史采纳在哪次出镜，也不写工程。
 
 撤回确实持久记录时，`director.review` 回执的 `restoreAction` 给出本次撤回的正确恢复入口；执行前仍须提供当前版本和新的写入 `operationId`。若返回 `checkReceiptAction`，它只是按原操作身份补查，不会重放写入。
 

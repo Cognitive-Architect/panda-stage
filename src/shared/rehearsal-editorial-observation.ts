@@ -1,5 +1,8 @@
 import type { Project } from '../domain/models/project';
-import { editorialClock, editorialView } from '../domain/selectors/editorialClock';
+import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
+import { editorialTimeForSource } from '../domain/selectors/editorialTiming';
+import { animationTargetIdentity } from '../domain/models/animationCore';
+import type { directorRootKeyLocator } from './desktop-automation-director-api';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { matchesAuditNoteSource } from '../domain/services/rehearsalObservationAudit';
@@ -73,6 +76,49 @@ export function locateLiveEditorialReview(project: Project, sequenceId: string, 
   if (expectedTakeId !== undefined && (takeId ?? null) !== expectedTakeId) return;
   if (takeId && !project.shotTakes?.some(set => set.shotId === shotId && set.takes.some(take => take.id === takeId))) return;
   return located.position;
+}
+
+type DirectorRootKey = NonNullable<ReturnType<typeof directorRootKeyLocator>>;
+export type LiveDirectorKeyOccurrence = {
+  sequenceId: string; label: string; takeId: string | null; clue: EditorialReviewClue;
+};
+
+/** A current cut offers choices, not a reconstructed historical occurrence.
+ * The exact root address must still exist on the live Shot, not a pinned
+ * alternate take. Only offer a render sample with one primary picture. */
+export function liveDirectorKeyOccurrences(project: Project, key: DirectorRootKey): LiveDirectorKeyOccurrence[] {
+  const sequence = editorialSequence(project);
+  const shot = project.shots.find(row => row.id === key.shotId);
+  const layer = shot?.layers.find(row => row.id === key.layerId);
+  if (!sequence || !shot || !layer?.shotMotion?.tracks.some(track =>
+    track.target.kind === 'layer' && animationTargetIdentity(track.target) + '/' + track.property === key.track &&
+    track.keys.some(sample => sample.timeMs === key.timeMs))) return [];
+  const takeSet = project.shotTakes?.find(row => row.shotId === shot.id);
+  const activeTakeId = takeSet?.activeId;
+  if (takeSet && !takeSet.takes.some(take => take.id === activeTakeId)) return [];
+  const clock = editorialClock(project);
+  const spans = new Map(clock.spans.flatMap(span => span.occurrence ? [[span.occurrence.id, span] as const] : []));
+  return editorialReviewOccurrences(project, shot.id).flatMap(occurrence => {
+    const span = spans.get(occurrence.id);
+    // An empty alternate can share the native object but does not own this
+    // receipt address. Require the explicit pin to name the actual active take.
+    if (!span || (occurrence.takeId && occurrence.takeId !== activeTakeId) || span.reverse ||
+        key.timeMs < span.sourceInMs || key.timeMs >= span.sourceOutMs) return [];
+    const at = exportFrameIndexAtOrAfter(editorialTimeForSource(span, key.timeMs), project.fps);
+    const first = exportFrameIndexAtOrAfter(span.startMs + span.transitionMs, project.fps);
+    const takeId = occurrence.takeId ?? null;
+    // Check both sides of the inverse on the actual Player clock. Its
+    // continuous root motion need not use the rounded export authoring clock.
+    for (const frame of [at - 1, at]) {
+      if (frame < first || frame > occurrence.last) continue;
+      const clue: EditorialReviewClue = { occurrenceId: occurrence.id, frame, layerId: layer.id, category: 'timing',
+        expectation: '定位当前剪辑的原生关键帧', note: '不推断原采纳发生在哪次出镜' };
+      if (locateLiveEditorialReview(project, sequence.id, shot.id, clue, takeId)?.sourceTimeMs === key.timeMs) {
+        return [{ sequenceId: sequence.id, label: occurrence.label, takeId, clue }];
+      }
+    }
+    return [];
+  });
 }
 
 export type LiveEditorialPreviewSource = { projectRoot: string; projectId: string; instanceId: number; revision: number };
