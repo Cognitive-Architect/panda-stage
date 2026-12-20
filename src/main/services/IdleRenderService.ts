@@ -20,9 +20,13 @@ type ScopeEvidence = {
   clock: { id: string; durationMs: number }[];
   catalog: Omit<Project, 'shots' | 'updatedAt'>;
 };
+type AttemptTiming = {
+  finishedAttemptMs: number; interruptedAttemptMs: number; skippedOrFailedMs: number; lastInterruptDrainMs?: number;
+};
 type Task = Work & {
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
   result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
+  timing: AttemptTiming; interruptedAt?: number;
 };
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
 
@@ -57,7 +61,8 @@ export class IdleRenderService {
   command(target: Target, action: IdleRenderAction) {
     if (action.kind === 'schedule') {
       this.stop();
-      this.task = { ...target, plan: action, phase: 'waiting', completedFrames: 0, totalFrames: 0, interruptions: 0 };
+      this.task = { ...target, plan: action, phase: 'waiting', completedFrames: 0, totalFrames: 0, interruptions: 0,
+        timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0, skippedOrFailedMs: 0 } };
       this.arm();
     }
     const task = this.task;
@@ -82,6 +87,8 @@ export class IdleRenderService {
     return { phase: task.phase, revision: task.revision, mode: task.plan.mode ?? 'balanced', scope: task.plan.scope,
       ...(task.plan.hints && { hints: task.plan.hints }),
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
+      timing: { ...task.timing },
+      ...(task.evidence && task.retainedFrames !== undefined && { journaledPrefixFrames: task.retainedFrames }),
       ...(task.result && { result: task.result }), ...(task.reason && { reason: task.reason }) };
   }
 
@@ -134,7 +141,10 @@ export class IdleRenderService {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (this.running && !this.running.signal.aborted) {
-      if (this.task) this.task.interruptions++;
+      if (this.task) {
+        this.task.interruptions++;
+        this.task.interruptedAt = performance.now();
+      }
       this.running.abort();
     }
   }
@@ -156,6 +166,9 @@ export class IdleRenderService {
   private async run(task: Task) {
     const controller = this.running = new AbortController();
     const { signal } = controller;
+    const startedAt = performance.now();
+    let finished = false;
+    task.interruptedAt = undefined;
     task.phase = 'preparing';
     task.reason = undefined;
     task.result = undefined;
@@ -188,6 +201,9 @@ export class IdleRenderService {
       }
       task.phase = result.status;
       task.result = result;
+      finished = result.status === 'ready' || result.status === 'partial';
+      // Whole-track hits can return ready without entering the frame loop.
+      if (result.status === 'ready') task.completedFrames = result.totalFrames;
       if (result.status === 'skipped') {
         task.completedFrames = 0;
         task.retainedFrames = undefined;
@@ -199,6 +215,18 @@ export class IdleRenderService {
         task.reason = 'preparation-or-render-failed';
       }
     } finally {
+      if (this.task === task) {
+        const end = performance.now();
+        const elapsedMs = Math.round(end - startedAt);
+        if (signal.aborted) {
+          task.timing.interruptedAttemptMs += elapsedMs;
+          if (task.interruptedAt !== undefined) task.timing.lastInterruptDrainMs = Math.round(end - task.interruptedAt);
+        } else if (finished) {
+          task.timing.finishedAttemptMs += elapsedMs;
+        } else {
+          task.timing.skippedOrFailedMs += elapsedMs;
+        }
+      }
       this.running = undefined;
       this.arm();
     }

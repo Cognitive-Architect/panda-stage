@@ -65,6 +65,37 @@ it('coalesces edits, drains the interrupted renderer and ignores late progress a
   expect(revisions).toEqual([1, 3]);
 });
 
+it('separates interrupted preparation and drain from completed work and counts an owned whole-track hit as ready', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let settle!: () => void;
+  const render = vi.fn(async () => {
+    await new Promise<void>(resolve => { settle = resolve; });
+    return { ...ready, renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: ready.totalFrames };
+  });
+  const service = new IdleRenderService(render, () => true);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(435);
+  expect(render).toHaveBeenCalledTimes(1);
+  service.activity();
+  expect(status(service)).toMatchObject({ timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0 } });
+  await vi.advanceTimersByTimeAsync(12);
+  settle();
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  expect(status(service)).toMatchObject({ completedFrames: 0, interruptions: 1,
+    timing: { finishedAttemptMs: 0, interruptedAttemptMs: 47, lastInterruptDrainMs: 12 } });
+  await vi.advanceTimersByTimeAsync(50);
+  settle();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status(service)).toMatchObject({ phase: 'ready', completedFrames: 90, totalFrames: 90,
+    result: { renderedFrames: 0, encodedReuseFrames: 90 },
+    timing: { finishedAttemptMs: 50, interruptedAttemptMs: 47, skippedOrFailedMs: 0, lastInterruptDrainMs: 12 } });
+  service.command(target, schedule);
+  expect(status(service)).toMatchObject({ timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0 } });
+  expect(status(service)).not.toHaveProperty('timing.lastInterruptDrainMs');
+  service.stop();
+});
+
 it('leaves busy foreground work alone, keeps a pause over edits, and drops a stale project instance', async () => {
   vi.useFakeTimers();
   let available = false;
@@ -216,7 +247,7 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   settle();
   await vi.advanceTimersByTimeAsync(1000);
   expect(render).toHaveBeenCalledTimes(1);
-  expect(current()).toMatchObject({ phase: 'waiting', revision: 2, completedFrames: 3, totalFrames: 12, interruptions: 1 });
+  expect(current()).toMatchObject({ phase: 'waiting', revision: 2, completedFrames: 3, totalFrames: 12, interruptions: 1, journaledPrefixFrames: 3 });
   available = true;
   await vi.advanceTimersByTimeAsync(400);
   expect(render).toHaveBeenCalledTimes(2);
@@ -241,6 +272,7 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
 
   edit({ ...project, assets: project.assets.map(asset => ({ ...asset, name: asset.name + ' 更新' })), shots: [first, editedLater] });
   expect(current()).toMatchObject({ phase: 'waiting', revision: 4, completedFrames: 0 });
+  expect(current()).not.toHaveProperty('journaledPrefixFrames');
   settle();
   service.stop();
 });
