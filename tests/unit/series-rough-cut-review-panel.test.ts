@@ -5,7 +5,8 @@ import { expect, it, vi } from 'vitest';
 import type { SeriesBatchReceipt, SeriesSceneCoverage } from '../../src/shared/series-production-api';
 import { SeriesRoughCutReviewPanel } from '../../src/renderer/shell/SeriesRoughCutReviewPanel';
 
-it('hands only real saved appearances to the native Player and does not convert pending takes into source-Shot repair', async () => {
+it.each(['saved-active-cut', 'saved-default-cut'] as const)(
+  'hands only real saved appearances to the native Player (%s) without turning pending takes into repairs', async (clock) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');
   document.body.append(host);
@@ -17,7 +18,7 @@ it('hands only real saved appearances to the native Player and does not convert 
   const range = { sourceInMs: 60, sourceOutMs: 860, positionedLines: 0, pendingLineIds: [] };
   const appearance = { ...range, startMs: 1300, endMs: 2100, occurrenceId: second, takeId,
     voice: 'pending' as const, pendingLineIds: [crypto.randomUUID()], omittedPendingLines: 0 };
-  const sceneCoverage: SeriesSceneCoverage = { clock: 'saved-active-cut', audioReview: 'not-listened', sequenceId, savedModel,
+  const sceneCoverage: SeriesSceneCoverage = { clock, audioReview: 'not-listened', sequenceId, savedModel,
     omittedScenes: 0, omittedOccurrences: 0,
     scenes: [{ shotId, label: '同镜两次', status: 'on-cut', occurrences: [
       { ...appearance, startMs: 500, endMs: 1300, occurrenceId: first, voice: 'positioned', positionedLines: 1, pendingLineIds: [] },

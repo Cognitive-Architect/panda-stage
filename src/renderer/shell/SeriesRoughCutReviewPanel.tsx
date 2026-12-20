@@ -55,7 +55,7 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
         {row.cut && <button type="button" onClick={() => onOpen(row.cut!.projectRoot)}>打开粗剪</button>}
         {row.cut && <button type="button" disabled={busy} onClick={() => void refresh(false, row.episodeId)}>逐场核对当前剪辑</button>}
         {row.sceneCoverage && <>
-          <p>已保存当前剪辑的剧本场次与原生对白依据，未试听。定位只暂停在当前保存出镜开头，不补录、不采纳。{(row.sceneCoverage.omittedScenes + row.sceneCoverage.omittedOccurrences) > 0 &&
+          <p>已保存{row.sceneCoverage.clock === 'saved-default-cut' ? '默认剪辑' : '当前剪辑'}的剧本场次与原生对白依据，未试听。定位只暂停在所核对的保存出镜开头，不补录、不采纳。{(row.sceneCoverage.omittedScenes + row.sceneCoverage.omittedOccurrences) > 0 &&
             `另有 ${row.sceneCoverage.omittedScenes} 个场次、${row.sceneCoverage.omittedOccurrences} 次已列场次的出镜未展示。`}</p>
           <ul>{row.sceneCoverage.scenes.map(scene => <li key={scene.shotId}>{scene.label} · {{
             'missing-shot': '原镜缺失', 'off-cut': '已保存但不在当前剪辑', 'on-cut': '在当前剪辑', 'gap-only': '当前剪辑只有预留空段',

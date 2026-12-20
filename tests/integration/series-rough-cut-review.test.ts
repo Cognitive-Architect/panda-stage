@@ -86,6 +86,25 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(review.localProviderCalls).toBe(0);
 
     const ep1Saved = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    // A normal first production has not set an active editorial sequence.
+    // Its verified default cut still supports exact paused segment return.
+    expect(ep1Saved.activeEditorialSequenceId).toBeUndefined();
+    const defaultCut = ep1Saved.editorialSequences![0]!;
+    const freshBytes = await readFile(path.join(ep1Cut.projectRoot, 'project.json'));
+    const firstCoverage = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId,
+      sceneEpisodeId: ep1!.episodeId })).review!.episodes[0]!.sceneCoverage!;
+    expect(firstCoverage).toMatchObject({ clock: 'saved-default-cut', audioReview: 'not-listened', sequenceId: defaultCut.id,
+      savedModel: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+    const secondScene = firstCoverage.scenes[1]!;
+    const secondSegment = secondScene.occurrences[0]!;
+    const initialTarget = { ...ep1Cut, ...secondSegment, savedModel: firstCoverage.savedModel!, episodeId: ep1!.episodeId,
+      sequenceId: defaultCut.id, shotId: secondScene.shotId, occurrenceId: defaultCut.occurrences[1]!.id };
+    expect(secondSegment).toMatchObject({ occurrenceId: initialTarget.occurrenceId, startMs: 3000, sourceInMs: 0 });
+    const placement = resolveSavedSeriesScene({ project: ep1Saved, projectRoot: ep1Cut.projectRoot, dirty: false }, initialTarget);
+    expect(placement).toMatchObject({ projectTimeMs: 3000, occurrenceId: initialTarget.occurrenceId,
+      shotLocalTimeMs: 0, previewProject: { activeEditorialSequenceId: defaultCut.id } });
+    expect(ep1Saved.activeEditorialSequenceId).toBeUndefined();
+    expect(await readFile(path.join(ep1Cut.projectRoot, 'project.json'))).toEqual(freshBytes);
     const forkedVoice = editShotTake(ep1Saved, gap.shotId!, { kind: 'fork', name: 'B 版首录' });
     const voiceTakes = forkedVoice.shotTakes!.find(set => set.shotId === gap.shotId)!;
     const voiceTakeA = voiceTakes.takes.find(take => take.id !== voiceTakes.activeId)!.id;

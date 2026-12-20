@@ -1,3 +1,4 @@
+import { defaultSeriesCutId } from '../../shared/series-saved-scene';
 import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
 import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
 import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api';
@@ -816,7 +817,7 @@ export class SeriesProductionService {
     const shots = project.shots.filter(shot => authored.has(shot.id));
     if (!shots.length || project.editorialSequences?.length && project.editorialSequences.every(row => row.occurrences.length)) return project;
     const cuts = project.editorialSequences?.length ? project.editorialSequences : [{
-      id: occurrenceId(project.id, [], 'episode-default-cut'), name: '本集正片', occurrences: [],
+      id: defaultSeriesCutId(project.id), name: '本集正片', occurrences: [],
     }];
     const actual = await this.projects.transact(root, async transaction => {
       if (this.editorOwns(root) || digest(transaction.existingDocument.project) !== digest(project))

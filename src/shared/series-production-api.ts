@@ -172,7 +172,7 @@ export const SeriesCutGapSchema = z.strictObject({
 });
 export type SeriesCutGap = z.infer<typeof SeriesCutGapSchema>;
 const SeriesSceneCoverage = z.strictObject({
-  clock: z.literal('saved-active-cut'), audioReview: z.literal('not-listened'), sequenceId: z.uuid().optional(),
+  clock: z.enum(['saved-active-cut', 'saved-default-cut']), audioReview: z.literal('not-listened'), sequenceId: z.uuid().optional(),
   savedModel: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   omittedScenes: z.number().int().nonnegative(), omittedOccurrences: z.number().int().nonnegative(),
   scenes: z.array(z.strictObject({

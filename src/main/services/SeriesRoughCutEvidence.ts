@@ -1,4 +1,4 @@
-import { savedSeriesSceneModel } from '../../shared/series-saved-scene';
+import { savedSeriesCutView, savedSeriesSceneModel } from '../../shared/series-saved-scene';
 import { lstat } from 'node:fs/promises';
 import type { GenesisScriptSource, RoughCutPropFill } from '../../domain/models/genesisScriptSource';
 import type { AudioClip, Dialogue, Shot } from '../../domain/models';
@@ -201,19 +201,21 @@ export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCu
 export function roughCutSceneSelection(project: Project, source: GenesisScriptSource) {
   const sources = source.shots.slice(0, 120);
   const included = new Set(sources.map(row => row.shotId));
-  const all = editorialClock(project).spans.filter(span => included.has(span.shot.id));
+  const view = savedSeriesCutView(project);
+  const all = editorialClock(view).spans.filter(span => included.has(span.shot.id));
   const onCut = new Set(all.filter(span => !span.occurrence?.exchange?.gap).map(span => span.shot.id));
   const gapOnly = new Set(all.filter(span => span.occurrence?.exchange?.gap && !onCut.has(span.shot.id)).map(span => span.shot.id));
-  return { sources, spans: all.slice(0, 240), onCut, gapOnly, omittedScenes: source.shots.length - sources.length,
+  return { view, sources, spans: all.slice(0, 240), onCut, gapOnly, omittedScenes: source.shots.length - sources.length,
     omittedOccurrences: Math.max(0, all.length - 240) };
 }
 
 export function readRoughCutSceneCoverage(project: Project, selection: ReturnType<typeof roughCutSceneSelection>,
   hasMedia: RoughCutMediaEvidence): SeriesSceneCoverage {
-  const { sources, spans, onCut, gapOnly, omittedScenes, omittedOccurrences } = selection;
+  const { view, sources, spans, onCut, gapOnly, omittedScenes, omittedOccurrences } = selection;
   const presentShots = new Set(project.shots.map(shot => shot.id));
-  return { clock: 'saved-active-cut', audioReview: 'not-listened', sequenceId: project.activeEditorialSequenceId,
-    ...(project.activeEditorialSequenceId && { savedModel: savedSeriesSceneModel(project) }),
+  const sequenceId = view.activeEditorialSequenceId;
+  return { clock: sequenceId && !project.activeEditorialSequenceId ? 'saved-default-cut' : 'saved-active-cut',
+    audioReview: 'not-listened', sequenceId, ...(sequenceId && { savedModel: savedSeriesSceneModel(project) }),
     omittedScenes, omittedOccurrences, scenes: sources.map(source => {
       const appearances = spans.filter(span => span.shot.id === source.shotId);
       return { shotId: source.shotId, label: source.scriptName.slice(0, 160),
@@ -230,7 +232,7 @@ export function readRoughCutSceneCoverage(project: Project, selection: ReturnTyp
           }
           const lines = new Map(shot.dialogues.map(line => [line.id, line]));
           const clips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
-          const scheduledIds = new Set(editorialAudioForSpan(project, span).map(item => item.id));
+          const scheduledIds = new Set(editorialAudioForSpan(view, span).map(item => item.id));
           const pending: string[] = [];
           let positionedLines = 0;
           for (const baseline of source.dialogues) {

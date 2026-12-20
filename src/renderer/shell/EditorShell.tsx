@@ -2782,7 +2782,7 @@ export function EditorShell(): React.JSX.Element {
       }
       const current = editorProjectStore.getSnapshot();
       const position = current && resolveSavedSeriesScene(current, target);
-      if (!current || !position || !openVerifiedLiveEditorialPreview(current.project, target.shotId, position.projectTimeMs)) {
+      if (!current || !position || !openVerifiedLiveEditorialPreview(current.project, target.shotId, position.projectTimeMs, position.previewProject)) {
         setStatus('保存版本、出镜或演法已变化，未定位；请重新核对粗剪。');
       }
     } catch (error) {
