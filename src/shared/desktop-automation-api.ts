@@ -1266,7 +1266,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('shot.from-template'), ...Scene, expectedRevision: TimeMsSchema,
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
-    position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional() }),
+    position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+    initialScale: z.number().finite().optional(),
+    depth: z.strictObject({ side: z.enum(['behind', 'in-front-of']), layerId: z.uuid() }).optional() }),
   z.strictObject({ name: z.literal('casting.apply'), ...GuardedScene,
     candidate: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),

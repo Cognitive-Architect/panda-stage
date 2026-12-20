@@ -259,7 +259,7 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 - 用 `state` 或 `production-context` 的 `shots` 查询每镜的 `takes`。有方案时列出 `id / name / active`。在 `shot.edit` 中传 `shotId` 和 `edit: {"kind":"take","action":{"kind":"fork","name":"后跳"}}`，第一次会保留「原版」并进入新方案。照常做动作、对白或运镜，更改会跟着当前演法保留。
 - 切换用 `action: {"kind":"switch","takeId":"…"}`。可按 ID `rename` 并传新 `name`，或 `delete` 未启用的方案并传 `confirm: true`。与普通编辑共用修订号和撤销重做。切换后重新读取当前对象和时间范围。方案随工程保存，清空渲染缓存不丢方案。删除镜头会一并移除其方案。共享场景请先独立，引用失效或涉及已锁定图层时按提示处理。
 - `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
-- `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。
+- `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。 普通内容可在同一请求附 `position:{x,y}`、均匀绝对倍率 `initialScale`（0.05–20）和 `depth:{side:"behind"|"in-front-of",layerId}`，按同一镜头的正式内容图层 ID 相邻放置。指定倍率或层序时回执另给实际变换与 `zIndex`。控制层、背景及失效的层序参照不能套用这些选项；失败不会留下半个图层，成功只记一次撤销。省略选项沿用原放入行为。
 - `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。`layer.edit` 的 `edit: {kind: "transform", scope: "base", mode: "relative", transform: {x: 30}}` 在原有坐标基础上加 30 像素。也可用 `absolute` 指定基值；旋转用度、缩放用倍率、透明度用 0–1，不把现有关键帧改成基础值。
 - `layer.edit` 的 `edit: {kind: "visibility", scope: "base", visible: false}` 只改基础显隐，不覆盖显隐事件；背景、控制层和锁定层不可修改。`edit: {kind: "parent", scope: "base", parentLayerId, timeMs}` 在指定镜头时点保姿绑定静态父级（`parentLayerId: null` 为解绑），后续父级关键帧不改。可选 `target` 指定可用的角色分件或 Graphic 节点；只允许同镜头且不会形成循环的关系。
 
