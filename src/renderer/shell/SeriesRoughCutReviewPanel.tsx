@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { SeriesBatchAction, SeriesBatchReceipt, SeriesCutGap, SeriesCutReview } from '../../shared/series-production-api';
 
 const blockedReason = {
@@ -10,10 +11,11 @@ const gapStatus: Record<SeriesCutGap['status'], string> = {
   missing: '缺项', 'silent-draft': '无声对白占位', substitute: '替代物', decision: '待决', unchecked: '未核对',
 };
 
-export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onOpen, onContinue }: {
+export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onOpen, onOpenScene, onContinue }: {
   batchId: string; episodes: SeriesBatchReceipt['episodes']; busy: boolean;
   invoke: (action: SeriesBatchAction) => Promise<SeriesBatchReceipt | undefined>;
   onOpen: (root: string, focus?: { projectId: string; shotId: string; layerId?: string }) => void;
+  onOpenScene?: (scene: SavedSeriesScene) => void;
   onContinue: (episodeId: string, gap?: SeriesCutGap) => void;
 }) {
   const [review, setReview] = useState<SeriesCutReview>();
@@ -53,16 +55,28 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
         {row.cut && <button type="button" onClick={() => onOpen(row.cut!.projectRoot)}>打开粗剪</button>}
         {row.cut && <button type="button" disabled={busy} onClick={() => void refresh(false, row.episodeId)}>逐场核对当前剪辑</button>}
         {row.sceneCoverage && <>
-          <p>已保存当前剪辑的剧本场次与原生对白依据，未试听。{(row.sceneCoverage.omittedScenes + row.sceneCoverage.omittedOccurrences) > 0 &&
+          <p>已保存当前剪辑的剧本场次与原生对白依据，未试听。定位只暂停在当前保存出镜开头，不补录、不采纳。{(row.sceneCoverage.omittedScenes + row.sceneCoverage.omittedOccurrences) > 0 &&
             `另有 ${row.sceneCoverage.omittedScenes} 个场次、${row.sceneCoverage.omittedOccurrences} 次已列场次的出镜未展示。`}</p>
           <ul>{row.sceneCoverage.scenes.map(scene => <li key={scene.shotId}>{scene.label} · {{
             'missing-shot': '原镜缺失', 'off-cut': '已保存但不在当前剪辑', 'on-cut': '在当前剪辑', 'gap-only': '当前剪辑只有预留空段',
           }[scene.status]}
-          {!!scene.occurrences.length && <ul>{scene.occurrences.map(appearance =>
-            <li key={appearance.occurrenceId ?? appearance.startMs}>{appearance.startMs}–{appearance.endMs} ms · {{
+          {!!scene.occurrences.length && <ul>{scene.occurrences.map(appearance => {
+            const cut = row.cut, coverage = row.sceneCoverage;
+            const target: SavedSeriesScene | undefined = cut && coverage?.sequenceId && coverage.savedModel &&
+              appearance.occurrenceId && appearance.voice !== 'gap' && appearance.voice !== 'take-unavailable'
+              ? { projectRoot: cut.projectRoot, projectId: cut.projectId, savedAt: cut.savedAt, savedModel: coverage.savedModel,
+                episodeId: row.episodeId, sequenceId: coverage.sequenceId, shotId: scene.shotId,
+                occurrenceId: appearance.occurrenceId, takeId: appearance.takeId, startMs: appearance.startMs,
+                endMs: appearance.endMs, sourceInMs: appearance.sourceInMs, sourceOutMs: appearance.sourceOutMs } : undefined;
+            return <li key={appearance.occurrenceId ?? appearance.startMs}>{appearance.startMs}–{appearance.endMs} ms · {{
               positioned: `${appearance.positionedLines} 句录音已落位`, pending: `${appearance.pendingLineIds.length + appearance.omittedPendingLines} 句待补或待核对`,
               'no-scripted-lines': '此出镜未排入剧本对白', 'take-unavailable': '指定演法不可用', gap: '剪辑预留空段',
-            }[appearance.voice]}</li>)}</ul>}
+            }[appearance.voice]}
+              {target && onOpenScene && <button type="button" disabled={busy} onClick={() => onOpenScene(target)}>
+                定位此出镜并暂停
+              </button>}
+            </li>;
+          })}</ul>}
           </li>)}</ul>
         </>}
         {row.recovery === 'verify-first' && <p>上次保存待核对，不重复运行。</p>}

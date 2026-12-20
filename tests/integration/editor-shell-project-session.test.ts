@@ -182,6 +182,21 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
 }
 
 describe('EditorShell project session integration', () => {
+  it('forwards saved-target validation through EditorShellSession before opening another Project', async () => {
+    const { session, store, order } = createSession(null);
+    await session.switchProject(PROJECT_ROOT);
+    const original = store.getSnapshot();
+    order.length = 0;
+    const verifyOpened = vi.fn(() => { throw new Error('Asked-for saved cut changed.'); });
+    await expect(session.switchRecentProject(SECOND_PROJECT_ROOT, PROJECT.id, {
+      check: () => undefined, verifyOpened,
+    })).rejects.toThrow('Asked-for saved cut changed.');
+    expect(verifyOpened).toHaveBeenCalledOnce();
+    expect(store.getSnapshot()).toBe(original);
+    expect(order).not.toContain('track');
+    expect(order).not.toContain('detect');
+  });
+
   it('renders the formal project center with an open project without reopening it', () => {
     const markup = renderToStaticMarkup(
       ProjectCenterScreen({

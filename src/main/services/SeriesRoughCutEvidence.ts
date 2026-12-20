@@ -1,3 +1,4 @@
+import { savedSeriesSceneModel } from '../../shared/series-saved-scene';
 import { lstat } from 'node:fs/promises';
 import type { GenesisScriptSource, RoughCutPropFill } from '../../domain/models/genesisScriptSource';
 import type { AudioClip, Dialogue, Shot } from '../../domain/models';
@@ -212,6 +213,7 @@ export function readRoughCutSceneCoverage(project: Project, selection: ReturnTyp
   const { sources, spans, onCut, gapOnly, omittedScenes, omittedOccurrences } = selection;
   const presentShots = new Set(project.shots.map(shot => shot.id));
   return { clock: 'saved-active-cut', audioReview: 'not-listened', sequenceId: project.activeEditorialSequenceId,
+    ...(project.activeEditorialSequenceId && { savedModel: savedSeriesSceneModel(project) }),
     omittedScenes, omittedOccurrences, scenes: sources.map(source => {
       const appearances = spans.filter(span => span.shot.id === source.shotId);
       return { shotId: source.shotId, label: source.scriptName.slice(0, 160),

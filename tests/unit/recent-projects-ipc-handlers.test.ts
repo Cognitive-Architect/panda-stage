@@ -62,6 +62,7 @@ function services() {
   return {
     projectService: {
       open: vi.fn().mockResolvedValue(document),
+      openReadOnly: vi.fn().mockResolvedValue(document),
     } as unknown as ProjectService,
     recentProjectsService: {
       list: vi.fn().mockResolvedValue(entries),
@@ -173,6 +174,23 @@ describe('recent projects IPC handlers', () => {
     expect(dependencies.recentProjectsService.record).toHaveBeenCalledWith(
       document,
     );
+  });
+
+  it.each([true, false])('read-only lookups check exact project identity without opening hooks or recent writes (%s)', async match => {
+    const dependencies = services();
+    registerRecentProjectsIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...dependencies,
+      selectProjectDirectory: vi.fn(),
+    });
+    const response = await electronMocks.handlers.get(IPC_CHANNELS.RECENT_PROJECTS_OPEN)!(event(), {
+      projectRoot: movedRoot, expectedProjectId: match ? project.id : 'd0000000-0000-4000-8000-000000000002',
+      mode: 'read-only',
+    });
+    expect(response).toMatchObject(match ? { ok: true, document } : { ok: false, error: { code: 'RECENT_PROJECT_MISMATCH' } });
+    expect(dependencies.projectService.openReadOnly).toHaveBeenCalledExactlyOnceWith(movedRoot);
+    expect(dependencies.projectService.open).not.toHaveBeenCalled();
+    expect(dependencies.recentProjectsService.record).not.toHaveBeenCalled();
   });
 
   it('leaves the record unchanged when relocation selection is cancelled', async () => {

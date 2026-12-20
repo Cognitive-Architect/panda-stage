@@ -3,13 +3,15 @@ import { seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useState } from 'react';
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
 import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesEpisodeTakeover, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
 
-export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
+export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpenScene }: {
   template: ProjectTemplateSummary; directory: string;
   defaults: Pick<SeriesEpisodeOptions, 'resourceMode' | 'bindings' | 'storyNote'>;
+  onOpenScene?: (scene: SavedSeriesScene) => void;
   onOpen: (root: string, focus?: { projectId: string; shotId: string; layerId?: string }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -240,7 +242,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
         </details>
       </details>}
       {receipt && <SeriesRoughCutReviewPanel key={receipt.batchId} batchId={receipt.batchId} episodes={receipt.episodes}
-        busy={busy} invoke={invoke} onOpen={onOpen} onContinue={(episodeId, gap) => void selectEpisode(episodeId, gap)} />}
+        busy={busy} invoke={invoke} onOpen={onOpen} onOpenScene={onOpenScene} onContinue={(episodeId, gap) => void selectEpisode(episodeId, gap)} />}
       {selectedEpisode && editing && <fieldset disabled={busy || !!running}>
         <legend>续作 {selectedEpisode.name}</legend>
         {editing.sourceId && <>

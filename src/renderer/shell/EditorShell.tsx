@@ -1,3 +1,4 @@
+import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
@@ -328,6 +329,7 @@ interface SessionController {
   switchRecentProject(
     projectRoot: string,
     expectedProjectId: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot>;
   closeProject(check?: () => void): Promise<ProjectSessionSnapshot>;
   redetectRecovery?(): Promise<RecoveryDetectResponse>;
@@ -548,19 +550,27 @@ export class EditorShellSession {
   async switchRecentProject(
     projectRoot: string,
     expectedProjectId: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     const snapshot = await this.runControllerTransition(() =>
-      this.controller.switchRecentProject(
-        projectRoot,
-        expectedProjectId,
-      ),
+      automation ? this.controller.switchRecentProject(projectRoot, expectedProjectId, automation)
+        : this.controller.switchRecentProject(projectRoot, expectedProjectId),
     );
+    const opened = this.store.getSnapshot();
+    const openedInstanceId = this.store.getProjectInstanceId();
+    if (automation?.verifyOpened && (!opened || opened.dirty || snapshot.trackedProjectRoot !== opened.projectRoot)) {
+      throw new Error('工程在定位过程中已变化，请重新核对粗剪。');
+    }
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
+    if (automation?.verifyOpened && (opened !== this.store.getSnapshot() ||
+      openedInstanceId !== this.store.getProjectInstanceId())) {
+      throw new Error('工程在定位过程中已变化，请重新核对粗剪。');
+    }
     return snapshot;
   }
 
@@ -842,10 +852,11 @@ function createBrowserSession(): EditorShellSession {
     sessionApi: {
       open: (projectRoot) =>
         window.pandaStage.project.open({ projectRoot }),
-      openRecent: (projectRoot, expectedProjectId) =>
+      openRecent: (projectRoot, expectedProjectId, mode) =>
         window.pandaStage.recentProjects.open({
           projectRoot,
           expectedProjectId,
+          ...(mode && { mode }),
         }),
       track: (request) => window.pandaStage.autosave.track(request),
       stop: (projectRoot) => window.pandaStage.autosave.stop(projectRoot),
@@ -2226,6 +2237,7 @@ export function EditorShell(): React.JSX.Element {
   const switchToRecentProject = async (
     projectRoot: string,
     expectedProjectId: string,
+    readOnlyGuard?: AutomationProjectSwitchGuard,
   ): Promise<RecentProjectOpenResult> => {
     if (blockSessionChangeDuringExport()) {
       return {
@@ -2239,8 +2251,15 @@ export function EditorShell(): React.JSX.Element {
       const nextSession = await session.switchRecentProject(
         projectRoot,
         expectedProjectId,
+        readOnlyGuard,
       );
+      const openedInstanceId = editorProjectStore.getProjectInstanceId();
+      const opened = editorProjectStore.getSnapshot();
       await clearExportTask();
+      if (readOnlyGuard && (openedInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        opened !== editorProjectStore.getSnapshot())) {
+        return { status: 'blocked', message: '工程在定位过程中已变化，请重新核对粗剪。' };
+      }
       invalidateProductPreviewSession();
       updateSession(
         nextSession,
@@ -2696,6 +2715,54 @@ export function EditorShell(): React.JSX.Element {
     openProductPreview();
     return true;
   };
+  const openVerifiedLiveEditorialPreview = (draft: Project, shotId: string, startTimeMs: number): boolean => {
+    const source = editorProjectStore.getSnapshot();
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    if (!source || source.project !== draft || instanceId === null || productPreviewOpenRef.current ||
+      !openGenesisPreview.current(draft, shotId, 'project',
+        { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) return false;
+    liveEditorialPreviewSource.current = {
+      projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
+    };
+    draftPreviewPaused.current = true;
+    return true;
+  };
+
+  const openSavedRoughCutAppearance = async (target: SavedSeriesScene) => {
+    const original = editorProjectStore.getSnapshot();
+    const originalInstance = editorProjectStore.getProjectInstanceId();
+    const check = () => {
+      if (original?.dirty || editorProjectStore.getSnapshot() !== original ||
+          editorProjectStore.getProjectInstanceId() !== originalInstance || productPreviewOpenRef.current) {
+        throw new Error('请先结束预览并手动保存编辑；已变动的工程不会被定位操作替换。');
+      }
+    };
+    try {
+      check();
+      cancelNewProject();
+      const opened = await switchToRecentProject(target.projectRoot, target.projectId, {
+        check,
+        verifyOpened: (projectRoot, project) => {
+          if (!resolveSavedSeriesScene({ project, projectRoot, dirty: false }, target)) {
+            throw new Error('保存版本、出镜或演法已变化，未定位；请重新核对粗剪。');
+          }
+        },
+      });
+      if (opened.status !== 'opened') {
+        if (opened.status === 'blocked') setStatus(opened.message);
+        return;
+      }
+      const current = editorProjectStore.getSnapshot();
+      const position = current && resolveSavedSeriesScene(current, target);
+      if (!current || !position || !openVerifiedLiveEditorialPreview(current.project, target.shotId, position.projectTimeMs)) {
+        setStatus('保存版本、出镜或演法已变化，未定位；请重新核对粗剪。');
+      }
+    } catch (error) {
+      setStatus(projectOpenErrorMessage(error));
+      if (original?.dirty) setNewProjectStatus('请先手动保存编辑，再定位已保存粗剪。');
+    }
+  };
+
   const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
     typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
       async plan(request) {
@@ -4310,18 +4377,7 @@ export function EditorShell(): React.JSX.Element {
               deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
-              onEditorialPreview={(draft, shotId, startTimeMs) => {
-                const source = editorProjectStore.getSnapshot();
-                const instanceId = editorProjectStore.getProjectInstanceId();
-                if (!source || source.project !== draft || instanceId === null || productPreviewOpenRef.current ||
-                  !openGenesisPreview.current(draft, shotId, 'project',
-                    { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) return false;
-                liveEditorialPreviewSource.current = {
-                  projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
-                };
-                draftPreviewPaused.current = true;
-                return true;
-              }}
+              onEditorialPreview={openVerifiedLiveEditorialPreview}
               onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
           {productPreviewOpen && !staleEditorialPreview ? (
@@ -4486,6 +4542,7 @@ export function EditorShell(): React.JSX.Element {
               </select></label>)}
           </fieldset>
           <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+            onOpenScene={target => void openSavedRoughCutAppearance(target)}
             onOpen={(root, focus) => {
               cancelNewProject();
               if (!focus) { void switchToProject(root); return; }
