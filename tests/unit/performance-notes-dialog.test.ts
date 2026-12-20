@@ -78,3 +78,65 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     vi.unstubAllGlobals();
   }
 });
+
+it('never displays retained text from an older style reply or editor instance while the new request is pending or fails', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const project = graphicFaceProject();
+  const result = (note?: string) => ({ ok: true, data: {
+    resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+    retainedMethods: note ? [{ resourceRecordId: 'original', sourceEpisodeId: 'e1',
+      scope: { kind: 'style' }, text: note, sourceEvidence: 'withdrawn' }] : [],
+  } });
+  const deferred = () => {
+    let finish!: (response: ReturnType<typeof result> | { ok: false; message: string }) => void;
+    const response = new Promise<ReturnType<typeof result> | { ok: false; message: string }>(resolve => { finish = resolve; });
+    return { response, finish };
+  };
+  const between = deferred(), final = deferred(), reopened = deferred();
+  const calls = vi.fn(async ({ command, editor }: { command: DesktopSeriesCommand; editor: { openInstanceId: number } }) => {
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    if (command.action === 'query') {
+      if (editor.openInstanceId === 2) return reopened.response;
+      switch (command.recommendationStyle) {
+        case '旧风格': return result('旧风格私稿');
+        case '过渡风格': return between.response;
+        case '新风格': return final.response;
+      }
+      return result();
+    }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const render = async (openInstanceId: number) => act(async () => root.render(createElement(PerformanceNotesDialog, {
+    snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+    shotId: IDS.shot, openInstanceId, onClose: vi.fn(),
+  })));
+  const chooseStyle = async (style: string) => act(async () => {
+    const input = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('本集查找的风格'))!.querySelector('input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, style);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const shown = () => host.querySelector('[aria-label="已认可的文字手法"]')?.textContent;
+  try {
+    await render(1);
+    await chooseStyle('旧风格');
+    expect(shown()).toContain('旧风格私稿');
+    await chooseStyle('过渡风格');
+    expect(shown()).toBeUndefined();
+    await chooseStyle('新风格');
+    await act(async () => between.finish(result('过渡私稿不应显示')));
+    expect(shown()).toBeUndefined();
+    await act(async () => final.finish(result('新风格私稿')));
+    expect(shown()).toContain('新风格私稿');
+    await render(2);
+    expect(shown()).toBeUndefined();
+    await act(async () => reopened.finish({ ok: false, message: '此范围不可查' }));
+    expect(shown()).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

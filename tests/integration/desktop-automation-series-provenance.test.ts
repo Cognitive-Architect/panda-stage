@@ -92,7 +92,10 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     })).toMatchObject({ ok: false });
     const uiScope = { episodeId: 'e1', projectRoot: root, projectId: staged.id, revision: 2, openInstanceId: 17 };
     const uiApproval = { name: 'series.continuity', seriesId: 'series', action: 'approve-resource', resourceRecordId: resource.id,
-      ...tokens, approval } as const;
+      ...tokens, approval: { ...approval, retainMethodText: true } } as const;
+    expect(await send({ action: 'approve-resource', resourceRecordId: resource.id, ...tokens,
+      approval: { ...approval, retainMethodText: true, performance: { ...performance, usage: 'counterexample' } },
+    })).toMatchObject({ ok: false });
     expect(await series(uiApproval, { ...uiScope, revision: 3 })).toMatchObject({ ok: false, code: 'STALE_SESSION' });
     expect(await series(uiApproval, { ...uiScope, projectRoot: otherRoot })).toMatchObject({ ok: false });
     const editorAlias = path.join(folder, 'editor-project-alias');
@@ -112,12 +115,20 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await rm(editorAlias);
 
     expect(await suggestions()).toMatchObject({ recommendations: [{ resourceRecordId: resource.id,
-      sourcePin: { definitionHash: firstPin.definitionHash }, approval: { performance } }], counterexamples: [] });
+      sourcePin: { definitionHash: firstPin.definitionHash }, approval: { performance } }], counterexamples: [],
+      retainedMethods: [{ resourceRecordId: resource.id, sourceEpisodeId: 'e1', scope: approval.scope,
+        text: approval.note, sourceEvidence: 'verified' }],
+    });
+    expect(await data({ action: 'query', episodeId: 'e2', recommendResources: true })).toMatchObject({ retainedMethods: [] });
     const styledApproval = { director: 'Director', scope: { kind: 'style' as const, label: '机器人戏' }, performance,
-      note: '可借僵硬节奏' };
+      note: '可借僵硬节奏', retainMethodText: true as const };
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...tokens,
       approval: { ...approval, performance: { ...performance, usage: 'counterexample' } } });
     await data({ action: 'withdraw-approval', resourceRecordId: resource.id, approvalScope: approval.scope, performanceUsage: 'example' });
+    expect(await suggestions()).toMatchObject({ recommendations: [],
+      retainedMethods: [{ text: approval.note, sourceEvidence: 'withdrawn' }],
+    });
+    expect(await series.searchApprovedRange(exact, staged, root)).toBeNull();
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...tokens, approval: styledApproval });
     await data({ action: 'save-resource', resource: { ...resource, selection: { ...selection, comparisonId: 'updated-reference-note' } } });
     expect(await suggestions()).toMatchObject({ recommendations: [], counterexamples: [{ resourceRecordId: resource.id }] });
@@ -127,12 +138,31 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     });
     const receivingScope = { episodeId: 'e2', projectRoot: otherRoot, projectId: otherProject.id, revision: 2, openInstanceId: 17 };
     openEditor = { ...openEditor, project: otherProject };
+    const offline = path.join(folder, 'offline-episode.pandastage');
+    await rename(root, offline);
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor });
+    const receivingQuery = WorkbenchPerformanceRequestSchema.parse({ editor: receivingScope, command: {
+      name: 'series.continuity', seriesId: 'series', action: 'query', episodeId: 'e2', recommendResources: true,
+      recommendationStyle: '机器人戏',
+    } });
+    const whileOffline = await series(receivingQuery.command, receivingQuery.editor);
+    expect(whileOffline).toMatchObject({ ok: true, data: { recommendations: [], styleSuggestions: [],
+      retainedMethods: [{ resourceRecordId: resource.id, sourceEpisodeId: 'e1', scope: styledApproval.scope,
+        text: styledApproval.note, sourceEvidence: 'unavailable' }],
+    } });
+    if (!whileOffline.ok) throw new Error(whileOffline.message);
+    expect(whileOffline.data.retainedMethods).toEqual([{ resourceRecordId: resource.id, sourceEpisodeId: 'e1', scope: styledApproval.scope,
+      text: styledApproval.note, sourceEvidence: 'unavailable' }]);
+    expect(await data({ action: 'locate-resource', resourceRecordId: resource.id })).toEqual({ evidenceStatus: 'unavailable' });
+    expect(await projects.openReadOnly(otherRoot)).toMatchObject({ project: { shots: otherProject.shots } });
+    await rename(offline, root);
     const excludeCommand = { name: 'series.continuity' as const, seriesId: 'series', action: 'exclude-resource' as const,
       resourceRecordId: resource.id, scope: { kind: 'work' as const, episodeId: 'e2' }, excluded: true };
     expect(await series({ ...excludeCommand, scope: { kind: 'work', episodeId: 'e1' } }, receivingScope)).toMatchObject({ ok: false });
     expect(await series(excludeCommand, receivingScope)).toMatchObject({ ok: true });
     expect(await data({ action: 'query', episodeId: 'e2', recommendResources: true, recommendationStyle: '机器人戏' })).toMatchObject({
       recommendations: [], excludedRecommendations: [{ resourceRecordId: 'door', excludedInCurrentWork: true }],
+      retainedMethods: [{ text: styledApproval.note, sourceEvidence: 'excluded' }],
     });
     expect(await suggestions('机器人戏')).toMatchObject({ recommendations: [{ resourceRecordId: resource.id }] });
 
@@ -223,7 +253,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const sceneProof = await data({ action: 'review-performance', resourceRecordId: resource.id });
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),
       expectedSceneContextHash: sceneProof.sceneContextHash as string,
-      approval: { ...approval, scope: { kind: 'series' }, note: '稳住上身' } });
+      approval: { ...approval, scope: { kind: 'series' }, note: '稳住上身', retainMethodText: true } });
     await mkdir(path.join(moved, 'assets'), { recursive: true });
     for (const item of staged.assets) await writeFile(path.join(moved, item.relativePath), image);
     const beforePreview = await readFile(path.join(moved, 'project.json'), 'utf8');
@@ -283,6 +313,10 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await data({ action: 'query', episodeId: 'e1', recommendResources: true })).toMatchObject({ recommendations: [] });
     const secondPin = (await data({ action: 'save-resource', resource })).sourcePin as { definitionHash: string };
     expect(secondPin.definitionHash).not.toBe(firstPin.definitionHash);
+    expect(await suggestions('机器人戏')).toMatchObject({ recommendations: [],
+      retainedMethods: expect.arrayContaining([{ resourceRecordId: resource.id, sourceEpisodeId: 'e1',
+        scope: { kind: 'series' }, text: '稳住上身', sourceEvidence: 'stale' }]),
+    });
     expect(await send({ action: 'approve-resource', resourceRecordId: resource.id,
       ...tokens, approval })).toMatchObject({ ok: false });
     series = createDesktopAutomationSeries({ userData });
@@ -300,6 +334,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     });
     const afterClear = (await data({ action: 'query', resourceRecordId: resource.id })).resources as object[];
     expect(afterClear[0]).not.toHaveProperty('approvalHistory');
+    expect(await suggestions('机器人戏')).toMatchObject({ retainedMethods: [] });
     // The exact-workbench and Agent query agree, without installing a style.
     const occasions = [500, 1000, 1500, 2000, 2500, 3000, 3500].map(startMs => ({ ...event, id: randomUUID(), startMs, endMs: startMs + 500 }));
     const rehearsal = ProjectSchema.parse({ ...staged, shots: staged.shots.map(shot => shot.id === IDS.shot ?
@@ -316,7 +351,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       const proof = await data({ action: 'review-performance', resourceRecordId: id });
       await data({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: proof.definitionHash as string,
         expectedPerformanceHash: proof.performanceHash as string,
-        approval: { ...styledApproval, note, performance: {
+        approval: { ...styledApproval, retainMethodText: undefined, note, performance: {
           ...selected, conditions: '避免突然特写', reasonAuthor: motive === 'intentional' ? 'Director' : 'Assistant',
           usage, styleChoice: { ...(purpose ? { purpose } : {}), motive, ...(usage === 'counterexample' ? { exception: '对方已正面发现' } : {}) },
         } } });

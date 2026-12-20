@@ -14,7 +14,7 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -1572,6 +1572,43 @@ export function createDesktopAutomationSeries(options: {
         counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
         constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
     }).slice(0, command.limit ?? 12);
+    const retainedMethods: SeriesRetainedMethod[] = [];
+    if (command.recommendResources && current) {
+      // Scope and explicit retention belong to the director's approved text. Old media access is never inferred from that text.
+      const checked = new Map<string, ReturnType<typeof verify>>();
+      const selected = new Set<string>();
+      const limit = command.limit ?? 12;
+      for (const resource of series.resources) {
+        if (retainedMethods.length >= limit) break;
+        const episode = byEpisode.get(resource.episodeId);
+        if (!episode) continue;
+        const history = (resource.approvalHistory ?? []).filter(row => row.outcome !== 'superseded').reverse();
+        for (const row of [...approvalsOf(resource), ...history]) {
+          if (retainedMethods.length >= limit) break;
+          if (!row.retainMethodText || !row.note || row.performance?.usage !== 'example' ||
+              row.performance.styleChoice?.motive === 'constraint' || !matchesRecommendationScope(row.scope, command)) continue;
+          const methodKey = fingerprint([resource.id, row.scope, row.note]);
+          if (selected.has(methodKey)) continue;
+          selected.add(methodKey);
+          let sourceEvidence: SeriesRetainedMethod['sourceEvidence'];
+          if ('outcome' in row) sourceEvidence = row.outcome === 'withdrawn' ? 'withdrawn' : 'stale';
+          else if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) sourceEvidence = 'excluded';
+          else {
+            let saved = checked.get(resource.episodeId);
+            if (!saved && checked.size < 24) {
+              saved = styleChecked.get(resource.episodeId) ?? examined.get(resource.episodeId) ?? verify(episode);
+              checked.set(resource.episodeId, saved);
+            }
+            const source = await saved;
+            sourceEvidence = !source ? 'not-checked' : source.status !== 'verified' ? source.status :
+              resourceEvidence(source.project, resource).status !== 'verified' || !row.performanceHash ||
+              performanceEvidence(source.project, resource, row.performance) !== row.performanceHash ? 'stale' : 'verified';
+          }
+          retainedMethods.push({ resourceRecordId: resource.id, sourceEpisodeId: resource.episodeId, scope: row.scope,
+            text: row.note, sourceEvidence });
+        }
+      }
+    }
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
@@ -1580,7 +1617,7 @@ export function createDesktopAutomationSeries(options: {
     return ok({
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
-      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations } : {}),
+      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations, retainedMethods } : {}),
       ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }

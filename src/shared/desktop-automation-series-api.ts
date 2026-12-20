@@ -120,7 +120,15 @@ const recommendationScope = z.discriminatedUnion('kind', [
 const reviewHash = z.string().regex(/^[0-9a-f]{64}$/u);
 const usage = z.enum(['example', 'counterexample']);
 const approval = z.strictObject({ director: label, scope: recommendationScope, note: z.string().trim().max(512).optional(), performance: performanceContext.optional(),
-  performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(), sceneContextHash: reviewHash.optional() });
+  performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(), sceneContextHash: reviewHash.optional(),
+  retainMethodText: z.literal(true).optional() });
+export interface SeriesRetainedMethod {
+  resourceRecordId: string;
+  sourceEpisodeId: string;
+  scope: z.infer<typeof recommendationScope>;
+  text: string;
+  sourceEvidence: 'verified' | 'unavailable' | 'mismatched' | 'stale' | 'excluded' | 'withdrawn' | 'not-checked';
+}
 export interface SeriesStyleSuggestionEvidence {
   resourceRecordId: string;
   episodeId: string;
@@ -171,6 +179,9 @@ const approve = z.strictObject({ ...base, action: z.literal('approve-resource'),
   'Style-choice evidence requires an explicit style scope.')
   .refine(item => !item.approval.performance || Boolean(item.expectedDefinitionHash && item.expectedPerformanceHash && item.approval.note),
   'A selected performance requires a reviewed version and a reason.')
+  .refine(item => !item.approval.retainMethodText || Boolean(item.approval.note &&
+    item.approval.performance?.usage === 'example' && item.approval.performance.styleChoice?.motive !== 'constraint'),
+  'Only an explicitly endorsed example may retain its written method.')
   .refine(item => !item.expectedSceneContextHash || item.approval.performance?.usage === 'example' && item.approval.scope.kind !== 'style',
     'Only explicitly reusable series/work examples can expose the complete saved scene context.');
 const withdrawApproval = z.strictObject({ ...base, action: z.literal('withdraw-approval'), resourceRecordId: id,

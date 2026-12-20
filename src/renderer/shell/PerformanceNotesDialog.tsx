@@ -8,7 +8,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -90,6 +90,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [conditions, setConditions] = useState('');
   const [comparisonId, setComparisonId] = useState('');
   const [shareScene, setShareScene] = useState(false);
+  const [retainMethod, setRetainMethod] = useState(false);
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
   const [scope, setScope] = useState<'series' | 'work' | 'style'>('series');
   const [style, setStyle] = useState('');
@@ -98,7 +99,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [styleException, setStyleException] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
   const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; styleSourceLimit?: boolean; selectionKey?: string }>();
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; retainedMethods: SeriesRetainedMethod[]; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
@@ -133,6 +134,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const editorScope: WorkbenchPerformanceScope = { projectRoot, projectId, revision, openInstanceId, episodeId };
   const styleTag = scope === 'style' ? style.trim() : '';
   const receivingStyleTag = receivingStyle.trim();
+  const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, refresh]);
+  const currentRecommendations = records?.contextKey === recommendationContext ? records : undefined;
   useLayoutEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -167,13 +170,13 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     };
     void task().then(({ data, current }) => {
       if (!live) return;
-      setRecords({ current, selectionKey,
+      setRecords({ current, selectionKey, contextKey: recommendationContext,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
         excludedRecommendations: data.excludedRecommendations as Recommendation[],
-        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit' });
+        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit', retainedMethods: (data.retainedMethods ?? []) as SeriesRetainedMethod[] });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
-  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId]);
+  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId, recommendationContext]);
 
   function choose(id: string) {
     const selected = events.find(item => item.id === id);
@@ -183,6 +186,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     setRemoval(undefined);
     setReviewed(undefined);
     setShareScene(false);
+    setRetainMethod(false);
     setRecords(undefined);
   }
 
@@ -229,6 +233,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           performanceHash: result.performanceHash as string,
           sceneContextHash: typeof result.sceneContextHash === 'string' ? result.sceneContextHash : undefined });
         setShareScene(false);
+        setRetainMethod(false);
       }
       if (operation === 'approve' && reviewed && reviewCurrent) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
@@ -236,6 +241,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           ...(shareScene && scope !== 'style' && usage === 'example' && reviewed.sceneContextHash
             ? { expectedSceneContextHash: reviewed.sceneContextHash } : {}),
           approval: { director: director.trim(), note: reason.trim(),
+            ...(retainMethod && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
+              ? { retainMethodText: true as const } : {}),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
             performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
               ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
@@ -322,29 +329,32 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         <details>
           <summary>明确认可这段表演</summary>
           <div className="performance-note-row">
-            <label>理由<input maxLength={512} value={reason} onChange={e => setReason(e.target.value)}/></label>
+            <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); }}/></label>
             <label>理由来源 <input maxLength={256} placeholder="留空为记录人" value={reasonAuthor} onChange={e => setReasonAuthor(e.target.value)}/></label>
             <label>对照引用备注（不保存画面）<input maxLength={128} value={comparisonId} onChange={e => setComparisonId(e.target.value)}/></label>
-            <label>适用条件<input maxLength={256} value={conditions} onChange={e => setConditions(e.target.value)}/></label>
-            <label>用途<select value={usage} onChange={e => setUsage(e.target.value === 'example' ? 'example' : 'counterexample')}>
+            <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); }}/></label>
+            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series')}>
+            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series'); setRetainMethod(false); }}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option>
             </select></label>
             {scope !== 'style' && usage === 'example' && reviewCurrent && !!reviewed?.sceneContextHash &&
               <label><input type="checkbox" checked={shareScene} onChange={e => setShareScene(e.target.checked)}/>
                 同时允许在该范围回看已核对整镜及机位、音轨线索</label>}
             {scope === 'style' && <>
-              <label>风格<input maxLength={256} value={style} onChange={e => setStyle(e.target.value)}/></label>
+              <label>风格<input maxLength={256} value={style} onChange={e => { setStyle(e.target.value); setRetainMethod(false); }}/></label>
               <label>本次选择<input maxLength={256} placeholder="这次要达到的目的（选填）" value={stylePurpose}
                 onChange={e => setStylePurpose(e.target.value)}/></label>
-              <label>选择依据<select value={styleMotive} onChange={e => setStyleMotive(e.target.value === 'intentional' ? 'intentional' :
-                e.target.value === 'constraint' ? 'constraint' : '')}>
+              <label>选择依据<select value={styleMotive} onChange={e => { setStyleMotive(e.target.value === 'intentional' ? 'intentional' :
+                e.target.value === 'constraint' ? 'constraint' : ''); setRetainMethod(false); }}>
                 <option value="">未分类</option><option value="intentional">有意采用</option><option value="constraint">受时间或素材限制</option>
               </select></label>
               {styleMotive && <label>例外<input maxLength={256} value={styleException} onChange={e => setStyleException(e.target.value)}/></label>}
             </>}
+            {usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
+              <label><input type="checkbox" checked={retainMethod} onChange={e => setRetainMethod(e.target.checked)}/>
+                例片失效时仍可在所选范围阅读这条理由</label>}
             <Button variant="secondary" disabled={!named} onClick={() => void operate('review')}>确认评审此已保存片段</Button>
             <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag)}
               onClick={() => void operate('approve')}>认可本段</Button>
@@ -367,11 +377,21 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         {removal && <p>将清理 {removal.approvalCount} 条历史认可，保留 {removal.actualUseCount} 条正式使用记录，不改旧工程。
           <Button variant="secondary" disabled={!ready || !removal.canClear} onClick={() => void operate('clear')}>清理历史</Button></p>}
       </>}
-      {receivingStyleTag && records?.styleSourceLimit && <p>此风格的表演来源超过 24 集，暂不生成归纳建议。</p>}
-      {records && records.styleSuggestions.length > 0 && <section aria-label="待确认的风格建议">
+      {!!currentRecommendations?.retainedMethods.length && <section aria-label="已认可的文字手法">
+        <h3>已认可的文字手法</h3>
+        <ul>{currentRecommendations.retainedMethods.map((method, index) => <li key={`${method.resourceRecordId}:${index}`}>
+          {method.text} · {{
+            verified: '已核对例片记录', unavailable: '原工程不可读，例片不能借',
+            mismatched: '原工程身份不符，例片不能借', stale: '旧例片已失效',
+            excluded: '此范围已停荐例片', withdrawn: '已撤回例片认可', 'not-checked': '例片未核对',
+          }[method.sourceEvidence]}
+        </li>)}</ul>
+      </section>}
+      {receivingStyleTag && currentRecommendations?.styleSourceLimit && <p>此风格的表演来源超过 24 集，暂不生成归纳建议。</p>}
+      {currentRecommendations && currentRecommendations.styleSuggestions.length > 0 && <section aria-label="待确认的风格建议">
         <h3>待确认的风格建议</h3>
         <p>来自重复的明确选择。不会更改本集或长期默认。</p>
-        {records.styleSuggestions.map(suggestion => <details key={JSON.stringify([suggestion.style, suggestion.purpose, suggestion.conditions])}>
+        {currentRecommendations.styleSuggestions.map(suggestion => <details key={JSON.stringify([suggestion.style, suggestion.purpose, suggestion.conditions])}>
           <summary>{suggestion.purpose} · {suggestion.conditions}</summary>
           {([['正例', suggestion.examples], ['反例', suggestion.counterexamples], ['受限选择', suggestion.constraints]] as const)
             .map(([title, evidence]) => evidence.length > 0 && <div key={title}><strong>{title}</strong><ul>
@@ -382,9 +402,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             onClick={() => void rejectStyleSuggestion(suggestion)}>本集否决这条建议</Button>
         </details>)}
       </section>}
-      {records && <section aria-label="可借演法">
-        {([['可借演法', records.recommendations], ['反例', records.counterexamples],
-          ['已停荐', records.excludedRecommendations]] as const).map(([title, rows]) =>
+      {currentRecommendations && <section aria-label="可借演法">
+        {([['可借演法', currentRecommendations.recommendations], ['反例', currentRecommendations.counterexamples],
+          ['已停荐', currentRecommendations.excludedRecommendations]] as const).map(([title, rows]) =>
           rows.length > 0 && <div key={title}><h3>{title}</h3><ul>{rows.map((row, index) =>
             <li key={`${row.resourceRecordId}:${index}`}>
               {row.approval.note || '未附理由'} · {row.approval.performance?.conditions || row.approval.director}
