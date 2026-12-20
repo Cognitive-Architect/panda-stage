@@ -1,0 +1,163 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it } from 'vitest';
+import { DialogueService, ProjectSchema, ShotService } from '../../src/domain';
+import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
+import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
+import type { EditorialOccurrence, EditorialSequence } from '../../src/domain/models/editorialSequence';
+import { selectDialoguePerformanceBySpeakerLayer } from '../../src/domain/selectors/dialogue-speaker';
+import { editorialView } from '../../src/domain/selectors/editorialClock';
+import { selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
+import { editorialSubtitles } from '../../src/domain/services/EditorialPresentationService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { resolveExportScope } from '../../src/shared/export-types';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+const run = promisify(execFile);
+const pcmBytes = (ms: number) => ms * 48 * 4; // 48 kHz s16 stereo
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voice through J, L and three-shot cuts, including after save and picture-only recut', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'editorial-dialogue-crosscut-'));
+  const projects = new ProjectService();
+  try {
+    const root = path.join(folder, 'crosscut.pandastage');
+    const { project: native } = await projects.create(root, { name: '原声跨镜' });
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({ ffmpegPath: executable, ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const assetId = randomUUID();
+    const source = path.join(root, 'assets', 'voice.wav');
+    const decode = async (input: string) => (await run(executable, ['-v', 'error', '-i', input, '-map', '0:a:0', '-ac', '2',
+      '-ar', '48000', '-f', 's16le', '-'], { encoding: 'buffer', maxBuffer: 1024 * 1024 })).stdout;
+    // An asymmetric two-channel chirp catches restarts, duplicated mixes and accidental channel collapse.
+    await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+      'aevalsrc=0.25*sin(2*PI*(180*t+90*t*t))|0.20*sin(2*PI*(420*t+120*t*t)):s=48000:d=1.2',
+      '-c:a', 'pcm_s16le', source]);
+    const originalPcm = await decode(source);
+    const shotService = new ShotService();
+    const speaker = shotService.setDuration(buildProject(), IDS.shot, 1000);
+    const listener = randomUUID(), listenerVoice = randomUUID(), listenerExpression = randomUUID();
+    const [originalShot] = speaker.shots;
+    const withListeners = shotService.duplicate(shotService.duplicate(speaker, IDS.shot), IDS.shot);
+    const project = ProjectSchema.parse({ ...withListeners, id: native.id, name: native.name,
+      assets: [...speaker.assets, { kind: 'audio', id: assetId, name: '原录音', mimeType: 'audio/wav',
+        relativePath: 'assets/voice.wav', durationMs: 1200 }],
+      characters: [...speaker.characters, { ...speaker.characters[0]!, id: listener, name: '听者',
+        defaultVoiceProfileId: listenerVoice, defaultExpressionId: listenerExpression,
+        expressions: [{ id: listenerExpression, name: '正常', assetId: IDS.assetChar }] }],
+      voiceProfiles: [...speaker.voiceProfiles, { ...speaker.voiceProfiles[0]!, id: listenerVoice, characterId: listener }],
+      shots: withListeners.shots.map(shot => shot.id === IDS.shot ? originalShot : { ...shot,
+        layers: shot.layers.map(layer => layer.source.kind === 'character' ?
+          { ...layer, source: { kind: 'character', characterId: listener, expressionId: listenerExpression } } : layer) }),
+    });
+    const word = '这句话不停，画面先切过去。';
+    const dialogue = new DialogueService().createManyTimed(project, { shotId: IDS.shot, lines: [{
+      text: word, speakerType: 'character', characterId: IDS.character, audioAssetId: assetId,
+      startMs: 100, endMs: 1000, audioEndMs: 1000, offsetMs: 100,
+    }] });
+    const [sourceShot, firstListener, secondListener] = dialogue.project.shots;
+    const clipId = dialogue.audioClipIds[0]!;
+    const lineId = dialogue.dialogueIds[0]!;
+    const identified = { layer: IDS.layerChar, shot: sourceShot!.id, line: lineId };
+
+    let sessionId = randomUUID();
+    const mutate = (action: { kind: 'save'; sequence: EditorialSequence } |
+      { kind: 'occurrences'; sequenceId: string; occurrences: EditorialOccurrence[] }) => {
+      const current = editorProjectStore.getSnapshot()!;
+      const session = { sessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      const request = DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId,
+        deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'editorial.sequence', session,
+          action: { ...action, expectedRevision: current.revision } } });
+      const result = executeDesktopAutomation(request, () => false);
+      if (!result.ok) throw new Error(result.message);
+    };
+    const occurrence = (shotId: string, sourceOutMs: number, dialogueOffsetMs?: number): EditorialOccurrence =>
+      ({ id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs, ...(dialogueOffsetMs === undefined ? {} : { dialogueOffsetMs }) });
+    const lead = occurrence(identified.shot, 1000, -480);
+    const tail = occurrence(identified.shot, 1000, 450);
+    const three = occurrence(identified.shot, 1000, 750);
+    const versions = [
+      { key: 'lead', source: lead, startMs: 620, cuts: [1000],
+        sequence: { id: randomUUID(), name: '声音先入', occurrences: [occurrence(firstListener!.id, 1000), lead] } },
+      { key: 'tail', source: tail, startMs: 550, cuts: [1000],
+        sequence: { id: randomUUID(), name: '声音晚出', occurrences: [tail, occurrence(firstListener!.id, 1000)] } },
+      { key: 'three', source: three, startMs: 850, cuts: [1000, 1500],
+        sequence: { id: randomUUID(), name: '声音跨三镜', occurrences: [three, occurrence(firstListener!.id, 500), occurrence(secondListener!.id, 750)] } },
+    ] satisfies { key: string; source: EditorialOccurrence; startMs: number; cuts: number[]; sequence: EditorialSequence }[];
+
+    editorProjectStore.open(root, dialogue.project);
+    for (const version of versions) mutate({ kind: 'save', sequence: version.sequence });
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.clear();
+    sessionId = randomUUID();
+    editorProjectStore.open(root, (await new ProjectService().openReadOnly(root)).project);
+
+    const render = async ({ key, startMs, source: sourceOccurrence, sequence, cuts }: typeof versions[number]) => {
+      const view = editorialView(editorProjectStore.getSnapshot()!.project, sequence.id);
+      const selection = resolveExportScope(view, { kind: 'sequence', sequenceId: sequence.id });
+      const clips = selectExportAudioGroups(view, selection).flatMap(group => group.clips.map(clip => ({
+        clipId: clip.id, assetId: clip.assetId, role: clip.role, sourcePath: source,
+        startMs: clip.startMs + group.startMs - selection.startMs, endMs: clip.endMs + group.startMs - selection.startMs,
+        offsetMs: clip.offsetMs, volume: clip.volume,
+      })));
+      expect(clips).toEqual([{ clipId: occurrenceId(sourceOccurrence.id, [], clipId), assetId, role: 'dialogue',
+        sourcePath: source, startMs, endMs: startMs + 900, offsetMs: 100, volume: 1 }]);
+      expect(editorialSubtitles(view, sequence.id)).toEqual([expect.objectContaining({
+        id: occurrenceId(sourceOccurrence.id, [], lineId), text: word,
+      })]);
+      const liveSpeech = (t: number) => {
+        const frame = mapProjectTime(view, t);
+        return { shot: frame.shot!.id, speaking: selectDialoguePerformanceBySpeakerLayer(view, frame.shot!,
+          frame.shotLocalTimeMs, () => true) };
+      };
+      const speakerStart = sequence.occurrences[0]!.id === sourceOccurrence.id ? 0 : 1000;
+      expect(liveSpeech(speakerStart + 200).speaking.get(identified.layer)?.line.id).toBe(identified.line);
+      for (const time of cuts) {
+        const before = liveSpeech(time - 1), after = liveSpeech(time);
+        expect(before.shot).not.toBe(after.shot);
+        for (const frame of [before, after].filter(row => row.shot !== identified.shot)) expect(frame.speaking.size).toBe(0);
+      }
+      const wav = path.join(folder, key + '.wav');
+      const output = path.join(folder, key + '.mp4');
+      const video = path.join(folder, key + '-picture.mp4');
+      const independent = path.join(folder, key + '-reference.mp4');
+      const audioMixPlan = buildFormalExportAudioMixPlan(selection.durationMs, clips);
+      await adapter.renderObservationSoundtrack(audioMixPlan, wav, new AbortController().signal);
+      const pcm = await decode(wav);
+      const expected = Buffer.alloc(pcmBytes(selection.durationMs));
+      originalPcm.copy(expected, pcmBytes(startMs), pcmBytes(100), pcmBytes(1000));
+      expect(pcm.equals(expected)).toBe(true); // also checks every sample on both sides of each cut and exact silence through the end
+      await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'color=c=black:s=32x32:r=24:d=' + selection.durationMs / 1000, '-pix_fmt', 'yuv420p', video]);
+      await adapter.muxAudioMix({ videoPath: video, outputPath: output, audioMixPlan });
+      await adapter.muxAudioMix({ videoPath: video, outputPath: independent, audioMixPlan: buildFormalExportAudioMixPlan(selection.durationMs,
+        [{ clipId: randomUUID(), assetId, role: 'dialogue', sourcePath: source, startMs, endMs: startMs + 900, offsetMs: 100, volume: 1 }]) });
+      const actualAac = await decode(output);
+      expect(actualAac.equals(await decode(independent))).toBe(true);
+      expect(actualAac.byteLength).toBeGreaterThanOrEqual(expected.byteLength);
+      return actualAac;
+    };
+    for (const version of versions.slice(0, 2)) await render(version);
+    const original = await render(versions[2]!);
+    const prior = versions[2]!;
+    const recut = { ...prior, key: 'recut', cuts: [1000, 1400], sequence: { ...prior.sequence, occurrences:
+      prior.sequence.occurrences.map((row, index) => ({ ...row, sourceOutMs: index === 1 ? 400 : index === 2 ? 850 : row.sourceOutMs })) } };
+    mutate({ kind: 'occurrences', sequenceId: recut.sequence.id, occurrences: recut.sequence.occurrences });
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    expect((await render(recut)).equals(original)).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(dialogue.project.shots);
+  } finally {
+    editorProjectStore.clear();
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 30_000);
