@@ -13,7 +13,7 @@ import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/Kne
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../domain/services/EditorialCameraCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
-import { planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -740,6 +740,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
+      const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
+      if (command.name === 'prop.handoff.catch.plan') {
+        const previewed = command.previewInEditor === true && previewDraft(project, command.shotId, 'shot', {
+          width: project.width, height: project.height, fit: 'contain', startTimeMs: Math.max(0, frameTimeMs(command.input.frame) - 400),
+        });
+        return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳已对齐的道具接住');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
       const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);

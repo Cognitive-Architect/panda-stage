@@ -12,7 +12,7 @@ import { KneeAuditionSchema, KneePlaceholderSchema } from '../domain/models/knee
 import { SceneCutEditSchema, SceneCutRequestSchema } from '../domain/models/editorialCameraCut';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
-import { PropHandoffSchema } from '../domain/models/propHandoff';
+import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
@@ -939,6 +939,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema, previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema }),
+  z.strictObject({ name: z.literal('prop.handoff.catch.plan'), ...GuardedScene, input: AuthoredPropCatchSchema,
+    previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('prop.handoff.catch.apply'), ...GuardedScene, input: AuthoredPropCatchSchema }),
   z.strictObject({ name: z.literal('character.appearance-turn.plan'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), input: AppearanceTurnInputSchema, previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('character.appearance-turn.apply'), ...Scene, expectedRevision: TimeMsSchema,

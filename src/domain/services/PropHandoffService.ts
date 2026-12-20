@@ -5,7 +5,7 @@ import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-tim
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { ContactPass, HandoffLink, Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
-import { PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
+import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
@@ -83,7 +83,7 @@ export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pas
   } catch { /* Unverifiable legacy evidence must not become a replacement draft. */ }
 }
 
-function handDefinition(project: Project, actor: Layer, handId: string) {
+function handDefinition(project: Project, actor: Layer, handId: string, allowExistingLock = false) {
   const character = actor.source.kind === 'character'
     ? project.characters.find(row => actor.source.kind === 'character' && actor.source.characterId === row.id)
     : undefined;
@@ -94,7 +94,7 @@ function handDefinition(project: Project, actor: Layer, handId: string) {
   if (!bone) {
     throw new Error(actor.name + '请选择唯一显式标定的左/右手骨末端。');
   }
-  if (actor.endEffectorLocks?.some(lock => lock.boneId === handId)) {
+  if (!allowExistingLock && actor.endEffectorLocks?.some(lock => lock.boneId === handId)) {
     throw new Error(actor.name + '的手已有末端锁，请先移除该手的冲突锁；其余手修不动。');
   }
   return bone;
@@ -539,4 +539,92 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
   return { project: revised, receipt: {
     shotId: next.id, propId: copy.id, ownerId: cut.ownerId, throughFrame: cut.afterFrame, carried: cut.carry === true,
   } };
+}
+
+/** Add only native grip ownership to an existing flight; never pull either hand or prop into place. */
+export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch) {
+  const input = AuthoredPropCatchSchema.parse(raw);
+  assertShotEditable(project, shotId);
+  const shot = project.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === input.propId);
+  const actor = shot?.layers.find(row => row.id === input.receiverId);
+  const mark = prop?.contactMarks?.find(row => row.id === input.markId && row.kind === 'grip');
+  if (!shot || !prop || !actor || !mark || shot.sharedSceneLink || prop.locked || prop.id === shot.backgroundLayerId ||
+      prop.source.kind !== 'asset' || prop.maskTargets?.length || prop.contactPasses?.length) {
+    throw new Error('请选择独立镜头内无其他接触编排的可编辑道具及确切握点。');
+  }
+  const { partId } = handDefinition(project, actor, input.handId, true);
+  const startMs = frameTimeMs(input.frame), releaseMs = frameTimeMs(input.releaseFrame);
+  if (!partId || input.releaseFrame <= input.frame || input.releaseFrame - input.frame > 24 ||
+      releaseMs > lastValidFrameTime(shot.durationMs)) throw new Error('握持须是有可挂接分件的真手骨，持续 1–24 帧且在镜头内。');
+  const previousMs = frameTimeMs(input.frame - 1);
+  if (resolveLayerParentBindingAtTime(prop, previousMs).parentLayerId ||
+      resolveLayerParentBindingAtTime(prop, startMs).parentLayerId ||
+      prop.parentKeys?.some(key => key.timeMs >= startMs && key.timeMs <= releaseMs)) {
+    throw new Error('接住前须无人持有，且握持窗口不能覆盖已有归属键。');
+  }
+  const center = createCharacterPartAnimationClip(project, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
+  const position = (source: Project, timeMs: number) => {
+    const frame = pose(source, source.shots.find(row => row.id === shotId)!, timeMs);
+    const receiver = visible(frame, actor), object = visible(frame, prop);
+    const bone = receiver.characterBonePose?.find(row => row.boneId === input.handId)?.world;
+    if (!bone || Math.abs((receiver.effectiveDepth ?? 0) - (object.effectiveDepth ?? 0)) > 1e-6) {
+      throw new Error('接住点没有可核对的同深度手骨。');
+    }
+    const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: bone.tx, y: bone.ty });
+    const grip = pointThroughContactMatrix(evaluatedLayerWorldMatrix(object), mark.start);
+    return { grip, gap: Math.hypot(hand.x - grip.x, hand.y - grip.y) };
+  };
+  const previous = position(project, previousMs), crossing = position(project, startMs);
+  const tolerance = CHARACTER_END_EFFECTOR_LOCK_TOLERANCE;
+  if (previous.gap <= tolerance || crossing.gap > tolerance) {
+    throw new Error('原轨迹没有在指定帧首次对上手骨；请先手修飞行或手势，不会吸附修正。');
+  }
+  const holding = layers.setParentKey(project, shotId, prop.id, startMs, actor.id,
+    { target: { kind: 'character-part', partId }, depthMode: 'preserve' });
+  const attached = holding.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)!;
+  const heldShot = holding.shots.find(row => row.id === shotId)!;
+  const dependencies = new Set([prop.id, actor.id]);
+  const pending = [...dependencies];
+  for (let i = 0; i < pending.length; i++) {
+    const layer = heldShot.layers.find(row => row.id === pending[i]);
+    if (!layer) continue;
+    for (const parent of [layer.parentLayerId, ...(layer.parentKeys ?? []).map(key => key.parentLayerId)]) {
+      if (parent && !dependencies.has(parent)) { dependencies.add(parent); pending.push(parent); }
+    }
+  }
+  const times = new Set<number>();
+  const within = (time: number) => { if (time >= startMs && time < releaseMs) times.add(time); };
+  const edge = (time: number) => { within(time - 1); within(time); within(time + 1); };
+  for (let frame = input.frame; frame < input.releaseFrame; frame++) {
+    const frameMs = frameTimeMs(frame);
+    within(frameMs);
+    within(Math.floor((frameMs + frameTimeMs(frame + 1)) / 2));
+  }
+  for (const layer of heldShot.layers) if (dependencies.has(layer.id)) {
+    for (const track of layer.shotMotion?.tracks ?? []) for (const key of track.keys) edge(key.timeMs);
+    for (const key of layer.parentKeys ?? []) edge(key.timeMs);
+    for (const lock of layer.endEffectorLocks ?? []) {
+      if (lock.activeRange) { edge(lock.activeRange.startMs); edge(lock.activeRange.endMs); }
+      for (const sample of lock.targetSamples ?? []) edge(sample.timeMs);
+    }
+    for (const controller of layer.proceduralMotion ?? []) { edge(controller.startMs); edge(controller.endMs); }
+  }
+  for (const event of heldShot.timelineEvents) if ('layerId' in event && dependencies.has(event.layerId)) {
+    edge(event.startMs); edge(event.endMs);
+  }
+  if (times.size > 256) throw new Error('握持区间的原生边界过密；请缩短区间。');
+  let maxGap = 0;
+  for (const timeMs of [...times].sort((a, b) => a - b)) {
+    const gap = position(holding, timeMs).gap;
+    if (resolveLayerParentBindingAtTime(attached, timeMs).parentLayerId !== actor.id || gap > tolerance)
+      throw new Error('握持期间原有轨迹与手势发生分离；请调整原生关键帧。');
+    maxGap = Math.max(maxGap, gap);
+  }
+  const moved = layers.setParentKey(holding, shotId, prop.id, releaseMs, null);
+  const releaseBefore = position(holding, releaseMs).grip, releaseAfter = position(moved, releaseMs).grip;
+  if (Math.hypot(releaseBefore.x - releaseAfter.x, releaseBefore.y - releaseAfter.y) > 1e-4)
+    throw new Error('放手边界的握点位置无法保持。');
+  return { project: moved, status: 'planned' as const, propId: prop.id, receiverId: actor.id, handId: input.handId,
+    frame: input.frame, releaseFrame: input.releaseFrame, beforeGapPx: previous.gap, contactGapPx: crossing.gap, maxHoldGapPx: maxGap };
 }

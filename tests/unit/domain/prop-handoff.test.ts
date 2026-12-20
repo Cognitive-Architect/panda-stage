@@ -1,8 +1,16 @@
+import { randomUUID } from 'node:crypto';
+import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
+import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
+import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
+import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
+import { LayerMotionService } from '../../../src/domain/services/LayerMotionService';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
-import { evaluatedLayerWorldMatrix } from '../../../src/domain/layer-parent-space';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
 import { ProjectSchema } from '../../../src/domain/models/project';
-import { planPropHandoff } from '../../../src/domain/services/PropHandoffService';
+import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
 import { ShotService } from '../../../src/domain/services/ShotService';
 import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
@@ -135,4 +143,64 @@ describe('local prop handoff', () => {
       .toThrow('含私有实例动作');
   });
 
+});
+
+it('catches an already authored flight without snapping and holds the real hand part until release', () => {
+  const { project, shotId, input } = handoffFixture();
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === input.propId)!;
+  const grip = prop.contactMarks!.find(row => row.id === input.second.markId)!;
+  const frame = 12, releaseFrame = 16, launchFrame = 8;
+  const center = createCharacterPartAnimationClip(project, shotId, input.second.actorId).adaptiveBasis.fixedCharacterCenter;
+  const getLayer = (at: number, id: string) => evaluateShotAtTime(shot, frameTimeMs(at), project).layers.find(row => row.id === id)!;
+  const receiver = getLayer(frame, input.second.actorId), leaf = receiver.characterBonePose!.find(row => row.boneId === input.second.handId)!.world;
+  const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: leaf.tx, y: leaf.ty });
+  const original = evaluatedLayerWorldMatrix(getLayer(frame, prop.id));
+  const authoredGrip = pointThroughContactMatrix(original, grip.start);
+  const start = evaluatedLayerWorldMatrix(getLayer(launchFrame, prop.id));
+  const endpoint = { x: hand.x - authoredGrip.x + original.tx, y: hand.y - authoredGrip.y + original.ty };
+  const flow = new LayerMotionService().applyStagedPositionSamples(project, { shotId, layerId: prop.id }, [
+    { timeMs: frameTimeMs(launchFrame), point: { x: start.tx, y: start.ty } },
+    { timeMs: frameTimeMs(frame), point: endpoint },
+  ], false);
+  const command = { propId: prop.id, receiverId: input.second.actorId, handId: input.second.handId,
+    markId: grip.id, frame, releaseFrame };
+  expect(() => planAuthoredPropCatch(flow, shotId, { ...command, frame: frame - 1 })).toThrow('没有在指定帧首次对上');
+  const pulseAt = frameTimeMs(13) + 5;
+  const hiddenPulse = ProjectSchema.parse({ ...flow, shots: flow.shots.map(row => row.id !== shotId ? row : { ...row,
+    timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'visibility', layerId: prop.id,
+      startMs: pulseAt, endMs: pulseAt + 3, visible: false }],
+  }) });
+  expect(() => planAuthoredPropCatch(hiddenPulse, shotId, command)).toThrow('没有可用的世界姿态');
+  expect(hiddenPulse.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.parentKeys).toBeUndefined();
+  const result = planAuthoredPropCatch(flow, shotId, command);
+  expect(result).toMatchObject({ status: 'planned', frame, releaseFrame, receiverId: command.receiverId });
+  expect(result.contactGapPx).toBeCloseTo(0);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+  const after = reopened.shots.find(row => row.id === shotId)!;
+  const nextProp = after.layers.find(row => row.id === prop.id)!;
+  expect(after.layers.filter(row => row.id !== prop.id)).toEqual(flow.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== prop.id));
+  expect(nextProp.shotMotion).toEqual(flow.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.shotMotion);
+  expect([17, 16, 15, 13, 12, 11].map(at => resolveLayerParentBindingAtTime(nextProp, frameTimeMs(at)).parentLayerId ?? null))
+    .toEqual([null, null, command.receiverId, command.receiverId, command.receiverId, null]);
+  expect(nextProp.parentKeys?.[0]?.parentAttachment?.target).toMatchObject({ kind: 'character-part' });
+  editorProjectStore.open('authored-catch.pandastage', flow);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: flow.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let preview: typeof flow | undefined;
+    const invoke = (name: 'prop.handoff.catch.plan' | 'prop.handoff.catch.apply') =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+        requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: { name, session, shotId, expectedRevision: before.revision, input: command,
+          ...(name.endsWith('.plan') && { previewInEditor: true }) },
+      }), candidate => { preview = candidate; return true; });
+    expect(invoke('prop.handoff.catch.plan')).toMatchObject({ ok: true, data: { previewed: true } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(invoke('prop.handoff.catch.apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview!.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(flow.shots);
+  } finally { editorProjectStore.clear(); }
 });
