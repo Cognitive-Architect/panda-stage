@@ -9,6 +9,9 @@ import type { Shot } from '../models/shot';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { resolveCompositionDialogues } from '../composition-playback';
+import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
+import { compareSubtitleCuePriority, subtitleTextAtTime, type SubtitleCue } from '../../shared/preview/subtitle-engine';
+import { editorialMixClips } from '../selectors/editorialMix';
 
 const parseStamp = (text: string) => {
   const match = /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/u.exec(text.trim());
@@ -53,9 +56,64 @@ export function inspectSrt(input: string, durationMs: number, styleId?: string,
   return { cues: cues.sort((a, b) => a.startMs - b.startMs), issues };
 }
 
+type ProjectedCaption = { row: EditorialSubtitle; sourceId: string; textClock: SubtitleCue; followsVoice: boolean; style: ReturnType<typeof resolveDialogueSubtitleStyle> };
+const captionProjections = new WeakMap<Project, ProjectedCaption[] | undefined>();
+
+/** The same ordinary hard-cut captions are used by SRT, Preview and hidden
+ * Export. Explicit subtitle tracks and manually authored timing stay separate. */
+function crosscutCaptions(view: Project): ProjectedCaption[] | undefined {
+  if (captionProjections.has(view)) return captionProjections.get(view);
+  const sequence = editorialSequence(view);
+  const { spans } = editorialClock(view);
+  if (!sequence || sequence.subtitleCues !== undefined ||
+      !spans.some(span => Boolean(span.occurrence?.dialogueOffsetMs)) ||
+      spans.some(span => span.transitionMs || span.rate !== 1 || span.reverse || span.occurrence?.exchange?.gap)) {
+    captionProjections.set(view, undefined);
+    return undefined;
+  }
+  const mixed = new Map(editorialMixClips(view)?.filter(clip => !clip.mixSourceClipId && clip.role === 'dialogue')
+    .map(clip => [clip.id, clip]));
+  let followed = false;
+  const captions = spans.flatMap(span => {
+    const lines = resolveCompositionDialogues(view, span.shot);
+    const byId = new Map(lines.map(line => [line.id, line]));
+    const rawClips = new Map(span.shot.audioClips.map(clip => [clip.id, clip]));
+    return buildDialogueSubtitleCues(lines).flatMap(cue => {
+      const line = byId.get(cue.id)!;
+      const id = occurrenceId(span.occurrence!.id, [], line.id);
+      const base = span.startMs - span.sourceInMs;
+      const source = line.audioClipId && rawClips.get(line.audioClipId);
+      const shared = line.audioClipId && span.shot.dialogues.some(other => other.id !== line.id &&
+        (other.audioClipId === line.audioClipId || other.voiceSplice?.clips.some(clip => clip.id === line.audioClipId)));
+      const clip = source && !shared && span.occurrence?.dialogueOffsetMs && !line.subtitleWindow && !line.voiceSplice &&
+        line.audioDurationMode === 'auto' && mixed.get(occurrenceId(span.occurrence.id, [], source.id));
+      const following = clip && source && clip.assetId === source.assetId && clip.offsetMs === source.offsetMs &&
+        clip.endMs - clip.startMs === source.endMs - source.startMs ? clip : undefined;
+      if (following) followed = true;
+      const startMs = following?.startMs ?? base + Math.max(span.sourceInMs, cue.startMs);
+      const endMs = following?.endMs ?? base + Math.min(span.sourceOutMs, cue.endMs);
+      if (startMs >= endMs) return [];
+      const row = { id, text: line.text, startMs, endMs, styleId: line.subtitleStyleId, anchorY: line.subtitleAnchorY };
+      return [{ row, sourceId: cue.id, followsVoice: Boolean(following), textClock: { ...cue, id, startMs: following?.startMs ?? base + cue.startMs,
+        endMs: following?.endMs ?? base + cue.endMs },
+      style: resolveDialogueSubtitleStyle(view.subtitleStyles, span.shot, line, view.characters) }];
+    });
+  }).sort((a, b) => a.row.startMs - b.row.startMs);
+  const result = followed ? captions : undefined;
+  captionProjections.set(view, result);
+  return result;
+}
+
+/** Frozen picture dependencies for the scoped hard-cut caption projection. */
+export function crosscutCaptionVisualInputs(project: Project) {
+  return crosscutCaptions(project);
+}
+
 export function editorialSubtitles(project: Project, sequenceId: string): EditorialSubtitle[] {
   const view = editorialView(project, sequenceId), sequence = editorialSequence(view)!;
   if (sequence.subtitleCues) return [...sequence.subtitleCues];
+  const projected = crosscutCaptions(view);
+  if (projected) return projected.map(({ row }) => row);
   return editorialClock(view).spans.flatMap(span => resolveCompositionDialogues(view, span.shot).flatMap(line => {
     if (line.subtitleHidden) return [];
     const a = Math.max(span.sourceInMs, line.subtitleWindow?.startMs ?? line.startMs);
@@ -75,9 +133,13 @@ export function writeSrt(cues: readonly EditorialSubtitle[]) {
 }
 
 export function sequenceSubtitleCaptions(project: Project, timeMs: number) {
-  return editorialSequence(project)?.subtitleCues?.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
+  const explicit = editorialSequence(project)?.subtitleCues;
+  if (explicit) return explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
     id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
   }));
+  return crosscutCaptions(project)?.filter(({ row }) => row.startMs <= timeMs && timeMs < row.endMs)
+    .sort((a, b) => compareSubtitleCuePriority({ ...a.textClock, id: a.sourceId }, { ...b.textClock, id: b.sourceId }))
+    .map(({ row, textClock, style }) => ({ id: row.id, anchorY: row.anchorY, text: subtitleTextAtTime(textClock, timeMs), style }));
 }
 
 export function saveSequenceSubtitles(project: Project, sequenceId: string, value: EditorialSubtitle[]) {

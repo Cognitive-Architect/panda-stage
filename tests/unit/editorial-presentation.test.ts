@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ProjectSchema, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
+import { DialogueService, ProjectSchema, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
 import { editorialSequence } from '../../src/domain/selectors/editorialClock';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
@@ -52,6 +52,49 @@ describe('editorial subtitle interchange and packaging', () => {
     expect(scanAssetReferences(project, IDS.assetBg)).toContainEqual(expect.objectContaining({ kind: 'editorial-watermark' }));
     expect(JSON.stringify(project)).toBe(before);
     expect(ProjectSchema.parse(JSON.parse(before)).editorialSequences?.[0]?.presentations?.[0]).toEqual(selected);
+  });
+
+  it('only follows bound automatic captions; preserves independent dialogue timing and explicit sequence text', () => {
+    const shots = new ShotService();
+    const first = shots.setDuration(buildProject(), IDS.shot, 1000);
+    const project = shots.create(first, { name: '听者', durationMs: 1200 });
+    const source = ProjectSchema.parse({ ...project, assets: [...project.assets, { kind: 'audio', id: audioId,
+      name: '对白', relativePath: 'assets/line.wav', mimeType: 'audio/wav', durationMs: 1200 }] });
+    const created = new DialogueService().createManyTimed(source, { shotId: IDS.shot, lines: [
+      { speakerType: 'narrator', text: '原声字幕', startMs: 100, endMs: 500, offsetMs: 0,
+        audioAssetId: audioId, audioEndMs: 500, durationMode: 'auto' },
+      { speakerType: 'narrator', text: '独立字幕', startMs: 500, endMs: 900, offsetMs: 400,
+        audioAssetId: audioId, audioEndMs: 800, durationMode: 'manual' },
+    ] });
+    const independent = new DialogueService().createManyTimed(created.project, { shotId: project.shots[1]!.id, lines: [
+      { speakerType: 'narrator', text: '较早听者字幕', startMs: 100, endMs: 400, durationMode: 'manual' },
+      { speakerType: 'narrator', text: '较晚听者字幕', startMs: 450, endMs: 650, durationMode: 'manual' },
+    ] });
+    const legacyOverlap = ProjectSchema.parse({ ...independent.project, shots: independent.project.shots.map((shot, index) =>
+      index === 1 ? { ...shot, dialogues: shot.dialogues.map((line, position) => position === 0 ?
+        { ...line, endMs: 600 } : { ...line, startMs: 200, endMs: 500 }) } : shot) });
+    const edit = saveEditorialSequence(legacyOverlap, { id: seq, name: '声音晚出', occurrences: [
+      { id: id('6'), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, dialogueOffsetMs: 600 },
+      { id: id('7'), shotId: project.shots[1]!.id, sourceInMs: 0, sourceOutMs: 1200 },
+    ] });
+    const view = ProjectSchema.parse({ ...edit, activeEditorialSequenceId: seq });
+    expect(editorialSubtitles(view, seq)).toMatchObject([
+      { text: '独立字幕', startMs: 500, endMs: 900 }, { text: '原声字幕', startMs: 700, endMs: 1100 },
+      { text: '较早听者字幕', startMs: 1100, endMs: 1600 }, { text: '较晚听者字幕', startMs: 1200, endMs: 1500 },
+    ]);
+    expect(sequenceSubtitleCaptions(view, 500)).toMatchObject([{ text: '独立字幕' }]);
+    expect(sequenceSubtitleCaptions(view, 1050)).toMatchObject([{ text: '原声字幕' }]);
+    expect(sequenceSubtitleCaptions(view, 1100)).toMatchObject([{ text: '较早听者字幕' }]);
+    expect(sequenceSubtitleCaptions(view, 1250)).toMatchObject([{ text: '较晚听者字幕' }, { text: '较早听者字幕' }]);
+    const sequence = view.editorialSequences![0]!;
+    const cropped = saveEditorialSequence(view, { ...sequence, occurrences: sequence.occurrences.map((item, index) =>
+      index === 1 ? { ...item, sourceInMs: 300 } : item) });
+    // Crop gives both visible ranges the same start. The existing native
+    // winner still uses the authored clock (later original start), not the longer tail.
+    expect(sequenceSubtitleCaptions(cropped, 1150)).toMatchObject([{ text: '较晚听者字幕' }, { text: '较早听者字幕' }]);
+    const explicit = saveSequenceSubtitles(view, seq, [{ id: id('8'), text: '外加字幕', startMs: 800, endMs: 900 }]);
+    expect(sequenceSubtitleCaptions(explicit, 850)).toMatchObject([{ text: '外加字幕' }]);
+    expect(sequenceSubtitleCaptions(explicit, 1050)).toEqual([]);
   });
 
   it('reports malformed time and inline styles separately without shifting valid cues', () => {

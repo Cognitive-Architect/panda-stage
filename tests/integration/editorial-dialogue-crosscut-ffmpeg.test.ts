@@ -13,7 +13,7 @@ import { selectDialoguePerformanceBySpeakerLayer } from '../../src/domain/select
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
-import { editorialSubtitles } from '../../src/domain/services/EditorialPresentationService';
+import { editorialSubtitles, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -111,15 +111,19 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       expect(clips).toEqual([{ clipId: occurrenceId(sourceOccurrence.id, [], clipId), assetId, role: 'dialogue',
         sourcePath: source, startMs, endMs: startMs + 900, offsetMs: 100, volume: 1 }]);
       expect(editorialSubtitles(view, sequence.id)).toEqual([expect.objectContaining({
-        id: occurrenceId(sourceOccurrence.id, [], lineId), text: word,
+        id: occurrenceId(sourceOccurrence.id, [], lineId), text: word, startMs, endMs: startMs + 900,
       })]);
+      expect(sequenceSubtitleCaptions(view, startMs - 1)).toEqual([]);
+      expect(sequenceSubtitleCaptions(view, startMs)).toMatchObject([{ id: occurrenceId(sourceOccurrence.id, [], lineId), text: word }]);
+      expect(sequenceSubtitleCaptions(view, startMs + 899)).toMatchObject([{ text: word }]);
+      expect(sequenceSubtitleCaptions(view, startMs + 900)).toEqual([]);
       const liveSpeech = (t: number) => {
         const frame = mapProjectTime(view, t);
         return { shot: frame.shot!.id, speaking: selectDialoguePerformanceBySpeakerLayer(view, frame.shot!,
           frame.shotLocalTimeMs, () => true) };
       };
       const speakerStart = sequence.occurrences[0]!.id === sourceOccurrence.id ? 0 : 1000;
-      expect(liveSpeech(speakerStart + 200).speaking.get(identified.layer)?.line.id).toBe(identified.line);
+      expect(liveSpeech(Math.max(speakerStart + 200, startMs)).speaking.get(identified.layer)?.line.id).toBe(identified.line);
       for (const time of cuts) {
         const before = liveSpeech(time - 1), after = liveSpeech(time);
         expect(before.shot).not.toBe(after.shot);

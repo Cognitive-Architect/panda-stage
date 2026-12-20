@@ -9,6 +9,7 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { editorialMixClips } from '../selectors/editorialMix';
+import { crosscutCaptionVisualInputs } from './EditorialPresentationService';
 import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
 
 const interval = (startMs: number, endMs: number) => `${startMs}–${endMs} ms`;
@@ -69,7 +70,13 @@ function inspect(project: Project, sequenceId: string, selection: EditorialVoice
     }
   } else {
     const local = buildDialogueSubtitleCues(resolveCompositionDialogues(view, span.shot)).find(row => row.id === line.id);
-    if (local) {
+    const followed = crosscutCaptionVisualInputs(view)?.find(row => row.followsVoice && row.row.id === cueId);
+    if (followed) {
+      cue = followed.row;
+      if (cue.startMs !== clip.startMs || cue.endMs !== clip.endMs)
+        throw new Error('指定的随声字幕不能完整覆盖这份原声；原剪法未改。');
+      nativeCaption = { revealMs: followed.textClock.revealMs, atSourceOffsetMs: 0, style: followed.style };
+    } else if (local) {
       const localStart = Math.max(local.startMs, span.sourceInMs), localEnd = Math.min(local.endMs, span.sourceOutMs);
       if (localEnd > localStart) {
         const startMs = span.startMs + localStart - span.sourceInMs, endMs = span.startMs + localEnd - span.sourceInMs;

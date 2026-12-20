@@ -65,12 +65,17 @@ it('guards one named native voice and subtitle during picture edits, without cha
     expect(call(shifted, selection)).toMatchObject({ ok: false, message: expect.stringContaining('作品时间：1100–1900 ms → 1000–1800 ms') });
     expect(call([lead, source, tail, { ...source, id: randomUUID(), dialogueOffsetMs: -1800 }], selection))
       .toMatchObject({ ok: false, message: expect.stringContaining('作品 1700–1900 ms的同一录音样本会重复混入') });
-    expect(call(soundOnlyCompensated, selection)).toMatchObject({ ok: false, message: expect.stringContaining('指定字幕（1300–2100 ms → 1200–2000 ms）') });
     const faded = [lead, source, { ...tail, transitionIn: { kind: 'fade' as const, durationMs: 500 } }];
     const originally = adopted.project.editorialSequences![0]!;
     const justFade = ProjectSchema.parse({ ...adopted.project, editorialSequences: [{ ...originally, occurrences: faded }] });
     expect(editorialMixClips(justFade)).toEqual(editorialMixClips(adopted.project));
     expect(call(faded, selection)).toMatchObject({ ok: false, message: expect.stringContaining('原生字幕 1300–2100 ms 进入转场') });
+    const distantRate = [lead, source, { ...tail, sourceOutMs: 1200, rate: 1.5 }];
+    const distantView = ProjectSchema.parse({ ...adopted.project,
+      editorialSequences: [{ ...originally, occurrences: distantRate }] });
+    expect(editorialMixClips(distantView)).toEqual(editorialMixClips(adopted.project));
+    expect(call(distantRate, selection)).toMatchObject({ ok: false,
+      message: expect.stringContaining('指定字幕（1100–1900 ms → 1300–2100 ms）') });
     expect(call(recut, { ...selection, clipId: randomUUID() })).toMatchObject({ ok: false, message: expect.stringContaining('独占') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
@@ -79,7 +84,7 @@ it('guards one named native voice and subtitle during picture edits, without cha
       startMs: 1100, endMs: 1900, sourceStartMs: 100, sourceEndMs: 900,
       speaker: { kind: 'character', characterId: IDS.character, layerId: IDS.layerChar } };
     expect(call(recut, selection)).toMatchObject({ ok: true, data: { changed: true, preservedVoice: { ...proof,
-      subtitle: { origin: 'native-dialogue', startMs: 1300, endMs: 2100 } } } });
+      subtitle: { origin: 'native-dialogue', startMs: 1100, endMs: 1900 } } } });
     expect(editor.getSnapshot()!.project.shots).toEqual(adopted.project.shots);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(editor.undo()).toBe(true);
@@ -88,6 +93,14 @@ it('guards one named native voice and subtitle during picture edits, without cha
     await projects.save(root, editor.getSnapshot()!.project);
     const reopened = (await new ProjectService().openReadOnly(root)).project;
     expect(editorialMixClips(reopened)).toMatchObject([{ assetId, startMs: 1100, endMs: 1900, offsetMs: 100 }]);
+    const compensatedAfterReopen = [lead, source, { ...tail, sourceOutMs: 700 }];
+    compensatedAfterReopen[0] = { ...compensatedAfterReopen[0]!, sourceOutMs: 900 };
+    compensatedAfterReopen[1] = { ...compensatedAfterReopen[1]!, dialogueOffsetMs: -100 };
+    editor.open(root, reopened);
+    expect(call(compensatedAfterReopen, selection)).toMatchObject({ ok: true, data: { changed: true,
+      preservedVoice: { ...proof, subtitle: { origin: 'native-dialogue', startMs: 1100, endMs: 1900 } },
+    } });
+    expect(editor.getSnapshot()!.project.shots).toEqual(reopened.shots);
 
     const subtitleCueId = randomUUID();
     const withNamed = ProjectSchema.parse({ ...reopened, editorialSequences: reopened.editorialSequences?.map(sequence => ({

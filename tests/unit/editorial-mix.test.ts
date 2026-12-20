@@ -99,5 +99,16 @@ describe('editorial sound buses', () => {
     const changed = ProjectSchema.parse({ ...original, shots: original.shots.map((shot, index) => !index ? shot :
       { ...shot, dialogues: shot.dialogues.map(line => ({ ...line, text: '新字幕。' })) }) });
     expect(make(changed)).not.toEqual(make(original));
+    const hardCuts = saveEditorialSequence(original, { ...sequence,
+      occurrences: sequence.occurrences.map(row => ({ ...row, transitionIn: undefined })) });
+    const movedVoice = saveEditorialSequence(hardCuts, { ...hardCuts.editorialSequences![0]!,
+      occurrences: hardCuts.editorialSequences![0]!.occurrences.map((row, index) => index ? row : { ...row, dialogueOffsetMs: 450 }) });
+    const musicOnly = saveEditorialSequence(hardCuts, { ...hardCuts.editorialSequences![0]!, audioMix: sequence.audioMix &&
+      { ...sequence.audioMix, buses: { music: { gain: 0.3 } } } });
+    const mutedVoice = saveEditorialSequence(hardCuts, { ...hardCuts.editorialSequences![0]!, audioMix: sequence.audioMix &&
+      { ...sequence.audioMix, buses: { dialogue: { gain: 1, mute: true } } } });
+    expect(make(movedVoice)).not.toEqual(make(hardCuts));
+    expect(make(musicOnly)).toEqual(make(hardCuts));
+    expect(make(mutedVoice)).not.toEqual(make(hardCuts));
   });
 });
