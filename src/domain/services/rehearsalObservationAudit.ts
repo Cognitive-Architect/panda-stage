@@ -196,18 +196,20 @@ export function auditBoneLocation(project: Project, shot: Shot, locator: Rehears
 
 export const auditNoteSourceKey = (frame: number, source: AuthoredReviewSource, layerId?: string) => JSON.stringify([frame, source.kind, source.id, layerId]);
 
+export function auditSourceActiveAt(row: { startMs: number; endMs: number }, timeMs: number) {
+  return row.startMs === row.endMs ? timeMs === row.startMs : row.startMs <= timeMs && timeMs < row.endMs;
+}
+
 /** Source locations are exact candidate-native objects, never selected by
  * display names or a nearest position. Zero-length markers are exact points. */
 export function matchesAuditNoteSource(shot: Shot, timeMs: number, source: AuthoredReviewSource, layerId?: string): boolean {
   if (timeMs >= shot.durationMs || layerId && !shot.layers.some(row => row.id === layerId)) return false;
-  const active = (row: { startMs: number; endMs: number }) =>
-    row.startMs === row.endMs ? timeMs === row.startMs : row.startMs <= timeMs && timeMs < row.endMs;
   switch (source.kind) {
-    case 'dialogue': return shot.dialogues.some(row => row.id === source.id && active(row) &&
+    case 'dialogue': return shot.dialogues.some(row => row.id === source.id && auditSourceActiveAt(row, timeMs) &&
       (!layerId || row.speakerLayerId === layerId));
-    case 'audio-clip': return shot.audioClips.some(row => row.id === source.id && active(row) &&
+    case 'audio-clip': return shot.audioClips.some(row => row.id === source.id && auditSourceActiveAt(row, timeMs) &&
       (!layerId || shot.effectCues?.some(cue => cue.audioClipIds.includes(row.id) && cue.sourceLayerId === layerId)));
-    case 'timeline-event': return shot.timelineEvents.some(row => row.id === source.id && active(row) &&
+    case 'timeline-event': return shot.timelineEvents.some(row => row.id === source.id && auditSourceActiveAt(row, timeMs) &&
       (!layerId || row.layerId === layerId));
     case 'marker': return !!shot.timelineMarkers?.some(row => row.id === source.id && row.timeMs === timeMs &&
       (!layerId || row.footContact?.layerId === layerId));

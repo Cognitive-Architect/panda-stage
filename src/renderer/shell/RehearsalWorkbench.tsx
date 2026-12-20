@@ -1,7 +1,7 @@
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -183,7 +183,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const workingClock = workingSequence && currentProject ? editorialClock(currentProject) : undefined;
   const editorialObservation = workingSequence && currentProject && workingClock?.spans.some(span => span.shot.id === shot.id)
     ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
-      reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id) }
+      reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id),
+      reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
+        editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
 
   const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));

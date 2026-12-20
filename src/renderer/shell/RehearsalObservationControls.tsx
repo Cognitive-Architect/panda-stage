@@ -1,3 +1,4 @@
+import type { editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -60,6 +61,9 @@ const PriorityPreview = z.object({
     id: z.uuid(), label: z.string(), pngBase64: z.string(),
   })).min(1).max(5),
 });
+
+const REVIEW_PAGE_SIZE = 50;
+const auditSourceOption = (source: AuthoredReviewSource) => source.kind + ':' + source.id;
 
 const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
@@ -128,7 +132,8 @@ export interface RehearsalObservationControlsProps {
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
   editorialObservation?: { id: string; label: string; frameCount: number;
-    reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[] };
+    reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[];
+    reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets> };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
@@ -160,16 +165,27 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
+  const [cluePage, setCluePage] = useState(0);
   const clueAppearance = clueSelection || undefined;
-  const clueNative = auditSources?.find(row => row.kind + ':' + row.id === clueSource);
+  const requestedClueFrame = clueFrame.trim() ? Number(clueFrame) : NaN;
+  const frameInAppearance = clueAppearance && Number.isSafeInteger(requestedClueFrame) &&
+    requestedClueFrame >= clueAppearance.first && requestedClueFrame <= clueAppearance.last;
+  const clueTargets = frameInAppearance && clueAppearance && editorial?.reviewTargets?.(
+    clueAppearance.id, requestedClueFrame, clueAppearance.takeId ?? null, clueLayer || undefined);
+  const clueSources = clueTargets ? clueTargets.sources : [];
+  const clueNative = clueSources.find(row => auditSourceOption(row) === clueSource);
+  const maxCluePage = Math.max(0, Math.ceil(clueSources.length / REVIEW_PAGE_SIZE) - 1);
+  const visibleCluePage = Math.min(cluePage, maxCluePage);
+  const clueOptions = clueSources.slice(visibleCluePage * REVIEW_PAGE_SIZE, (visibleCluePage + 1) * REVIEW_PAGE_SIZE);
+  if (clueNative && !clueOptions.includes(clueNative)) clueOptions.unshift(clueNative);
   const clue = EditorialReviewClueSchema.safeParse({
-    occurrenceId: clueOccurrence, frame: clueFrame.trim() ? Number(clueFrame) : NaN, category: clueCategory,
+    occurrenceId: clueOccurrence, frame: requestedClueFrame, category: clueCategory,
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
     technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
-  const clueValid = clue.success && clueAppearance && clue.data.frame >= clueAppearance.first && clue.data.frame <= clueAppearance.last &&
-    (!clueSource || clueNative) && (!clueLayer || auditLayers?.some(row => row.id === clueLayer));
+  const clueValid = clue.success && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
+    (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
   const sequenceRange = editorialDraft?.sequenceId === editorial?.id && editorialDraft
     ? editorialDraft : { first: '0', last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, 23))) };
   const firstInSequence = Number(sequenceRange.first), lastInSequence = Number(sequenceRange.last);
@@ -587,22 +603,36 @@ export function RehearsalObservationControls({
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
             setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
-            setClueAirborne(false);
+            setClueLayer(''); setClueSource(''); setClueAirborne(false); setCluePage(0);
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
           <label>疑点序列帧 <input type="number" min={clueAppearance?.first} max={clueAppearance?.last} value={clueFrame}
-            onChange={event => setClueFrame(event.target.value)} disabled={busy || !clueAppearance} /></label>
+            onChange={event => {
+              setClueFrame(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+            }} disabled={busy || !clueAppearance} /></label>
           <label>核对层次 <select value={clueCategory} onChange={event => {
             const category = event.target.value;
             if (category === 'binding' || category === 'timing' || category === 'composition') setClueCategory(category);
           }} disabled={busy}><option value="binding">编辑目标与绑定</option><option value="timing">段落接触与时序</option>
             <option value="composition">实播构图与遮挡</option></select></label>
-          {!!auditLayers?.length && <label>疑点对象 <select value={clueLayer} onChange={event => { setClueLayer(event.target.value); setClueAirborne(false); }} disabled={busy}>
-            <option value="">不指定图层</option>{auditLayers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
-          {!!auditSources?.length && <label>疑点原生事件 <select value={clueSource} onChange={event => { setClueSource(event.target.value); setClueAirborne(false); }} disabled={busy}>
-            <option value="">只核定位</option>{auditSources.map(row => <option key={row.kind + ':' + row.id} value={row.kind + ':' + row.id}>
+          {clueTargets && <p>本次出镜源时刻：{clueTargets.sourceTimeMs} ms。</p>}
+          {clueTargets && !!clueTargets.layers.length && <label>疑点对象 <select value={clueLayer} onChange={event => {
+            setClueLayer(event.target.value); setClueSource(''); setClueAirborne(false); setCluePage(0);
+          }} disabled={busy}>
+            <option value="">不指定图层</option>{clueTargets.layers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
+          {clueOptions.length > 0 && <label>疑点原生事件 <select value={clueSource} onChange={event => {
+            setClueSource(event.target.value); setClueAirborne(false);
+          }} disabled={busy}>
+            <option value="">只核定位</option>{clueOptions.map(row => <option key={auditSourceOption(row)} value={auditSourceOption(row)}>
               {row.label}</option>)}</select></label>}
+          {maxCluePage > 0 && <div>
+            <Button variant="secondary" disabled={busy || visibleCluePage === 0}
+              onClick={() => setCluePage(visibleCluePage - 1)}>上一页事件</Button>
+            <span> {visibleCluePage + 1} / {maxCluePage + 1} </span>
+            <Button variant="secondary" disabled={busy || visibleCluePage === maxCluePage}
+              onClick={() => setCluePage(visibleCluePage + 1)}>下一页事件</Button>
+          </div>}
           {clueLayer && clueNative?.kind === 'timeline-event' && <label><input type="checkbox" checked={clueAirborne}
             onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>

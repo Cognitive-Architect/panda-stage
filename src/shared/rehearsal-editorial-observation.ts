@@ -5,8 +5,8 @@ import { animationTargetIdentity } from '../domain/models/animationCore';
 import type { directorRootKeyLocator } from './desktop-automation-director-api';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { mapProjectTime } from '../domain/selectors/projectTime';
-import { matchesAuditNoteSource } from '../domain/services/rehearsalObservationAudit';
-import type { EditorialReviewClue } from './rehearsal-observation-audit';
+import { auditSourceActiveAt, matchesAuditNoteSource } from '../domain/services/rehearsalObservationAudit';
+import type { AuthoredReviewSource, EditorialReviewClue } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
 
 export function rehearsalEditorialObservation(project: Project, sequenceId: string, startFrame: number, endFrame: number) {
@@ -36,14 +36,43 @@ export function editorialReviewOccurrences(audition: Project, shotId: string) {
 
 // Solve on the same integer export grid as the rendered picture. A repeat of
 // the same Shot (or an outgoing transition contribution) is not this location.
-export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
-  const timeMs = exportFrameTimeMs(clue.frame, audition.fps);
+function editorialReviewFrame(audition: Project, shotId: string, occurrenceId: string, frame: number) {
+  const timeMs = exportFrameTimeMs(frame, audition.fps);
   const mapped = mapProjectTime(audition, timeMs);
   const shot = mapped.shot;
   const span = mapped.shotIndex === null ? undefined : editorialClock(audition).spans[mapped.shotIndex];
-  if (timeMs >= mapped.totalDurationMs || !shot || shot.id !== shotId || mapped.occurrenceId !== clue.occurrenceId ||
+  if (timeMs >= mapped.totalDurationMs || !shot || shot.id !== shotId || mapped.occurrenceId !== occurrenceId ||
       span?.occurrence?.exchange?.gap) return;
-  const sourceTimeMs = mapped.shotLocalTimeMs;
+  return { timeMs, sourceTimeMs: mapped.shotLocalTimeMs, shot, span, transition: mapped.transition };
+}
+
+/** Workbench options come from the current primary picture's actual take. */
+export function editorialReviewTargets(audition: Project, shotId: string, occurrenceId: string, frame: number, takeId: string | null, layerId?: string) {
+  const sample = editorialReviewFrame(audition, shotId, occurrenceId, frame);
+  if (!sample || (sample.span?.occurrence?.takeId ?? null) !== takeId ||
+      takeId && !audition.shotTakes?.some(set => set.shotId === shotId && set.takes.some(take => take.id === takeId))) return;
+  const { shot, sourceTimeMs } = sample;
+  const layers = shot.layers.map(layer => ({ id: layer.id, label: layer.name }));
+  const byLayer = new Map(layers.map(row => [row.id, row.label]));
+  const namedAudio = layerId ? new Set(shot.effectCues?.filter(cue => cue.sourceLayerId === layerId).flatMap(cue => cue.audioClipIds)) : undefined;
+  const sources: (AuthoredReviewSource & { label: string })[] = [
+    ...shot.dialogues.filter(row => (!layerId || row.speakerLayerId === layerId) && auditSourceActiveAt(row, sourceTimeMs))
+      .map(row => ({ kind: 'dialogue' as const, id: row.id, label: '对白 · ' + row.text.slice(0, 45) })),
+    ...shot.audioClips.filter(row => (!namedAudio || namedAudio.has(row.id)) && auditSourceActiveAt(row, sourceTimeMs))
+      .map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),
+    ...shot.timelineEvents.filter(row => (!layerId || row.layerId === layerId) && auditSourceActiveAt(row, sourceTimeMs))
+      .map(row => ({ kind: 'timeline-event' as const, id: row.id,
+        label: row.type + ' · ' + (byLayer.get(row.layerId) ?? '') + ' · ' + row.startMs + ' ms' })),
+    ...(shot.timelineMarkers ?? []).filter(row => (!layerId || row.footContact?.layerId === layerId) && row.timeMs === sourceTimeMs)
+      .map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
+  ];
+  return { layers, sources, sourceTimeMs };
+}
+
+export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
+  const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
+  if (!sample) return;
+  const { timeMs, sourceTimeMs, shot, span, transition } = sample;
   const hasTarget = (!clue.layerId || shot.layers.some(layer => layer.id === clue.layerId)) &&
     (!clue.source || matchesAuditNoteSource(shot, sourceTimeMs, clue.source, clue.layerId));
   const declaration = clue.technique;
@@ -53,7 +82,7 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
     const actor = shot.layers.find(row => row.id === clue.layerId && row.source.kind === 'character');
     const event = clue.source?.kind === 'timeline-event' && shot.timelineEvents.find(row =>
       row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
-    if (!event || mapped.transition) return unavailable;
+    if (!event || transition) return unavailable;
     const sourceStartMs = event.startMs + (declaration.startOffsetMs ?? 0);
     const sourceEndMs = declaration.endOffsetMs === undefined ? event.endMs : event.startMs + declaration.endOffsetMs;
     if (sourceEndMs <= sourceStartMs || sourceEndMs > event.endMs) return unavailable;

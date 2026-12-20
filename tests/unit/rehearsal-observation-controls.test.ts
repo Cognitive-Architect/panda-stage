@@ -4,6 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
+import { ProjectSchema } from '../../src/domain/models/project';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets } from '../../src/shared/rehearsal-editorial-observation';
+import { buildProject } from './domain/testProject';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 
 const preload = vi.hoisted(() => ({
@@ -799,6 +803,94 @@ it('submits the selected sequence frames independently of Shot-local playback', 
     });
     await act(async () => jump.click());
     expect(jumpToEditorialClue).toHaveBeenLastCalledWith(editorialSequenceId, clue, 5, newerTake);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('offers the selected take’s exact event at the output sample beyond the first page', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const source = buildProject(), shot = source.shots[0]!, layerId = shot.layers[0]!.id;
+  const id = () => crypto.randomUUID();
+  const event = (startMs: number) => ({ id: id(), layerId, type: 'visibility' as const, startMs, endMs: startMs, visible: true });
+  const original = event(125), alternate = Array.from({ length: 51 }, () => event(167));
+  const activeId = id(), takeId = id(), sequenceId = id(), firstId = id(), secondId = id();
+  const baseline = { ...shot, timelineEvents: [original] };
+  // Last occurrence begins at 500 ms and is sampled at 541 ms. Its 1.5×
+  // advance from 105 ms places that sample at authored source 167 ms.
+  const project = ProjectSchema.parse({ ...source, shots: [baseline], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '备选对照', occurrences: [
+      { id: firstId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+      { id: secondId, shotId: shot.id, sourceInMs: 105, sourceOutMs: 605, rate: 1.5, takeId },
+    ] }],
+    shotTakes: [{ shotId: shot.id, activeId, takes: [
+      { id: activeId, name: '原版', overrides: [] },
+      { id: takeId, name: '备选', overrides: shotTakeOverrides(baseline, { ...baseline, timelineEvents: alternate }) },
+    ] }],
+  });
+  const setId = id(), candidateId = id();
+  const jump = vi.fn();
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 1, status: 'partial', playbackAvailable: false, candidates: [] },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId: shot.id, revision: 1, session: { sessionId: id(), projectId: project.id, instanceId: 1 },
+      candidates: [{ id: candidateId, label: '冻结候选' }], currentFrame: 0, frameCount: 12, output: { width: 320, height: 240 },
+      auditSources: [{ kind: 'timeline-event', id: original.id, label: '原镜事件' }],
+      editorialObservation: { id: sequenceId, label: '备选对照', frameCount: 20,
+        reviewOccurrences: editorialReviewOccurrences(project, shot.id),
+        reviewTargets: (occurrenceId, frame, take, layer) => editorialReviewTargets(project, shot.id, occurrenceId, frame, take, layer) },
+      submit, jumpToEditorialClue: jump,
+    })));
+    const panel = [...host.querySelectorAll('details')].find(row => row.querySelector('summary')?.textContent === '指定出镜疑点')!;
+    const field = <T extends Element>(name: string, tag: string) => [...panel.querySelectorAll('label')]
+      .find(row => row.textContent?.startsWith(name))?.querySelector<T>(tag);
+    const choose = (name: string, value: string) => {
+      const select = field<HTMLSelectElement>(name, 'select')!;
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const type = (name: string, value: string) => {
+      const input = field<HTMLInputElement>(name, 'input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const button = (label: string) => [...panel.querySelectorAll('button')].find(row => row.textContent === label)!;
+    const options = () => [...(field<HTMLSelectElement>('疑点原生事件', 'select')?.options ?? [])].map(row => row.value);
+    await act(async () => choose('疑点出镜', firstId));
+    await act(async () => type('疑点序列帧', '3'));
+    expect(options()).toEqual(['', 'timeline-event:' + original.id]);
+    await act(async () => choose('疑点出镜', secondId));
+    await act(async () => type('疑点序列帧', '13'));
+    expect(panel.textContent).toContain('167 ms');
+    expect(options()).toHaveLength(51); // Empty choice + 50 native events.
+    expect(options()).not.toContain('timeline-event:' + original.id);
+    await act(async () => button('下一页事件').click());
+    expect(options()).toEqual(['', 'timeline-event:' + alternate[50]!.id]);
+    await act(async () => {
+      choose('疑点原生事件', 'timeline-event:' + alternate[50]!.id);
+      type('预期', '找到备选原生事件');
+      type('疑点记录', '第二次出镜');
+    });
+    await act(async () => button('在当前序列定位疑点').click());
+    const clue = jump.mock.calls[0]![1];
+    expect(clue.source).toEqual({ kind: 'timeline-event', id: alternate[50]!.id });
+    expect(jump).toHaveBeenCalledWith(sequenceId, clue, 1, takeId);
+    expect(editorialReviewPosition(project, shot.id, clue)).toMatchObject({ authored: 'matched',
+      position: { takeId, occurrenceId: secondId, sourceTimeMs: 167 } });
+    await act(async () => button('定位疑点并比较邻帧').click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, startFrame: 12, endFrame: 14, editorialReview: clue },
+    }));
+    await act(async () => choose('疑点出镜', firstId));
+    expect(options()).not.toContain('timeline-event:' + alternate[50]!.id);
+    expect(editorialReviewTargets({ ...project, shotTakes: [] }, shot.id, secondId, 13, takeId)).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
     host.remove();
