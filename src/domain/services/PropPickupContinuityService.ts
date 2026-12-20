@@ -3,14 +3,16 @@ import { contactHandBones } from '../character-semantic-slots';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { Layer } from '../models/layer';
-import type { Project } from '../models/project';
-import type { PropPickupContinuity } from '../models/propPickupContinuity';
+import { ProjectSchema, type Project } from '../models/project';
+import { PropPickupComparisonSchema, type PropPickupComparison, type PropPickupContinuity } from '../models/propPickupContinuity';
 import type { Shot } from '../models/shot';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
+import { planAuthoredPropTailHold } from './PropHandoffService';
+import { shotTakeOverrides } from './RehearsalChanges';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 
 type Hand = PropPickupContinuity['incomingHand'];
@@ -59,7 +61,7 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   const candidate = (reason: string) => ({ status: 'candidate-only' as const, reason, ...detail });
   if (left.rate !== 1 || right.rate !== 1 || left.reverse || right.reverse || left.sourceInMs !== 0 ||
     left.sourceOutMs !== left.shot.durationMs || right.sourceInMs !== 0 || right.transitionMs || left.endMs !== right.startMs ||
-    left.occurrence?.takeId || right.occurrence?.takeId || left.occurrence?.rehearsalDraft || right.occurrence?.rehearsalDraft || left.shot.sharedSceneLink || right.shot.sharedSceneLink) {
+    left.occurrence?.exchange?.gap || right.occurrence?.exchange?.gap || left.occurrence?.takeId || right.occurrence?.takeId || left.occurrence?.rehearsalDraft || right.occurrence?.rehearsalDraft || left.shot.sharedSceneLink || right.shot.sharedSceneLink) {
     return candidate('选段、变速、独立表演版本、共享场景或重叠切点需要逐镜核对。');
   }
   const before = left.shot.layers.find(row => row.id === input.outgoingPropId);
@@ -181,4 +183,57 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   }
   return { status: 'missing-pickup' as const, ...detail, outcome, assetId: asset.id, landingMs, incomingHeld, evidence,
     suggestedOrder: ['保留漏接与落地', '再补捡起', '转身及视线过渡需另外试演'] };
+}
+
+/** A transient take on only the requested occurrence, using an existing native reach. */
+export function planPropPickupComparison(project: Project, raw: PropPickupComparison) {
+  const input = PropPickupComparisonSchema.parse(raw);
+  const proof = inspectPropPickupContinuity(project, input);
+  if (proof.status !== 'missing-pickup') return { receipt: proof };
+  const original = editorialView(project, input.sequenceId);
+  const outgoing = project.shots.find(row => row.id === proof.outgoing.shotId)!;
+  const span = editorialClock(original).spans.find(row => row.occurrence?.id === proof.outgoing.occurrenceId)!;
+  const actor = outgoing.layers.find(row => row.id === input.outgoingHand.actorLayerId);
+  const blocked = (reason: string) => ({ receipt: { ...proof, status: 'candidate-only' as const, reason } });
+  if (!actor || actor.source.kind !== 'character' || actor.source.characterId !== proof.incomingHeld.characterId ||
+      input.outgoingHand.handBoneId !== input.incomingHand.handBoneId) {
+    return blocked('请选择前镜同一人物同一真手骨及确切握点；不猜测新的交接。');
+  }
+
+  if (outgoing.layers.some(row => row.id !== input.outgoingPropId &&
+      (row.parentLayerId === input.outgoingPropId || row.parentKeys?.some(key => key.parentLayerId === input.outgoingPropId)))) {
+    return blocked('所选道具还带动其他图层，不能以单独补拍改变它们。');
+  }
+
+  let hold: ReturnType<typeof planAuthoredPropTailHold>;
+  try {
+    hold = planAuthoredPropTailHold(project, outgoing.id, {
+      propId: input.outgoingPropId, receiverId: actor.id, handId: input.outgoingHand.handBoneId,
+      markId: input.outgoingHand.gripMarkId, frame: input.pickupFrame,
+    });
+  } catch (error) {
+    return blocked(error instanceof Error ? '已有原生拾取姿势尚不可用：' + error.message : '已有原生拾取姿势尚不可用。');
+  }
+  const compared = inspectPropPickupContinuity(hold.project, input);
+  if (compared.status !== 'already-authored' || compared.outcome.outcome !== proof.outcome.outcome ||
+      compared.landingMs !== proof.landingMs || compared.cutMs !== proof.cutMs) {
+    return blocked('未能同时保住漏接落地、已有拾起抬升和原切点；不生成试演。');
+  }
+
+  const authored = hold.project.shots.find(row => row.id === outgoing.id)!;
+  const priorTakes = project.shotTakes ?? [];
+  const prior = priorTakes.find(row => row.shotId === outgoing.id);
+  const originalId = prior?.activeId ?? crypto.randomUUID(), takeId = crypto.randomUUID();
+  const savedTakes = prior?.takes ?? [{ id: originalId, name: '原版', overrides: [] }];
+  const name = `临时拾取对照 ${takeId}`;
+  const set = { shotId: outgoing.id, activeId: originalId,
+    takes: [...savedTakes, { id: takeId, name, overrides: shotTakeOverrides(outgoing, authored) }] };
+  const candidate = ProjectSchema.parse({ ...original, shotTakes: [...priorTakes.filter(row => row !== prior), set],
+    editorialSequences: original.editorialSequences?.map(sequence => sequence.id !== input.sequenceId ? sequence : ({
+      ...sequence, occurrences: sequence.occurrences.map(row => row.id !== input.outgoingOccurrenceId ? row : ({ ...row, takeId })),
+    })) });
+  return { original, candidate, startTimeMs: span.startMs + proof.evidence.approach[0]!.timeMs,
+    receipt: { ...proof, status: 'pickup-comparison' as const, pickupAtMs: compared.pickupAtMs,
+      heldUntilFrame: hold.releaseFrame, maxSampledHoldGapPx: hold.maxHoldGapPx, transientTakeId: takeId,
+      nativeModelOnly: true, applied: false, sourceShotUnchanged: true } };
 }

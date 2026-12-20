@@ -11,3 +11,10 @@ export const PropPickupContinuitySchema = z.strictObject({
   outgoingHand: z.strictObject({ actorLayerId: IdSchema, handBoneId: IdSchema, gripMarkId: IdSchema }).optional(),
 });
 export type PropPickupContinuity = z.infer<typeof PropPickupContinuitySchema>;
+
+
+export const PropPickupComparisonSchema = PropPickupContinuitySchema.extend({
+  outgoingHand: PropPickupContinuitySchema.shape.incomingHand,
+  pickupFrame: z.int().min(3).max(86_400),
+}).refine(input => input.pickupFrame > input.landingFrame, 'The authored pickup must follow the missed landing.');
+export type PropPickupComparison = z.infer<typeof PropPickupComparisonSchema>;

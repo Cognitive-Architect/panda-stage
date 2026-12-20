@@ -2,7 +2,7 @@ import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
-import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
+import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
@@ -1083,6 +1083,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
+      if (action.kind === 'pickup.compare') {
+        const plan = planPropPickupComparison(project, action.input);
+        if (!('candidate' in plan) || !plan.candidate) return outcome(current.revision, plan.receipt);
+        const view = action.preview === 'proposal' ? plan.candidate : action.preview === 'original' ? plan.original : undefined;
+        return outcome(current.revision, { ...plan.receipt, previewed: !!view &&
+          previewDraft(view, plan.receipt.outgoing.shotId, 'project',
+            { width: view.width, height: view.height, fit: 'contain', startTimeMs: plan.startTimeMs, readOnlySource: project }) });
+      }
       if (action.kind === 'inspect') return outcome(current.revision, {
         activeId: project.activeEditorialSequenceId, sequences: action.sequenceId
           ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],

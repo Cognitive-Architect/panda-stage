@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { characterEndEffectorLayerStageMatrix } from '../../src/domain/character-end-effector-lock';
@@ -11,6 +11,8 @@ import { ProjectSchema, type Project } from '../../src/domain/models/project';
 import type { Layer } from '../../src/domain/models/layer';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -136,6 +138,73 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     const already = layers.setParentKey(reach, left.id, prop.id, pickup, actor.id, target);
     expect(run(already)).toMatchObject({ ok: true, data: { status: 'already-authored', pickupAtMs: pickup,
       pickupEvidence: { basis: 'authored-attachment-and-lift-endpoints', continuousGripVerified: false } } });
+    const repeated = randomUUID();
+    const authoredReach = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
+      { timeMs: frameTimeMs(16), point: { x: actor.x, y: actor.y } },
+      { timeMs: pickup, point: { x: actor.x + ground.x - startWrist.x, y: actor.y + ground.y - startWrist.y } },
+      { timeMs: lift, point: { x: actor.x, y: actor.y } },
+    ], false);
+    const reusedSource = ProjectSchema.parse({ ...authoredReach, editorialSequences: [{ ...authoredReach.editorialSequences![0],
+      occurrences: [...frames, { ...frames[0], id: repeated }] }] });
+    const runCompare = (project: Project, preview?: 'original' | 'proposal', expectedOffset = 0) => {
+      editor.open(root, project);
+      const before = editor.getSnapshot()!;
+      const sessionId = randomUUID();
+      const show = vi.fn<Parameters<typeof executeDesktopAutomation>[1]>(() => true);
+      const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+        command: { name: 'editorial.sequence', session: { projectId: project.id, sessionId, instanceId: editor.getProjectInstanceId() },
+          action: { kind: 'pickup.compare', expectedRevision: before.revision + expectedOffset,
+            input: { ...input, pickupFrame: 17 }, preview } },
+      }), show);
+      expect(editor.getSnapshot()).toBe(before);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+      if (show.mock.calls.length) expect(show.mock.calls[0]?.[3]?.readOnlySource).toBe(before.project);
+      return { result, show };
+    };
+    const baselineComparison = runCompare(reusedSource, 'original');
+    expect(baselineComparison.result).toMatchObject({ ok: true, data: {
+      status: 'pickup-comparison', changed: false, applied: false, landingMs: frameTimeMs(14), pickupAtMs: pickup,
+      cutMs: 1000, outcome: { outcome: 'miss' }, previewed: true,
+    } });
+    const basePreview = baselineComparison.show.mock.calls[0]!;
+    expect(basePreview[3]).toMatchObject({ startTimeMs: frameTimeMs(12) });
+    expect(editorialClock(basePreview[0]).spans.map(span => span.occurrence?.takeId)).toEqual([undefined, undefined, undefined]);
+
+    const trial = runCompare(reusedSource, 'proposal');
+    expect(trial.result).toMatchObject({ ok: true, data: { status: 'pickup-comparison', changed: false,
+      previewed: true, sourceShotUnchanged: true, nativeModelOnly: true } });
+    const proposal = trial.show.mock.calls[0]!;
+    expect(proposal.slice(1, 3)).toEqual([left.id, 'project']);
+    expect(proposal[3]).toMatchObject({ startTimeMs: frameTimeMs(12) });
+    const transient = proposal[0];
+    expect(transient.shots).toEqual(reusedSource.shots);
+    expect(transient.genesisScriptSources).toEqual(reusedSource.genesisScriptSources);
+    const clock = editorialClock(transient);
+    expect(clock.spans.map(span => [span.occurrence?.id, span.startMs, span.endMs])).toEqual([
+      [outgoingOccurrenceId, 0, 1000], [incomingOccurrenceId, 1000, 2000], [repeated, 2000, 3000],
+    ]);
+    const held = clock.spans[0]!.shot.layers.find(row => row.id === prop.id)!;
+    expect(resolveLayerParentBindingAtTime(held, frameTimeMs(14)).parentLayerId).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(held, pickup).parentLayerId).toBe(actor.id);
+    expect(resolveLayerParentBindingAtTime(held, 999).parentLayerId).toBe(actor.id);
+    expect(clock.spans[1]!.shot).toEqual(reusedSource.shots[1]);
+    expect(clock.spans[2]!.shot).toEqual(reusedSource.shots[0]);
+
+    const noPlayback = runCompare(reusedSource);
+    expect(noPlayback.result).toMatchObject({ ok: true, data: { status: 'pickup-comparison', previewed: false } });
+    expect(noPlayback.show).not.toHaveBeenCalled();
+    const stale = runCompare(reusedSource, 'proposal', 1);
+    expect(stale.result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(stale.show).not.toHaveBeenCalled();
+    for (const blockedProject of [reopened, cutLocked]) {
+      const blocked = runCompare(blockedProject, 'proposal');
+      expect(blocked.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
+      expect(blocked.show).not.toHaveBeenCalled();
+    }
+    const previouslyPicked = runCompare(already, 'proposal');
+    expect(previouslyPicked.result).toMatchObject({ ok: true, data: { status: 'already-authored' } });
+    expect(previouslyPicked.show).not.toHaveBeenCalled();
     expect(await readFile(path.join(root, 'project.json'))).toEqual(file);
   } finally {
     editor.clear();

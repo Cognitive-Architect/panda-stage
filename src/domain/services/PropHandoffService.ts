@@ -543,6 +543,18 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
 
 /** Add only native grip ownership to an existing flight; never pull either hand or prop into place. */
 export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch) {
+  return planNativeAlignedGrip(project, shotId, raw, false);
+}
+
+/** Candidate-only tail hold for a previously authored reach after a proved landing. */
+export function planAuthoredPropTailHold(project: Project, shotId: string, raw: Omit<AuthoredPropCatch, 'releaseFrame'>) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot) throw new Error('未找到指定落地镜头。');
+  const finalFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs, project.fps), project.fps);
+  return planNativeAlignedGrip(project, shotId, { ...raw, releaseFrame: finalFrame }, true);
+}
+
+function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPropCatch, holdThroughTail: boolean) {
   const input = AuthoredPropCatchSchema.parse(raw);
   assertShotEditable(project, shotId);
   const shot = project.shots.find(row => row.id === shotId);
@@ -560,7 +572,7 @@ export function planAuthoredPropCatch(project: Project, shotId: string, raw: Aut
   const previousMs = frameTimeMs(input.frame - 1);
   if (resolveLayerParentBindingAtTime(prop, previousMs).parentLayerId ||
       resolveLayerParentBindingAtTime(prop, startMs).parentLayerId ||
-      prop.parentKeys?.some(key => key.timeMs >= startMs && key.timeMs <= releaseMs)) {
+      prop.parentKeys?.some(key => key.timeMs >= startMs && (holdThroughTail || key.timeMs <= releaseMs))) {
     throw new Error('接住前须无人持有，且握持窗口不能覆盖已有归属键。');
   }
   const center = createCharacterPartAnimationClip(project, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
@@ -594,7 +606,9 @@ export function planAuthoredPropCatch(project: Project, shotId: string, raw: Aut
     }
   }
   const times = new Set<number>();
-  const within = (time: number) => { if (time >= startMs && time < releaseMs) times.add(time); };
+  const verificationEnd = holdThroughTail ? shot.durationMs : releaseMs;
+  const within = (time: number) => { if (time >= startMs && time < verificationEnd) times.add(time); };
+  if (holdThroughTail) { within(releaseMs); within(verificationEnd - 1); }
   const edge = (time: number) => { within(time - 1); within(time); within(time + 1); };
   for (let frame = input.frame; frame < input.releaseFrame; frame++) {
     const frameMs = frameTimeMs(frame);
@@ -621,10 +635,12 @@ export function planAuthoredPropCatch(project: Project, shotId: string, raw: Aut
       throw new Error('握持期间原有轨迹与手势发生分离；请调整原生关键帧。');
     maxGap = Math.max(maxGap, gap);
   }
+  const receipt = { status: 'planned' as const, propId: prop.id, receiverId: actor.id, handId: input.handId,
+    frame: input.frame, releaseFrame: input.releaseFrame, beforeGapPx: previous.gap, contactGapPx: crossing.gap, maxHoldGapPx: maxGap };
+  if (holdThroughTail) return { ...receipt, project: holding };
   const moved = layers.setParentKey(holding, shotId, prop.id, releaseMs, null);
   const releaseBefore = position(holding, releaseMs).grip, releaseAfter = position(moved, releaseMs).grip;
   if (Math.hypot(releaseBefore.x - releaseAfter.x, releaseBefore.y - releaseAfter.y) > 1e-4)
     throw new Error('放手边界的握点位置无法保持。');
-  return { project: moved, status: 'planned' as const, propId: prop.id, receiverId: actor.id, handId: input.handId,
-    frame: input.frame, releaseFrame: input.releaseFrame, beforeGapPx: previous.gap, contactGapPx: crossing.gap, maxHoldGapPx: maxGap };
+  return { ...receipt, project: moved };
 }

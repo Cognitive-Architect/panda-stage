@@ -2715,10 +2715,10 @@ export function EditorShell(): React.JSX.Element {
     openProductPreview();
     return true;
   };
-  const openVerifiedLiveEditorialPreview = (draft: Project, shotId: string, startTimeMs: number): boolean => {
+  const openVerifiedLiveEditorialPreview = (sourceProject: Project, shotId: string, startTimeMs: number, draft = sourceProject): boolean => {
     const source = editorProjectStore.getSnapshot();
     const instanceId = editorProjectStore.getProjectInstanceId();
-    if (!source || source.project !== draft || instanceId === null || productPreviewOpenRef.current ||
+    if (!source || source.project !== sourceProject || draft.id !== sourceProject.id || instanceId === null || productPreviewOpenRef.current ||
       !openGenesisPreview.current(draft, shotId, 'project',
         { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) return false;
     liveEditorialPreviewSource.current = {
@@ -4050,6 +4050,9 @@ export function EditorShell(): React.JSX.Element {
       },
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
+      if (range === 'project' && geometry?.readOnlySource) {
+        return openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project);
+      }
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (range === 'shot') {
         if (productPreviewOpenRef.current || !openGenesisPreview.current(project, shotId, 'shot', geometry)) return false;

@@ -1,7 +1,7 @@
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
-import { PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
+import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
@@ -1292,6 +1292,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('pickup.inspect'), expectedRevision: TimeMsSchema, input: PropPickupContinuitySchema }),
+    z.strictObject({ kind: z.literal('pickup.compare'), expectedRevision: TimeMsSchema, input: PropPickupComparisonSchema,
+      preview: z.enum(['original', 'proposal']).optional() }),
     z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
       reverse: z.literal(true).optional(), preview: z.literal(true).optional() }),

@@ -15,6 +15,8 @@ export interface EditorialPreviewGeometry {
   cropPosition?: number;
   startTimeMs?: number;
   startPaused?: boolean;
+  /** Internal guard for a transient Project comparison; never a command-supplied model. */
+  readOnlySource?: Project;
   sceneCutEdits?: 'saved-version';
 }
 
