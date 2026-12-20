@@ -833,7 +833,7 @@ describe('product preview overlay contract', () => {
 
     expect(shell.match(/<ProductPreviewOverlay/gu)).toHaveLength(1);
     expect(shell).toMatch(
-      /productPreviewOpen \? \(\s*<ProductPreviewOverlay/u,
+      /productPreviewOpen && !staleEditorialPreview \? \(\s*<ProductPreviewOverlay/u,
     );
     expect(shell).toContain(
       'const [productPreviewOpen, setProductPreviewOpen] = useState(false)',
