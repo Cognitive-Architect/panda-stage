@@ -745,10 +745,14 @@ const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controll
     layerId: z.uuid(), characterId: z.uuid(),
   })).min(1).max(100).refine(actors => new Set(actors.map(actor => actor.layerId)).size === actors.length,
     'Choose each exact actor instance only once.') });
+const LayerCameraSpaceEditSchema = z.strictObject({
+  kind: z.literal('camera-space'), scope: z.literal('base'), space: z.enum(['world', 'screen']),
+});
 const layerEditStep = z.strictObject({ name: z.literal('layer.edit'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
   z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
   z.strictObject({ kind: z.literal('visibility'), scope: z.literal('base'), visible: z.boolean() }),
+  LayerCameraSpaceEditSchema,
   z.strictObject({ kind: z.literal('parent'), scope: z.literal('base'), parentLayerId: z.uuid().nullable(),
     timeMs: TimeMsSchema, target: LayerAttachmentTargetSchema.optional() })
     .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached Layer cannot specify an attachment target.'),
@@ -1271,7 +1275,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     templateId: z.uuid(), title: ShotTitleSchema.optional(), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS).optional() }),
   z.strictObject({ name: z.literal('layer.place'), ...GuardedScene, source: LayerPlacementSchema,
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
-    initialScale: z.number().finite().optional(),
+    initialScale: z.number().finite().optional(), cameraSpace: z.enum(['world', 'screen']).optional(),
     depth: z.strictObject({ side: z.enum(['behind', 'in-front-of']), layerId: z.uuid() }).optional() }),
   z.strictObject({ name: z.literal('casting.apply'), ...GuardedScene,
     candidate: z.discriminatedUnion('kind', [
@@ -1294,6 +1298,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
     z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
     z.strictObject({ kind: z.literal('visibility'), scope: z.literal('base'), visible: z.boolean() }),
+    LayerCameraSpaceEditSchema,
     z.strictObject({ kind: z.literal('parent'), scope: z.literal('base'), parentLayerId: z.uuid().nullable(),
       timeMs: TimeMsSchema, target: LayerAttachmentTargetSchema.optional() })
       .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached Layer cannot specify an attachment target.'),

@@ -131,6 +131,13 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
         next = layer.visible === edit.visible ? project : layers.updateLayerAppearance(project, shotId, layerId, { visible: edit.visible });
         return { project: next, label: '图层显隐', value: { shotId, layerId, action: edit.kind, scope: edit.scope, visible: edit.visible } };
       }
+      case 'camera-space': {
+        next = layers.setCameraAttachment(project, shotId, layerId, edit.space === 'screen');
+        const layer = next.shots.find(item => item.id === shotId)!.layers.find(item => item.id === layerId)!;
+        return { project: next, label: '切换相机附着', value: { shotId, layerId, action: edit.kind, scope: edit.scope,
+          baseCameraSpace: layer.cameraSpace ?? 'world',
+          preservedCameraSpaceKeyCount: layer.parentKeys?.filter(key => key.cameraSpace !== undefined).length ?? 0 } };
+      }
       case 'parent': {
         if (edit.timeMs >= shot.durationMs) throw new Error('Parent edit time must be within the playable Shot.');
         next = layers.setParent(project, shotId, layerId, edit.parentLayerId, edit.timeMs, edit.target);
@@ -164,8 +171,8 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     const parentKeys = edit.kind.startsWith('parent-key.') ? next.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId)?.parentKeys ?? [] : undefined;
     return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
-  const { source, initialScale, depth } = command;
-  if ((initialScale !== undefined || depth) && (source.kind === 'control' || (source.kind === 'image' && source.asBackground))) {
+  const { source, initialScale, depth, cameraSpace } = command;
+  if ((initialScale !== undefined || depth || cameraSpace !== undefined) && (source.kind === 'control' || (source.kind === 'image' && source.asBackground))) {
     throw new Error('Control and Background Layers must use their native placement defaults.');
   }
   const contentInDepthOrder = depth ? shot.layers.filter(layer => layer.id !== shot.backgroundLayerId)
@@ -203,11 +210,12 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
       kind: 'transform', scope: 'base', mode: 'absolute', transform: { scaleX: initialScale, scaleY: initialScale },
     });
   }
+  if (cameraSpace !== undefined) next = layers.setCameraAttachment(next, shotId, placed.layer.id, cameraSpace === 'screen');
   // A new content Layer starts at the front. Inserting it just behind
   // the anchor (or its immediate successor) uses the native depth order.
   const insertBefore = depth && contentInDepthOrder[anchorIndex + (depth.side === 'in-front-of' ? 1 : 0)];
   if (insertBefore) next = layers.reorder(next, shotId, placed.layer.id, { toLayerId: insertBefore.id });
-  const value: Record<string, unknown> = { shotId, layerId: placed.layer.id };
+  const value: Record<string, unknown> = { shotId, layerId: placed.layer.id, ...(cameraSpace !== undefined && { cameraSpace }) };
   if (initialScale !== undefined || depth) {
     const layer = next.shots.find(candidate => candidate.id === shotId)!.layers.find(candidate => candidate.id === placed.layer.id)!;
     Object.assign(value, { transform: authoredTransform(layer), zIndex: layer.zIndex });
