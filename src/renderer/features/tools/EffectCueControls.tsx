@@ -91,7 +91,11 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         setRetime(undefined);
         const live = editorProjectStore.getEditingSnapshot();
         if (!live || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
-        const audioPolicy = policyDrafts[cue.id] ?? [];
+        const currentShot = live.project.shots.find(row => row.id === shot.id);
+        const currentCue = currentShot?.effectCues?.find(row => row.id === cue.id);
+        const bound = new Set(currentCue?.audioClipIds);
+        const actual = new Set(currentShot?.audioClips.map(clip => clip.id));
+        const audioPolicy = (policyDrafts[cue.id] ?? []).filter(({ clipId }) => bound.has(clipId) && actual.has(clipId));
         setRetime({ snapshot, shotId: shot.id, audioPolicy,
           result: planEffectCueRetime(live.project, shot.id, cue.id, currentTimeMs, audioPolicy) });
       })}>查看移到播放头的影响</Button>}
@@ -135,8 +139,13 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         if (!clip) return [];
         const locked = cue.lockedAudioClipIds?.includes(id) ?? false;
         const offset = clip.startMs - cue.lastDriverMs;
-        const timing = (mode: Parameters<typeof setEffectCueAudioTiming>[4]) => run(() =>
-          editorProjectStore.editProject(project => setEffectCueAudioTiming(project, shot.id, cue.id, id, mode), '设置声音联动'));
+        const timing = (mode: Parameters<typeof setEffectCueAudioTiming>[4]) => run(() => {
+          if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
+          editorProjectStore.editProject(project => setEffectCueAudioTiming(project, shot.id, cue.id, id, mode), '设置声音联动');
+          if (mode === 'detach') {
+            setPolicyDrafts(previous => ({ ...previous, [cue.id]: (previous[cue.id] ?? []).filter(row => row.clipId !== id) }));
+          }
+        });
         const driverMarker = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
         const contact = shot.timelineMarkers?.find(marker => marker.id === driverMarker)?.footContact;
         return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}{' '}

@@ -4,6 +4,8 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { AudioClipService } from '../../src/domain/services/AudioClipService';
+import { setEffectCueAudioTiming } from '../../src/domain/services/EffectCueService';
 import { EffectCueControls } from '../../src/renderer/features/tools/EffectCueControls';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -54,6 +56,81 @@ it('drafts a per-sound decision without editing, then previews and commits the s
     await click('采用此移动');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview.mock.calls[0]![0].shots);
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps a surviving sound draft usable after one sound is detached and another is removed from the cue', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const assetId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
+  const [removed, survivor, externallyRemoved] = [randomUUID(), randomUUID(), randomUUID()] as const;
+  const base = buildProject(), original = base.shots[0]!;
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: assetId, name: '音效', kind: 'audio',
+    durationMs: 300, relativePath: 'fixture.wav', mimeType: 'audio/wav' }], shots: [{ ...original,
+    timelineMarkers: [{ id: markerId, name: '接戏', timeMs: 500 }],
+    effectCues: [{ id: cueId, name: '特效', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
+      layerIds: [], eventIds: [], audioClipIds: [removed, survivor, externallyRemoved], lockedAudioClipIds: [survivor] }],
+    audioClips: [removed, survivor, externallyRemoved].map((id, index) => ({ id, assetId, name: `声音 ${index}`, role: 'sfx',
+      startMs: 474, endMs: 574, offsetMs: 27, volume: 1 })),
+  }] });
+  try {
+    editorProjectStore.open('retime-after-detach.pandastage', project);
+    const preview = vi.fn();
+    const render = () => root.render(createElement(EffectCueControls, {
+      shot: editorProjectStore.getSnapshot()!.project.shots[0]!, onPreview: preview,
+    }));
+    await act(async () => {
+      timelineUiStore.seek(750, original.durationMs);
+      render();
+    });
+    const options = [...container.querySelectorAll('label')].filter(node => node.textContent?.startsWith('本次移动时怎样处理'))
+      .map(node => node.querySelector('select')!);
+    await act(async () => {
+      for (const [index, mode] of ['lock', 'follow', 'lock'].entries()) {
+        options[index]!.value = mode;
+        options[index]!.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+    const press = (title: string) =>
+      [...container.querySelectorAll('button')].find(node => node.textContent?.trim() === title)!.click();
+    await act(async () => {
+      press('仅断开此声音');
+      render();
+    });
+    const evidence = () => container.querySelector('[aria-label="本次声音决定"]')?.textContent ?? '';
+    await act(async () => press('查看移到播放头的影响'));
+    expect(evidence()).toContain('声音 1');
+    expect(evidence()).toContain('声音 2');
+    expect(evidence()).not.toContain('声音 0');
+    await act(async () => {
+      // Another native entry may unbind a different clip before preview.
+      editorProjectStore.editProject(p => setEffectCueAudioTiming(p, original.id, cueId, externallyRemoved, 'detach'));
+      editorProjectStore.editProject(p => new AudioClipService().move(p, { shotId: original.id, clipId: removed, startMs: 601 }));
+      render();
+    });
+    const preflight = editorProjectStore.getSnapshot();
+    await act(async () => press('查看移到播放头的影响'));
+    expect(evidence()).toContain('声音 1');
+    expect(evidence()).not.toContain('声音 0');
+    expect(evidence()).not.toContain('声音 2');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => press('试播'));
+    expect(editorProjectStore.getSnapshot()).toBe(preflight);
+    await act(async () => press('采用此移动'));
+    const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(after.effectCues?.[0]).toMatchObject({ audioClipIds: [survivor], lastDriverMs: 750 });
+    expect(after.audioClips.map(clip => [clip.id, clip.startMs])).toEqual([
+      [removed, 601], [survivor, 724], [externallyRemoved, 474],
+    ]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
+    expect(after).toEqual(preview.mock.calls[0]![0].shots[0]);
   } finally {
     await act(async () => root.unmount());
     editorProjectStore.clear();
