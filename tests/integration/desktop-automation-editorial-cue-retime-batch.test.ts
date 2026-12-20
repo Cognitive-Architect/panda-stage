@@ -158,3 +158,62 @@ it('rehearses two native moves together, locates conflict in a following sound a
     await rm(folder, { recursive: true, force: true });
   }
 }, 25_000);
+
+it.each([
+  { rate: 4, protectedFrame: 6, firstFromFrame: 3, firstToFrame: 2, starts: [500, 1700], ends: [1001, 1900] },
+  { rate: 0.5, protectedFrame: 7, firstFromFrame: 2, firstToFrame: 1, starts: [42, 210], ends: [72, 253] },
+])('guards the sampled $rate x event at its source boundary, without blocking the next frame',
+  ({ rate, protectedFrame, firstFromFrame, firstToFrame, starts, ends }) => {
+  const linkedShake = rate === 0.5 ? randomUUID() : undefined;
+  const [sequenceId, occurrenceId, firstMove, secondMove, assetId, firstSfx, secondSfx] =
+    Array.from({ length: 7 }, () => randomUUID()) as [string, string, string, string, string, string, string];
+  const base = new ShotService().setDuration(buildProject(), IDS.shot, 3500);
+  const seed = ProjectSchema.parse({ ...base, fps: 24, activeEditorialSequenceId: sequenceId,
+    assets: [...base.assets, { id: assetId, name: '保留音效', kind: 'audio', mimeType: 'audio/wav', relativePath: 'audio.wav', durationMs: 1200 }],
+    shots: base.shots.map(shot => ({ ...shot, audioClips: [firstSfx, secondSfx].map((id, index) => ({
+      id, name: '保留音效', assetId, role: 'sfx', startMs: 2500 + 200 * index, endMs: 2600 + 200 * index, volume: 1, offsetMs: 0,
+    })), timelineEvents: [
+      { id: firstMove, type: 'move', layerId: IDS.layerChar, startMs: starts[0], endMs: ends[0],
+        from: { x: 0, y: 0 }, to: { x: 2000, y: 0 } },
+      { id: secondMove, type: 'move', layerId: IDS.layerChar, startMs: starts[1], endMs: ends[1],
+        from: { x: 2000, y: 0 }, to: { x: 2100, y: 0 } },
+      ...(linkedShake ? [{ id: linkedShake, type: 'shake', layerId: IDS.layerChar, startMs: 100, endMs: 146,
+        amplitudeX: 20, amplitudeY: 0, frequencyHz: 5 }] : []),
+    ] })),
+    editorialSequences: [{ id: sequenceId, name: '快速演法', occurrences: [
+      { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 3500, rate },
+    ] }],
+  });
+  const bind = (project: Project, id: string, sfx: string) => bindEffectCue(project, IDS.shot, { name: id,
+    driver: { kind: 'event', id, edge: 'start' }, layerIds: [], eventIds: id === firstMove && linkedShake ? [linkedShake] : [], audioClipIds: [sfx], lockedAudioClipIds: [sfx] });
+  const first = bind(seed, firstMove, firstSfx);
+  const second = bind(first.project, secondMove, secondSfx);
+  try {
+    editor.open('C:/tmp/fast-editorial.pandastage', second.project);
+    const snapshot = editor.getSnapshot()!;
+    const sessionId = randomUUID();
+    const scoped = (frame: number): EditorialCueRetimeBatch => ({ sequenceId, steps: [
+      { occurrenceId, cueId: first.cue.id, deltaFrames: -1 },
+      { occurrenceId, cueId: second.cue.id, deltaFrames: +1 },
+    ], protectedFrames: [{ startFrame: frame, endFrame: frame + 1, reason: 'manual-edit' }] });
+    const call = (kind: 'plan' | 'apply', input: EditorialCueRetimeBatch) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(),
+        deadlineMs: Date.now() + 5000, sessionId,
+        command: { name: 'editorial.cue-retime-batch.' + kind, expectedRevision: snapshot.revision, input,
+          ...(kind === 'plan' && { preview: 'candidate' }),
+          session: { sessionId, projectId: second.project.id, instanceId: editor.getProjectInstanceId() } },
+      }), () => true);
+    expect(call('plan', scoped(protectedFrame))).toMatchObject({ ok: true, data: { status: 'blocked', previewed: false, changed: false,
+      conflict: { kind: 'protected-frame', step: 1, sweep: { kind: 'event', id: linkedShake ?? firstMove, endFrame: protectedFrame + 1 } } } });
+    expect(call('apply', scoped(protectedFrame))).toMatchObject({ ok: true, data: { status: 'blocked', changed: false } });
+    expect(editor.getSnapshot()).toBe(snapshot);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    expect(call('plan', scoped(protectedFrame + 1))).toMatchObject({ ok: true, data: { status: 'ready', changed: false, previewed: 'candidate',
+      steps: [{ occurrenceId, cueId: first.cue.id, fromFrame: firstFromFrame, toFrame: firstToFrame }, { occurrenceId, cueId: second.cue.id }] } });
+    expect(call('apply', scoped(protectedFrame + 1))).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    editor.clear();
+  }
+});

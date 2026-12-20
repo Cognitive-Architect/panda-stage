@@ -101,6 +101,19 @@ const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-ed
 function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): Sweep[] {
   const time = (localMs: number) => editorialTimeForSource(span, localMs);
   const ceiling = (timeMs: number) => exportFrameIndexAtOrAfter(timeMs, fps);
+  const sample = (frame: number) => exportFrameTimeMs(frame, fps);
+  const firstFrame = ceiling(span.startMs), afterLastFrame = ceiling(span.endMs);
+  // Forward takes have a monotonic source clock. Search actual output samples
+  // rather than rounding a source boundary back to an editorial millisecond.
+  const firstSampleAtSource = (sourceMs: number) => {
+    let lo = firstFrame, hi = afterLastFrame;
+    while (lo < hi) {
+      const frame = lo + Math.floor((hi - lo) / 2);
+      if (editorialSourceTime(span, sample(frame)) < sourceMs) lo = frame + 1;
+      else hi = frame;
+    }
+    return lo;
+  };
   const timed = <T extends { id: string }>(kind: Sweep['kind'], before: readonly T[], updated: readonly T[],
     limits: (row: T) => [number, number]) => {
     const next = new Map(updated.map(row => [row.id, row]));
@@ -108,15 +121,22 @@ function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): S
       const row = next.get(prior.id);
       if (!row || stableReceiptJson(row) === stableReceiptJson(prior)) return [];
       const [a, b] = limits(prior), [c, d] = limits(row);
-      const startMs = time(Math.min(a, c)), firstAtOrAfter = ceiling(startMs);
-      // A sound can enter between video samples: protect the entire frame
-      // interval it audibly touches, not only the next sampled picture.
-      const startFrame = exportFrameTimeMs(firstAtOrAfter, fps) > startMs ? firstAtOrAfter - 1 : firstAtOrAfter;
-      return [{ kind, id: row.id, startFrame, endFrame: Math.max(startFrame + 1, ceiling(time(Math.max(b, d)))) }];
+      const sourceStart = Math.min(a, c), sourceEnd = Math.max(b, d);
+      const startMs = time(sourceStart), firstAtOrAfter = ceiling(startMs);
+      // Keep coverage for sounds/markers between samples. For a visual event,
+      // also cover every formal sample before the exclusive source end.
+      const intervalStart = sample(firstAtOrAfter) > startMs ? firstAtOrAfter - 1 : firstAtOrAfter;
+      const startFrame = kind === 'event' ? Math.min(intervalStart, firstSampleAtSource(sourceStart)) : intervalStart;
+      const intervalEnd = ceiling(time(sourceEnd));
+      const endFrame = kind === 'event' ? Math.max(intervalEnd, firstSampleAtSource(sourceEnd)) : intervalEnd;
+      return [{ kind, id: row.id, startFrame, endFrame: Math.max(startFrame + 1, endFrame) }];
     });
   };
   return [
-    ...timed('event', span.shot.timelineEvents, after.shot.timelineEvents, row => [row.startMs, row.endMs]),
+    // A shake is still evaluated at its authored end; convert it to an
+    // exclusive upper bound for searching integer source samples.
+    ...timed('event', span.shot.timelineEvents, after.shot.timelineEvents,
+      row => [row.startMs, row.endMs + (row.type === 'shake' ? 1 : 0)]),
     ...timed('audio', span.shot.audioClips, after.shot.audioClips, row => [row.startMs, row.endMs]),
     ...timed('marker', span.shot.timelineMarkers ?? [], after.shot.timelineMarkers ?? [], row => [row.timeMs, row.timeMs + 1]),
   ];
