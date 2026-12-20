@@ -7,8 +7,9 @@ import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
 import type { SeriesArtifactInspection, SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
 
+type TemporaryTake = NonNullable<Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch']['sources'][number]['temporaryTake']>;
 type Target = { root: SeriesDeliverySourceInfo; sequenceId: string; landscapeId: string; portraitId: string;
-  portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean };
+  portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean; temporaryTake?: TemporaryTake };
 function makeTarget(root: SeriesDeliverySourceInfo, sequenceId: string): Target {
   const sequence = root.sequences.find(row => row.id === sequenceId);
   return { root, sequenceId, landscapeId: crypto.randomUUID(), portraitId: crypto.randomUUID(),
@@ -21,6 +22,18 @@ const retargetable = (row: SeriesDeliveryResultRow, batchId: string): QueueRecei
   return receipt?.series?.batchId === batchId && ['attention', 'failed', 'paused'].includes(receipt.state) ? receipt : undefined;
 };
 
+function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch'], rows: SeriesDeliveryResultRow[]) {
+  return batch.sources.every(source => !source.temporaryTake || source.presets.every(preset => rows.some(row => {
+    if (!('conflict' in row) || row.conflict || row.error || row.projectId !== source.projectId) return false;
+    const tag = row.series, sample = tag.temporaryTake, requested = source.temporaryTake!;
+    return tag.batchId === batch.batchId && tag.projectRoot === source.projectRoot &&
+      tag.sourceSignature === source.expectedSourceSignature && tag.sourceUpdatedAt === source.expectedUpdatedAt &&
+      tag.sequenceId === source.sequenceId && Boolean(tag.selectedRange) === Boolean(source.selectedRange) &&
+      tag.presetId === preset.id && tag.profileId === preset.profileId && tag.approval?.kind === 'rough-cut' && tag.output.audio &&
+      sample?.occurrenceId === requested.occurrenceId && sample.takeId === requested.takeId && sample.reason === requested.reason;
+  })));
+}
+
 export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
   roots?: string[]; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
 }) {
@@ -29,6 +42,8 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
   const [directory, setDirectory] = useState('');
   const [pattern, setPattern] = useState('{order}-{episode}-{sequence}-{preset}');
   const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
+  const submittedBatch = useRef<string | undefined>(undefined);
+  const [isolatedAudition, setIsolatedAudition] = useState(false);
   const [fps, setFps] = useState<24 | 25 | 30 | 50 | 60>(24);
   const [format, setFormat] = useState<'mp4' | 'webm'>('mp4');
   const [startPaused, setPaused] = useState(false);
@@ -44,8 +59,8 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
   const [retargetJob, setRetargetJob] = useState('');
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
-  const retargetMaster = results.some(row => retargetable(row, batchId)?.jobId === retargetJob &&
-    retargetable(row, batchId)?.series?.approval?.kind === 'master');
+  const retargetSeries = results.map(row => retargetable(row, batchId)).find(row => row?.jobId === retargetJob)?.series;
+  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake);
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
   function clearRetarget() {
@@ -56,7 +71,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
     clearRetarget(); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
-    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false);
+    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
   }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
@@ -77,7 +92,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
         height: horizontal ? 1080 : 1920, fit: horizontal ? 'fit' as const : 'crop' as const, fps } };
   }
   function approvalKey(target: Target, preset: ReturnType<typeof presetFor>) {
-    return target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
+    return !target.temporaryTake && target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
       target.root.updatedAt, target.sequenceId, target.selectedRange ?? false, preset]) : undefined;
   }
   function approvedPreset(target: Target, orientation: 'landscape' | 'portrait') {
@@ -87,11 +102,12 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
       ? { kind: 'master' as const, approved: true as const } : { kind: 'rough-cut' as const };
     return { ...preset, approval };
   }
-  function targetFor(kind: 'preview' | 'submit'): SeriesDeliveryAction {
+  function targetFor<K extends 'preview' | 'submit'>(kind: K) {
     return { kind, batch: { batchId, directory, pattern, startPaused, sources: targets.map(target => ({
       projectRoot: target.root.root, projectId: target.root.projectId, expectedUpdatedAt: target.root.updatedAt,
       expectedSourceSignature: target.root.sourceSignature,
       sequenceId: target.sequenceId || undefined, selectedRange: target.selectedRange || undefined,
+      ...(target.temporaryTake ? { temporaryTake: { ...target.temporaryTake, reason: target.temporaryTake.reason.trim() } } : {}),
       presets: [
         ...(landscape ? [approvedPreset(target, 'landscape')] : []),
         ...(portrait ? [approvedPreset(target, 'portrait')] : []),
@@ -121,28 +137,56 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
           if (!loaded.some(target => target.root.root === model.root))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
-        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false);
+        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
         const used = new Set(targets.filter(item => item !== target && item.root.root === target.root.root).map(item => item.sequenceId));
         const options = target.root.sequences.filter(row => !used.has(row.id));
         const selected = options.find(row => row.id === target.sequenceId);
         const profileOptions = selected?.presentations ?? [];
+        const auditionOptions = target.root.sourceSignature ? selected?.temporaryTakes ?? [] : [];
         const alternative = options.find(row => row.id !== target.sequenceId);
         const canAdd = !!alternative || !!target.sequenceId && !used.has('');
         const patch = (change: Partial<Target>) => { setTargets(targets.map((row, i) => i === index ? { ...row, ...change } : row)); setPreviewed(false); };
+        const auditionChanged = (change: Partial<Target>) => {
+          replaceResults([]);
+          if (submittedBatch.current === batchId) {
+            // The prior batch is immutable. Reconsidering this occurrence
+            // starts only another sample; do not reissue unrelated deliveries.
+            setBatchId(crypto.randomUUID());
+            setTargets([{ ...target, ...change }]);
+            setIsolatedAudition(true);
+            setPreviewed(false);
+          } else patch(change);
+        };
+        const auditionKey = (row: Pick<TemporaryTake, 'occurrenceId' | 'takeId'>) => row.occurrenceId + ':' + row.takeId;
         return <fieldset key={target.landscapeId}><legend>{target.root.name}
           {targets.some(row => row.root.root !== target.root.root && row.root.name === target.root.name) &&
             ` · ${target.root.root.split(/[\\/]/u).filter(Boolean).at(-1)}`}</legend>
-          <label>交付剪法<select value={target.sequenceId} onChange={event => patch({
-            sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined, selectedRange: false,
-          })}>{!used.has('') && <option value="">原镜头顺序</option>}
+          <label>交付剪法<select value={target.sequenceId} onChange={event => {
+            const change = { sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined,
+              selectedRange: false, temporaryTake: undefined };
+            if (target.temporaryTake) auditionChanged(change); else patch(change);
+          }}>{!used.has('') && <option value="">原镜头顺序</option>}
             {options.map(seq => <option key={seq.id} value={seq.id}>{seq.name}</option>)}
           </select></label>
           {selected?.selectedRange && <label><input type="checkbox" checked={target.selectedRange ?? false}
             onChange={event => patch({ selectedRange: event.target.checked })} />只交付保存的选区（{selected.selectedRange.startMs / 1000}–{selected.selectedRange.endMs / 1000} 秒）</label>}
+          {auditionOptions.length > 0 && <label>未决出镜试映<select
+            value={target.temporaryTake ? auditionKey(target.temporaryTake) : ''} onChange={event => {
+              const option = auditionOptions.find(item => auditionKey(item) === event.target.value);
+              auditionChanged({ temporaryTake: option ? { occurrenceId: option.occurrenceId, takeId: option.takeId, reason: '' } : undefined });
+            }}>
+            <option value="">沿用保存剪法</option>
+            {auditionOptions.map(item => <option key={auditionKey(item)} value={auditionKey(item)}>
+              出镜 {item.occurrenceNumber} · {item.shotName} · {item.takeName}
+            </option>)}
+          </select></label>}
+          {!!selected?.omittedTemporaryTakes && <small>另有 {selected.omittedTemporaryTakes} 个候选未在此面板列出。</small>}
+          {target.temporaryTake && <label>仍待定的原因<input maxLength={180} value={target.temporaryTake.reason} onChange={event =>
+            auditionChanged({ temporaryTake: { ...target.temporaryTake!, reason: event.target.value } })} required /></label>}
           {canAdd && <button type="button" disabled={targets.length >= 30} onClick={() => {
-            setTargets([...targets, makeTarget(target.root, alternative?.id ?? '')]); setPreviewed(false);
+            setTargets([...targets, makeTarget(target.root, alternative?.id ?? '')]); setPreviewed(false); setIsolatedAudition(false);
           }}>再交付本工程另一剪法</button>}
           {used.size > 0 && <button type="button" onClick={() => {
             setTargets(targets.filter(row => row !== target)); setPreviewed(false);
@@ -152,7 +196,8 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
               <option value="">默认画幅和取景</option>
               {profileOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.name} · {opt.width}×{opt.height}</option>)}
             </select></label>)}
-          {(['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
+          {target.temporaryTake && <span>仅交付带声音的未决试映，不改变剪法或母版。</span>}
+          {!target.temporaryTake && (['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
             .map(orientation => {
               const preset = presetFor(target, orientation);
               const key = approvalKey(target, preset);
@@ -170,6 +215,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
             })}
         </fieldset>;
       })}
+      {isolatedAudition && <small>新批次仅包含本次修改的剪法，不重交上一批其他产物。</small>}
       <label>输出目录<input value={directory} onChange={event => { setDirectory(event.target.value); setPreviewed(false); }} /></label>
       <label>文件名规则<input value={pattern} onChange={event => { setPattern(event.target.value); setPreviewed(false); }} /></label>
       <label>编码格式<select value={format} onChange={event => { setFormat(event.target.value === 'webm' ? 'webm' : 'mp4'); setPreviewed(false); }}>
@@ -179,12 +225,17 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
       <label><input type="checkbox" checked={startPaused} onChange={event => { setPaused(event.target.checked); setPreviewed(false); }} />入队后先暂停</label>
       <label><input type="checkbox" checked={landscape} onChange={event => { setLandscape(event.target.checked); setPreviewed(false); }} />输出横版</label>
       <label><input type="checkbox" checked={portrait} onChange={event => { setPortrait(event.target.checked); setPreviewed(false); }} />输出竖版</label>
-      <button type="button" disabled={!directory || !targets.length || !landscape && !portrait} onClick={() => void operate(async () => {
-        const value = await run(targetFor('preview'));
-        if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
-        replaceResults(value.results); setPreviewed(true);
+      <button type="button" disabled={!directory || !targets.length || !landscape && !portrait || targets.some(target => target.temporaryTake && !target.temporaryTake.reason.trim())} onClick={() => void operate(async () => {
+        const preview = targetFor('preview');
+        const value = await run(preview);
+        if (!('batchId' in value) || !('results' in value) || value.batchId !== preview.batch.batchId)
+          throw new Error('没有收到本批交付预览。');
+        replaceResults(value.results);
+        setPreviewed(checkedAuditions(preview.batch, value.results));
+
       })}>预览输出路径和冲突</button>
       <button type="button" disabled={!previewed} onClick={() => void operate(async () => {
+        submittedBatch.current = batchId;
         const value = await run(targetFor('submit'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付回执。');
         replaceResults(value.results);
@@ -194,7 +245,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
       {page.offset > 0 && <button type="button" onClick={() => void operate(() => refreshBatch(Math.max(0, page.offset - 100)))}>上一页</button>}
       {page.offset + 100 < page.total && <button type="button" onClick={() => void operate(() => refreshBatch(page.offset + 100))}>下一页</button>}
     </fieldset>
-    {targets.filter(target => target.sequenceId).map(target => <SeriesAudioDeliveryPanel
+    {targets.filter(target => target.sequenceId && !target.temporaryTake).map(target => <SeriesAudioDeliveryPanel
       key={[target.landscapeId, target.sequenceId, target.root.sourceSignature, directory, target.selectedRange].join(':')}
       source={target.root} sequenceId={target.sequenceId} directory={directory} selectedRange={target.selectedRange} />)}
     {!!results.length && <ol>{results.map(row => {
@@ -288,8 +339,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
     {retargetJob && <fieldset disabled={busy}>
       <legend>更换这一份的输出目标</legend>
       <label>新路径<input value={nextPath} onChange={event => setNextPath(event.target.value)} /></label>
+      {retargetSeries?.temporaryTake && <small>文件名仍须以「-未决试映」结尾，保留原格式。</small>}
       <label>使用源版本<select value={retryMode} onChange={event => setRetryMode(event.target.value === 'reprepare' ? 'reprepare' : 'frozen')}>
-        <option value="frozen">沿用冻结稿</option>{!retargetMaster && <option value="reprepare">重新准备我指定的保存版本</option>}</select></label>
+        <option value="frozen">沿用冻结稿</option>{!retargetFrozenOnly && <option value="reprepare">重新准备我指定的保存版本</option>}</select></label>
       {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
       <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
         const selected = results.find(item => item.jobId === retargetJob);

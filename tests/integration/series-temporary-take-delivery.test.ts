@@ -51,11 +51,13 @@ it('freezes audible alternate media for only the chosen sample occurrence and ne
       startMs: 0, endMs: 900, offsetMs: 0, volume: 1 };
     const source = { ...base, audioClips: [clip] };
     const alternate = { ...source, audioClips: [{ ...clip, assetId: assets[1]!.id }] };
-    const [sequenceId, occurrenceId, pinnedSibling, currentTake, sampleTake] = Array.from({ length: 5 }, () => randomUUID()) as [string, string, string, string, string];
+    const [sequenceId, occurrenceId, pinnedSibling, otherOccurrence, currentTake, sampleTake] = Array.from({ length: 6 }, () => randomUUID()) as
+      [string, string, string, string, string, string];
     const saved = await projects.save(seed.projectRoot, { ...withShot, assets, shots: [source],
       editorialSequences: [{ id: sequenceId, name: '前后同镜', range: { startMs: 1000, endMs: 2000 }, occurrences: [
         { id: occurrenceId, shotId: source.id, sourceInMs: 0, sourceOutMs: 1000 },
         { id: pinnedSibling, shotId: source.id, sourceInMs: 0, sourceOutMs: 1000, takeId: currentTake },
+        { id: otherOccurrence, shotId: source.id, sourceInMs: 0, sourceOutMs: 1000 },
       ] }], activeEditorialSequenceId: sequenceId,
       shotTakes: [{ shotId: source.id, activeId: currentTake, takes: [
         { id: currentTake, name: '正式当前演法', overrides: [] },
@@ -72,6 +74,13 @@ it('freezes audible alternate media for only the chosen sample occurrence and ne
     const sample = { ...normalSource, temporaryTake: { occurrenceId, takeId: sampleTake, reason: '结尾仍未决定' } };
     const batch = { batchId: randomUUID(), directory, pattern: '{episode}-{sequence}-{preset}', sources: [sample], startPaused: true };
     const preview = (overrides: Partial<typeof sample>) => service.command({ kind: 'preview', batch: { ...batch, sources: [{ ...sample, ...overrides }] } });
+    expect(await service.command({ kind: 'list-source', root: saved.projectRoot })).toMatchObject({ sequences: [{
+      id: sequenceId, temporaryTakes: [
+        { occurrenceId, shotId: source.id, shotName: source.name, occurrenceNumber: 1, takeId: sampleTake, takeName: '候选新音效' },
+        { occurrenceId: otherOccurrence, shotId: source.id, shotName: source.name, occurrenceNumber: 3, takeId: sampleTake, takeName: '候选新音效' },
+      ],
+    }] });
+    expect(await preview({ expectedSourceSignature: 'f'.repeat(64) })).toMatchObject({ results: [{ error: expect.stringContaining('版本已变化') }] });
     expect(await preview({ expectedSourceSignature: undefined })).toMatchObject({ results: [{ error: expect.stringContaining('保存源版本') }] });
     expect(await preview({ selectedRange: true })).toMatchObject({ results: [{ error: expect.stringContaining('不在试映输出范围') }] });
     expect(await preview({ temporaryTake: { ...sample.temporaryTake, occurrenceId: pinnedSibling } })).toMatchObject({ results: [{ error: expect.stringContaining('已有选版') }] });
@@ -80,14 +89,17 @@ it('freezes audible alternate media for only the chosen sample occurrence and ne
       .toMatchObject({ results: [{ error: expect.stringContaining('不可作为母版') }] });
     expect(await preview({ presets: [{ ...sample.presets[0]!, output: { ...sample.presets[0]!.output, audio: false } }] }))
       .toMatchObject({ results: [{ error: expect.stringContaining('有声格式') }] });
-    expect(await preview({})).toMatchObject({ results: [{ outputPath: expect.stringContaining('未决试映.mp4'), series: {
+    const planned = await preview({});
+    expect(planned).toMatchObject({ results: [{ outputPath: expect.stringContaining('未决试映.mp4'), series: {
       approval: { kind: 'rough-cut' }, temporaryTake: { ...sample.temporaryTake, status: 'unresolved' },
     } }] });
+    const otherBatch = { ...batch, batchId: randomUUID(),
+      sources: [{ ...sample, temporaryTake: { ...sample.temporaryTake, occurrenceId: otherOccurrence } }] };
     expect(QueuePageSchema.parse(await service.command({ kind: 'status', batchId: batch.batchId })).items).toHaveLength(0);
     const originalBatch = { ...batch, batchId: randomUUID(), sources: [normalSource] };
-    for (const next of [batch, originalBatch]) await service.command({ kind: 'submit', batch: next });
+    for (const next of [batch, originalBatch, otherBatch]) await service.command({ kind: 'submit', batch: next });
     await vi.waitFor(async () => {
-      for (const next of [batch, originalBatch]) expect(QueuePageSchema.parse(await service.command({ kind: 'status',
+      for (const next of [batch, originalBatch, otherBatch]) expect(QueuePageSchema.parse(await service.command({ kind: 'status',
         batchId: next.batchId })).items[0]).toMatchObject({ state: 'paused', snapshotId: expect.any(String) });
     });
     queue.close();
@@ -95,15 +107,18 @@ it('freezes audible alternate media for only the chosen sample occurrence and ne
       startPngSequenceExport: start, cancelJob: () => false, interruptIdle: async () => undefined });
     await queue.open();
     const reopened = new SeriesDeliveryService(projects, queue);
-    const [sampleJob, originalJob] = await Promise.all([batch, originalBatch].map(async item =>
+    const [sampleJob, originalJob, otherJob] = await Promise.all([batch, originalBatch, otherBatch].map(async item =>
       QueuePageSchema.parse(await reopened.command({ kind: 'status', batchId: item.batchId })).items[0]!));
-    const [sampled, normal] = await Promise.all([sampleJob!, originalJob!].map(row => store.acquire(row.snapshotId!, row.jobId)));
+    expect(sampleJob?.outputPath).not.toBe(otherJob?.outputPath);
+    const [sampled, normal, secondSample] = await Promise.all([sampleJob!, originalJob!, otherJob!]
+      .map(row => store.acquire(row.snapshotId!, row.jobId)));
     const shotAudio = ({ candidate }: FrozenExportInput) => {
       if (!candidate.scope) throw new Error('Expected frozen delivery scope.');
       return resolveExportScope(candidate.project, candidate.scope).spans.map(span => span.shot.audioClips[0]!.assetId);
     };
-    expect(shotAudio(sampled!)).toEqual([assets[1]!.id, assets[0]!.id]);
-    expect(shotAudio(normal!)).toEqual([assets[0]!.id, assets[0]!.id]);
+    expect(shotAudio(sampled!)).toEqual([assets[1]!.id, assets[0]!.id, assets[0]!.id]);
+    expect(shotAudio(normal!)).toEqual([assets[0]!.id, assets[0]!.id, assets[0]!.id]);
+    expect(shotAudio(secondSample!)).toEqual([assets[0]!.id, assets[0]!.id, assets[1]!.id]);
     expect(sampled!.candidate.mediaManifest).toContainEqual(expect.objectContaining({ assetId: assets[1]!.id, sha256: assets[1]!.sha256 }));
     expect(normal!.candidate.mediaManifest.some(item => item.assetId === assets[1]!.id)).toBe(false);
     const sound = sampled!.media.find(item => item.assetId === assets[1]!.id);

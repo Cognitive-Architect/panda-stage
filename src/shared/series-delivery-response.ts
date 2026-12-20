@@ -8,12 +8,19 @@ import { SeriesAudioFileSchema } from './series-audio-delivery';
 
 const Id = z.uuid();
 const QueueFailure = z.strictObject({ ok: z.literal(false), jobId: Id, reason: z.string() });
+export const SERIES_TEMPORARY_TAKE_OPTION_LIMIT = 48;
+const TemporaryTakeOption = z.strictObject({
+  occurrenceId: Id, shotId: Id, takeId: Id, takeName: z.string(), shotName: z.string(),
+  occurrenceNumber: z.number().int().positive(),
+});
 const Source = z.strictObject({
   root: z.string(), projectId: Id, name: z.string(), updatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   productionOrder: z.number().int().optional(),
   sequences: z.array(z.strictObject({
     id: Id, name: z.string(), selectedRange: EditorialRangeSchema.optional(),
     presentations: z.array(EditorialPresentationSchema).optional(),
+    temporaryTakes: z.array(TemporaryTakeOption).max(SERIES_TEMPORARY_TAKE_OPTION_LIMIT).optional(),
+    omittedTemporaryTakes: z.number().int().positive().optional(),
   })),
 });
 const BatchRow = z.union([

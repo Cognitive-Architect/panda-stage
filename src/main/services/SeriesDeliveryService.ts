@@ -12,7 +12,7 @@ import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
   type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
-import type { SeriesArtifactHandback, SeriesArtifactInspection } from '../../shared/series-delivery-response';
+import { SERIES_TEMPORARY_TAKE_OPTION_LIMIT, type SeriesArtifactHandback, type SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import type { ExportQueue } from './ExportQueue';
@@ -68,17 +68,43 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
   return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
 }
 
+type DeliveryOccurrence = NonNullable<Project['editorialSequences']>[number]['occurrences'][number];
+
+function preventsTemporaryTake(project: Project, occurrence: DeliveryOccurrence) {
+  return Boolean(occurrence.takeId || occurrence.selectionReasonTakeId || occurrence.rehearsalDraft ||
+    project.shotFinals?.some(row => row.shotId === occurrence.shotId));
+}
+
+function availableTemporaryTakes(project: Project, occurrence: DeliveryOccurrence) {
+  if (occurrence.exchange?.gap || preventsTemporaryTake(project, occurrence)) return [];
+  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
+  return set?.takes.filter(take => take.id !== set.activeId) ?? [];
+}
+
+function listTemporaryTakes(project: Project, sequence: NonNullable<Project['editorialSequences']>[number]) {
+  const temporaryTakes = [];
+  let omittedTemporaryTakes = 0;
+  for (const [index, occurrence] of sequence.occurrences.entries()) {
+    const shot = project.shots.find(item => item.id === occurrence.shotId);
+    if (!shot) continue;
+    for (const take of availableTemporaryTakes(project, occurrence)) {
+      if (temporaryTakes.length >= SERIES_TEMPORARY_TAKE_OPTION_LIMIT) { omittedTemporaryTakes++; continue; }
+      temporaryTakes.push({ occurrenceId: occurrence.id, shotId: shot.id, shotName: shot.name,
+        occurrenceNumber: index + 1, takeId: take.id, takeName: take.name });
+    }
+  }
+  return { ...(temporaryTakes.length ? { temporaryTakes } : {}), ...(omittedTemporaryTakes ? { omittedTemporaryTakes } : {}) };
+}
+
 function prepareTemporaryTake(project: Project, sequenceId: string | undefined,
   selection: NonNullable<z.infer<typeof SeriesDeliverySourceSchema>['temporaryTake']>) {
   const sequence = sequenceId && editorialSequence(project, sequenceId);
   const occurrence = sequence && sequence.occurrences.find(row => row.id === selection.occurrenceId);
   if (!sequence || !occurrence || occurrence.exchange?.gap)
     throw new Error('试映需要此保存剪法中的确切有效出镜。');
-  if (occurrence.takeId || occurrence.selectionReasonTakeId || occurrence.rehearsalDraft ||
-      project.shotFinals?.some(row => row.shotId === occurrence.shotId))
+  if (preventsTemporaryTake(project, occurrence))
     throw new Error('该出镜已有选版或定稿，不用未决试映替换。');
-  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
-  const take = set?.takes.find(row => row.id === selection.takeId && row.id !== set.activeId);
+  const take = availableTemporaryTakes(project, occurrence).find(row => row.id === selection.takeId);
   if (!take) throw new Error('找不到该镜头已保存的非现用候选。');
   const copy = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(row => row !== sequence ? row : {
     ...row, occurrences: row.occurrences.map(item => item !== occurrence ? item : {
@@ -368,7 +394,7 @@ export class SeriesDeliveryService {
       const project = document.project;
       return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt, sourceSignature,
         productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
-          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations,
+          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations, ...listTemporaryTakes(project, row),
         })) ?? [] };
     }
     const batch = SeriesDeliveryBatchSchema.parse(action.batch);
@@ -481,7 +507,8 @@ export class SeriesDeliveryService {
             const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
               preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
             const selectedName = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
-            const filename = temporary ? selectedName + '-未决试映' : selectedName;
+            const auditionSuffix = temporary && digest(JSON.stringify([batch.batchId, temporary.tag.occurrenceId, temporary.tag.takeId])).slice(0, 12);
+            const filename = auditionSuffix ? `${selectedName}-${auditionSuffix}-未决试映` : selectedName;
             if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
             const outputPath = path.join(directory, `${filename}.${preset.format}`);
             const key = outputPath.normalize('NFKC').toLocaleLowerCase();
