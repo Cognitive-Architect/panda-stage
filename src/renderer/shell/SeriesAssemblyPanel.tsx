@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Project } from '../../domain/models';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { AssemblyActionTrial, AssemblyComparison, AssemblyProjection, AssemblyRecord, AssemblySelection } from '../../shared/series-assembly-api';
@@ -127,8 +127,12 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
   const [reason, setReason] = useState('');
   const [conditions, setConditions] = useState('');
   const [review, setReview] = useState<{ projection: AssemblyProjection; reviewHash: string; recommendation?: AssemblyComparison; trial?: AssemblyActionTrial; conditionsHash?: string }>();
-  const [png, setPng] = useState('');
-  const [location, setLocation] = useState('');
+  const [evidence, setEvidence] = useState<{ recordId: string; alternativeIndex?: number; png?: string; location?: string }>();
+  const evidenceRequest = useRef(0);
+  const clearEvidence = () => {
+    evidenceRequest.current++;
+    setEvidence(undefined);
+  };
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const base = { name: 'series.continuity' as const, seriesId, episodeId };
@@ -137,8 +141,7 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
   async function act(operation: 'list' | 'inspect' | 'confirm-conditions' | 'record' | 'approve' | 'withdraw' | 'observe' | 'locate', timeMs?: number, alternativeIndex?: number) {
     if (busy) return;
     setBusy(true); setError('');
-    if (operation === 'observe') setPng('');
-    if (operation === 'locate' || operation === 'record' || operation === 'approve' || operation === 'withdraw') setLocation('');
+    if (operation === 'record' || operation === 'approve' || operation === 'withdraw') clearEvidence();
     async function invoke(command: Parameters<typeof window.pandaStage.project.seriesPerformance>[0]['command']) {
       const result = await window.pandaStage.project.seriesPerformance({ editor, command });
       if (!result.ok) throw new Error(result.message);
@@ -150,14 +153,22 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
           confirmedConditionsHash: operation === 'confirm-conditions' ? review?.conditionsHash : undefined }) as typeof review);
         return;
       }
-      if (operation === 'locate' && record) {
-        const data = await invoke({ ...base, action: 'locate-assembly', recordId: record.id, alternativeIndex });
-        setLocation(locatorMessage(data));
-        return;
-      }
-      if (operation === 'observe' && record && timeMs !== undefined) {
-        const data = await invoke({ ...base, action: 'observe-assembly', recordId: record.id, timeMs, alternativeIndex, jobId: crypto.randomUUID() });
-        if (typeof data?.png === 'string') setPng(data.png);
+      if ((operation === 'locate' || operation === 'observe') && record) {
+        const request = ++evidenceRequest.current;
+        const target = { recordId: record.id, alternativeIndex };
+        const retained = evidence?.recordId === target.recordId && evidence.alternativeIndex === target.alternativeIndex
+          ? evidence : undefined;
+        // Clear the other take immediately, even while the new IPC read is pending.
+        setEvidence(operation === 'locate' ? target : { ...target, location: retained?.location });
+        if (operation === 'locate') {
+          const data = await invoke({ ...base, ...target, action: 'locate-assembly' });
+          if (evidenceRequest.current === request) setEvidence({ ...target, location: locatorMessage(data),
+            png: data.locationStatus === 'located' && data.evidenceStatus === 'matching' ? retained?.png : undefined });
+        } else if (timeMs !== undefined) {
+          const data = await invoke({ ...base, ...target, action: 'observe-assembly', timeMs, jobId: crypto.randomUUID() });
+          if (evidenceRequest.current === request && typeof data?.png === 'string')
+            setEvidence({ ...target, location: retained?.location, png: data.png });
+        }
         return;
       }
       if ((operation === 'record' || operation === 'approve') && selection && review) {
@@ -182,7 +193,7 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
     <summary>演员、布景、桌椅、动作与原声的组合场记</summary>
     {error && <p role="alert">{error}</p>}
     <p>从已保存实演记录版本和取舍。换场先检查已有项，不自动复制、改造、重新选角或传出素材。</p>
-    <label>找回旧组合<select value={selected} disabled={busy} onChange={e => { select(e.target.value); setReview(undefined); setPng(''); setLocation(''); }}>
+    <label>找回旧组合<select value={selected} disabled={busy} onChange={e => { select(e.target.value); setReview(undefined); clearEvidence(); }}>
       <option value="">新建组合</option>
       {rows?.map(row => <option key={row.id} value={row.id}>{row.episodeId} · {row.reason} · {row.status === 'approved' ? '已认可' : row.status === 'withdrawn' ? '已撤认' : '只记录'}</option>)}
     </select></label>
@@ -200,8 +211,10 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
       {record.status !== 'withdrawn' && record.episodeId === episodeId &&
         <Button disabled={busy} onClick={() => void act('withdraw')}>撤认，保留历史</Button>}
     </>}
-    {location && <p role="status">{location}</p>}
-    {png && <img src={png} alt="已保存的实演画面" width={384} />}
+    {record && evidence?.recordId === record.id && <>
+      {evidence.location && <p role="status">{evidence.location}</p>}
+      {evidence.png && <img src={evidence.png} alt="已保存的实演画面" width={384} />}
+    </>}
     <AssemblyFields project={project} initialShot={shotId} onChoose={value => { choose(value); setReview(undefined); }} />
     <Button disabled={!enabled} onClick={() => void act('inspect')}>{record ? '对照本场，只检查变化项' : '核对组合版本'}</Button>
     {review && <>
