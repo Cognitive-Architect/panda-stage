@@ -115,6 +115,23 @@ describe('local prop handoff', () => {
     }
   });
 
+  it('rejects a hidden mapped palm for an otherwise valid placement, retaining legacy bone-only grips', () => {
+    const { project, shotId, input, handPart } = handoffFixture();
+    const placement = { ...input, releaseMode: 'place' as const, releasePush: undefined };
+    const hidden = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, layers: shot.layers.map(row => row.id !== input.second.actorId ? row : {
+        ...row, characterPartOverrides: { ...row.characterPartOverrides, [handPart]: { visible: false } },
+      }),
+    }) });
+    expect(() => planPropHandoff(hidden, shotId, placement)).toThrow(/第 2 帧.*手掌不可见/u);
+    const legacy = ProjectSchema.parse({ ...project, characters: project.characters.map(character => character.mode !== 'adaptive-parts' ? character : {
+      ...character, bones: character.bones?.map(bone => bone.id === input.second.handId ? { ...bone, partId: undefined } : bone),
+    }) });
+    expect(planPropHandoff(legacy, shotId, placement).releaseMode).toBe('place');
+    expect(planPropHandoff(project, shotId, placement).releaseMode).toBe('place');
+    expect(hidden.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)?.parentKeys).toBeUndefined();
+  });
+
   it('preserves actual instance-private hand work locally but refuses a duplicate that would silently rebind it', () => {
     const { project, shotId, input } = handoffFixture();
     const character = project.characters.find(row => row.mode === 'adaptive-parts')!;
@@ -173,6 +190,22 @@ it('catches an already authored flight without snapping and holds the real hand 
   }) });
   expect(() => planAuthoredPropCatch(hiddenPulse, shotId, command)).toThrow('没有可用的世界姿态');
   expect(hiddenPulse.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.parentKeys).toBeUndefined();
+  // The catch frame still has visible art and a solved same-depth wrist, but
+  // an existing Character Action hides that exact palm on the next held frame.
+  const character = flow.characters.find(row => row.mode === 'adaptive-parts' &&
+    row.bones?.some(bone => bone.id === command.handId));
+  if (character?.mode !== 'adaptive-parts') throw new Error('Fixture requires a mapped adaptive palm.');
+  const actionId = randomUUID(), partId = character.bones!.find(bone => bone.id === command.handId)!.partId!;
+  const actionProject = ProjectSchema.parse({ ...flow, characters: flow.characters.map(row => row.id !== character.id ? row : {
+    ...row, actions: [{ id: actionId, name: '遮住手掌', kind: 'layered', tracks: [{ partId, property: 'appearance.visible',
+      keys: [{ timeMs: 0, value: 1, interpolationToNext: 'step' }, { timeMs: frameTimeMs(13), value: 0, interpolationToNext: 'step' }],
+    }] }],
+  }) });
+  const hiddenPalm = upsertCharacterActionEvent(actionProject, shotId, command.receiverId, {
+    actionId, startMs: 0, endMs: 1000,
+  });
+  expect(() => planAuthoredPropCatch(hiddenPalm, shotId, command)).toThrow(/第 13 帧.*手掌不可见/u);
+  expect(hiddenPalm.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.parentKeys).toBeUndefined();
   const result = planAuthoredPropCatch(flow, shotId, command);
   expect(result).toMatchObject({ status: 'planned', frame, releaseFrame, receiverId: command.receiverId });
   expect(result.contactGapPx).toBeCloseTo(0);

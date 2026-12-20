@@ -11,6 +11,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
@@ -100,6 +101,19 @@ function handDefinition(project: Project, actor: Layer, handId: string, allowExi
   return bone;
 }
 
+/** Check authored/evaluated Part visibility, not coverage by other pixels. */
+function assertVisibleMappedPalm(project: Project, shot: Shot, actor: Layer,
+  performer: EvaluatedLayer, partId: string | undefined, timeMs: number) {
+  // Previously supported hand-leaf-only rigs have no mapped palm to inspect.
+  if (!partId) return;
+  const visuals = resolveLayerVisualParts(project, shot, performer, timeMs, undefined,
+    { collectCandidates: false, omitTemporalEffects: true });
+  if (!visuals.parts.some(part => 'characterPartId' in part.source && part.source.characterPartId === partId &&
+      part.visible !== false && (part.opacity ?? 1) > 0)) {
+    throw new Error(actor.name + '在第 ' + frameIndexForTimeMs(timeMs) + ' 帧的已标定手掌不可见；请调整手势或显隐，原演法未改动。');
+  }
+}
+
 /** Native owner transitions and child pose continuity, then bounded IK on the
  * two hand pivots. The prop never reads either solved hand as its parent. */
 export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID()): HandoffResult {
@@ -145,8 +159,8 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     const actor = shot.layers.find(row => row.id === grip.actorId);
     const mark = prop.contactMarks?.find(row => row.id === grip.markId && row.kind === 'grip');
     if (!actor || !mark || grip.graspFrame >= grip.releaseFrame) throw new Error('请给每个人选手、命名握点与有效的松手帧。');
-    handDefinition(project, actor, grip.handId);
-    return { ...grip, actor, mark };
+    const hand = handDefinition(project, actor, grip.handId);
+    return { ...grip, actor, mark, palmPartId: hand.partId };
   });
   const first = grips[0]!, second = grips[1]!;
   const placeOnRelease = input.releaseMode === 'place';
@@ -236,14 +250,16 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     });
   }
   let maxResidual = 0;
+  const solvedShot = shotIn(next);
   for (let frame = start; frame < release; frame++) {
     const frameStart = frameTimeMs(frame);
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
-      const at = pose(next, shotIn(next), time);
+      const at = pose(next, solvedShot, time);
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;
         const performer = visible(at, grip.actor);
+        assertVisibleMappedPalm(next, solvedShot, grip.actor, performer, grip.palmPartId, time);
         if (Math.abs((performer.effectiveDepth ?? 0) - (held.effectiveDepth ?? 0)) > 1e-6) {
           throw new Error(grip.actor.name + ' · ' + grip.mark.name + '在第 ' + frame + ' 帧不同层深，不算真实接触。');
         }
@@ -577,9 +593,11 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
     throw new Error('接住前须无人持有，且握持窗口不能覆盖已有归属键。');
   }
   const center = createCharacterPartAnimationClip(project, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
-  const position = (source: Project, timeMs: number) => {
-    const frame = pose(source, source.shots.find(row => row.id === shotId)!, timeMs);
+  const position = (source: Project, timeMs: number, checkPalm = false) => {
+    const solvedShot = source.shots.find(row => row.id === shotId)!;
+    const frame = pose(source, solvedShot, timeMs);
     const receiver = visible(frame, actor), object = visible(frame, prop);
+    if (checkPalm) assertVisibleMappedPalm(source, solvedShot, actor, receiver, partId, timeMs);
     const bone = receiver.characterBonePose?.find(row => row.boneId === input.handId)?.world;
     if (!bone || Math.abs((receiver.effectiveDepth ?? 0) - (object.effectiveDepth ?? 0)) > 1e-6) {
       throw new Error('接住点没有可核对的同深度手骨。');
@@ -588,7 +606,7 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
     const grip = pointThroughContactMatrix(evaluatedLayerWorldMatrix(object), mark.start);
     return { grip, gap: Math.hypot(hand.x - grip.x, hand.y - grip.y) };
   };
-  const previous = position(project, previousMs), crossing = position(project, startMs);
+  const previous = position(project, previousMs), crossing = position(project, startMs, true);
   const tolerance = CHARACTER_END_EFFECTOR_LOCK_TOLERANCE;
   if (previous.gap <= tolerance || crossing.gap > tolerance) {
     throw new Error('原轨迹没有在指定帧首次对上手骨；请先手修飞行或手势，不会吸附修正。');
@@ -631,7 +649,7 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
   if (times.size > 256) throw new Error('握持区间的原生边界过密；请缩短区间。');
   let maxGap = 0;
   for (const timeMs of [...times].sort((a, b) => a - b)) {
-    const gap = position(holding, timeMs).gap;
+    const gap = position(holding, timeMs, true).gap;
     if (resolveLayerParentBindingAtTime(attached, timeMs).parentLayerId !== actor.id || gap > tolerance)
       throw new Error('握持期间原有轨迹与手势发生分离；请调整原生关键帧。');
     maxGap = Math.max(maxGap, gap);
