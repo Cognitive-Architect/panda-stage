@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { randomUUID } from 'node:crypto';
-import { act, createElement, useSyncExternalStore } from 'react';
+import { act, createElement, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { evaluateShotAtTime, LayerService, ProjectSchema, type Project } from '../../src/domain';
+import { evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
-import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
+import { RehearsalWorkbench, type ActorStanceDraft } from '../../src/renderer/shell/RehearsalWorkbench';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
@@ -25,7 +25,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 18, interpolationToNext: 'linear' }] }],
   }] } : row) });
   const existing = reuse ? new LayerService().createControllerAndBindLayers(authored, fixture.shotId, [IDS.layerChar], 0) : undefined;
-  const project = existing?.project ?? authored;
+  const project = new ShotService().duplicate(existing?.project ?? authored, fixture.shotId);
   editor.open('workbench-stance.pandastage', project);
   const initial = editor.getSnapshot()!;
   const instanceId = editor.getProjectInstanceId()!;
@@ -34,7 +34,21 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   const previewBases: Array<Project | undefined> = [];
   let holdPreview: Promise<void> | undefined;
   const requests: Record<string, unknown>[] = [];
+  let statusPolled!: () => void;
+  const observationPolled = new Promise<void>(resolve => { statusPolled = resolve; });
   vi.stubGlobal('pandaStage', { desktopAutomation: {
+    // The normal workbench polls this bridge for Main's observation receipts.
+    rehearsalObservationControl: async () => {
+      statusPolled();
+      const request = requests.filter(row => row.kind === 'observe').at(-1)!;
+      const [, candidateId] = request.candidateIds as string[];
+      return { ok: true, data: { revision: initial.revision, status: 'completed', playbackAvailable: false,
+        candidates: [{ id: candidateId, label: '双人候选', completedFrames: 1, totalFrames: 1, missing: [] }],
+        reviewGroups: [{ id: 'stance-actor', shotId: fixture.shotId, kind: 'layer', entries: [{
+          candidateId, label: '双人候选', frame: 0, timeMs: 0, layerIds: [fixture.layerId], message: '检查初始站位',
+          retained: true, outsideSelection: [], missingFrames: [], supportUnchecked: [],
+        }] }] } };
+    },
     rehearsal: async (command: { name: string; action?: Record<string, unknown> }) => {
       if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
       if (command.action) requests.push(command.action);
@@ -50,13 +64,22 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   document.body.append(node);
   const root = createRoot(node);
   const receiptChecks = createDirectorReceiptChecks(instanceId);
+  let selectShot!: (index: number) => void;
   const Harness = () => {
     const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot)!;
     const { project } = snapshot;
-    return createElement(RehearsalWorkbench, { projectId: project.id, characters: project.characters, shots: project.shots,
-      assets: project.assets, shot: project.shots[0]!, revision: snapshot.revision, visible: true, onClose: () => undefined, receiptChecks });
+    const [open, setOpen] = useState(true);
+    const [shotIndex, setShotIndex] = useState(0);
+    selectShot = setShotIndex;
+    const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
+    return open ? createElement(RehearsalWorkbench, { projectId: project.id, characters: project.characters, shots: project.shots,
+      assets: project.assets, key: project.shots[shotIndex]!.id, shot: project.shots[shotIndex]!, revision: snapshot.revision, visible: true, onClose: () => setOpen(false),
+      receiptChecks, stanceDrafts, setStanceDrafts })
+      : createElement('button', { onClick: () => setOpen(true) }, '重开排练');
   };
-  const button = (name: string) => [...node.querySelectorAll('button')].find(row => row.textContent?.trim() === name)!;
+  const stanceSection = () => node.querySelector('[aria-label="已保留的双人候选"]');
+  const button = (name: string) => [...((['预览', '采纳'].includes(name) ? stanceSection() : node) ?? node).querySelectorAll('button')]
+    .find(row => row.textContent?.trim() === name)!;
   const click = (name: string) => act(async () => button(name).click());
   const field = (label: string) => [...node.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!;
   const select = (label: string, value: string) => act(async () => {
@@ -105,11 +128,48 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     expect(xAt(staged, IDS.layerChar) - xAt(project, IDS.layerChar)).toBeCloseTo(-30);
     expect(editor.getSnapshot()).toBe(initial);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
+    const firstStanceSet = requests.find(row => row.kind === 'preview')?.setId;
+    await click('试演新版本');
+    expect(node.querySelector('[aria-label="当前候选"]')).toBeTruthy();
+    expect(stanceSection()).toBeTruthy();
+    expect(button('采纳').disabled).toBe(false);
+    const observationButton = button('观察双人候选');
+    const observeGroup = () => node.querySelector('[aria-label="观察的候选"]');
+    expect(observationButton.getAttribute('aria-pressed')).toBe('false');
+    await click('观察双人候选');
+    expect(observationButton.getAttribute('aria-pressed')).toBe('true');
+    await click('连续对照');
+    const firstCandidateId = requests.find(row => row.kind === 'preview')?.candidateId;
+    expect(requests.at(-1)).toMatchObject({ kind: 'observe', setId: firstStanceSet,
+      candidateIds: [firstStanceSet, firstCandidateId] });
+    await act(async () => { await observationPolled; });
+    await click('回跳');
+    expect(requests.at(-1)).toMatchObject({ kind: 'preview', setId: firstStanceSet, candidateId: firstCandidateId,
+      shotId: fixture.shotId, auditLocation: { timeMs: 0, layerIds: [fixture.layerId], revision: initial.revision },
+      currentCandidate: { revision: initial.revision, version: 1 } });
+    expect(previews[1]?.shots).toEqual(staged.shots);
+    expect(previewBases[1]).toBe(initial.project);
+    await click('观察当前候选');
+    expect(observationButton.getAttribute('aria-pressed')).toBe('false');
+    expect(observeGroup()).toBeTruthy();
     await click('取消双人试排');
-    expect(requests.at(-1)?.kind).toBe('release');
+    expect(requests.at(-1)).toMatchObject({ kind: 'release', setId: firstStanceSet });
+    expect(stanceSection()).toBeNull();
+    expect(node.querySelector('[aria-label="当前候选"]')).toBeTruthy();
     expect(editor.getSnapshot()).toBe(initial);
 
     await click('生成双人候选');
+    await click('关闭');
+    expect(stanceSection()).toBeNull();
+    await click('重开排练');
+    expect(stanceSection()).toBeTruthy();
+    expect(button('采纳').disabled).toBe(true);
+    await act(async () => selectShot(1));
+    expect(stanceSection()?.textContent).toContain('切回原镜头可预览双人候选');
+    expect(button('预览').disabled).toBe(true);
+    expect(button('采纳').disabled).toBe(true);
+    await act(async () => selectShot(0));
+    expect(button('预览').disabled).toBe(false);
     if (reuse) {
       // Hold the authorized exact candidate preview between the workbench
       // and synchronous native renderer dispatch; it must not reach the player.
@@ -119,7 +179,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       expect(requests.at(-1)).toMatchObject({ kind: 'preview', currentCandidate: { revision: initial.revision, version: 1 } });
       await act(async () => { editor.editProject(model => ({ ...model, name: '后来手改' }), '手动编辑'); });
       await act(async () => releasePreview());
-      expect(previews).toHaveLength(1);
+      expect(previews).toHaveLength(2);
       expect(node.querySelector('[role="alert"]')?.textContent).toContain('候选或工程版本已变化');
       expect(button('采纳').disabled).toBe(true);
       expect(node.textContent).toContain('工程或剪法已变化');

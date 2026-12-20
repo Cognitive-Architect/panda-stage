@@ -15,7 +15,7 @@ import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkCont
 import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
-import { type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { DirectorSelectionHistory } from './DirectorSelectionHistory';
@@ -40,8 +40,20 @@ type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
 type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+export type ActorStanceDraft = {
+  shotId: string; setId: string; candidate: Candidate;
+  basis: EditorProjectSnapshot; instanceId: number; previewed: boolean;
+};
 const impactLabel = ({ label, beforeMs, afterMs }: ImpactItem) =>
   beforeMs !== undefined && afterMs !== undefined && beforeMs !== afterMs ? `${label} ${beforeMs} → ${afterMs} ms` : label;
+function candidateImpactDetails(candidate: Candidate) {
+  return Boolean(candidate.followingEffects?.length || candidate.fixedSoundTimings?.length) && <details>
+    <summary>直接修改与联动</summary>
+    <div>直接修改：{candidate.directEdits?.map(impactLabel).join('；') || '无'}</div>
+    <div>联动：{candidate.followingEffects?.map(impactLabel).join('；') || '无'}</div>
+    {!!candidate.fixedSoundTimings?.length && <div>时点不变：{candidate.fixedSoundTimings.map(item => `${item.label} · ${item.atMs} ms`).join('；')}</div>}
+  </details>;
+}
 type PickDetail = {
   path: RehearsalSelector[];
   before?: unknown; current?: unknown; after?: unknown;
@@ -75,10 +87,11 @@ type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview, stanceDrafts = [], setStanceDrafts }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
   onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
+  stanceDrafts?: ActorStanceDraft[]; setStanceDrafts?: Dispatch<SetStateAction<ActorStanceDraft[]>>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const discardOpener = useRef<HTMLButtonElement | null>(null);
@@ -90,7 +103,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [unreadable, setUnreadable] = useState(0);
   const [setId, setSetId] = useState<string>();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
-  const [stance, setStance] = useState<{ setId: string; basis: EditorProjectSnapshot; instanceId: number; previewed: boolean }>();
+  const [observedStanceId, setObservedStanceId] = useState<string>();
   const [repair, setRepair] = useState<{ scope: RepairScope; motion: Pick<RepairAttempt, 'heelLiftDeg' | 'delayFrames'>;
     attempts: number; stopped?: boolean; reviewed?: string; previewed?: ReadonlyMap<string, { version: number; revision: number }> }>();
   const [repairReadOnly, setRepairReadOnly] = useState(false);
@@ -146,8 +159,26 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
   const currentSnapshot = editorProjectStore.getSnapshot();
   const currentProject = currentSnapshot?.project;
-  const stanceCandidate = stance?.setId === setId ? stance : undefined;
-  const staleStance = stanceCandidate && (stanceCandidate.basis !== currentSnapshot || stanceCandidate.instanceId !== editorProjectStore.getProjectInstanceId());
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  const openStances = stanceDrafts.filter(draft => draft.instanceId === instanceId && draft.basis.project.id === projectId);
+  function checkedStance(draft: ActorStanceDraft) {
+    return draft.shotId === shot.id && draft.basis === editorProjectStore.getSnapshot() &&
+      draft.instanceId === editorProjectStore.getProjectInstanceId();
+  }
+  // Both groups use the same observation pane, keyed to the actual selected
+  // set. Switching side only changes observation, not the candidate owners.
+  const liveStances = openStances.filter(checkedStance);
+  const observedStance = liveStances.find(draft => draft.setId === observedStanceId) ??
+    (!setId ? liveStances[0] : undefined);
+  const observationSetId = observedStance?.setId ?? setId;
+  const observationCandidates = observedStance ? [observedStance.candidate] : candidates;
+  async function releaseStance(draft: ActorStanceDraft) {
+    if (!session || session.instanceId !== draft.instanceId) throw Error('工程已切换，无法访问原双人候选。');
+    const response = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session,
+      action: { kind: 'release', setId: draft.setId } });
+    if (!response.ok && response.code !== 'NOT_FOUND') throw Error(response.message);
+    setStanceDrafts?.(rows => rows.filter(row => row.setId !== draft.setId));
+  }
   const workingSequence = currentProject?.id === projectId ? editorialSequence(currentProject) : undefined;
   const workingClock = workingSequence && currentProject ? editorialClock(currentProject) : undefined;
   const editorialObservation = workingSequence && currentProject && workingClock?.spans.some(span => span.shot.id === shot.id)
@@ -260,12 +291,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
       setError('工程或镜头已变更，请重新观察。'); return;
     }
-    if (candidateId !== setId) {
-      if (!setId || !candidates.some(row => row.id === candidateId)) {
+    if (!observationSetId) {
+      setError('已找不到该候选，请重新观察。'); return;
+    }
+    if (candidateId !== observationSetId) {
+      const candidate = observationCandidates.find(row => row.id === candidateId);
+      if (!candidate || (observedStance && !checkedStance(observedStance))) {
         setError('已找不到该候选，请重新观察。'); return;
       }
       handle(async run => {
-        await run({ kind: 'preview', setId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision } });
+        await run({ kind: 'preview', setId: observationSetId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision },
+          ...(observedStance && { currentCandidate: { revision: observedRevision, version: candidate.version } }) });
       });
       return;
     }
@@ -418,8 +454,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setPartialCandidateId(undefined);
       setRepair(undefined);
       setRepairReadOnly(false);
-      setStance(undefined);
     }
+    setObservedStanceId(undefined);
     setSetId(nextSetId);
     setCandidates(nextCandidates);
   }
@@ -557,11 +593,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
       <Button disabled={!session || pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run))}>试演新版本</Button>
-      {setId && !stanceCandidate && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
+      {setId && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
-    {currentProject?.id === projectId && <ActorStanceRehearsalControls key={'actor-stance:' + revision} project={currentProject} shot={shot}
-      currentTimeMs={currentTimeMs} disabled={!session || pending || !visible || !!stanceCandidate}
+    {setStanceDrafts && currentProject?.id === projectId && <ActorStanceRehearsalControls key={'actor-stance:' + revision} project={currentProject} shot={shot}
+      currentTimeMs={currentTimeMs} disabled={!session || pending || !visible || openStances.some(draft => draft.shotId === shot.id)}
       submit={({ operations, label }) => handle(async run => {
         const instanceId = editorProjectStore.getProjectInstanceId();
         if (!session || !currentSnapshot || currentSnapshot.revision !== revision || instanceId !== session.instanceId ||
@@ -574,9 +610,50 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           await run({ kind: 'release', setId: nextSetId });
           throw Error('工程或镜头已变化，未保留此候选。');
         }
-        showCandidates(nextSetId, opened.candidates as Candidate[]);
-        setStance({ setId: nextSetId, basis: currentSnapshot, instanceId, previewed: false });
+        const entries = opened.candidates as Candidate[];
+        if (entries.length !== 1 || !entries[0]) {
+          await run({ kind: 'release', setId: nextSetId });
+          throw Error('没有生成可核对的双人候选。');
+        }
+        const candidate = entries[0];
+        setStanceDrafts(rows => [...rows, { shotId: shot.id, setId: nextSetId, basis: currentSnapshot, instanceId,
+          candidate, previewed: false }]);
+        setObservedStanceId(nextSetId);
       })} />}
+    {openStances.length > 0 && <section aria-label="已保留的双人候选">
+      <h3>已保留的双人候选</h3>
+      {openStances.map(draft => {
+        const { candidate } = draft;
+        const sameShot = draft.shotId === shot.id;
+        const stale = draft.basis !== currentSnapshot;
+        return <div className="rehearsal-workbench-row" key={draft.setId}>
+          <span>{shots.find(row => row.id === draft.shotId)?.name ?? '原镜头'} · {candidate.label} · v{candidate.version}</span>
+          {candidateImpactDetails(candidate)}
+          {!sameShot && <p role="status">切回原镜头可预览双人候选。</p>}
+          {stale && <p role="status">工程或剪法已变化；请取消双人候选后重新试排。</p>}
+          <Button variant="secondary" disabled={!session || pending} onClick={() => handle(() => releaseStance(draft))}>取消双人试排</Button>
+          <Button variant="secondary" aria-pressed={observedStance?.setId === draft.setId}
+            disabled={!session || pending || !sameShot || stale} onClick={() => setObservedStanceId(draft.setId)}>观察双人候选</Button>
+          <Button variant="secondary" disabled={!session || pending || !sameShot || stale} onClick={() => handle(async run => {
+            if (!checkedStance(draft)) throw Error('工程已变化；请重新试排。');
+            const preview = await run({ kind: 'preview', setId: draft.setId, candidateId: candidate.id, shotId: draft.shotId,
+              currentCandidate: { revision: draft.basis.revision, version: candidate.version } });
+            if (preview.status !== 'previewed' || preview.candidateId !== candidate.id || preview.shotId !== draft.shotId ||
+              preview.version !== candidate.version || preview.revision !== draft.basis.revision || !checkedStance(draft))
+              throw Error('候选或工程版本已变化；请重新试排。');
+            setStanceDrafts?.(rows => rows.map(row => row.setId === draft.setId ? { ...row, previewed: true } : row));
+          })}>预览</Button>
+          <Button disabled={!session || pending || !candidate.changed || !draft.previewed || !sameShot || stale}
+            onClick={() => handle(async run => {
+              if (!draft.previewed || !checkedStance(draft)) throw Error('须预览同一工程版本；请重新试排。');
+              const confirmed = await run({ kind: 'confirm', setId: draft.setId, candidateId: candidate.id, expectedRevision: revision });
+              if (confirmed.status !== 'confirmed') throw Error('未能确认双人候选，正式工程未改动。');
+              setNotice(confirmed.changed ? '已采纳双人试排。' : '这版没有需要修改的内容。');
+              await releaseStance(draft);
+            })}>采纳</Button>
+        </div>;
+      })}
+    </section>}
     <FootContactRehearsalControls shot={shot} characters={characters} disabled={!session || pending}
       start={operation => handle(async run => {
         const proposal = await run({ kind: 'start', goal: '只调整这一次抬跟', shotIds: [shot.id], expectedRevision: revision,
@@ -648,42 +725,22 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     {candidates.length > 0 && <section aria-label={candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}>
       <h3>{candidates[0]?.castingOnly ? '上次提交的试镜预览' : '当前候选'}</h3>
-      {stanceCandidate && <>
-        {staleStance && <p role="status">工程或剪法已变化；请取消双人候选后重新试排。</p>}
-        <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
-          await run({ kind: 'release', setId: stanceCandidate.setId });
-          setSetId(undefined); setCandidates([]); setStance(undefined); clearComparison();
-        })}>取消双人试排</Button>
-      </>}
+      {liveStances.length > 0 && <Button variant="secondary" aria-pressed={!observedStance}
+        disabled={!session || pending} onClick={() => setObservedStanceId(undefined)}>观察当前候选</Button>}
       {candidates.map(candidate => <div className="rehearsal-workbench-row" key={candidate.id}>
         <span>{candidate.label} · v{candidate.version}{candidate.historicalOnly ? ' · 仅历史预览' : candidate.alreadyPresent ? ' · 正式版已有' : ''}</span>
-        {Boolean(candidate.followingEffects?.length || candidate.fixedSoundTimings?.length) && <details>
-          <summary>直接修改与联动</summary>
-          <div>直接修改：{candidate.directEdits?.map(impactLabel).join('；') || '无'}</div>
-          <div>联动：{candidate.followingEffects?.map(impactLabel).join('；') || '无'}</div>
-          {!!candidate.fixedSoundTimings?.length && <div>时点不变：{candidate.fixedSoundTimings.map(item => `${item.label} · ${item.atMs} ms`).join('；')}</div>}
-        </details>}
-        <Button variant="secondary" disabled={pending || !!staleStance} onClick={() => handle(async run => {
-          if (stanceCandidate && editorProjectStore.getSnapshot() !== stanceCandidate.basis)
-            throw Error('工程已变化；请重新试排。');
-          const preview = await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id,
-            ...(stanceCandidate && { currentCandidate: { revision: stanceCandidate.basis.revision, version: candidate.version } }) });
-          if (stanceCandidate) {
-            if (preview.status !== 'previewed' || preview.candidateId !== candidate.id || preview.shotId !== shot.id ||
-              preview.version !== candidate.version || preview.revision !== stanceCandidate.basis.revision ||
-              editorProjectStore.getSnapshot() !== stanceCandidate.basis || editorProjectStore.getProjectInstanceId() !== stanceCandidate.instanceId)
-              throw Error('候选或工程版本已变化；请重新试排。');
-            setStance({ ...stanceCandidate, previewed: true });
-          }
+        {candidateImpactDetails(candidate)}
+        <Button variant="secondary" disabled={pending} onClick={() => handle(async run => {
+          const preview = await run({ kind: 'preview', setId: setId!, candidateId: candidate.id, shotId: shot.id });
           if (repair && preview.status === 'previewed' && preview.version === candidate.version && preview.revision === revision) {
             setRepair({ ...repair, previewed: new Map(repair.previewed).set(candidate.id, { version: candidate.version, revision }) });
           }
         })}>预览</Button>
-        {!candidate.castingOnly && <>{!stanceCandidate && <><Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
+        {!candidate.castingOnly && <><Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
         <Button variant="secondary" disabled={pending || !candidate.changed} onClick={() => handle(async run => {
           reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
           await refresh(run);
-        })}>留存</Button></>}
+        })}>留存</Button>
         {candidate.sharedImpact && <span>角色动作库会变化，需确认 {candidate.sharedImpact.affectedShotIds.length} 个镜头的引用范围。</span>}
         {repair && candidate.changed > 0 && !repair.stopped &&
           <label>看片判断<select aria-label={'判断 ' + candidate.label}
@@ -701,11 +758,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
               <option value="worse">变差</option><option value="uncertain">难分</option></select></label>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
-        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly || (stanceCandidate && (!stanceCandidate.previewed || staleStance)) ||
+        <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly ||
           (!!repair && (repair.stopped || repair.reviewed !== candidate.id || !['local', 'continuous'].includes(repair.scope.tier)))} onClick={() => handle(async run => {
-          if (stanceCandidate && (!stanceCandidate.previewed || editorProjectStore.getSnapshot() !== stanceCandidate.basis ||
-            editorProjectStore.getProjectInstanceId() !== stanceCandidate.instanceId))
-            throw Error('须预览同一工程版本；请重新试排。');
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
             ...(repair && { repairApproval: true as const }),
@@ -719,10 +773,6 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             return;
           }
           setPartialCandidateId(undefined);
-          if (stanceCandidate && confirmed.status === 'confirmed') {
-            setSetId(undefined); setCandidates([]); setStance(undefined); clearComparison();
-            void run({ kind: 'release', setId: stanceCandidate.setId }).catch(() => undefined);
-          }
           setNotice(confirmed.changed ? '已采纳；原候选可从留存中找回。' : '这版没有需要修改的内容。');
           reportCoverage(confirmed);
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button></>}
@@ -751,7 +801,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         </div>
       </section>}
     </section>}
-    {session && setId && candidates.length > 0 && frameCount > 0 && <>
+    {session && observationSetId && observationCandidates.length > 0 && frameCount > 0 && <>
       {followBoneGroups.length > 0 && <details><summary>跟拍骨点</summary>
         <select aria-label="跟拍骨点（最多选四个）" multiple size={Math.min(4, followBoneGroups.reduce((count, group) => count + group.bones.length, 0))}
           value={followKeys} onChange={event => setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
@@ -760,8 +810,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           </optgroup>)}
         </select>
       </details>}
-      <RehearsalObservationControls key={setId} setId={setId} shotId={shot.id} revision={revision}
-        session={session} candidates={candidates} currentFrame={currentFrame} frameCount={frameCount}
+      <RehearsalObservationControls key={observationSetId} setId={observationSetId} shotId={shot.id} revision={revision}
+        session={session} candidates={observationCandidates} currentFrame={currentFrame} frameCount={frameCount}
         output={{ width: 960, height: 540 }} followTargets={followTargets} editorialObservation={editorialObservation}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
