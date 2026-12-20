@@ -70,7 +70,7 @@ function applyBaseTransform(project: Project, shot: Shot, layer: Layer, edit: Tr
 
 /** Formal stage edits never consult or change the active GUI selection. */
 export function applyDesktopStagingEdit(project: Project, command: StagingCommand,
-  assertAssetAvailable: (id: string) => void): {
+  assertAssetAvailable: (id: string) => void, controllerLayerId?: string): {
     project: Project; label: string; value: Record<string, unknown>;
   } {
   if (command.name === 'shot.from-template') {
@@ -109,7 +109,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
   if (command.name === 'layer.controller.create-and-bind') {
     if (command.timeMs >= shot.durationMs) throw new Error('Controller binding time must be within the playable Shot.');
     const childLayerIds = [...new Set(command.childLayerIds)];
-    const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs);
+    const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs, controllerLayerId);
     return { project: created.project, label: '创建控制层并绑定', value: { shotId, layerId: created.layer.id, childLayerIds } };
   }
   if (command.name === 'layer.edit') {

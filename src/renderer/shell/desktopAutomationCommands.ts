@@ -593,6 +593,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'dialogue.edit':
           case 'mouth.cue':
             return applyDesktopSoundEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.controller.create-and-bind': {
+            const { shotId, timeMs, actors, controllerLayerId } = operation;
+            const shot = project.shots.find(row => row.id === shotId);
+            for (const { layerId, characterId } of actors) {
+              const layer = shot?.layers.find(row => row.id === layerId);
+              if (layer?.source.kind !== 'character' || layer.source.characterId !== characterId) {
+                throw new Error(`绑定的角色实例不匹配：${layerId}。`);
+              }
+            }
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs,
+              childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
+          }
           case 'layer.edit':
             return applyDesktopStagingEdit(project, { ...scope, ...operation }, checkAsset).project;
           case 'layer.temporal.edit':

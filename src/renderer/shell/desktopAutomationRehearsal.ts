@@ -437,7 +437,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('轻量批次换源只支持明确指定的普通图片图层。');
     }
     const base = parent?.project ?? set.base;
-    const direct = variant.operations.reduce((next, operation) => editor.edit(next, operation), base);
+    const direct = variant.operations.reduce((next, operation, index) => {
+      try {
+        return editor.edit(next, operation);
+      } catch (error) {
+        if (!(error instanceof Error) || !variant.operations.some(step => step.name === 'layer.controller.create-and-bind')) throw error;
+        throw new Error(`候选「${variant.label}」第 ${index + 1} 项（${operation.name}）：${error.message}`, { cause: error });
+      }
+    }, base);
     const project = followEffectCues(base, direct);
     const batchArtwork: BatchArtworkBinding[] = [];
     const artworkVersions = variant.operations.flatMap(operation => {

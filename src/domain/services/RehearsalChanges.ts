@@ -799,6 +799,22 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
         continue;
       }
     }
+    // A native rehearsal can reserve a controller UUID before allocating it.
+    // Recheck ownership against the rebased Project: another Shot can claim
+    // that ID after the candidate was built. Leave legacy IDs and unchanged
+    // controls alone; regular Layer order changes do not reserve a new ID.
+    const ownerId = idOf(change.path[1]);
+    if (change.path.length === 3 && fieldOf(change.path[0]) === 'shots' && ownerId &&
+        fieldOf(change.path[2]) === 'layers' && Array.isArray(change.before) && Array.isArray(change.after)) {
+      const priorIds = keyed(change.before, 'id');
+      const addedControls = new Set(change.after.flatMap(layer => isRecord(layer) && typeof layer.id === 'string' &&
+        !priorIds?.has(layer.id) && isRecord(layer.source) && layer.source.kind === 'control' ? [layer.id] : []));
+      if (addedControls.size && project.shots.some(shot => shot.id !== ownerId &&
+          shot.layers.some(layer => addedControls.has(layer.id)))) {
+        conflicts.push(change.path);
+        continue;
+      }
+    }
     const context = change.semantics || options.requireSemanticBaseline ? rehearsalSemanticContext(current, change.path) : undefined;
     // Old review receipts remain readable, but cannot safely reverse a context-dependent edit without the original evidence.
     if (options.requireSemanticBaseline && !change.semantics && context !== undefined) {

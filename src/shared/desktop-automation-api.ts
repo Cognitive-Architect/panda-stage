@@ -738,6 +738,11 @@ const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: 
     z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
   ]) });
+const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controller.create-and-bind'), shotId: z.uuid(),
+  controllerLayerId: z.uuid(), timeMs: TimeMsSchema, actors: z.array(z.strictObject({
+    layerId: z.uuid(), characterId: z.uuid(),
+  })).min(1).max(100).refine(actors => new Set(actors.map(actor => actor.layerId)).size === actors.length,
+    'Choose each exact actor instance only once.') });
 const layerEditStep = z.strictObject({ name: z.literal('layer.edit'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
   z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
@@ -866,7 +871,7 @@ const characterSteps = z.strictObject({ name: z.literal('character.steps.apply')
 export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('shot.comic-cue'), shotId: z.uuid(), input: ComicPerfCueSchema }),
   ...EditSchema.options, layerKeyframeStep, ShotRenameSchema, audioPlaceStep, audioEditStep, cameraEditStep,
-  layerEditStep, layerTemporalEditStep, layerVisualEditStep,
+  rehearsalControllerStep, layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
   dialogueCreateStep, dialogueEditStep, footContactStep, effectMarkerStep.extend({ markerId: z.uuid() }), effectAudioTimingStep,
