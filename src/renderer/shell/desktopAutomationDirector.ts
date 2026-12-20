@@ -6,7 +6,7 @@ import { effectCueFollowingAudioIds } from '../../domain/services/EffectCueServi
 import { ShotService } from '../../domain/services/ShotService';
 import {
   analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue, rehearsalChanges, rehearsalTrackIdentity,
-  rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
+  rebaseRecordedArtworkInverse, rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
 } from '../../domain/services/RehearsalChanges';
 import { directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
@@ -316,10 +316,20 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   const changeFrom = (change: Change) => Boolean(target && change.sources?.some(source => keyFor(source, change) === target));
   const requested = selection ? receipt.changes.filter(changeFrom) : [];
   const isExclusive = (change: Change) => Boolean(change.sources?.length && change.sources.every(source => keyFor(source, change) === target));
+  const artworkCoupling = ({ path }: Change) => {
+    const shotId = idOf(path[1]), layerId = idOf(path[3]);
+    if (!layerId || fieldOf(path[2]) !== 'layers' || !receipt.artworkVersions?.some(row => row.shotId === shotId)) return undefined;
+    if (fieldOf(path[4]) === 'characterAppearance' || fieldOf(path[4]) === 'shotMotion' &&
+      fieldOf(path[5]) === 'adaptiveBasis' && fieldOf(path[6]) === 'parts') return ownerKey(shotId!, 'artwork', layerId);
+    return undefined;
+  };
   const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
     ? 'shared' : change.retimeBundle);
-  const blocked = requested.filter(change => !isExclusive(change) || (coupling(change) !== undefined &&
-    receipt.changes.some(other => coupling(other) === coupling(change) && (!changeFrom(other) || !isExclusive(other)))));
+  const linked = (left: Change, right: Change) =>
+    (coupling(left) !== undefined && coupling(left) === coupling(right)) ||
+    (artworkCoupling(left) !== undefined && artworkCoupling(left) === artworkCoupling(right));
+  const blocked = requested.filter(change => !isExclusive(change) ||
+    receipt.changes.some(other => linked(change, other) && (!changeFrom(other) || !isExclusive(other))));
   if (blocked.length && !preserveConflicts) return { project: current, conflicts: blocked.map(change => change.path), keptConflicts: [] };
   let changes = selection ? requested.filter(change => !blocked.includes(change)) : selected
     ? receipt.changes.filter(change => selected.has(groupKey(groupFor(change, receipt)))) : receipt.changes;
@@ -329,7 +339,9 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
       return owner && artworkReturnShotBlock(current, owner) ? [change.path] : [];
     }) : [];
     if (protectedPaths.length) return { project: current, conflicts: protectedPaths, applied: [] };
-    return applyRehearsalChanges(current, invertRehearsalChanges(items), {
+    const inverse = invertRehearsalChanges(items);
+    return applyRehearsalChanges(current, receipt.artworkVersions?.length
+      ? inverse.map(change => rebaseRecordedArtworkInverse(current, change, receipt.artworkVersions!)) : inverse, {
       requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,
     });
   };
@@ -338,8 +350,13 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   if (preserveConflicts && result.conflicts.length) {
     keptConflicts.push(...result.conflicts);
     const paths = new Set(result.conflicts.map(path => JSON.stringify(path)));
-    const bundles = new Set(changes.filter(change => paths.has(JSON.stringify(change.path))).map(coupling).filter(Boolean));
-    changes = changes.filter(change => !paths.has(JSON.stringify(change.path)) && !bundles.has(coupling(change)));
+    const excluded = new Set(changes.filter(change => paths.has(JSON.stringify(change.path))));
+    for (;;) {
+      const more = changes.filter(change => !excluded.has(change) && [...excluded].some(other => linked(change, other)));
+      if (!more.length) break;
+      more.forEach(change => excluded.add(change));
+    }
+    changes = changes.filter(change => !excluded.has(change));
     result = apply(changes);
   }
   if (result.conflicts.length || result.project === current) return { ...result, keptConflicts };

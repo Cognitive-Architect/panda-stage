@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
+import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -388,7 +389,22 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
     });
     expect(getLayer(after, siblingId)).toEqual(getLayer(before.project, siblingId));
     expect(after.characters).toEqual(before.project.characters);
-    await projects.save(root, after);
+    const facePartId = rig.parts[0]!.partId;
+    const manualArt = (base: Project, partId: string, assetId: string) => planCharacterAppearance(base, {
+      characterId, scope: { kind: 'instance', shotId, layerId }, choices: [{ slot: { kind: 'part', partId }, assetId }],
+    }).project;
+    // A manual correction of the very same Part is a conflict and must
+    // not restore the appearance or its frozen reference on its own.
+    const samePartRevised = manualArt(after, wristPartId, variants[1]!.id);
+    await projects.save(root, samePartRevised);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const conflictSnapshot = editor.getSnapshot()!;
+    expect(await send('director.review', { action: { kind: 'reverse', reviewId: adopted.data.directorReviewId,
+      groups: [{ shotId, kind: 'content' }], operationId: randomUUID() } }))
+      .toMatchObject({ ok: true, data: { status: 'conflict' } });
+    expect(editor.getSnapshot()).toBe(conflictSnapshot);
+    const faceEdited = manualArt(after, facePartId, IDS.assetChar2);
+    await projects.save(root, faceEdited);
     editor.open(root, (await projects.openReadOnly(root)).project);
     expect(await send('layer.edit', { shotId, layerId: siblingId, edit: { kind: 'transform', scope: 'base', mode: 'absolute',
       transform: { x: 710 } } })).toMatchObject({ ok: true, data: { changed: true } });
@@ -397,7 +413,12 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
     expect(await send('director.review', { action: undoFit })).toMatchObject({ ok: true, data: { status: 'reversed', changed: true } });
     const restored = editor.getSnapshot()!.project;
     expect(getLayer(restored, siblingId).x).toBe(710);
-    expect(getLayer(restored, layerId)).toEqual(getLayer(before.project, layerId));
+    expect(getLayer(restored, layerId)).toEqual(getLayer(manualArt(before.project, facePartId, IDS.assetChar2), layerId));
+    expect(part(restored, layerId, facePartId, 500)?.assetId).toBe(IDS.assetChar2);
+    expect(part(restored, layerId, wristPartId, 500)?.assetId).toBe(IDS.assetChar);
+    const historyAfter = editor.history.getSnapshot().undoCount;
+    expect(await send('director.review', { action: undoFit })).toMatchObject({ ok: true, data: { status: 'reversed' } });
+    expect(editor.history.getSnapshot().undoCount).toBe(historyAfter);
     expect(getLayer(restored, propId)).toEqual(getLayer(before.project, propId));
     expect(restored.characters).toEqual(before.project.characters);
   } finally {

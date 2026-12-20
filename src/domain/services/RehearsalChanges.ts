@@ -101,10 +101,21 @@ function isSharedDefinitionPath(path: readonly RehearsalSelector[]): boolean {
   return Boolean(root && 'field' in root && SHARED_DEFINITION_FIELDS.has(root.field));
 }
 
+function isPartArtworkSlot(path: readonly RehearsalSelector[]): boolean {
+  return path.length === 7 && fieldOf(path[2]) === 'layers' && fieldOf(path[4]) === 'characterAppearance' &&
+    fieldOf(path[5]) === 'partImages' && fieldOf(path[6]) !== undefined;
+}
+
 function structuralChanges(left: unknown, right: unknown, path: RehearsalSelector[]) {
   const changes: RehearsalChange[] = [];
   function diff(a: unknown, b: unknown, path: RehearsalSelector[]): void {
     if (Object.is(a, b)) return;
+    // A bitmap Part's source and its mapping are one authored value. Do not
+    // let a later correction to the same Part silently merge on inverse.
+    if (isPartArtworkSlot(path)) {
+      if (!equal(a, b)) changes.push({ path, before: a, after: b });
+      return;
+    }
     if (isRecord(a) && isRecord(b)) {
       for (const field of new Set([...Object.keys(a), ...Object.keys(b)])) diff(a[field], b[field], [...path, { field }]);
       return;
@@ -773,6 +784,83 @@ function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replaceme
     return next;
   }
   throw new Error('The stable owner is no longer present.');
+}
+
+/** A persisted fit may originally have created the appearance map, or
+ * changed a whole frozen-reference array. Rebase only its proven bitmap Part
+ * slots without touching live siblings. Any other diff uses ordinary conflict
+ * handling and the inverse transaction remains atomic.
+ */
+export function rebaseRecordedArtworkInverse(project: Project, change: RehearsalChange,
+  versions: readonly { shotId: string; before: { id: string }; after: { id: string } }[]): RehearsalChange {
+  const { path, before, after } = change;
+  const shotId = idOf(path[1]), layerId = idOf(path[3]);
+  if (!layerId || fieldOf(path[0]) !== 'shots' || fieldOf(path[2]) !== 'layers') return change;
+  const live = lookup(project, path);
+  if (!live.found || equal(live.value, before) || equal(live.value, after)) return change;
+  const bitmapId = (value: unknown) => isRecord(value) && value.kind === 'image' && typeof value.assetId === 'string'
+    ? value.assetId : undefined;
+  const recorded = (fitted: unknown, restored: unknown) => {
+    const fittedId = bitmapId(fitted), restoredId = bitmapId(restored);
+    return fittedId !== undefined && (restored === undefined || restoredId !== undefined) &&
+      versions.some(version => version.shotId === shotId && version.after.id === fittedId &&
+        (restored === undefined || version.before.id === restoredId));
+  };
+  const mergeSlots = (fitted: unknown, restored: unknown, current: unknown) => {
+    if ([fitted, restored, current].some(value => value !== undefined && !isRecord(value))) return;
+    const old = isRecord(fitted) ? fitted : {}, target = isRecord(restored) ? restored : {};
+    const result = { ...(isRecord(current) ? current : {}) };
+    const touched = [...new Set([...Object.keys(old), ...Object.keys(target)])].filter(id => !equal(fieldValue(old, id), fieldValue(target, id)));
+    if (!touched.length) return;
+    for (const id of touched) {
+      const fitted = fieldValue(old, id), original = fieldValue(target, id), present = fieldValue(result, id);
+      if (!recorded(fitted, original) || !equal(present, fitted) && !equal(present, original)) return;
+      if (original === undefined) delete result[id];
+      else Object.defineProperty(result, id, { value: original, enumerable: true });
+    }
+    return { value: Object.keys(result).length ? result : undefined };
+  };
+  if (fieldOf(path[4]) === 'characterAppearance') {
+    if (path.length === 6 && fieldOf(path[5]) === 'partImages') {
+      const rebased = mergeSlots(before, after, live.value);
+      return rebased ? { ...change, before: live.value, after: rebased.value } : change;
+    }
+    if (path.length === 5) {
+      const split = (value: unknown) => {
+        const { partImages, ...other } = isRecord(value) ? value : {};
+        return { partImages, other };
+      };
+      const fitted = split(before), restored = split(after), current = split(live.value);
+      if (!equal(fitted.other, restored.other)) return change;
+      const rebased = mergeSlots(fitted.partImages, restored.partImages, current.partImages);
+      if (rebased) return { ...change, before: live.value,
+        after: rebased.value ? { ...current.other, partImages: rebased.value }
+          : Object.keys(current.other).length ? current.other : undefined };
+    }
+  }
+  if (path.length !== 7 || fieldOf(path[4]) !== 'shotMotion' || fieldOf(path[5]) !== 'adaptiveBasis' ||
+      fieldOf(path[6]) !== 'parts' || !Array.isArray(before) || !Array.isArray(after) || !Array.isArray(live.value)) return change;
+  const identity = (item: unknown) => {
+    if (!isRecord(item)) return undefined;
+    const target = AnimationTargetRefSchema.safeParse(item.target);
+    return target.success && target.data.kind === 'character-part' && target.data.layerId === layerId ? target.data.partId : undefined;
+  };
+  const fittedIds = before.map(identity), restoredIds = after.map(identity), currentIds = live.value.map(identity);
+  if ([fittedIds, restoredIds, currentIds].some(ids => ids.includes(undefined) || new Set(ids).size !== ids.length) ||
+      !equal(fittedIds, restoredIds)) return change;
+  const next = [...live.value];
+  for (const [index, fitted] of before.entries()) {
+    const original = after[index];
+    if (equal(fitted, original)) continue;
+    if (!isRecord(fitted) || !isRecord(original)) return change;
+    const { visualSource, ...other } = fitted;
+    const { visualSource: originalSource, ...originalOther } = original;
+    const at = currentIds.indexOf(fittedIds[index]);
+    if (at < 0 || !equal(other, originalOther) || !recorded(visualSource, originalSource) ||
+        !equal(next[at], fitted) && !equal(next[at], original)) return change;
+    next[at] = original;
+  }
+  return { ...change, before: live.value, after: next };
 }
 
 /** A saved take keeps just its distinct values, never a second Project or a copy of the baseline. */
