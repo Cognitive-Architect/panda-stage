@@ -251,7 +251,10 @@ async function createApplicationWindows(): Promise<void> {
   window.webContents.on('media-started-playing', () => idleRendering?.activity());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
-    window.hookWindowMessage(0x001d, () => hiddenWindowManager.invalidateVisualCache());
+    window.hookWindowMessage(0x001d, () => {
+      hiddenWindowManager.invalidateVisualCache();
+      idleRendering?.rendererInvalidated();
+    });
   }
   if (unsavedCloseController) {
     const guard = new UnsavedCloseGuard({
@@ -375,6 +378,7 @@ async function initialize(): Promise<void> {
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
     visualIntermediate?.disable();
+    idleRendering?.rendererInvalidated();
   });
   // The observation service leases the same formal renderer. Share only its
   // bounded, proven raster cache, never either service's job/output state.

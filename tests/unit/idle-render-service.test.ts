@@ -276,3 +276,65 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   settle();
   service.stop();
 });
+
+it('disowns both ready and paused raster evidence without resetting the idle plan or taking a manual pause away', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const project = buildProject();
+  const workTarget = { ...target, projectId: project.id };
+  const snapshot = { project, revision: workTarget.revision, openInstanceId: workTarget.instanceId, dirty: false };
+  let finish!: () => void;
+  let active!: AbortSignal;
+  const render = vi.fn(async (_: unknown, signal: AbortSignal, report: IdleProgress) => {
+    active = signal;
+    report(9, 90, 7, { identity: 'route-' + render.mock.calls.length, limit: 0 });
+    await new Promise<void>(resolve => { finish = resolve; });
+    report(90, 90, 90);
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => true, () => snapshot);
+  const current = () => service.command(workTarget, { kind: 'status' });
+  const scope = { kind: 'shot' as const, shotId: project.shots[0]!.id };
+  service.command(workTarget, { ...schedule, scope });
+  await vi.advanceTimersByTimeAsync(400);
+  await vi.advanceTimersByTimeAsync(10);
+  finish();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(current()).toMatchObject({ phase: 'ready', result: ready, journaledPrefixFrames: 90, timing: { finishedAttemptMs: 10 } });
+
+  service.rendererInvalidated();
+  expect(current()).toMatchObject({ phase: 'waiting', mode: 'full', scope, completedFrames: 0, totalFrames: 0,
+    interruptions: 0, timing: { finishedAttemptMs: 10 } });
+  expect(current()).not.toHaveProperty('result');
+  expect(current()).not.toHaveProperty('journaledPrefixFrames');
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  expect(current()).toMatchObject({ phase: 'rendering', journaledPrefixFrames: 7 });
+
+  service.rendererInvalidated();
+  expect(active.aborted).toBe(true);
+  expect(current()).toMatchObject({ phase: 'waiting', completedFrames: 0, interruptions: 1 });
+  finish();
+  await vi.advanceTimersByTimeAsync(1);
+  // Neither a late progress callback nor a completed old-route result comes back.
+  expect(current()).not.toHaveProperty('result');
+  expect(current()).not.toHaveProperty('journaledPrefixFrames');
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(3);
+  expect(current()).toHaveProperty('journaledPrefixFrames', 7);
+
+  service.command(workTarget, { kind: 'pause' });
+  expect(current()).toMatchObject({ phase: 'paused', completedFrames: 7 });
+  service.rendererInvalidated();
+  expect(current()).toMatchObject({ phase: 'paused', completedFrames: 0, totalFrames: 0, interruptions: 2 });
+  expect(current()).not.toHaveProperty('journaledPrefixFrames');
+  finish();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(render).toHaveBeenCalledTimes(3);
+  expect(current()).toMatchObject({ phase: 'paused', timing: { finishedAttemptMs: 10 } });
+  service.command(workTarget, { kind: 'resume' });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(4);
+  service.stop();
+  finish();
+  await vi.advanceTimersByTimeAsync(1);
+});

@@ -113,6 +113,19 @@ export class IdleRenderService {
     this.activity();
   }
 
+  /** The current raster can no longer use results admitted by the old route. */
+  rendererInvalidated() {
+    const task = this.task;
+    if (!task) return;
+    task.evidence = task.retainedFrames = task.checkpointIdentity = undefined;
+    task.completedFrames = task.totalFrames = 0;
+    task.result = task.reason = undefined;
+    if (task.phase !== 'paused') {
+      task.phase = 'waiting';
+      this.activity();
+    }
+  }
+
   activity() {
     const task = this.task;
     if (!task || !['waiting', 'preparing', 'rendering'].includes(task.phase)) return;
