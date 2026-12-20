@@ -10,7 +10,7 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RehearsalAdoptionProofSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
@@ -2621,7 +2621,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { observeAfter, setId, candidateId, acceptPartialMedia } = command.action;
+        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -2644,12 +2644,44 @@ export async function startDesktopAutomation(options: {
                 return { ...data, observation: { status: 'unavailable', jobId: observeAfter.jobId } };
               }
             };
+            const checks = adoption && (prepared.data.status === 'adoption-check-ready' || prepared.data.status === 'confirmation-draft-ready')
+              ? RehearsalAdoptionProofSchema.safeParse(prepared.data.adoptionProof) : undefined;
+            if (adoption && checks && (!checks.success || prepared.data.candidateId !== candidateId || prepared.data.revision !== beforeRevision ||
+                checks.data.length !== adoption.required.length || checks.data.some(({ required }, index) => {
+                  const expected = adoption.required[index];
+                  return !expected || required.kind !== expected.kind || required.shotId !== expected.shotId || required.id !== expected.id;
+                }))) return failure('COMMAND_FAILED', '无法核对本段的必要内容。正式工程未改动。');
+            const checkLiveRequiredAudio = async () => {
+              if (!checks?.success) return [];
+              const missing = new Set(await timeRehearsal('requiredAudioCheck', () => rehearsalDrafts.unavailableLiveAudio(
+                command.session.projectId, scope.root, checks.data.flatMap(row => row.audio ? [row.audio] : []))));
+              return checks.data.map(({ audio, ...row }) => ({ ...row,
+                ...(audio && missing.has(audio.id) && { error: '所需录音缺失、内容已变，或无法核验当前版本。' }),
+              }));
+            };
+            if (adoption && prepared.data.status === 'adoption-check-ready') {
+              const requirements = await checkLiveRequiredAudio();
+              const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+                readObservationScope(readyWindow, command.session, beforeRevision, resolve));
+              if (!current.ok) return current;
+              if (current.root !== scope.root) return failure('STALE_SESSION', '排练工程已切换。');
+              if (requirements.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked',
+                candidateId, revision: beforeRevision, requirements, message: '必要录音尚未就绪；正式工程未改动。' } };
+              const data = { status: adoption.mode === 'check' ? 'adoption-checked' : 'confirmed',
+                candidateId, revision: beforeRevision, requirements, changed: false, wouldChange: prepared.data.wouldChange === true };
+              return { ok: true, data: adoption.mode === 'produce' ? addObservation(data) : data };
+            }
+            if (adoption && prepared.data.status === 'confirmed') return failure('COMMAND_FAILED', '必要内容未得到验证。');
+            if (adoption?.mode === 'check' && prepared.data.status === 'confirmation-draft-ready') {
+              return failure('COMMAND_FAILED', '校对请求不能采纳排练。');
+            }
             if (prepared.data.status !== 'confirmation-draft-ready') {
               return prepared.data.status === 'confirmed'
                 ? { ok: true, data: addObservation(prepared.data) } : prepared;
             }
             const draft = RehearsalDraftSchema.safeParse(prepared.data.retainedDraft);
-            if (!draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
+            const confirmation = z.uuid().safeParse(prepared.data.confirmationId);
+            if (!confirmation.success || !draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
                 draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
                 prepared.data.revision !== beforeRevision) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
@@ -2676,6 +2708,10 @@ export async function startDesktopAutomation(options: {
               asset.id === after.id && asset.sha256 === after.sha256) || coverage.missingImageIds.includes(after.id))) {
               return failure('COMMAND_FAILED', '换源所用的新画稿缺失或内容已变；请重新导入后试演。');
             }
+            const requirements = adoption ? await checkLiveRequiredAudio() : undefined;
+            if (requirements?.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked', candidateId,
+              revision: beforeRevision, requirements, retainedDraftId: stored.id,
+              message: '必要录音尚未就绪；不采纳半段表演。' } };
             if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
               return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
@@ -2687,6 +2723,7 @@ export async function startDesktopAutomation(options: {
               if (data.status !== 'confirmed') return { ok: true, data };
               data.retainedDraftId = draft.data.id;
               Object.assign(data, coverage);
+              if (requirements) data.requirements = requirements;
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
@@ -2705,7 +2742,7 @@ export async function startDesktopAutomation(options: {
               }
               return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
                 warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
-            });
+            }, undefined, undefined, undefined, undefined, confirmation.data);
             return undefined;
           }, undefined, undefined, undefined, undefined, true);
         });
@@ -2757,11 +2794,12 @@ export async function startDesktopAutomation(options: {
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
-        rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true,
+        rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
         cameraBorrowReference?: CameraBorrowReference): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
+        const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const timer = setTimeout(() => complete(requestId, bindLateDirector
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
@@ -2807,6 +2845,7 @@ export async function startDesktopAutomation(options: {
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),
             ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
+            ...(typeof rehearsalConfirmation === 'string' ? { rehearsalConfirmationId: rehearsalConfirmation } : {}),
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
           });
         } catch {

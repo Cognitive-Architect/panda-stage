@@ -1,4 +1,5 @@
 import { rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
@@ -88,6 +89,7 @@ type Editor = {
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   prepareConfirmation?: true;
+  confirmationId?: string;
   voiceLevelVerified?: true;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number) => boolean;
@@ -95,6 +97,10 @@ type Editor = {
 };
 
 const sets = new Map<string, Set>();
+// A released sequence can be staged again with identical public IDs and revision.
+// Bind Main's async checks to the actual prepared candidate, without retaining
+// released candidates or exposing a second user-facing candidate ID.
+const preparedConfirmations = new WeakMap<Candidate, string>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 const BATCH_ROW_COST = 256;
 const retainedBatchRowCost = (row: Pick<BatchRow, 'gridRow'>) =>
@@ -1826,6 +1832,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       case 'confirm': {
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
         const candidate = find(action.candidateId);
+        if (editor.confirmationId && preparedConfirmations.get(candidate) !== editor.confirmationId) {
+          return { ok: false, code: 'REVISION_CONFLICT', message: 'The prepared rehearsal changed. Review the current candidate before confirming.' };
+        }
         const current = editor.current.project;
         if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
@@ -1874,15 +1883,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
           });
         }
+        const requirements = action.adoption && rehearsalRequiredCues(rebased.project, set.shotIds, action.adoption.required);
+        if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
+          revision: editor.current.revision, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
+        if (action.adoption?.mode === 'check' || action.adoption && editor.prepareConfirmation && rebased.project === current) {
+          return result({ status: 'adoption-check-ready', candidateId: candidate.id,
+            revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: requirements });
+        }
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
             revision: editor.current.revision, changed: false });
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
-          return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision,
-            retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
+          const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
+          preparedConfirmations.set(candidate, confirmationId);
+          return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
+            ...(requirements && { adoptionProof: requirements }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
         const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
-          candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
+          candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
+            action.adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,

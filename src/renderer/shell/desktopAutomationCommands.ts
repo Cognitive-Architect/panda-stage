@@ -554,7 +554,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const instanceId = editorProjectStore.getProjectInstanceId();
         return snapshot && instanceId !== null ? { ...snapshot, instanceId } : undefined;
       },
-      verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation, voiceLevelVerified,
+      verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation,
+      confirmationId: request.rehearsalConfirmationId, voiceLevelVerified,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);

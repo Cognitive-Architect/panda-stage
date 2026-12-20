@@ -24,6 +24,21 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+export const RehearsalRequiredCueSchema = z.strictObject({
+  kind: z.enum(['dialogue', 'sound', 'action']), shotId: z.uuid(), id: z.uuid(),
+});
+export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
+export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
+  required: RehearsalRequiredCueSchema,
+  startMs: TimeMsSchema, endMs: TimeMsSchema,
+  audio: z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }).optional(),
+}).refine(row => row.endMs > row.startMs && Boolean(row.audio) === (row.required.kind !== 'action'))).min(1).max(8);
+const RehearsalAdoptionSchema = z.strictObject({
+  mode: z.enum(['check', 'produce']),
+  required: z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
+    new Set(rows.map(row => [row.kind, row.shotId, row.id].join('/'))).size === rows.length),
+});
+
 const BatchRankWeight = z.number().min(0.01).max(100);
 export const RehearsalBatchRankingSchema = z.strictObject({
   candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length),
@@ -363,12 +378,14 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       directorNote: z.string().trim().min(1).max(160).optional(),
       authorizeSharedImpact: z.boolean().optional(),
       acceptPartialMedia: z.boolean().optional(),
+      adoption: RehearsalAdoptionSchema.optional(),
       observeAfter: z.strictObject({
         shotId: z.uuid(), jobId: z.uuid(), samples: ObservationSamplesSchema,
         output: ObservationOutputSchema.optional(), region: ExportObservationRegionSchema.optional(),
         cameraMode: z.enum(['static', 'speaker-focus']).optional(), compareToJobId: z.uuid().optional(),
         delivery: z.enum(['png', 'geometry']).optional(),
-      }).optional() }),
+      }).optional() }).refine(action => action.adoption?.mode !== 'check' || !action.observeAfter && !action.acceptPartialMedia,
+        'An adoption check does not start delivery or accept missing media.'),
     z.strictObject({ kind: z.literal('extract-motion'), setId: z.uuid(), candidateId: z.uuid(),
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),

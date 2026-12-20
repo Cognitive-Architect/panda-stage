@@ -1,0 +1,164 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { buildProject } from '../unit/domain/testProject';
+
+function tone(sample: number) {
+  const wave = Buffer.alloc(44 + 3200);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(8000, 24); wave.writeUInt32LE(16000, 28);
+  wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
+  wave.writeUInt32LE(wave.length - 44, 40);
+  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(sample, i);
+  return wave;
+}
+
+it('checks without history or retention, and never accepts missing required live recording even with a retained copy', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-required-adoption-'));
+  const root = path.join(directory, 'series.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '两镜排练' });
+  const source = buildProject();
+  const first = source.shots[0]!, secondId = randomUUID();
+  const [voiceId, sfxId, voiceClipId, sfxClipId, lineId] = Array.from({ length: 5 }, () => randomUUID());
+  const voice = tone(4000), sfx = tone(-3000);
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const native = { ...first, backgroundLayerId: null, layers: [], dialogues: [], audioClips: [] };
+  const sound = (id: string, name: string, bytes: Uint8Array) => ({
+    kind: 'audio', id, name, mimeType: 'audio/wav', relativePath: 'assets/' + name + '.wav',
+    durationMs: 200, sha256: hash(bytes),
+  });
+  const project = ProjectSchema.parse({ ...source, id: created.project.id, characters: [], voiceProfiles: [],
+    assets: [sound(voiceId!, 'voice', voice), sound(sfxId!, 'crow', sfx)],
+    shots: [
+      { ...native, name: '出脚', dialogues: [{ id: lineId, speakerType: 'narrator', text: '看招', startMs: 100, endMs: 200,
+        audioClipId: voiceClipId, subtitleStyleId: first.defaultSubtitleStyleId }],
+      audioClips: [{ id: voiceClipId, assetId: voiceId, name: '对白', role: 'dialogue', startMs: 100, endMs: 200, offsetMs: 0, volume: 1 }] },
+      { ...native, id: secondId, name: '闪开',
+        audioClips: [{ id: sfxClipId, assetId: sfxId, name: '乌鸦叫', role: 'sfx', startMs: 200, endMs: 300, offsetMs: 0, volume: 1 }] },
+    ],
+  });
+  const voiceFile = path.join(root, 'assets/voice.wav'), sfxFile = path.join(root, 'assets/crow.wav');
+  await mkdir(path.dirname(voiceFile), { recursive: true });
+  await writeFile(voiceFile, voice);
+  await writeFile(sfxFile, sfx);
+  await projects.save(root, project);
+  const document = path.join(root, 'project.json'), original = await readFile(document);
+  editorProjectStore.open(root, project);
+  const before = editorProjectStore.getSnapshot();
+
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  let holdFinalConfirmation: ((complete: () => void) => void) | undefined;
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const complete = () => {
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    };
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'confirm' &&
+        !request.prepareRehearsalConfirmation && holdFinalConfirmation) {
+      const hold = holdFinalConfirmation;
+      holdFinalConfirmation = undefined;
+      hold(complete);
+    } else complete();
+  } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const file = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, file));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const rehearsal = async (action: object) => (await run('rehearsal', { session, action })).data;
+    const staged = await rehearsal({ kind: 'start', goal: '整段踢空', expectedRevision: revision, shotIds: [first.id, secondId],
+      variants: [{ label: '正式试演', operations: [{ name: 'shot.rename', shotId: first.id, title: '前镜修订' },
+        { name: 'shot.rename', shotId: secondId, title: '后镜修订' }] }] });
+    const candidateId = staged.candidates[0].id;
+    const required = [{ kind: 'dialogue', shotId: first.id, id: lineId }, { kind: 'sound', shotId: secondId, id: sfxClipId }];
+    const confirm = { kind: 'confirm', setId: staged.setId, candidateId, expectedRevision: revision };
+    const dry = await rehearsal({ ...confirm, adoption: { mode: 'check', required } });
+    expect(dry).toMatchObject({ status: 'adoption-checked', changed: false, wouldChange: true,
+      requirements: [{ required: required[0], startMs: 100, endMs: 200 }, { required: required[1], startMs: 200, endMs: 300 }] });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(await readFile(document)).toEqual(original);
+    await expect(readdir(path.join(directory, 'rehearsal-drafts'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const missingAct = { kind: 'action', shotId: secondId, id: randomUUID() };
+    expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required: [...required, missingAct] } }))
+      .toMatchObject({ status: 'adoption-blocked', requirements: expect.arrayContaining([expect.objectContaining({
+        required: missingAct, error: expect.stringContaining('必要动作'),
+      })]) });
+
+    const retained = await rehearsal({ kind: 'retain', setId: staged.setId, candidateId, expectedRevision: revision });
+    expect(retained).toMatchObject({ status: 'retained', pinnedAudioCount: 2 });
+    await writeFile(sfxFile, tone(777));
+    const produced = { ...confirm, acceptPartialMedia: true, adoption: { mode: 'produce', required } };
+    expect(await rehearsal(produced)).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[0] }, { required: required[1], error: expect.stringContaining('当前版本') }] });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    await writeFile(sfxFile, sfx);
+    for (const adoption of [undefined, { mode: 'produce', required }]) {
+      const planId = randomUUID();
+      const step = (edit: object) => ({ kind: 'start-sequence', expectedRevision: revision, planId, shotIds: [first.id, secondId],
+        goal: '同编号替换', variant: { label: '导演检查的版本', operations: [
+          { name: 'audio.edit', shotId: secondId, clipId: sfxClipId, edit },
+        ] } });
+      const demand = { kind: 'confirm', expectedRevision: revision, setId: planId, candidateId: planId, ...(adoption && { adoption }) };
+      await rehearsal(step({ kind: 'rename', title: '原有音色' }));
+      const ready = async () => await vi.waitFor(async () => {
+        expect(await rehearsal({ kind: 'sequence-status', setId: planId }))
+          .toMatchObject({ status: 'ready', candidate: { id: planId, version: 1 } });
+      });
+      await ready();
+      let finish: (() => void) | undefined;
+      holdFinalConfirmation = complete => { finish = complete; };
+      const pending = rehearsal(demand).then(data => ({ data }), (error: unknown) => ({ error }));
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+      try {
+        expect(await rehearsal({ kind: 'release', setId: planId })).toMatchObject({ status: 'released' });
+        await rehearsal(step({ kind: 'replace-source', assetId: voiceId }));
+        await ready();
+      } finally { finish?.(); }
+      expect(await pending).toMatchObject({ error: { stdout: expect.stringContaining('REVISION_CONFLICT') } });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(await readFile(document)).toEqual(original);
+      await rehearsal({ kind: 'release', setId: planId });
+    }
+    const gui = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+    const adopted = await gui({ sender, senderFrame }, { name: 'rehearsal', session, action: produced });
+    expect(adopted).toMatchObject({ ok: true, data: { status: 'confirmed', changed: true, revision: revision + 1,
+      directorReviewStatus: 'recorded' } });
+    const names = () => editorProjectStore.getSnapshot()?.project.shots.map(shot => shot.name);
+    expect(names()).toEqual(['前镜修订', '后镜修订']);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(await rehearsal({ ...produced, expectedRevision: revision + 1 })).toMatchObject({ status: 'confirmed', changed: false });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(names()).toEqual(['出脚', '闪开']);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(names()).toEqual(['前镜修订', '后镜修订']);
+  } finally {
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 20_000);

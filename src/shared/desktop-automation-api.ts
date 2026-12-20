@@ -1704,6 +1704,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
+  rehearsalConfirmationId: z.uuid().optional(),
 }).strict();
 
 // Read-only, same authenticated Project instance as the formal CLI feedback.

@@ -186,6 +186,23 @@ export function createRehearsalDraftStore(userData: string) {
         await reader.read(root, project, asset);
       }
     },
+    async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {
+      if (!requested.length) return [];
+      const available = await projects.openReadOnly(root).catch(() => undefined);
+      if (available?.project.id !== projectId) return requested.map(item => item.id);
+      const missing: string[] = [];
+      let remaining = mediaBudget;
+      for (const { id, sha256 } of new Map(requested.map(item => [item.id + '/' + item.sha256, item])).values()) {
+        const asset = available.project.assets.find(item => item.kind === 'audio' && item.id === id && item.sha256 === sha256);
+        try {
+          if (!asset || await reader.getByteLength(root, asset) > remaining) { missing.push(id); continue; }
+          const { bytes } = await reader.read(root, available.project, asset);
+          remaining -= bytes.byteLength;
+          if (remaining < 0) missing.push(id);
+        } catch { missing.push(id); }
+      }
+      return missing;
+    },
     async retain(projectId: string, root: string, value: RehearsalDraft): Promise<'stored' | 'existing' | 'collision'> {
       let draft = RehearsalDraftSchema.parse(value);
       if (draft.projectId !== projectId) throw new Error('Draft does not belong to this Project.');
