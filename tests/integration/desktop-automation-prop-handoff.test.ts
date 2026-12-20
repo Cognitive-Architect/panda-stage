@@ -5,8 +5,10 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import type { Project } from '../../src/domain/models/project';
+import type { PropHandoff } from '../../src/domain/models/propHandoff';
+import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
-import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -257,6 +259,98 @@ it('recalculates explicit next-shot flight carry after save/reopen and refuses e
     const before = editor.getSnapshot();
     expect(apply(false)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('基准已手修') });
     expect(editor.getSnapshot()).toBe(before);
+  } finally {
+    editor.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+it('hands one prop from giver to receiver and then holds the authored placement when both performers move away', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-prop-place-'));
+  const root = path.join(dir, '放下帐篷.pandastage');
+  try {
+    const projects = new ProjectService(), layers = new LayerService();
+    const { project: created } = await projects.create(root, { name: '放下帐篷' });
+    const { project, shotId, input } = handoffFixture();
+    await projects.save(root, { ...project, id: created.id });
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const initial = editor.getSnapshot()!;
+    const stationary = { ...input, leadSwitchFrame: undefined, releasePush: undefined, releaseMode: 'place' as const };
+    const sessionId = randomUUID();
+    const run = (name: 'prop.handoff.plan' | 'prop.handoff.apply', candidate: PropHandoff = stationary) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name, session: { sessionId, projectId: created.id, instanceId: editor.getProjectInstanceId() },
+          expectedRevision: editor.getSnapshot()!.revision, shotId, input: candidate },
+      }), () => false);
+    expect(run('prop.handoff.plan', { ...stationary, releasePush: { x: 2, y: 0 } }))
+      .toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+    expect(run('prop.handoff.plan')).toMatchObject({ ok: true, data: { releaseMode: 'place', velocity: { x: 0, y: 0 },
+      changes: [{ frame: 1, ownerId: input.first.actorId }, { frame: 7, ownerId: input.second.actorId },
+        { frame: 10, ownerId: null }] } });
+    expect(editor.getSnapshot()).toBe(initial);
+    expect(run('prop.handoff.apply')).toMatchObject({ ok: true, data: { status: 'applied', changed: true } });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(initial.project.shots);
+    expect(editor.redo()).toBe(true);
+    await projects.save(root, editor.getSnapshot()!.project);
+    const saved = (await projects.openReadOnly(root)).project;
+    const findShot = (from: Project) => from.shots.find(row => row.id === shotId)!;
+    const prop = findShot(saved).layers.find(layer => layer.id === input.propId)!;
+    expect(prop.contactPasses?.[0]?.handoffTiming?.releaseMode).toBe('place');
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(6)).parentLayerId).toBe(input.first.actorId);
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(7)).parentLayerId).toBe(input.second.actorId);
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(10)).parentLayerId).toBeUndefined();
+    const transform = (from: Project, frame: number) => {
+      const visible = evaluateShotAtTime(findShot(from), frameTimeMs(frame), from).layers.filter(layer => layer.id === prop.id && layer.visible);
+      expect(visible).toHaveLength(1);
+      return evaluatedLayerWorldMatrix(visible[0]!);
+    };
+    const close = (a: ReturnType<typeof transform>, b: ReturnType<typeof transform>) => {
+      for (const channel of ['a', 'b', 'c', 'd', 'tx', 'ty'] as const) expect(a[channel]).toBeCloseTo(b[channel]);
+    };
+    close(transform(saved, 6), transform(saved, 7));
+    close(transform(saved, 10), transform(saved, 14));
+    const giverMoved = layers.updatePosition(saved, shotId, input.first.actorId, { x: 850, y: 550 });
+    close(transform(saved, 8), transform(giverMoved, 8));
+    const bothMoved = layers.updatePosition(giverMoved, shotId, input.second.actorId, { x: 900, y: 700 });
+    close(transform(saved, 11), transform(bothMoved, 11));
+    close(transform(saved, 14), transform(bothMoved, 14));
+
+    // A legal millisecond visibility event can flicker between both
+    // preview samples. Project root pose keys themselves are frame-aligned.
+    const releaseTime = frameTimeMs(input.second.releaseFrame);
+    const pulse: Project = { ...initial.project, shots: initial.project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, timelineEvents: [...shot.timelineEvents, ...[16, 19].map((offset, index) => ({
+        id: randomUUID(), layerId: prop.id, type: 'visibility' as const, startMs: releaseTime + offset,
+        endMs: releaseTime + offset, visible: index === 1,
+      }))],
+    }) };
+    editor.open(root, pulse);
+    const beforeConflict = editor.getSnapshot();
+    expect(run('prop.handoff.plan')).toMatchObject({ ok: false, code: 'COMMAND_FAILED',
+      message: expect.stringContaining(`${releaseTime + 16} ms`) });
+    expect(editor.getSnapshot()).toBe(beforeConflict);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    // An opacity event doesn't flip the evaluator's visibility flag.
+    const fadeEnd = releaseTime + 18;
+    const transparent: Project = { ...initial.project, shots: initial.project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, timelineEvents: [...shot.timelineEvents, {
+        id: randomUUID(), layerId: prop.id, type: 'opacity' as const, startMs: fadeEnd - 2,
+        endMs: fadeEnd, from: 1, to: 0, easing: 'linear' as const,
+      }],
+    }) };
+    expect(evaluateShotAtTime(findShot(transparent), fadeEnd, transparent).layers.find(layer => layer.id === prop.id))
+      .toMatchObject({ visible: true, opacity: 0 });
+    editor.open(root, transparent);
+    const beforeOpacity = editor.getSnapshot();
+    expect(run('prop.handoff.apply')).toMatchObject({ ok: false, code: 'COMMAND_FAILED',
+      message: expect.stringContaining(`${fadeEnd} ms`) });
+    expect(editor.getSnapshot()).toBe(beforeOpacity);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });

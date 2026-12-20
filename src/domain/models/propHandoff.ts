@@ -8,6 +8,7 @@ export const PropHandoffSchema = z.strictObject({
   first: Grip, second: Grip,
   leadSwitchFrame: Frame.optional(),
   flightEndFrame: Frame,
+  releaseMode: z.literal('place').optional(),
   releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
   editorialCut: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, frame: Frame }).optional(),

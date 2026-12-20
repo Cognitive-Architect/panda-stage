@@ -62,7 +62,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     marks: saved ? [saved.first.markId, saved.second.markId] : ['', ''],
     release: saved && originalStart !== undefined ? [saved.first.releaseFrame - originalStart, saved.second.releaseFrame - originalStart] : [7, 10],
     inherit: saved?.depthMode === 'inherit', switchLead: saved?.leadSwitchFrame !== undefined,
-    cut: false, split: false, carry: false, push: saved ? saved.releasePush ?? { x: 0, y: 0 } : { x: 8, y: -3 },
+    cut: false, split: false, carry: false, place: saved?.releaseMode === 'place', push: saved ? saved.releasePush ?? { x: 0, y: 0 } : { x: 8, y: -3 },
   }));
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; layerId: string; instance: ReturnType<typeof editorProjectStore.getProjectInstanceId>; start: number; target: string; result: ReturnType<typeof planPropHandoff> }>();
   const [error, setError] = useState('');
@@ -126,7 +126,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     const input: PropHandoff = {
       propId: layer.id, first: grip(first, 0), second: grip(second, 1), ...(cut && { cut }), ...(editorialCut && { editorialCut }),
       leadSwitchFrame: timing.leadSwitchFrame, flightEndFrame: timing.flightEndFrame,
-      releasePush: settings.push, depthMode: settings.inherit ? 'inherit' : 'preserve',
+      ...(settings.place ? { releaseMode: 'place' } : { releasePush: settings.push }),
+      depthMode: settings.inherit ? 'inherit' : 'preserve',
     };
     try { setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active), result: planPropHandoff(snapshot.project, shot.id, input) }); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备交接。'); }
@@ -153,11 +154,14 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       {old && !saved && <p role="status">旧编排参数无法核实；未准备替换。请按原始参数从自动化入口重排。</p>}
       {lockedCut && <p>重排已采用的交接，沿用原切点 F{lockedCut.frame}；松手间隔从原起拍算起。
         {lockedCut.kind === 'adjacent' && (lockedCut.carriedPosition ? '采纳时会重算下一镜原有接续键。' : '下一镜只核对，不写入。')}</p>}
-      {([['switchLead', '争抢中由接手者主导'], ['inherit', '随主导者改变前后关系'], ['cut', '核对下一镜飞出衔接'], ['split', '在交接处新建独立镜头切点']] as const).filter(([key]) => !lockedCut || key !== 'cut' && key !== 'split').map(([key, label]) =>
+      {([['switchLead', '争抢中由接手者主导'], ['inherit', '随主导者改变前后关系'], ['cut', settings.place ? '核对下一镜道具衔接' : '核对下一镜飞出衔接'], ['split', '在交接处新建独立镜头切点']] as const).filter(([key]) => !lockedCut || key !== 'cut' && key !== 'split').map(([key, label]) =>
         <label key={key}><input type="checkbox" checked={settings[key]} onChange={event => change({ [key]: event.currentTarget.checked })} />{label}</label>)}
       {!lockedCut && settings.cut && <label><input type="checkbox" checked={settings.carry}
-        onChange={event => change({ carry: event.currentTarget.checked })} />在下一镜未编排的同道具写入飞出接续</label>}
-      {(['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'}
+        onChange={event => change({ carry: event.currentTarget.checked })} />{settings.place ? '在下一镜未编排的同道具写入位置接续' : '在下一镜未编排的同道具写入飞出接续'}</label>}
+      <label><input type="checkbox" checked={settings.place}
+        onChange={event => change({ place: event.currentTarget.checked })} />在松手位置放稳</label>
+      {settings.place && <p>先摆好接手者的放置姿势；松手后保持当前位置，不自动找地面。</p>}
+      {!settings.place && (['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'}
         scrubLabel={axis === 'x' ? '拖动调节横向推出' : '拖动调节纵向推出'} scope={controlScope + ':push:' + axis} value={String(settings.push[axis])}
         min={-100} max={100} step={1} onCommit={value => change({ push: { ...settings.push, [axis]: value } })} />)}
       {active.kind === 'ambiguous' && <p role="alert">播放头同时命中多段交接，未选择或覆盖任何旧段。</p>}
