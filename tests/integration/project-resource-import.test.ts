@@ -3640,6 +3640,17 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   await expect(inspectReport({ kind: 'episode' }, one.partId)).rejects.toThrow('一个旧镜实例');
   await expect(inspectReport(exactInstance, conflictId)).rejects.toThrow('没有经过认可版本核对');
   const proof = await inspectReport(exactInstance, one.partId);
+  // Windows may enter a project through a junction in a parent directory.
+  // The exact two assets must still verify against the same opened project.
+  const parentAlias = path.join(await makeTempDir('panda-old-mirror-alias-'), 'project-parent-alias');
+  await symlink(path.dirname(host.projectRoot), parentAlias, 'junction');
+  const originalSnapshot = snapshot;
+  snapshot = { ...snapshot, projectRoot: path.join(parentAlias, path.basename(host.projectRoot)) };
+  try {
+    expect((await inspectReport(exactInstance, one.partId)).verifiedArtworkProposal).toEqual(proof.verifiedArtworkProposal);
+  } finally {
+    snapshot = originalSnapshot;
+  }
   expect(proof.verifiedArtworkProposal).toMatchObject({
     status: 'verified-read-only', revision: snapshot.revision, shotId: first.id, layerId: active.layer.id,
     sourcePartId: one.partId, localPartId: candidate.localPartId,

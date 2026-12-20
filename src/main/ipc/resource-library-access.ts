@@ -2,7 +2,7 @@ import { OLD_SHOT_IMPACT_SCOPE_LIMIT, previewLibraryCharacterShotImpact } from '
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { sealReviewedLibraryMedia } from '../services/resource-library-review-seal';
-import { lstat } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { verifyMuseLibraryUse, type createMuseResourceSearch } from './muse-resource-search';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
@@ -219,11 +219,19 @@ async function verifyOldShotArtworkProposal(
   const { originalAssetId, replacementAssetId } = candidate.artwork;
   const selected = new Set([originalAssetId, replacementAssetId]);
   const images = project.assets.filter(asset => selected.has(asset.id) && asset.kind === 'image' && asset.sha256);
-  const verified = images.length === 2
-    ? await sealReviewedLibraryMedia(snapshot.projectRoot, { ...project, assets: images }).catch(() => undefined) : undefined;
-  const original = verified?.assets.find(asset => asset.id === originalAssetId);
-  const replacement = verified?.assets.find(asset => asset.id === replacementAssetId);
-  if (!original?.sha256 || !replacement?.sha256) throw new Error('本地原画或认可版画稿已变化；保留旧镜。');
+  const artworkChanged = (cause?: unknown) => new Error('本地原画或认可版画稿已变化；保留旧镜。', { cause });
+  if (images.length !== 2) throw artworkChanged();
+  const verified = await (async () => {
+    // The active project root can sit under a Windows junction. Match the
+    // library publisher's canonical root before sealing; the seal still rejects
+    // redirected descendants and changed bytes.
+    const root = snapshot.projectRoot;
+    if (!(await lstat(root)).isDirectory()) throw new Error('当前工程根目录不可直接读取。');
+    return sealReviewedLibraryMedia(await realpath(root), { ...project, assets: images });
+  })().catch(error => { throw artworkChanged(error); });
+  const original = verified.assets.find(asset => asset.id === originalAssetId);
+  const replacement = verified.assets.find(asset => asset.id === replacementAssetId);
+  if (!original?.sha256 || !replacement?.sha256) throw artworkChanged();
 
   const target = { layerId, partId: candidate.localPartId };
   const result = planShotArtworkReturn(project, { ...candidate.artwork, targets: [target] }, shotId).project;
