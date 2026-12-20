@@ -25,13 +25,18 @@ const clue = z.strictObject({
     disposition: z.enum(['check', 'intentional-early']) })).max(24),
 }).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
 const intent = z.enum(['faithful', 'compressed', 'free']);
+const outcome = z.strictObject({
+  label: key, original: z.enum(['hit', 'miss']), candidate: z.enum(['hit', 'miss']).optional(),
+  mustKeep: z.literal(true).optional(),
+});
 const link = z.strictObject({
   block: ordinal, dialogueOrdinal: ordinal.optional(), sourceKeys: z.array(key).min(1).max(8),
   clueKeys: z.array(key).max(8).optional(), action: z.enum(['keep', 'adapt', 'omit']), reason: note,
+  actionOutcome: outcome.optional(),
 });
 
 export const MuseAdaptationSchema = z.strictObject({
-  workId: z.uuid(), version: key, title: key, readThrough: located, mode: intent,
+  workId: z.uuid(), version: key, title: key, readThrough: located, mode: intent.default('compressed'),
   excerpts: z.array(excerpt).min(1).max(24), claims: z.array(claim).max(32).default([]),
   clues: z.array(clue).max(16).default([]), links: z.array(link).max(40).default([]),
 }).superRefine((row, ctx) => {
@@ -45,8 +50,11 @@ export const MuseAdaptationSchema = z.strictObject({
   if (row.claims.some(item => !item.sourceKeys.every(id => sourceIds.has(id)))) invalid('Claim references a missing excerpt.');
   if (row.clues.some(item => !item.claimKeys.every(id => claimIds.has(id)) || item.sourceReveal > row.readThrough.end))
     invalid('Clue references missing or unread source evidence.');
-  if (!unique(row.links.map(item => item.block + '/' + (item.dialogueOrdinal ?? '') + '/' + item.action)))
+  if (!unique(row.links.filter(item => !item.actionOutcome).map(item => item.block + '/' + (item.dialogueOrdinal ?? '') + '/' + item.action)))
     invalid('Duplicate adaptation links.');
+  if (row.links.some(item => item.actionOutcome && item.dialogueOrdinal !== undefined) ||
+      !unique(row.links.flatMap(item => item.actionOutcome ? [item.block + '/' + item.actionOutcome.label] : [])))
+    invalid('Action outcome evidence must identify one unique action at Shot level.');
   if (row.links.some(item => !item.sourceKeys.every(id => sourceIds.has(id)) ||
       item.clueKeys?.some(id => !clueIds.has(id)) || item.action === 'omit' && item.dialogueOrdinal !== undefined))
     invalid('Adaptation links must use known evidence; describe omitted action at Shot level.');

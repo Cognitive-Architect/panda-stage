@@ -259,6 +259,9 @@ export class GenesisScriptService {
       source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
       return { ok: false, message: '当前工程与候选不符，请重新解析。' };
     }
+    const outcomeConflict = prepared.plan.adaptationPreview?.outcomeChecks.find(row => row.blocksCommit);
+    if (outcomeConflict) return { ok: false,
+      message: `第 ${outcomeConflict.block} 镜“${outcomeConflict.label}”必须保留声明的原动作结果；请核对候选与原文后重新规划。` };
     const update = prepared.update;
     const candidate = update?.project ?? prepared.plan.candidateProject;
     const createdShotIds = [...(update?.createdShotIds ?? prepared.plan.createdShotIds)];

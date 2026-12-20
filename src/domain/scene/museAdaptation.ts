@@ -15,8 +15,21 @@ export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: M
     if (!shotId || dialogue && !dialogue.dialogueId) return [];
     return [{ index, shotId, ...(dialogue?.dialogueId ? { dialogueId: dialogue.dialogueId } : {}) }];
   });
+  const outcomeChecks = adaptation.links.flatMap((link, index) => {
+    const outcome = link.actionOutcome;
+    if (!outcome) return [];
+    const protectedOutcome = adaptation.mode !== 'free' || outcome.mustKeep === true;
+    const binding = bindings.find(row => row.index === index);
+    const status = !binding ? 'unknown-target' as const
+      : link.action === 'omit' ? 'omitted' as const
+      : outcome.candidate === undefined ? 'unproven' as const
+      : outcome.candidate === outcome.original ? 'kept' as const : 'changed' as const;
+    return [{ index, ...outcome, block: link.block, sourceKeys: link.sourceKeys,
+      ...(binding && { shotId: binding.shotId }), protectedOutcome, status,
+      blocksCommit: protectedOutcome && status !== 'kept', basis: 'authored-outcome-only' as const }];
+  });
   // Read-only preview; only created and scheduled targets get saved bindings.
-  return { adaptation, bindings };
+  return { adaptation, bindings, outcomeChecks };
 }
 
 type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
