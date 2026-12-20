@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { z } from 'zod';
+import { z } from 'zod';
+import { MOTION_PROPERTY_LABELS } from '../../domain/user-motion-presets';
 import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 import { Button } from '../ui';
 import { directorReceiptEditKey, directorReceiptScope, type DirectorReceiptChecks, type DirectorReviewEdit } from './directorReceiptChecks';
 
 type Command = z.infer<typeof DesktopDirectorCommandSchema>;
-type Selection = DirectorSelection & { label?: string };
+const rootKeyLocation = z.object({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.int().nonnegative(), track: z.string() });
+const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(z.unknown()),
+  current: z.number().nullable(), previouslyAdopted: z.number(), proposed: z.number() });
+type Selection = DirectorSelection & { label?: string; rootKeys?: z.infer<typeof rootKeyLocation>[] };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
-type Preview = { groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[] };
+type Preview = { groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
 type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks };
@@ -39,6 +43,22 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const nextReviewId = page?.scope === scope ? page.nextReviewId : undefined;
   const preview = savedPreview?.scope === scope && reviews.some(row => row.reviewId === savedPreview.review.reviewId)
     ? savedPreview : undefined;
+
+  const selection = preview?.action.kind === 'reverse' ? preview.action.selection : undefined;
+  const selectedRoots = selection && preview?.result.selections.find(row =>
+    directorSelectionKey(row) === directorSelectionKey(selection))?.rootKeys;
+  const target = selectedRoots?.length === 1 && rootKeyLocation.safeParse(selectedRoots[0]).data;
+  const keyConflicts = preview?.result.keyConflicts;
+  const comparisons = target && target.shotId === shotId && Array.isArray(keyConflicts) && keyConflicts.flatMap(raw => {
+    const row = rootValueComparison.safeParse(raw).data;
+    const terminal = row?.path.at(-1);
+    if (!row || !terminal || typeof terminal !== 'object' || !('field' in terminal) || terminal.field !== 'value' ||
+      row.location.shotId !== target.shotId || row.location.layerId !== target.layerId ||
+      row.location.timeMs !== target.timeMs || row.location.track !== target.track) return [];
+    return [row];
+  });
+  const comparison = comparisons && comparisons.length === 1 ? comparisons[0] : undefined;
+  const property = comparison?.location.track.split('/').at(-1);
 
   const currentShotGroups = preview?.action.kind === 'reverse' && !preview.action.selection && !preview.action.groups &&
     (preview.result.groups?.length ?? 0) > 1 ? preview.result.groups?.filter(group =>
@@ -178,6 +198,18 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
           </select></label>
         </div>}
         {preview.result.conflicts.length > 0 && <p>有 {preview.result.conflicts.length} 处后来编辑与记录冲突，默认不写入。</p>}
+        {comparison && property && <section aria-label="单帧冲突对照">
+          <p>{MOTION_PROPERTY_LABELS[property] ?? property} · {comparison.location.timeMs} ms</p>
+          <dl>
+            <dt>现在</dt><dd>{comparison.current ?? '关键帧已不存在'}</dd>
+            <dt>当时采纳</dt><dd>{comparison.previouslyAdopted}</dd>
+            <dt>拟恢复</dt><dd>{comparison.proposed}</dd>
+          </dl>
+          <Button variant="secondary" disabled={blocked || pending} onClick={() => {
+            invalidatePreview();
+            setNotice('保留当前关键帧，未写入。');
+          }}>保留当前值</Button>
+        </section>}
         {!!preview.result.keptConflicts?.length && <p>保留 {preview.result.keptConflicts.length} 处冲突，其他可撤回项单独写入。</p>}
         {preview.action.kind === 'reverse' && preview.action.selection && preview.result.conflicts.length > 0 &&
           <Button variant="secondary" disabled={blocked || pending} onClick={() =>

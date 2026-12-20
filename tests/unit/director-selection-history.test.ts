@@ -109,3 +109,65 @@ it.each([
     expect(host.textContent).not.toContain('确认撤回');
   } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
 });
+
+
+it('compares only the selected root value in this Shot and keeping it does not dispatch an edit', async () => {
+  const shotId = crypto.randomUUID(), otherShot = crypto.randomUUID(), reviewId = crypto.randomUUID(), layerId = crypto.randomUUID();
+  const session = { projectId: crypto.randomUUID(), sessionId: crypto.randomUUID(), instanceId: 3 };
+  const choice = { candidateId: crypto.randomUUID(), candidateVersion: 1, selectionId: crypto.randomUUID() };
+  const location = { shotId, layerId, timeMs: 500, track: 'layer:' + layerId + '/transform.x' };
+  const otherRoot = { ...location, shotId: otherShot };
+  const path = [{ field: 'value' }];
+  const send = vi.fn(async ({ action, expectedRevision }: Command): Promise<DesktopAutomationResult> => {
+    if (action.kind === 'list') return { ok: true, data: { reviews: [{ reviewId, shotIds: [shotId, otherShot], status: 'recorded' }] } };
+    if (action.kind !== 'reverse' || !action.preview) throw new Error('Compare and keep must not edit');
+    return { ok: true, data: {
+      status: 'preview', revision: expectedRevision, reviewId, selection: action.selection,
+      selections: [{ ...choice, label: '收腿', rootKeys: [location] }],
+      wouldChange: false, conflicts: [path],
+      keyConflicts: [
+        { path, location: otherRoot, current: 999, previouslyAdopted: 888, proposed: 777 },
+        { path, location, current: 0, previouslyAdopted: 40, proposed: 10 },
+      ],
+    } };
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const render = (revision: number) => root.render(createElement(DirectorSelectionHistory, { session, receiptChecks, revision, shotId, blocked: false }));
+  const click = async (label: string) => {
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === label)!.click());
+  };
+  const pick = async () => {
+    await act(async () => {
+      const select = host.querySelector('select')!;
+      select.selectedIndex = 1;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  };
+  const comparison = () => host.querySelector('[aria-label="单帧冲突对照"]');
+  try {
+    await act(async () => render(4));
+    await click('采纳历史');
+    await click('预览撤回');
+    expect(comparison()).toBeNull();
+    await pick();
+    expect(send.mock.lastCall?.[0].action).toMatchObject({ kind: 'reverse', preview: true, selection: choice });
+    expect(comparison()?.textContent).toContain('500 ms');
+    expect([...comparison()!.querySelectorAll('dd')].map(row => row.textContent)).toEqual(['0', '40', '10']);
+    expect(host.textContent).not.toContain('确认撤回');
+    await click('保留当前值');
+    expect(comparison()).toBeNull();
+    expect(host.textContent).toContain('未写入');
+
+    await click('预览撤回');
+    await pick();
+    expect(comparison()).not.toBeNull();
+    await act(async () => render(5));
+    expect(comparison()).toBeNull();
+    expect(send.mock.calls.every(([command]) => command.action.kind === 'list' ||
+      (command.action.kind === 'reverse' && command.action.preview))).toBe(true);
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});
