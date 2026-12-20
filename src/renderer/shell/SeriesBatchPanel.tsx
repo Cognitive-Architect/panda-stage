@@ -1,4 +1,4 @@
-import { blankSeriesBrief, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
+import { blankSeriesBrief, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
 import { seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
@@ -16,7 +16,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
   const [rows, storeRows] = useState(() => Array.from({ length: 12 }, (_, i) => ({
     episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: `第 ${i + 1} 集`, script: '', start: i, end: i + 1,
-    bindings: {} as NonNullable<SeriesEpisodeOptions['bindings']>,
+    bindings: {} as NonNullable<SeriesEpisodeOptions['bindings']>, productionPolicy: 'balanced' as keyof typeof seriesPolicyLabels,
   })));
   const [count, setCount] = useState(5);
   const [brief, setBrief] = useState(blankSeriesBrief);
@@ -87,7 +87,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
     const versionId = template.series?.spec.versionId;
     if (!versionId) return;
     const value = { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
-      episodes: visible.map((row, order) => ({ name: row.name,
+      episodes: visible.map((row, order) => ({ name: row.name, productionPolicy: row.productionPolicy,
         episode: { ...defaults, episodeId: row.episodeId, operationId: row.operationId, templateVersionId: versionId,
           bindings: { ...defaults.bindings, ...row.bindings },
           productionOrder: order + 1, storyStart: row.start, storyEnd: row.end },
@@ -109,6 +109,12 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
           <legend>制作顺序 {i + 1}</legend>
           <label>工程名<input value={row.name} onChange={event => setRows(rows.map(value =>
             value === row ? { ...value, name: event.target.value } : value))} /></label>
+          <label>制作策略<select value={row.productionPolicy} onChange={event => {
+            const productionPolicy = event.currentTarget.value as keyof typeof seriesPolicyLabels;
+            setRows(rows.map(value => value === row ? { ...value, productionPolicy } : value));
+          }}>
+            {Object.entries(seriesPolicyLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
           <label>剧本<textarea rows={3} value={row.script} onChange={event => setRows(rows.map(value =>
             value === row ? { ...value, script: event.target.value } : value))} /></label>
           <label>剧情起点<input type="number" min={0} value={row.start} onChange={event => setRows(rows.map(value =>

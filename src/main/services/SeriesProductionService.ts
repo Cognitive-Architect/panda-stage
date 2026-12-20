@@ -59,6 +59,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 const publicReceipt = ({ batchId, templateVersionId, episodes, planning }: Journal) => ({ batchId, templateVersionId, planning, episodes: episodes.map(row => ({
   name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
   storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
+  ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
   projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
 
@@ -170,7 +171,7 @@ export class SeriesProductionService {
             return inspectPlannedEpisode(template, row);
           } catch (error) {
             return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
-              shots: [], notices: [message(error)], resourceNeeds: [] } };
+              shots: [], notices: [message(error)], resourceNeeds: [], productionPolicy: row.productionPolicy } };
           }
         })) : undefined;
       if (action.kind === 'plan') {
@@ -349,10 +350,10 @@ export class SeriesProductionService {
           const state = project?.seriesTemplate;
           if (project?.id === row.projectId && state?.episode?.episodeId === row.episode.episodeId &&
             state.spec.versionId === journal.templateVersionId)
-            return { ...inspectSavedEpisode(project, row.episode.episodeId, row.name), slots: state.spec.slots };
+            return { ...inspectSavedEpisode(project, row.episode.episodeId, row.name, row.productionPolicy), slots: state.spec.slots };
         }
         return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
-          shots: [], notices: ['没有已确认的原分集工程。'], resourceNeeds: [] }, slots: undefined };
+          shots: [], notices: ['没有已确认的原分集工程。'], resourceNeeds: [], productionPolicy: row.productionPolicy }, slots: undefined };
       }));
       return { ...publicReceipt(journal), planning: assessSeriesProduction(action.brief,
         parts.find(row => row.slots)?.slots ?? [], parts) };

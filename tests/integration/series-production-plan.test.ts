@@ -48,7 +48,7 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
       parentDirectory: root, templateName: '办公室系列', series });
     const batchId = randomUUID();
     const episodes = ['谁敢管我', '谁动了我的工资条'].map((name, index) => ({
-      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+      name, productionPolicy: index === 0 ? 'quality' as const : 'deadline' as const, episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
         productionOrder: index + 1, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
       input: { script: `镜头：开门\n时长：3s\n背景：办公室\n出场：老板、老板娘\n对白：\n老板：${name}。\n---\n镜头：放下工资条\n时长：2s\n背景：办公室\n出场：老板娘`, allowPartial: true },
     }));
@@ -68,6 +68,9 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
     expect(reviewed.brief.budget).toEqual(brief.budget);
     expect(reviewed.commonSlots.map(slot => slot.label)).toEqual(['老板', '老板娘', '办公室', '试播录音']);
     expect(reviewed.episodes.map(row => row.name)).toEqual(['谁动了我的工资条', '谁敢管我']);
+    expect(reviewed.episodes.map(row => [row.productionPolicy, row.policyNextStep])).toEqual([
+      ['deadline', 'cover-story-preview'], ['quality', 'protect-quality-allow-delay'],
+    ]);
     expect(reviewed.episodes[0]!.shots.map(row => row.label)).toEqual(['放下工资条', '开门']);
     await main.command({ kind: 'submit', value });
     await main.settled(batchId);
@@ -92,6 +95,10 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
       priority: { kind: 'episode', episodeId: episodes[0]!.episode.episodeId }, budget: {} } });
     expect(changed.planning?.budgetStatus).toBe('unknown');
     expect(changed.planning?.episodes[0]?.name).toBe('谁敢管我');
+    expect(changed.planning?.episodes.map(row => [row.productionPolicy, row.policyNextStep])).toEqual([
+      ['quality', 'review-timing'], ['deadline', 'review-timing'],
+    ]);
+    expect(changed.episodes.map(row => row.productionPolicy)).toEqual(['deadline', 'quality']);
     expect(changed.planning?.commonSlots.map(slot => slot.label)).toEqual(['老板', '老板娘', '办公室', '试播录音']);
     await expect(restarted.command({ kind: 'plan-existing', batchId, brief: { ...brief, source: 'saved-episodes',
       priority: { kind: 'shot', episodeId: episodes[0]!.episode.episodeId, block: 30 } } })).rejects.toThrow('优先镜头');
@@ -127,4 +134,35 @@ it('does not deduct spent workload again from the independent deadline clock', (
   expect(check(19)).toBe('limited'); // Deadline allows only eighteen more minutes.
   expect(check(10, 40 * 60_000)).toBe('limited'); // Total workload allows eight.
   expect(check(10, timeMs.limit, now + 21 * 60_000)).toBe('limited');
+});
+
+it('keeps three independent preparation policies when time pressure or temporary priority changes', () => {
+  const now = Date.parse('2026-01-01T08:00:00Z');
+  const metric = { limit: 20, spent: 1, estimated: 1 };
+  const brief: SeriesProductionBrief = { source: 'authorized-text', goal: '剧情与正式画质不降',
+    freedom: 'faithful', mustKeep: ['原对白'], deliverables: ['editable-cut', 'preview'], priority: { kind: 'rough-cuts' },
+    deadline: new Date(now + 5 * 60_000).toISOString(),
+    budget: { timeMs: { limit: 900_000, spent: 0, estimated: 10_000 }, calls: metric, visibleQuotaUnits: metric,
+      cost: { ...metric, currency: 'CNY' } } };
+  const rows = (['quality', undefined, 'deadline'] as const).map((productionPolicy, index) => ({ episode: {
+    episodeId: randomUUID(), name: String(index), status: 'partial' as const, productionPolicy,
+    shots: [{ block: 1, label: '关键戏' }], notices: ['待精修'], resourceNeeds: [],
+  } }));
+  const enough = assessSeriesProduction(brief, [], rows, now);
+  expect(enough.episodes.map(row => [row.productionPolicy, row.policyNextStep]))
+    .toEqual([['quality', 'resolve-production-gaps'], ['balanced', 'resolve-production-gaps'], ['deadline', 'resolve-production-gaps']]);
+  const budgetOnly = assessSeriesProduction({ ...brief, budget: { ...brief.budget, calls: { limit: 0, spent: 0, estimated: 1 } } }, [], rows, now);
+  expect(budgetOnly.budgetStatus).toBe('limited');
+  expect(budgetOnly.episodes.map(row => row.policyNextStep)).toEqual(enough.episodes.map(row => row.policyNextStep));
+  const pressure = { ...brief, budget: { ...brief.budget, timeMs: { limit: 130_000, spent: 0, estimated: 20_000 } } };
+  const prioritize = { ...pressure, priority: { kind: 'episode' as const, episodeId: rows[2]!.episode.episodeId } };
+  expect(assessSeriesProduction(prioritize, [], rows, now)).toMatchObject({
+    brief: { mustKeep: ['原对白'], deliverables: ['editable-cut', 'preview'] }, external: 'paused', budgetStatus: 'limited',
+    episodes: [
+      { productionPolicy: 'deadline', policyNextStep: 'cover-story-preview', status: 'partial' },
+      { productionPolicy: 'quality', policyNextStep: 'protect-quality-allow-delay', status: 'partial' },
+      { productionPolicy: 'balanced', policyNextStep: 'prioritize-key-performance', status: 'partial' },
+    ],
+  });
+  expect(assessSeriesProduction(pressure, [], rows, now).episodes.map(row => row.name)).toEqual(['0', '1', '2']);
 });

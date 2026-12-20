@@ -15,8 +15,10 @@ export const SeriesScriptInputSchema = z.strictObject({
   update: GenesisScriptUpdateRequestSchema.optional(),
   allowPartial: z.boolean().default(true),
 });
+export const SeriesEpisodeProductionPolicySchema = z.enum(['quality', 'balanced', 'deadline']);
 export const SeriesEpisodeProductionInputSchema = z.strictObject({
   name: ProjectNameSchema, episode: SeriesEpisodeOptionsSchema, input: SeriesScriptInputSchema,
+  productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),
 });
 const BudgetMetric = z.strictObject({
   limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -43,6 +45,9 @@ export const SeriesProductionBriefSchema = z.strictObject({
 });
 export type SeriesProductionBrief = z.infer<typeof SeriesProductionBriefSchema>;
 const PlanningEpisode = z.strictObject({ episodeId: z.uuid(), name: z.string(), status: z.enum(['ready', 'partial', 'blocked']),
+  productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),
+  policyNextStep: z.enum(['resolve-required-input', 'review-timing', 'protect-quality-allow-delay',
+    'prioritize-key-performance', 'cover-story-preview', 'resolve-production-gaps', 'continue-refining']).optional(),
   shots: z.array(z.strictObject({ block: z.number().int(), label: z.string(), shotId: z.uuid().optional() })), notices: z.array(z.string()),
   resourceNeeds: z.array(z.strictObject({ kind: z.string(), name: z.string().nullable(), status: z.string() })),
 });
@@ -97,6 +102,7 @@ export type SeriesBatchAction = z.infer<typeof SeriesBatchActionSchema>;
 const EpisodeResult = z.strictObject({
   name: z.string(), episodeId: z.uuid(), productionOrder: z.number().int(), storyStart: z.number().int(), storyEnd: z.number().int(),
   operationId: z.uuid(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
+  productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: z.string().optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).optional(), notices: z.array(z.string()).optional(),
 });
