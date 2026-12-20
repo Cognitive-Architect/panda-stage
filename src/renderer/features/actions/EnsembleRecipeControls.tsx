@@ -1,3 +1,4 @@
+import { EnsembleRhythmControl } from './EnsembleRhythmControl';
 import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
 import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
 import { EnsembleReferenceEvidence, EnsembleReferencePanel, prepareEnsembleReferenceDraft, type EnsembleReferenceDraft } from './EnsembleReferencePanel';
@@ -190,6 +191,8 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
       <Button type="button" variant="secondary" onClick={() => setDraft('')}>取消</Button>
     </form>}
     {current?.ensemble && <>
+      {current.ensemble.markers.length > 0 && <EnsembleRhythmControl key={JSON.stringify([shot.id, current.id])}
+        project={project} shot={shot} recipe={current} />}
       {current.ensemble.reference && <EnsembleReferenceEvidence key={current.id} reference={current.ensemble.reference}
         project={project} projectRoot={editorProjectStore.getEditingSnapshot()?.projectRoot}
         names={new Map(current.ensemble.roles.map(role => [role.id, role.label]))} />}

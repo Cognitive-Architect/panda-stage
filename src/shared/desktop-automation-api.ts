@@ -1,3 +1,4 @@
+import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
@@ -1455,6 +1456,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...EnsembleExtractSelection }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.apply'), ...EnsembleExtractSelection }),
+  z.strictObject({ name: z.literal('recipe.ensemble.rhythm.plan'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
+  z.strictObject({ name: z.literal('recipe.ensemble.rhythm.apply'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,
     title: NameSchema, recipeId: z.uuid().optional(), ensemble: EnsembleRecipeSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.preview'), ...Scene, expectedRevision: TimeMsSchema, run: EnsembleRecipeRunSchema }),

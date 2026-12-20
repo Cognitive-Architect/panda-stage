@@ -1,4 +1,5 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
+import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
@@ -1846,6 +1847,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: report };
       }, '提取可复用多人表演');
       return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'recipe.ensemble.rhythm.plan') {
+      return outcome(current.revision, { command: command.name,
+        plan: planEnsembleRhythm(current.project, command.shotId, command.selection) });
+    }
+    if (command.name === 'recipe.ensemble.rhythm.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...receipt } = applyEnsembleRhythm(project, command.shotId, command.selection);
+        return { project: next, value: receipt };
+      }, '沿用原节奏时间标记');
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'recipe.ensemble.save') {
       const changed = editorProjectStore.editProjectWithResult(project => {
