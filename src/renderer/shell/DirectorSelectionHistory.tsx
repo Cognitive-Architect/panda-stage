@@ -59,6 +59,8 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   });
   const comparison = comparisons && comparisons.length === 1 ? comparisons[0] : undefined;
   const property = comparison?.location.track.split('/').at(-1);
+  const propertyLabel = property && (Object.hasOwn(MOTION_PROPERTY_LABELS, property)
+    ? MOTION_PROPERTY_LABELS[property as keyof typeof MOTION_PROPERTY_LABELS] : property);
 
   const currentShotGroups = preview?.action.kind === 'reverse' && !preview.action.selection && !preview.action.groups &&
     (preview.result.groups?.length ?? 0) > 1 ? preview.result.groups?.filter(group =>
@@ -198,8 +200,8 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
           </select></label>
         </div>}
         {preview.result.conflicts.length > 0 && <p>有 {preview.result.conflicts.length} 处后来编辑与记录冲突，默认不写入。</p>}
-        {comparison && property && <section aria-label="单帧冲突对照">
-          <p>{MOTION_PROPERTY_LABELS[property] ?? property} · {comparison.location.timeMs} ms</p>
+        {comparison && propertyLabel && <section aria-label="单帧冲突对照">
+          <p>{propertyLabel} · {comparison.location.timeMs} ms</p>
           <dl>
             <dt>现在</dt><dd>{comparison.current ?? '关键帧已不存在'}</dd>
             <dt>当时采纳</dt><dd>{comparison.previouslyAdopted}</dd>
