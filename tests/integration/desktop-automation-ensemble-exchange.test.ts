@@ -1,3 +1,4 @@
+import { snapToFrame } from '../../src/domain/timeline/frame-grid';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -71,8 +72,10 @@ it('returns the same partial extraction receipt from native plan/save and reopen
         id: randomUUID(), layerId: i % 2 ? actor.id : otherId, type: 'expression' as const,
         expressionId: IDS.expressionAngry, startMs: i * 100, endMs: i * 100 + 42,
       })),
-      camera: { mode: 'manual' as const, keys: [{ timeMs: 6250, centerX: 520, centerY: 300, zoom: 1.6,
-        rotationDeg: 0, interpolationToNext: 'linear' as const }] },
+      camera: { mode: 'manual' as const, keys: Array.from({ length: 49 }, (_, index) => ({
+        timeMs: snapToFrame(600 + index * 130, source.fps), centerX: 520, centerY: 300, zoom: 1.6,
+        rotationDeg: 0, interpolationToNext: 'linear' as const,
+      })) },
     };
     await files.save(root, { ...source, id: created.project.id, shots: [shotBody] });
     editor.open(root, (await files.openReadOnly(root)).project);
@@ -95,10 +98,25 @@ it('returns the same partial extraction receipt from native plan/save and reopen
     const input = { shotId: shot.id, title: '表情节奏', layerIds: [actor.id, otherId], startMs: 0, endMs: 7000, kinds: ['expression'] };
     let before = editor.getSnapshot()!;
     const first = plan(input);
-    expect(first.receipt).toMatchObject({ totalSteps: 50, remaining: { steps: 2, fromMs: 4800 },
-      omissions: [{ kind: 'camera-key', objectId: shot.id, fromMs: 6250 }] });
+    type PageToken = { sourceHash: string; offset: number };
+    type OmissionRow = { kind: string; objectId: string; fromMs: number; toMs: number; reason: string };
+    type ExtractionReceipt = { sourceHash: string; remaining: { continuation: PageToken };
+      omissions: OmissionRow[]; omissionsPage: { offset: number; continuation: PageToken | null } };
+    const firstReceipt = first.receipt as ExtractionReceipt;
+    expect(firstReceipt).toMatchObject({ totalSteps: 50, remaining: { steps: 2, fromMs: 4800 }, omittedCount: 49,
+      omissionsPage: { offset: 0, continuation: { offset: 48, sourceHash: firstReceipt.sourceHash } } });
+    expect(firstReceipt.omissions).toHaveLength(48);
+    const finalOmission = firstReceipt.omissionsPage.continuation!;
+    expect(run({ name: 'recipe.ensemble.extract.plan', ...input, omissionContinuation: { ...finalOmission, offset: 47 } }))
+      .toMatchObject({ ok: false, message: expect.stringContaining('有效分页边界') });
+    const omissionTail = plan({ ...input, omissionContinuation: finalOmission });
+    const tailReceipt = omissionTail.receipt as ExtractionReceipt;
+    expect(tailReceipt.omissionsPage).toEqual({ offset: 48, continuation: null });
+    expect([...firstReceipt.omissions, ...tailReceipt.omissions]).toEqual(shotBody.camera.keys.map(key => ({
+      kind: 'camera-key', objectId: shot.id, fromMs: key.timeMs, toMs: key.timeMs, reason: 'unportable-key',
+    })));
+    expect(tailReceipt.remaining).toEqual(firstReceipt.remaining);
     expect(editor.getSnapshot()).toBe(before);
-    const firstReceipt = first.receipt as { sourceHash: string; remaining: { continuation: { sourceHash: string; offset: number } } };
     expect(save({ ...input, expectedSourceHash: firstReceipt.sourceHash }).receipt).toEqual(first.receipt);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     const tail = { ...input, title: '末次反应', continuation: firstReceipt.remaining.continuation };
@@ -112,11 +130,16 @@ it('returns the same partial extraction receipt from native plan/save and reopen
     expect(editor.getSnapshot()?.project.shots).toEqual(nativeBefore.shots);
     expect(run({ name: 'recipe.ensemble.extract.apply', ...tail })).toMatchObject({ ok: false,
       message: expect.stringContaining('来源或提取条件已变化') });
+    expect(run({ name: 'recipe.ensemble.extract.plan', ...input, omissionContinuation: finalOmission })).toMatchObject({ ok: false,
+      message: expect.stringContaining('来源或提取条件已变化') });
     expect(editor.getSnapshot()).toBe(changed);
     expect(editor.history.getSnapshot().undoCount).toBe(beforeRejectedApply);
     expect(editor.undo()).toBe(true);
     before = editor.getSnapshot()!;
     const remaining = plan(tail);
+    expect(plan({ ...tail, omissionContinuation: finalOmission }).receipt).toMatchObject({
+      remaining: null, omissionsPage: { offset: 48, continuation: null }, omissions: tailReceipt.omissions,
+    });
     expect(remaining.receipt).toMatchObject({ pageStartMs: 4800, remaining: null,
       provenance: [{ ordinal: 48, source: { objectId: shotBody.timelineEvents[48]!.id } },
         { ordinal: 49, source: { objectId: shotBody.timelineEvents[49]!.id } }],

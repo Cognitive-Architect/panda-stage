@@ -21,6 +21,7 @@ function applyPointForRole(rows: readonly EvaluatedLayer[], layer: Layer) {
 }
 
 export const ENSEMBLE_EXTRACTION_STEP_LIMIT = 48;
+const OMISSIONS_PAGE_LIMIT = 48;
 export const EnsembleExtractionKinds = ['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop'] as const;
 type ExtractionKind = typeof EnsembleExtractionKinds[number];
 type Origin = { kind: string; objectId: string; fromMs: number; toMs: number; layerId?: string };
@@ -35,6 +36,7 @@ export interface ExtractEnsembleInput {
   reference?: EnsembleReferenceInput;
   kinds?: readonly ExtractionKind[];
   continuation?: { offset: number; sourceHash: string };
+  omissionContinuation?: { offset: number; sourceHash: string };
   expectedSourceHash?: string;
 }
 
@@ -293,6 +295,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     selectedDefinitions, closure && [closure.animations, closure.assets, closure.issues],
     assetsFor(sorted).map(id => project.assets.find(row => row.id === id)), omissions])));
   if ((input.continuation && input.continuation.sourceHash !== sourceHash) ||
+      (input.omissionContinuation && input.omissionContinuation.sourceHash !== sourceHash) ||
       (input.expectedSourceHash && input.expectedSourceHash !== sourceHash))
     throw new Error('来源或提取条件已变化，请重新预览，不能续取旧步骤。');
   const start = input.continuation?.offset ?? 0;
@@ -325,11 +328,18 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     markers: usedMarkers.map(marker => ({ ...marker, offsetMs: marker.offsetMs - anchor })), steps, ...(reference ? { reference } : {}) });
   const provenance = page.map((step, index) => ({ ordinal: index + start, source: origins.get(step.id)!,
     atMs: input.startMs + at(step), stepKind: step.kind }));
+  const omissionOffset = input.omissionContinuation?.offset ?? 0;
+  if (input.omissionContinuation && (!Number.isSafeInteger(omissionOffset) ||
+      omissionOffset <= 0 || omissionOffset % OMISSIONS_PAGE_LIMIT !== 0 || omissionOffset >= omissions.length))
+    throw new Error('缺项续取位置不是该来源的有效分页边界。');
+  const nextOmission = omissionOffset + OMISSIONS_PAGE_LIMIT;
   const receipt = { sourceHash, stepLimit: ENSEMBLE_EXTRACTION_STEP_LIMIT, totalSteps: sorted.length,
     sourceRange: { startMs: input.startMs, endMs: input.endMs }, pageStartMs: input.startMs + anchor, pageStartOffset: start,
     provenance, remaining: next < sorted.length ? { steps: sorted.length - next, fromMs: input.startMs + at(sorted[next]!),
       toMs: input.endMs, continuation: { offset: next, sourceHash } } : null,
-    omissions: omissions.sort((a, b) => a.fromMs - b.fromMs).slice(0, 48), omittedCount: omissions.length };
+    omissions: omissions.sort((a, b) => a.fromMs - b.fromMs).slice(omissionOffset, nextOmission), omittedCount: omissions.length,
+    omissionsPage: { offset: omissionOffset,
+      continuation: nextOmission < omissions.length ? { offset: nextOmission, sourceHash } : null } };
   return { ensemble, warnings, receipt, dependencies: assetsFor(page).map(id => ({
     assetId: id, name: project.assets.find(row => row.id === id)?.name ?? null,
   })) };
