@@ -101,7 +101,7 @@ type Editor = {
   voiceLevelVerified?: true;
   mainRepairBudget?: MainRepairBudget;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number) => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -1282,6 +1282,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         level: set.voiceAudition?.level, applied: false, artisticApproval: false });
     }
     if (set.intent) {
+      if (action.kind === 'preview' && action.currentCandidate)
+        return { ok: false, code: 'INVALID_REQUEST', message: '盲审候选须使用原来的盲审预览。' };
       const blind = set.intent;
       if (set.revision !== editor.current.revision && action.kind !== 'release')
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新开始盲看。' };
@@ -1912,6 +1914,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       case 'preview': {
         const candidate = find(action.candidateId);
+        const liveCandidate = action.currentCandidate;
+        if (liveCandidate && (liveCandidate.revision !== editor.current.revision || liveCandidate.revision !== set.revision ||
+            liveCandidate.version !== candidate.version))
+          return { ok: false, code: 'REVISION_CONFLICT', message: '候选或工程版本已变化，请重新试排。' };
         const retained = candidate.retained;
         const imageIds = new Set(retained?.images?.map(image => image.id));
         const rebased = candidate.combined && !retained
@@ -1941,7 +1947,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           draftId: retained.id, revision: editor.current.revision, session, imageIds,
           ...scopedPreviewAudio(candidate, mediaListIncomplete),
           unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable,
-        } : undefined, artworkReview ? 'shot' : undefined, action.auditLocation?.timeMs)) {
+        } : undefined, artworkReview || liveCandidate ? 'shot' : undefined, action.auditLocation?.timeMs, liveCandidate ? true : undefined)) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
         if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);

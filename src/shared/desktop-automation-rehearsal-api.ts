@@ -422,6 +422,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       conflictPolicy: z.enum(['report', 'prefer-first', 'prefer-last', 'skip-conflicts']).optional(),
       resolutions: z.array(conflictResolution).max(256).optional() }),
     z.strictObject({ kind: z.literal('preview'), setId: z.uuid(), candidateId: z.uuid(), shotId: z.uuid(),
+      currentCandidate: z.strictObject({ revision: z.int().nonnegative(), version: z.int().positive() }).optional(),
       auditLocation: RehearsalAuditLocatorSchema.extend({ revision: z.int().nonnegative() }).optional() }),
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
       repairApproval: z.literal(true).optional(),

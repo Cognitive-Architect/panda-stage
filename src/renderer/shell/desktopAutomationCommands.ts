@@ -654,9 +654,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained, range, startPausedAtMs) => previewDraft(project, shotId, range ?? (startPausedAtMs === undefined ? undefined : 'shot'),
-        startPausedAtMs === undefined ? undefined : { width: project.width, height: project.height, fit: 'contain',
-          startTimeMs: startPausedAtMs, startPaused: true }, retained),
+      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource) => {
+        if (verifyLiveSource && (!canonical || editorProjectStore.getSnapshot() !== canonical)) return false;
+        const geometry: EditorialPreviewGeometry | undefined = startPausedAtMs !== undefined || verifyLiveSource ? {
+          width: project.width, height: project.height, fit: 'contain',
+          ...(startPausedAtMs !== undefined && { startTimeMs: startPausedAtMs, startPaused: true }),
+          ...(verifyLiveSource && canonical && { readOnlySource: canonical.project }),
+        } : undefined;
+        return previewDraft(project, shotId, range ?? (geometry ? 'shot' : undefined), geometry, retained);
+      },
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;
