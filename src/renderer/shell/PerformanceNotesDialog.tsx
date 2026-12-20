@@ -105,6 +105,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [refresh, refreshRecords] = useState(0);
+  const [permissionEpoch, setPermissionEpoch] = useState(0);
   const link = links?.[linkIndex];
   const shot = snapshot.project.shots.find(item => item.id === shotId);
   const events = shot?.timelineEvents.filter((item): item is CharacterActionEvent => {
@@ -196,6 +197,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     try {
       await send(editorScope, { name: 'series.continuity', seriesId, action: 'exclude-resource',
         resourceRecordId: id, scope: { kind: 'work', episodeId }, excluded });
+      setPermissionEpoch(value => value + 1);
       refreshRecords(value => value + 1);
     } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
@@ -250,8 +252,11 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
                 ...(styleException.trim() ? { exception: styleException.trim() } : {}) } } : {}) },
           } });
       }
-      if (operation === 'withdraw') await invoke({ ...base, action: 'withdraw-approval', resourceRecordId,
-        ...(previous?.performance ? { approvalScope: previous.scope, performanceUsage: previous.performance.usage } : {}) });
+      if (operation === 'withdraw') {
+        await invoke({ ...base, action: 'withdraw-approval', resourceRecordId,
+          ...(previous?.performance ? { approvalScope: previous.scope, performanceUsage: previous.performance.usage } : {}) });
+      }
+      if (operation === 'approve' || operation === 'withdraw') setPermissionEpoch(value => value + 1);
       if (operation === 'preview') setRemoval(await invoke({ ...base, action: 'preview-performance-removal', resourceRecordId, historyIndex }) as Removal);
       if (operation === 'clear' && removal) {
         // The shared confirmation is portaled to body and must not sit beneath a native modal.
@@ -298,7 +303,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
       <SeriesPerformanceSearchPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
-        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} />
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={permissionEpoch} />
       <SeriesAssemblyPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision, shotId])}
         project={snapshot.project} shotId={shotId} editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesIdentityPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}

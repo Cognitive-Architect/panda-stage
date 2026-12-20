@@ -1131,6 +1131,14 @@ export function createDesktopAutomationSeries(options: {
       ? { ...verified, version: before } : { status: 'unavailable' as const };
   }
 
+  async function latestPerformanceSeries(seriesId: string, sourceStillCurrent?: () => Promise<boolean>) {
+    const precedingWrites = tail;
+    await precedingWrites;
+    const latest = await read();
+    if (sourceStillCurrent && !await sourceStillCurrent()) return undefined;
+    return tail === precedingWrites ? latest.series.find(item => item.id === seriesId) : undefined;
+  }
+
   async function searchPerformances(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'search-performances' }>) {
     const target = inSeries.episodes.find(row => row.episodeId === command.episodeId);
     if (!target || (await verify(target)).status !== 'verified') return reject('请选择可核对的已关联分集。');
@@ -1152,6 +1160,22 @@ export function createDesktopAutomationSeries(options: {
     const offset = command.offset ?? 0;
     const pageSize = 12;
     let found = 0;
+    const shown: { episode: Episode; resource: Resource; permission: SearchableApproval }[] = [];
+    const finish = async (nextOffset: number | null) => {
+      if (shown.length) {
+        const current = await latestPerformanceSeries(inSeries.id);
+        const stillLinked = (episode: Episode) => current?.episodes.some(row => row.episodeId === episode.episodeId &&
+          row.projectId === episode.projectId && samePath(row.projectRoot, episode.projectRoot) && row.label === episode.label);
+        if (!current || !stillLinked(target) || !shown.every(({ episode, resource, permission }) => {
+          if (!stillLinked(episode)) return false;
+          const row = current.resources.find(item => item.id === resource.id && item.episodeId === episode.episodeId);
+          return row && row.suitability === resource.suitability &&
+            fingerprint(row.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
+            searchableApprovals(row, target.episodeId).some(item => fingerprint(item.approval) === fingerprint(permission.approval));
+        })) return reject('表演认可已变化，请重新查找。');
+      }
+      return ok({ rows, nextOffset, sourceOffset, nextSourceOffset });
+    };
     for (const { episode, resource, approvals } of authorized) {
       if (!window.has(episode.episodeId)) continue;
       let pending = pins.get(episode.episodeId);
@@ -1198,11 +1222,12 @@ export function createDesktopAutomationSeries(options: {
         }
         if (!matches(labels)) continue;
         if (found++ < offset) continue;
-        if (rows.length >= pageSize) return ok({ rows, nextOffset: offset + pageSize, sourceOffset, nextSourceOffset });
+        if (rows.length >= pageSize) return finish(offset + pageSize);
+        shown.push({ episode, resource, permission: approved });
         rows.push({ ...baseRow, status, ...(source ? { source } : {}) });
       }
     }
-    return ok({ rows, nextOffset: null, sourceOffset, nextSourceOffset });
+    return finish(null);
   }
 
   async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
@@ -1213,32 +1238,40 @@ export function createDesktopAutomationSeries(options: {
     const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
     const episode = inSeries.episodes.find(item => item.episodeId === selected.sourceEpisodeId);
     if (!target || !episode || (await verify(target)).status !== 'verified') return reject('无法核对已关联分集。');
+    const matchSavedApproval = async (project: Project, root: string) => {
+      if (workbench && !matchedEditor(workbench)) return false;
+      const version = await projectFileVersion(root).catch(() => undefined);
+      const shot = project.shots.find(row => row.id === selected.shotId);
+      if (!version || !shot || !await verifySavedAssemblyMedia(project, root, selected.shotId)) return false;
+      // Read the latest authority after the media check. Workbench still reads
+      // can wait; previous approval must not outlive an intervening withdrawal.
+      const current = await latestPerformanceSeries(inSeries.id,
+        async () => version === await projectFileVersion(root).catch(() => undefined));
+      const currentTarget = current?.episodes.find(item => item.episodeId === target.episodeId);
+      const currentSource = current?.episodes.find(item => item.episodeId === episode.episodeId);
+      const resource = current?.resources.find(item => item.id === selected.resourceRecordId && item.episodeId === episode.episodeId);
+      if (!current || !currentTarget || currentTarget.projectId !== target.projectId || !samePath(currentTarget.projectRoot, target.projectRoot) ||
+          !currentSource || currentSource.projectId !== episode.projectId || !samePath(currentSource.projectRoot, root) || !resource ||
+          (workbench && !matchedEditor(workbench)) || resourceEvidence(project, resource).status !== 'verified') return false;
+      const sceneContextHash = approvedSceneEvidence(project, shot, version);
+      return searchableApprovals(resource, currentTarget.episodeId).some(approved =>
+        approved.approval.sceneContextHash === sceneContextHash && samePerformance(approved.range, selected) &&
+        performanceEvidence(project, resource, approved.range) === approved.hash &&
+        savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
+    };
+    let accepted: { project: Project; root: string } | undefined;
     const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId },
       async (project, root) => {
-        if (workbench && !matchedEditor(workbench)) return false;
-        // Recheck live approval after opening the source, not only when the
-        // query ran. A previously returned locator cannot survive withdrawal.
-        const current = (await read()).series.find(item => item.id === inSeries.id);
-        const currentTarget = current?.episodes.find(item => item.episodeId === target.episodeId);
-        const currentSource = current?.episodes.find(item => item.episodeId === episode.episodeId);
-        const resource = current?.resources.find(item => item.id === selected.resourceRecordId && item.episodeId === episode.episodeId);
-        const version = await projectFileVersion(root).catch(() => undefined);
-        if (!current || !currentTarget || currentTarget.projectId !== target.projectId || !samePath(currentTarget.projectRoot, target.projectRoot) ||
-            !currentSource || currentSource.projectId !== episode.projectId || !samePath(currentSource.projectRoot, root) || !resource || !version ||
-            resourceEvidence(project, resource).status !== 'verified') return false;
-        const shot = project.shots.find(row => row.id === selected.shotId);
-        if (!shot) return false;
-        const sceneContextHash = approvedSceneEvidence(project, shot, version);
-        const approvedContext = searchableApprovals(resource, currentTarget.episodeId).some(approved =>
-          approved.approval.sceneContextHash === sceneContextHash && samePerformance(approved.range, selected) &&
-          performanceEvidence(project, resource, approved.range) === approved.hash &&
-          savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
-        return approvedContext && await verifySavedAssemblyMedia(project, root, selected.shotId);
+        if (!await matchSavedApproval(project, root)) return false;
+        accepted = { project, root };
+        return true;
       });
     if (!workbench || !observed.ok) return observed;
     const png = await options.frameObservation?.readSavedStill?.(command.jobId);
     if (!matchedEditor(workbench)) return reject('工程已切换，重新打开场记。');
-    return png ? ok({ png }) : reject('保存的画面暂不可用，仍可阅读获准说明。');
+    if (!png) return reject('保存的画面暂不可用，仍可阅读获准说明。');
+    if (!accepted || !await matchSavedApproval(accepted.project, accepted.root)) return reject('表演认可或保存来源已变化，请重新查找。');
+    return ok({ png });
   }
 
   async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { DesktopSeriesCommand, SeriesPerformanceSearchRow, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { Button } from '../ui';
 
@@ -6,28 +6,35 @@ const statuses = { verified: '可核对', stale: '来源内容已变化', unavai
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
 
-export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId }: {
-  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string;
+export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch }: {
+  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; permissionEpoch: number;
 }) {
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
   const [still, setStill] = useState<{ png: string; label: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const request = useRef(0);
+  useLayoutEffect(() => {
+    setResult(undefined); setStill(undefined); setBusy(false); setError('');
+    return () => { request.current += 1; };
+  }, [permissionEpoch]);
   const terms = input.split(/[,，\s]+/u).map(word => word.trim()).filter(Boolean);
   const base = { name: 'series.continuity', seriesId, episodeId } as const;
 
   async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' }>,
     label?: string) {
+    const serial = ++request.current;
     setBusy(true); setError(''); setStill(undefined);
     if (command.action === 'search-performances') setResult(undefined);
     try {
       const response = await window.pandaStage.project.seriesPerformance({ editor, command });
+      if (serial !== request.current) return;
       if (!response.ok) throw new Error(response.message);
       if (command.action === 'search-performances') setResult(response.data as Result);
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setBusy(false); }
+    } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { if (serial === request.current) setBusy(false); }
   }
 
   return <details>

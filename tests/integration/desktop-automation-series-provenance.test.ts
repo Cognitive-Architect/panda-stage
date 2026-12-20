@@ -230,6 +230,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     // Both workbench and CLI now locate the same saved occurrence without
     // knowing its project name or selecting a prior fragment by hand.
     const renders: { projectId: string; shotId: string; timeMs: number }[] = [];
+    let readStill = async () => 'data:image/png;base64,fixture';
     openEditor = { ...openEditor, project: otherProject };
     series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor,
       frameObservation: {
@@ -237,7 +238,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
           renders.push({ projectId: project.id, shotId, timeMs });
           return { ok: true, data: { status: 'queued' } };
         },
-        readSavedStill: async () => 'data:image/png;base64,fixture',
+        readSavedStill: () => readStill(),
       },
     });
     const targetScope = { ...uiScope, episodeId: 'e2', projectRoot: otherRoot, projectId: otherProject.id };
@@ -275,6 +276,22 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await series(uiView.command, uiView.editor)).toMatchObject({ ok: true, data: { png: expect.stringContaining('data:image/png') } });
     expect(renders).toEqual([{ projectId: staged.id, shotId: IDS.shot, timeMs: 200 }]);
     expect(await readFile(path.join(moved, 'project.json'), 'utf8')).toBe(beforePreview);
+    let signalStillRead!: () => void;
+    let finishStill!: (png: string) => void;
+    const reading = new Promise<void>(resolve => { signalStillRead = resolve; });
+    const readyStill = new Promise<string>(resolve => { finishStill = resolve; });
+    readStill = () => { signalStillRead(); return readyStill; };
+    const pendingStill = series({ ...view, jobId: randomUUID() }, uiView.editor);
+    await reading;
+    expect(await data({ action: 'withdraw-approval', resourceRecordId: resource.id,
+      approvalScope: { kind: 'series' }, performanceUsage: 'example' })).toMatchObject({ withdrawn: true });
+    finishStill('data:image/png;base64,fixture');
+    expect(await pendingStill).toEqual({ ok: false, code: 'INVALID_REQUEST', message: '表演认可或保存来源已变化，请重新查找。' });
+    expect(await series(mainSearch, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });
+    readStill = async () => 'data:image/png;base64,fixture';
+    await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),
+      expectedSceneContextHash: sceneProof.sceneContextHash as string,
+      approval: { ...approval, scope: { kind: 'series' }, note: '稳住上身', retainMethodText: true } });
     expect(await series({ ...view, timeMs: selection.endMs })).toMatchObject({ ok: false });
     expect(await series({ ...view, occurrence: { ...occurrence, eventId: randomUUID() } })).toMatchObject({ ok: false });
     const neighboringPicture = path.join(moved, staged.assets.find(asset => asset.id === IDS.assetBg)!.relativePath);
@@ -299,7 +316,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await send({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),
       expectedSceneContextHash: sceneProof.sceneContextHash as string,
       approval: { ...approval, scope: { kind: 'series' }, note: '稳住上身' } })).toMatchObject({ ok: false });
-    expect(renders).toHaveLength(1);
+    expect(renders).toHaveLength(2);
     await projects.save(moved, {
       ...staged, characters: staged.characters.map(item => item.id === actor.id ? { ...actor, actions: [{ ...action, placement: { ...action.placement, offsetX: 3 } }] } : item),
     });
