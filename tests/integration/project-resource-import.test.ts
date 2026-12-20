@@ -3550,3 +3550,114 @@ it('keeps a pending native character version out of default production until exp
   expect(readUnchecked).not.toHaveBeenCalled();
   expect((await projects.openReadOnly(next.root)).project).toEqual(current);
 });
+
+it('reports exact approved-version reach on nominated old mirrors without offering a shared synchronization', async () => {
+  const [{ ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema }, { planShotArtworkReturn }] = await Promise.all([
+    import('../../src/shared/resource-library-api'), import('../../src/domain/services/ShotArtworkReturnService'),
+  ]);
+  const directory = await makeTempDir('panda-old-mirror-impact-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library');
+  await mkdir(folder);
+  const projects = new ProjectService();
+  const library = new LocalResourceLibraryService(projects);
+  const firstAsset = source.propAssetId;
+  const secondAsset = source.bgAssetId;
+  const sourceActor = source.sourceProject.characters.find(row => row.id === source.characterId)!;
+  if (sourceActor.mode !== 'adaptive-parts') throw new Error('missing source actor');
+  const one = sourceActor.parts[0]!;
+  const conflictId = randomUUID();
+  const handId = randomUUID();
+  const patchSource = async (incoming: boolean, pendingReview?: true) => {
+    const mapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const character = { ...sourceActor, parts: [
+      { ...one, displayName: '手势', visualSource: { kind: 'image', assetId: incoming ? secondAsset : firstAsset, imageMapping: mapping } },
+      { ...one, displayName: '手势', partId: conflictId, drawOrder: 1, source: { ...one.source, sourceId: 'other-hand' },
+        restTransform: { ...one.restTransform, tx: incoming ? 25 : 0 },
+        visualSource: { kind: 'image', assetId: incoming ? secondAsset : firstAsset, imageMapping: mapping } },
+    ], bones: [{ id: handId, parentBoneId: null, partId: one.partId, semanticSlot: 'hand.R', name: '腕骨',
+      restLocal: { x: 12, y: 3, rotationDeg: 0 }, length: 10 }] };
+    const saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character] });
+    await projects.save(source.sourceRoot, saved);
+    return library.publishCharacter({ libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+      characterId: source.characterId, pendingReview });
+  };
+  const old = await patchSource(false);
+  const incoming = await patchSource(true, true);
+  const host = await projects.create(path.join(directory, 'older.pandastage'), { name: '旧集' });
+  let snapshot = { projectRoot: host.projectRoot, project: host.project, baseRevision: 0, revision: 0, openInstanceId: 3 };
+  const read = () => structuredClone(snapshot);
+  const service = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+  const access = { library, resources: service, readSnapshot: read, readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project };
+  const picked = await runLibraryOperation(access, folder, { kind: 'select', entryId: old.entry.id, versionId: old.version.id }, snapshot);
+  if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('missing installed version');
+  const imported = await service.importResources({ projectRoot: snapshot.projectRoot, project: snapshot.project,
+    baseRevision: snapshot.baseRevision, openInstanceId: snapshot.openInstanceId, sourceToken: picked.selection.sourceToken,
+    resources: [{ kind: 'character', id: source.characterId }] });
+  const character = imported.project.characters[0]!;
+  const shots = new ShotService();
+  const oneMirror = shots.create(imported.project, { name: '待试旧镜', durationMs: 1000 });
+  let edited = shots.create(oneMirror, { name: '未选旧镜', durationMs: 1000 });
+  const first = oneMirror.shots.at(-1)!, second = edited.shots.at(-1)!;
+  const active = new LayerService().createFromAdaptiveCharacter(edited, first.id, character.id, { x: 40, y: 30 });
+  const untouched = new LayerService().createFromAdaptiveCharacter(active.project, second.id, character.id, { x: 100, y: 80 });
+  edited = editShotApproval(untouched.project, second.id, 'finalize');
+  await projects.save(host.projectRoot, edited);
+  snapshot = { ...snapshot, project: edited };
+  const inspect = async (impactScope: unknown) => {
+    const operation = ResourceLibraryOperationSchema.parse({ kind: 'sync', characterId: character.id,
+      versionId: incoming.version.id, impactScope });
+    const result = await runLibraryOperation(access, folder, operation, snapshot);
+    expect(result).not.toHaveProperty('selection');
+    const reply = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: result.sync });
+    if (reply.status !== 'sync-plan') throw new Error('incomplete reply');
+    return reply.sync.occurrenceImpact;
+  };
+  await expect(inspect({ kind: 'episode' })).rejects.toThrow('尚未认可');
+  await library.decideVersion(folder, old.entry.id, incoming.version.id, 'approved');
+  expect((await inspect({ kind: 'episode' }))?.rows[0]?.parts[0]).toMatchObject({ status: 'missing-local-image', reason: '需先将认可版画稿导入当前工程' });
+  const local = await resourcesTestImage(projects, host.projectRoot, edited);
+  snapshot = { ...snapshot, project: local.project };
+  const originals = await readFile(path.join(host.projectRoot, 'project.json'));
+  const noGlobalSelection = vi.spyOn(service, 'selectSourceProject');
+  const noRemember = vi.spyOn(library, 'rememberProject');
+  const current = await inspect({ kind: 'instance', shotId: first.id, layerId: active.layer.id });
+  expect(current?.rows).toMatchObject([{ shotId: first.id, layerId: active.layer.id, parts: [
+    { sourcePartId: one.partId, status: 'available', artwork: { replacementAssetId: local.assetId } },
+    { sourcePartId: conflictId, status: 'blocked' },
+  ] }]);
+  expect((await inspect({ kind: 'selected-shots', shotIds: [second.id] }))?.rows).toMatchObject([{ shotId: second.id, block: '已定稿' }]);
+  await expect(inspect({ kind: 'instance', shotId: first.id, layerId: untouched.layer.id })).rejects.toThrow('不是选定角色');
+  expect(noGlobalSelection).not.toHaveBeenCalled();
+  expect(noRemember).not.toHaveBeenCalled();
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
+  const candidate = current?.rows[0]?.parts[0];
+  if (!candidate?.artwork || !candidate.localPartId) throw new Error('missing exact old-mirror candidate');
+  const proposed = planShotArtworkReturn(local.project, { ...candidate.artwork,
+    targets: [{ layerId: active.layer.id, partId: candidate.localPartId }] }, first.id).project;
+  expect(proposed.shots.find(shot => shot.id === first.id)?.layers.find(layer => layer.id === active.layer.id)?.characterAppearance?.partImages?.[candidate.localPartId])
+    .toMatchObject({ kind: 'image', assetId: local.assetId });
+  expect(proposed.shots.at(-1)).toEqual(local.project.shots.at(-1));
+  expect(proposed.characters).toEqual(local.project.characters);
+  // The existing formal adoption path writes an instance override. A later
+  // approved-version check must not mistake that local edit for shared art.
+  snapshot = { ...snapshot, project: proposed, baseRevision: 1, revision: 1 };
+  expect((await inspect({ kind: 'shot', shotId: first.id }))?.rows[0]?.parts[0])
+    .toMatchObject({ status: 'blocked', reason: '保留此镜后来手修的画稿' });
+  const template = local.project.shots.find(shot => shot.id === first.id)!;
+  const largeEpisode = ProjectSchema.parse({ ...local.project, shots: [...local.project.shots,
+    ...Array.from({ length: 40 }, (_, index) => ({ ...template, id: randomUUID(), name: '旧镜 ' + index,
+      layers: template.layers.map(layer => ({ ...layer, id: randomUUID() })) })),
+  ] });
+  snapshot = { ...snapshot, project: largeEpisode };
+  await expect(inspect({ kind: 'episode' })).rejects.toThrow('请选择一个镜头或单个实例');
+  const narrowed = await inspect({ kind: 'shot', shotId: first.id });
+  expect(narrowed?.rows.map(shot => shot.shotId)).toEqual([first.id]);
+  expect(narrowed?.rows[0]?.parts[0]?.status).toBe('available');
+  const late = vi.fn().mockReturnValueOnce(structuredClone(snapshot))
+    .mockReturnValueOnce({ ...snapshot, revision: 2 });
+  await expect(runLibraryOperation({ ...access, readSnapshot: late }, folder, {
+    kind: 'sync', characterId: character.id, versionId: incoming.version.id, impactScope: { kind: 'shot', shotId: first.id },
+  }, snapshot)).rejects.toThrow('工程已变化');
+  expect((await projects.openReadOnly(host.projectRoot)).project).toEqual(local.project);
+});

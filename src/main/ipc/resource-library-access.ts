@@ -1,3 +1,4 @@
+import { OLD_SHOT_IMPACT_SCOPE_LIMIT, previewLibraryCharacterShotImpact } from '../../domain/services/LibraryCharacterShotImpact';
 import { lstat } from 'node:fs/promises';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { verifyMuseLibraryUse, type createMuseResourceSearch } from './muse-resource-search';
@@ -137,6 +138,9 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     return { entry: published.entry };
   }
   if (operation.kind === 'sync') {
+    if (operation.impactScope && (operation.partMap || operation.resetSlots)) {
+      throw new Error('旧镜影响只比较可验证的原对应；不接受全局同步的对应或重置。');
+    }
     const character = snapshot.project.characters.find(item => item.id === operation.characterId);
     const link = character?.importProvenance?.library;
     if (!character || !link || !access.readLibraryProject) throw new Error('此角色未关联已安装的资源来源。');
@@ -160,6 +164,18 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     const context = { earlierVersions, partMap: operation.partMap,
       resetSlots: new Set(operation.resetSlots?.map(slot => librarySlotKey(slot.sourcePartId, slot.skinId))) };
     const sync = previewResourceLibraryCharacterSync(snapshot.project, character.id, previous, next, context);
+    if (operation.impactScope) {
+      if (latest.version.review !== 'approved' || !latest.reviewedProject || latest.entry.retired ||
+        latest.version.id === prior.version.id) throw new Error('请选择更新且已认可的角色版本查看旧镜影响。');
+      const current = access.readSnapshot(scope.projectRoot);
+      if (current?.project.id !== snapshot.project.id || current.projectRoot !== snapshot.projectRoot || current.revision !== snapshot.revision ||
+        current.openInstanceId !== snapshot.openInstanceId) throw new Error('工程已变化，请重新检查旧镜。');
+      const report = { ...sync, changes: [], occurrenceImpact: previewLibraryCharacterShotImpact(snapshot.project, previous, next,
+        character.id, operation.impactScope, sync.changes) };
+      // Allow headroom for the CLI envelope and never return a truncated report.
+      if (Buffer.byteLength(JSON.stringify(report)) > 480 * 1024) throw new Error(OLD_SHOT_IMPACT_SCOPE_LIMIT);
+      return { sync: report };
+    }
     if (latest.entry.retired) return { sync, retired: true };
     if (link.mode !== 'follow' || latest.version.id === prior.version.id && !link.pendingSlots && !sync.changes.some(row => row.status === 'update')) return { sync };
     await access.library.rememberProject(link.entryId, snapshot.projectRoot);

@@ -44,12 +44,31 @@ const DecideVersion = z.strictObject({ kind: z.literal('decide-version'), entryI
   decision: z.enum(['approved', 'rejected']) });
 const Edit = z.strictObject({ kind: z.literal('edit'), entryId: z.uuid(), patch: ResourceLibraryPatchSchema });
 const Select = z.strictObject({ kind: z.literal('select'), entryId: z.uuid(), versionId: z.uuid().optional(), mode: ResourceLibraryModeSchema.optional() });
-const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
+export const LibraryCharacterShotScopeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('episode') }),
+  z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('instance'), shotId: z.uuid(), layerId: z.uuid() }),
+  z.strictObject({ kind: z.literal('selected-shots'), shotIds: z.array(z.uuid()).min(1).max(32) }),
+]);
+const LibraryCharacterShotImpactSchema = z.strictObject({
+  scope: LibraryCharacterShotScopeSchema,
+  rows: z.array(z.strictObject({
+    shotId: z.uuid(), shotName: z.string(), layerId: z.uuid(), layerName: z.string(), block: z.string().optional(),
+    motionEventCount: z.int().nonnegative(), parts: z.array(z.strictObject({
+      sourcePartId: z.uuid(), localPartId: z.uuid().nullable(), name: z.string(), skinId: z.uuid().optional(),
+      status: z.enum(['available', 'missing-local-image', 'blocked']), reason: z.string().optional(),
+      artwork: z.strictObject({ originalAssetId: z.uuid(), replacementAssetId: z.uuid() }).optional(),
+      sharedOriginalReferences: z.int().nonnegative().optional(),
+    })),
+  })),
+});
+const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), impactScope: LibraryCharacterShotScopeSchema.optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
   resetSlots: z.array(z.strictObject({ sourcePartId: z.uuid(), skinId: z.uuid().optional() })).max(200).optional(),
 });
 export const ResourceLibrarySyncPreviewSchema = z.strictObject({
   characterId: z.uuid(), entryId: z.uuid(), installedVersionId: z.uuid(), availableVersionId: z.uuid(),
   mode: z.enum(['follow', 'frozen', 'independent']),
+  occurrenceImpact: LibraryCharacterShotImpactSchema.optional(),
   structuralChange: z.boolean(), bonesBaselineId: z.uuid().optional(), changes: z.array(z.strictObject({
     sourcePartId: z.uuid(), localPartId: z.uuid().nullable(), skinId: z.uuid().optional(), name: z.string(), baselineVersionId: z.uuid(),
     status: z.enum(['unchanged', 'update', 'local-override', 'conflict']), reason: z.string().optional(),

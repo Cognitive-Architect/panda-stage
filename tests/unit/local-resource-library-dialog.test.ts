@@ -192,3 +192,59 @@ it('opens exact first and last action uses, and resets the name draft when selec
     vi.unstubAllGlobals();
   }
 });
+
+it('scopes an approved old-shot report to the current project instance and mounted library', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const approved = '10000000-0000-4000-8000-000000000055';
+  const nextToken = '10000000-0000-4000-8000-000000000056';
+  const entry = { id: entryId, kind: 'character' as const, name: '邮差', category: '', tags: [],
+    favorite: false, sourceProjectId: IDS.project, definitionId: IDS.character,
+    versions: [{ id: version, publishedAt: '2026-12-16T15:15:00.000Z' },
+      { id: approved, publishedAt: '2026-12-16T15:17:00.000Z', review: 'approved' as const }] };
+  const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library A', libraryToken: token, entries: [entry] };
+    if (request.kind === 'choose') return { status: 'catalog', directoryName: 'Library B', libraryToken: nextToken, entries: [entry] };
+    if (request.kind === 'sync' && request.impactScope) return { status: 'sync-plan', sync: {
+      characterId: IDS.character, entryId, installedVersionId: version, availableVersionId: approved,
+      mode: 'follow', structuralChange: false, changes: [], occurrenceImpact: { scope: request.impactScope,
+        rows: [{ shotId: IDS.shot, shotName: '甲目录的原镜名', layerId: IDS.layerChar, layerName: '旧演员', motionEventCount: 1, parts: [] }] },
+    } };
+    return { status: 'error', message: 'Unexpected request.' };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit } });
+  const base = buildProject();
+  const project = { ...base, characters: base.characters.map(character => ({ ...character,
+    importProvenance: { sourceProjectId: IDS.project, sourceDefinitionId: IDS.character,
+      library: { entryId, versionId: version, mode: 'follow' as const } } })) };
+  editorProjectStore.open('D:/original.pandastage', project);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = () => root.render(createElement(LocalResourceLibraryDialog, {
+    snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect: vi.fn(),
+  }));
+  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item => item.textContent?.trim() === label)!;
+  const report = () => document.querySelector('[aria-label="认可版旧镜影响"]');
+  try {
+    await act(async () => render());
+    await act(async () => button('看认可版对旧镜的影响').click());
+    expect(report()?.textContent).toContain('甲目录的原镜名');
+    await act(async () => button('重新定位目录').click());
+    expect(report()).toBeNull();
+    expect(document.body.textContent).toContain('Library B');
+    await act(async () => button('看认可版对旧镜的影响').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'sync', libraryToken: nextToken }));
+    expect(report()).not.toBeNull();
+    const original = editorProjectStore.getSnapshot()!;
+    await act(async () => {
+      editorProjectStore.open('D:/same-id-copy.pandastage', project);
+      render();
+    });
+    expect(editorProjectStore.getSnapshot()).toMatchObject({ revision: original.revision, project: { id: original.project.id } });
+    expect(report()).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

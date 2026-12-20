@@ -31,6 +31,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   onSelect(session: ProjectResourceImportSessionState): void;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const liveCatalog = useRef<Catalog | undefined>(undefined);
+  useLayoutEffect(() => { liveCatalog.current = catalog; }, [catalog]);
   const [selected, setSelected] = useState('');
   const [importMode, setImportMode] = useState<ResourceLibraryMode | ''>('');
   const [installation, setInstallation] = useState<Extract<ResourceLibraryNativeResponse, { status: 'installation' }>['installation']>();
@@ -66,10 +68,19 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
+  const [occurrenceReport, setOccurrenceReport] = useState<{
+    revision: number; projectRoot: string; instanceId: number; catalog: Catalog;
+    impact: NonNullable<NonNullable<typeof syncResult>['occurrenceImpact']>;
+  }>();
+  const [impactShot, setImpactShot] = useState('');
+  const impact = occurrenceReport?.revision === snapshot.revision && occurrenceReport.projectRoot === snapshot.projectRoot &&
+    occurrenceReport.instanceId === editorProjectStore.getProjectInstanceId() && occurrenceReport.catalog === catalog
+    ? occurrenceReport.impact : undefined;
   const [syncSelection, setSyncSelection] = useState<ProjectResourceImportSessionState>();
   const [partChoices, setPartChoices] = useState<Record<string, string>>({});
   const pendingPublication = useRef<{ key: string; id: string } | null>(null);
   const currentInstance = useRef(editorProjectStore.getProjectInstanceId()).current;
+  const initialProjectRoot = useRef(snapshot.projectRoot).current;
   const alive = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
   const dismissMuseStill = useRef<(() => void) | undefined>(undefined);
@@ -102,8 +113,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
       name: entry.name, versionNumber: visibleVersion + 1 } : undefined;
   useLayoutEffect(() => { purgeSelection.current = purgeTarget; });
   const purgePlan = samePurgeTarget(checkedPurge?.target, purgeTarget) ? checkedPurge?.plan : undefined;
-  const isCurrent = () => alive.current && editorProjectStore.getProjectInstanceId() === currentInstance &&
-    editorProjectStore.getSnapshot()?.project.id === snapshot.project.id;
+  const isCurrent = () => {
+    const live = editorProjectStore.getSnapshot();
+    return alive.current && live?.projectRoot === initialProjectRoot && live.project.id === snapshot.project.id &&
+      editorProjectStore.getProjectInstanceId() === currentInstance;
+  };
   const scope = () => {
     const current = editorProjectStore.getSnapshot();
     if (!current || currentInstance === null || !isCurrent()) throw new Error('工程已切换，请重新打开资源库。');
@@ -164,7 +178,19 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           ? updated.versions.find(row => row.requestId === request.requestId)?.id ?? '' : '');
       }
       if (response.status === 'sync-plan') {
-        setSyncResult(response.sync);
+        if (request.kind === 'sync' && request.impactScope && response.sync.occurrenceImpact) {
+          const latest = editorProjectStore.getSnapshot();
+          if (!catalog || liveCatalog.current !== catalog || catalog.libraryToken !== request.libraryToken ||
+            latest?.projectRoot !== request.scope.projectRoot || latest.revision !== request.scope.baseRevision ||
+            currentInstance !== request.scope.openInstanceId) return;
+          setOccurrenceReport({ revision: latest.revision, projectRoot: latest.projectRoot,
+            instanceId: request.scope.openInstanceId, catalog, impact: response.sync.occurrenceImpact });
+          setSyncResult(undefined);
+          setSyncSelection(undefined);
+        } else {
+          setOccurrenceReport(undefined);
+          setSyncResult(response.sync);
+        }
         if (response.retired) setNotice('此来源已退役，保持当前版本，不会同步。');
       }
       if (response.status === 'installation') setInstallation(response.installation);
@@ -391,10 +417,21 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           }} />}
         {installed.length > 0 && <details className="animation-key-selection">
           <summary>已安装角色</summary>
+          {catalog?.entries.some(entry => !entry.retired && entry.kind === 'character' &&
+            entry.versions.some(version => version.review === 'approved')) &&
+            <label>旧镜检查范围<select value={impactShot} disabled={busy} onChange={event => {
+              setOccurrenceReport(undefined); setImpactShot(event.target.value);
+            }}>
+              <option value="">本集</option>
+              {project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
+            </select></label>}
           <ul>
             {installed.map(({ character, link }) => {
               const source = catalog?.entries.find(item => item.id === link.entryId);
               const update = defaultLibraryVersion(source);
+              const installedIndex = source?.versions.findIndex(version => version.id === link.versionId) ?? -1;
+              const reviewed = installedIndex < 0 || source?.retired ? undefined : source?.versions.slice(installedIndex + 1)
+                .filter(version => version.review === 'approved').at(-1);
               return <li key={character.id}>
                 <span>{character.name}</span>
                 <label>版本关系<select value={link.mode} disabled={busy || link.mode === 'independent'}
@@ -405,6 +442,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
                   onClick={() => { setPartChoices({}); void operate(() => ({ kind: 'sync', libraryToken: catalog!.libraryToken, scope: scope(), characterId: character.id })); }}>
                   {update?.id !== link.versionId ? '查看新版差异' : '检查版本'}
                 </Button> : <span>来源未挂载，保留本地版本</span>)}
+                {link.mode !== 'independent' && catalog && reviewed && <Button variant="secondary" disabled={busy}
+                  onClick={() => { setOccurrenceReport(undefined); void operate(() => ({
+                    kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(), characterId: character.id,
+                    versionId: reviewed.id, impactScope: impactShot ? { kind: 'shot', shotId: impactShot } : { kind: 'episode' },
+                  })); }}>看认可版对旧镜的影响</Button>}
               </li>;
             })}
           </ul>
@@ -443,6 +485,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           {installation.canUpgrade && catalog && <Button disabled={busy} onClick={() => void operate(() => ({
             kind: 'sync-installation', libraryToken: catalog.libraryToken, installationId: installation.installationId, scope: scope(),
           }))}>预检新版并同步</Button>}
+        </section>}
+        {impact && <section aria-label="认可版旧镜影响">
+          <p>只检查本集，不同步角色。可试演的图片请在「新画稿回旧镜」选定，只采用所需镜头。</p>
+          {!impact.rows.length && <p>这位角色在所查范围没有实例。</p>}
+          <ul>{impact.rows.map(row => <li key={row.shotId + ':' + row.layerId}>
+            <span>{row.shotName} · {row.layerName} · {row.motionEventCount} 项动作事件{row.block ? ' · ' + row.block : ''}</span>
+            {row.parts.length > 0 && <ul>{row.parts.map(part => <li key={part.sourcePartId + ':' + (part.skinId ?? '')}>
+              {part.name}：{part.artwork ? '可试演 · ' + [part.artwork.originalAssetId, part.artwork.replacementAssetId]
+                .map(id => project.assets.find(asset => asset.id === id)?.name ?? id).join(' → ') +
+                (part.sharedOriginalReferences ? ' · 保留原画的 ' + part.sharedOriginalReferences + ' 个引用' : '') : part.reason}
+            </li>)}</ul>}
+          </li>)}</ul>
         </section>}
         {syncResult && <section aria-label="资源版本差异">
           <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')
