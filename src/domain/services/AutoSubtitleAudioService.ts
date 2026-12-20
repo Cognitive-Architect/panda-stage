@@ -5,7 +5,7 @@ import {
   type DialogueSpeakerType,
   type Project,
 } from '../models';
-import { DialogueService } from './DialogueService';
+import { DialogueService, type TimedDialoguePresentation } from './DialogueService';
 import { ShotService } from './ShotService';
 import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
 import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
@@ -200,6 +200,7 @@ export interface DialogueAudioMatchReport {
 }
 
 export interface DialogueAudioScheduleRowInput {
+  readonly presentation?: TimedDialoguePresentation;
   readonly draftRowId: string;
   readonly pauseAfterMs?: number;
   readonly sourceLineNumber: number;
@@ -229,6 +230,7 @@ export interface PlanDialogueAudioScheduleInput {
 }
 
 export interface PlannedDialogueAudioRow {
+  readonly presentation?: TimedDialoguePresentation;
   readonly draftRowId: string;
   readonly sourceLineNumber: number;
   readonly text: string;
@@ -255,6 +257,7 @@ export type DialogueAudioScheduleBlockerCode =
   | 'DIALOGUE_NOT_FOUND'
   | 'INVALID_TEXT'
   | 'INVALID_DURATION'
+  | 'INVALID_PRESENTATION'
   | 'AUDIO_ASSET_NOT_FOUND'
   | 'AUDIO_ASSET_NOT_READY'
   | 'SOURCE_RANGE_INVALID'
@@ -1088,6 +1091,12 @@ export class AutoSubtitleAudioService {
           draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber, conflictDialogueId: existing.id });
         continue;
       }
+      const volume = row.presentation?.voiceVolume;
+      if (volume !== undefined && (row.audioAssetId == null || !Number.isFinite(volume) || volume < 0 || volume > 2)) {
+        blockers.push({ code: 'INVALID_PRESENTATION', message: '对白音量必须绑定录音，并在 0–2 之间。',
+          draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber });
+        continue;
+      }
       let sourceStartMs: number | null = null;
       let sourceEndMs: number | null = null;
       const existingDuration = existing ? existing.endMs - existing.startMs : 0;
@@ -1186,6 +1195,7 @@ export class AutoSubtitleAudioService {
         sourceLineNumber: row.sourceLineNumber,
         text: trimmedText,
         speakerType: row.speakerType,
+        ...(row.presentation ? { presentation: row.presentation } : {}),
         ...(row.characterId ? { characterId: row.characterId } : {}),
         ...(row.speakerLayerId !== undefined ? { speakerLayerId: row.speakerLayerId } : {}),
         ...(row.existingDialogueId
@@ -1273,6 +1283,7 @@ export class AutoSubtitleAudioService {
             ? { existingDialogueId: row.existingDialogueId }
             : {}),
           speakerType: row.speakerType,
+          ...(row.presentation ? { presentation: row.presentation } : {}),
           ...(row.characterId ? { characterId: row.characterId } : {}),
           ...(row.speakerLayerId !== undefined ? { speakerLayerId: row.speakerLayerId } : {}),
           text: row.text,
@@ -1301,6 +1312,9 @@ export class AutoSubtitleAudioService {
       );
       if (!dialogue || dialogue.startMs !== row.startMs || dialogue.endMs !== row.endMs ||
           dialogue.audioDurationMode !== row.durationMode) return true;
+      const presentation = row.presentation;
+      if (presentation?.autoSpeechDisabled !== undefined && dialogue.autoSpeechDisabled !== presentation.autoSpeechDisabled ||
+          presentation?.subtitlePosition !== undefined && dialogue.subtitleLocalStyle?.position !== presentation.subtitlePosition) return true;
       if (row.audioAssetId === null) return dialogue.audioClipId !== undefined;
       return (
         !clip ||
@@ -1308,7 +1322,8 @@ export class AutoSubtitleAudioService {
         clip.assetId !== row.audioAssetId ||
         clip.startMs !== row.startMs ||
         clip.endMs !== row.audioEndMs ||
-        clip.offsetMs !== row.sourceStartMs
+        clip.offsetMs !== row.sourceStartMs ||
+        presentation?.voiceVolume !== undefined && clip.volume !== presentation.voiceVolume
       );
     });
 

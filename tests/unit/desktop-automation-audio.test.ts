@@ -1,10 +1,11 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, LayerService, ProjectSchema, projectShotDialogueVisual, ShotService, type Project } from '../../src/domain';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { resolveActiveSubtitleCaptions } from '../../src/shared/preview/dialogue-subtitle';
 import { buildProject, IDS } from './domain/testProject';
 
 const sessionId = '14100000-0000-4000-8000-000000000001';
@@ -566,4 +567,97 @@ it('only fits an exact current stage speaker or an explicitly preserved offscree
   const offscreenCommand = open(offscreen, IDS.shot);
   expect(offscreenCommand(plan({ ...casting, speakerLayerId: null }))).toMatchObject({ ok: true, data: { canApply: true } });
   expect(offscreenCommand(plan(casting))).toMatchObject({ ok: true, data: { canApply: false } });
+});
+
+it('applies scoped speech, overlapping responses and voiced thoughts without silencing the other speaker or changing art', () => {
+  const fixtureProject = fixture();
+  const shot = fixtureProject.shots[0]!;
+  const main = { ...fixtureProject.characters[0]!, mouthOpenAssetId: IDS.assetChar2 };
+  const side = { ...main, id: '14100000-0000-4000-8000-000000000050', name: '同伴', defaultVoiceProfileId: '14100000-0000-4000-8000-000000000053' };
+  const offscreen = { ...main, id: '14100000-0000-4000-8000-000000000051', name: '画外人', defaultVoiceProfileId: '14100000-0000-4000-8000-000000000054' };
+  const layer = shot.layers.find(row => row.id === IDS.layerChar)!;
+  const sideLayer = { ...layer, id: '14100000-0000-4000-8000-000000000052', name: '同伴', zIndex: 20,
+    source: { ...layer.source, characterId: side.id } };
+  const audio = fixtureProject.assets.find(asset => asset.id === assetId)!;
+  const recordings = Array.from({ length: 5 }, (_, index) => ({
+    ...audio, id: '14100000-0000-4000-8000-00000000006' + index, name: '台词录音 ' + index, relativePath: 'assets/line-' + index + '.wav',
+  }));
+  const project = ProjectSchema.parse({ ...fixtureProject, assets: [...fixtureProject.assets, ...recordings],
+    characters: [main, side, offscreen, ...fixtureProject.characters.slice(1)],
+    voiceProfiles: [...fixtureProject.voiceProfiles, ...[side, offscreen].map(actor => ({
+      ...fixtureProject.voiceProfiles[0]!, id: actor.defaultVoiceProfileId, characterId: actor.id,
+    }))],
+    shots: [{ ...shot, layers: [...shot.layers, sideLayer] }] });
+  const command = open(project, IDS.shot);
+  const row = (index: number, actor: typeof main, speakerLayerId: string | null, startMs: number, endMs: number) => ({
+    ordinal: index + 1, speakerType: 'character', characterId: actor.id, speakerName: actor.name, speakerLayerId,
+    text: ['主句', '齐声', '心想', '画外回应', '下一句'][index], episodeRange: { startMs, endMs },
+    manualAudioAssetId: recordings[index]!.id, sourceStartMs: 0, sourceEndMs: endMs - startMs,
+  });
+  const rows = [
+    row(0, main, layer.id, 0, 700),
+    { ...row(1, side, sideLayer.id, 350, 950), presentation: { subtitlePosition: 'top', voiceVolume: 0.4 } },
+    { ...row(2, main, layer.id, 400, 900), presentation: { autoSpeechDisabled: true, voiceVolume: 0.6 } },
+    row(3, offscreen, null, 420, 870),
+    row(4, main, layer.id, 1000, 1350),
+  ];
+  const before = editorProjectStore.getSnapshot()!;
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 0, rows })).toMatchObject({ ok: true, data: { canApply: false } });
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 0, overlap: true,
+    rows: [{ ...rows[1], manualAudioAssetId: null }] })).toMatchObject({ ok: true, data: { canApply: false,
+    plan: { blockers: [{ code: 'INVALID_PRESENTATION' }] } } });
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 0, overlap: true, rows })).toMatchObject({ ok: true, data: { canApply: true,
+    plan: { rows: [{ startMs: 0 }, { startMs: 350, presentation: { voiceVolume: 0.4 } }, { startMs: 400, presentation: { autoSpeechDisabled: true } },
+      { startMs: 420, speakerLayerId: null }, { startMs: 1000 }] } } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'dialogue.schedule.apply', startMs: 0, overlap: true, rows })).toMatchObject({ ok: true, data: { changed: true } });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  const current = reopened.shots[0]!;
+  expect(current.layers).toEqual(project.shots[0]!.layers);
+  expect(current.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+  expect(current.audioClips.map(c => [c.assetId, c.startMs, c.endMs, c.volume])).toEqual(rows.map((item, index) => [
+    recordings[index]!.id, item.episodeRange.startMs, item.episodeRange.endMs, [1, 0.4, 0.6, 1, 1][index],
+  ]));
+  const [lead, reply, thought, off, next] = current.dialogues;
+  expect(thought).toMatchObject({ characterId: main.id, speakerLayerId: layer.id, autoSpeechDisabled: true });
+  expect(off).toMatchObject({ characterId: offscreen.id, speakerLayerId: null });
+  expect(resolveActiveSubtitleCaptions(reopened.subtitleStyles, [lead!, reply!].map(line =>
+    ({ ...line, styleId: line.subtitleStyleId ?? current.defaultSubtitleStyleId })), 450, current, reopened.characters)
+    .map(({ text, style }) => [text, style?.position])).toEqual(expect.arrayContaining([['主句', 'bottom'], ['齐声', 'top']]));
+  const mouths = (at: number) => projectShotDialogueVisual(reopened, current, evaluateShotAtTime(current, at, reopened)).layers;
+  const mouth = (at: number, id: string) => mouths(at).find(value => value.id === id)?.mouthOverrideAssetId;
+  expect(mouth(450, layer.id)).toBe(IDS.assetChar2);
+  expect(mouth(450, sideLayer.id)).toBe(IDS.assetChar2);
+  expect(mouth(750, layer.id)).not.toBe(IDS.assetChar2);
+  expect(mouth(1050, layer.id)).toBe(IDS.assetChar2);
+
+  const intentionallyMuted = ProjectSchema.parse({ ...reopened, shots: [{ ...current, audioClips: current.audioClips.map(clip =>
+    clip.id === thought!.audioClipId ? { ...clip, muted: true } : clip) }] });
+  const mutedCommand = open(intentionallyMuted, IDS.shot);
+  expect(mutedCommand({ name: 'dialogue.schedule.apply', startMs: 0, overlap: true, rows: [{
+    ...rows[2], existingDialogueId: thought!.id, presentation: { autoSpeechDisabled: false, subtitlePosition: 'center' },
+  }] })).toMatchObject({ ok: true, data: { changed: true } });
+  const adjusted = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(adjusted.dialogues.find(line => line.id === thought!.id)).toMatchObject({
+    autoSpeechDisabled: false, subtitleLocalStyle: { position: 'center' },
+  });
+  expect(adjusted.audioClips).toEqual(intentionallyMuted.shots[0]!.audioClips);
+  expect(adjusted.dialogues.filter(line => line.id !== thought!.id)).toEqual(current.dialogues.filter(line => line.id !== thought!.id));
+
+  expect(mutedCommand({ name: 'dialogue.schedule.apply', startMs: 0, overlap: true, rows: [{
+    ...rows[2], existingDialogueId: thought!.id, manualAudioAssetId: recordings[4]!.id,
+  }] })).toMatchObject({ ok: true, data: { changed: true } });
+  const rebound = editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips.find(clip => clip.id === thought!.audioClipId);
+  expect(rebound?.assetId).toBe(recordings[4]!.id);
+  expect(rebound?.muted).toBeUndefined();
+
+  const reopenedCommand = open(reopened, IDS.shot);
+  expect(reopenedCommand({ name: 'dialogue.schedule.apply', startMs: 0, overlap: true, rows: [{
+    ...rows[4], existingDialogueId: next!.id, episodeRange: { startMs: 1200, endMs: 1550 },
+  }] })).toMatchObject({ ok: true, data: { changed: true } });
+  const moved = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(moved.dialogues.find(item => item.id === next!.id)).toMatchObject({ startMs: 1200, endMs: 1550 });
+  expect(moved.dialogues.filter(item => item.id !== next!.id)).toEqual(current.dialogues.filter(item => item.id !== next!.id));
+  expect(moved.audioClips.filter(item => item.id !== next!.audioClipId)).toEqual(current.audioClips.filter(item => item.id !== next!.audioClipId));
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });

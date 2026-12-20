@@ -349,6 +349,8 @@ const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: T
     manualAudioAssetId: z.uuid().nullable().optional(), durationMs: TimeMsSchema.min(1).optional(),
     sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
     episodeRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
+    presentation: z.strictObject({ autoSpeechDisabled: z.boolean().optional(), voiceVolume: z.number().min(0).max(2).optional(),
+      subtitlePosition: z.enum(['top', 'center', 'bottom']).optional() }).optional(),
   })).min(1).max(100) };
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };

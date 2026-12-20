@@ -80,7 +80,23 @@ export interface CreateManyDialogueInput {
   }>;
 }
 
+export interface TimedDialoguePresentation {
+  autoSpeechDisabled?: boolean;
+  voiceVolume?: number;
+  subtitlePosition?: NonNullable<SubtitleStyleOverride['position']>;
+}
+
+function timedPresentation(existing: Dialogue | undefined, presentation: TimedDialoguePresentation | undefined) {
+  return {
+    ...(presentation?.autoSpeechDisabled !== undefined ? { autoSpeechDisabled: presentation.autoSpeechDisabled } : {}),
+    ...(presentation?.subtitlePosition !== undefined ? { subtitleLocalStyle: SubtitleStyleOverrideSchema.parse({
+      ...existing?.subtitleLocalStyle, position: presentation.subtitlePosition,
+    }) } : {}),
+  };
+}
+
 export interface CreateTimedDialogueLine {
+  presentation?: TimedDialoguePresentation;
   speakerLayerId?: string | null;
   /** Optional existing formal Dialogue.id in this shot to update in place. */
   existingDialogueId?: string;
@@ -426,6 +442,10 @@ export class DialogueService {
     for (const line of input.lines) {
       const text = this.validText(line.text);
       const asset = line.audioAssetId === undefined ? null : this.audioAsset(project, line.audioAssetId);
+      const volume = line.presentation?.voiceVolume;
+      if (volume !== undefined && (!asset || !Number.isFinite(volume) || volume < 0 || volume > 2)) {
+        throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '对白音量必须绑定录音，并在 0–2 之间。');
+      }
       const startMs = this.validInteger(line.startMs, '对白开始时间');
       const endMs = this.validInteger(line.endMs, '对白结束时间');
       if (startMs < 0 || endMs > shot.durationMs) {
@@ -472,7 +492,7 @@ export class DialogueService {
         }
         updatedExistingIds.add(line.existingDialogueId);
         const existing = nextDialogues[existingIndex]!;
-        let updatedDialogue: Dialogue = { ...existing, text, startMs, endMs };
+        let updatedDialogue: Dialogue = { ...existing, ...timedPresentation(existing, line.presentation), text, startMs, endMs };
         if (line.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
           updatedDialogue = this.asNarrator(updatedDialogue);
         } else {
@@ -518,7 +538,8 @@ export class DialogueService {
           startMs,
           endMs: audioEndMs,
           offsetMs,
-          volume: sameAsset ? existingClip.volume : 1,
+          volume: volume ?? (sameAsset ? existingClip.volume : 1),
+          ...(sameAsset && existingClip.muted !== undefined ? { muted: existingClip.muted } : {}),
         };
         nextAudioClips =
           existingClip && existingReferences === 1
@@ -542,6 +563,7 @@ export class DialogueService {
           nextDialogues.push({
             id: dialogueId,
             ...speaker,
+            ...timedPresentation(undefined, line.presentation),
             ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
             subtitleStyleId: shot.defaultSubtitleStyleId,
             subtitleStyleInherits: true,
@@ -563,11 +585,12 @@ export class DialogueService {
           startMs,
           endMs: audioEndMs,
           offsetMs,
-          volume: 1,
+          volume: volume ?? 1,
         };
         const nextDialogue: Dialogue = {
           id: dialogueId,
           ...speaker,
+          ...timedPresentation(undefined, line.presentation),
           ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
           subtitleStyleId: shot.defaultSubtitleStyleId,
           subtitleStyleInherits: true,
