@@ -2,10 +2,12 @@ import type { Project } from '../../domain';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { AutoSubtitleAudioService, canScheduleUnvoicedDialogue, matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { prepareEstimatedRecordingFit } from './desktopAutomationRecordingFit';
 
 type Schedule = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>;
 
 export function prepareDialogueSchedule(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
+  if (command.recordingFit) return prepareEstimatedRecordingFit(project, command, assertAvailable);
   const { shotId, startMs, gapMs, speechPace, overlap } = command;
   const episode = command.rows.some(row => row.episodeRange !== undefined);
   const span = episode && !project.activeEditorialSequenceId

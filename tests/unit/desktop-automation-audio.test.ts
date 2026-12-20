@@ -472,3 +472,98 @@ it('keeps existing splice parts and identifies their audio tail on the episode c
   expect(editorProjectStore.getSnapshot()!.project).toEqual(spliced);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });
+
+it('fits one longer and one shorter recording into existing pauses by dialogue ID without moving neighbours', () => {
+  const shotService = new ShotService();
+  const first = shotService.setDuration(fixture(), IDS.shot, 9125);
+  const second = shotService.create(first, { name: 'Second scene', durationMs: 4000 });
+  const project = shotService.create(second, { name: 'Third scene', durationMs: 1200 });
+  const target = project.shots[1]!;
+  const draft = new DialogueService().createManyTimed(project, { shotId: target.id, lines: [
+    { speakerType: 'narrator', text: 'Long', startMs: 100, endMs: 400, durationMode: 'auto' },
+    { speakerType: 'narrator', text: 'Short', startMs: 1000, endMs: 1800, durationMode: 'auto' },
+    { speakerType: 'narrator', text: 'Missing', startMs: 2200, endMs: 2400, durationMode: 'auto' },
+  ] });
+  const command = open(draft.project, target.id);
+  const before = editorProjectStore.getSnapshot()!;
+  const [long, short, missing] = draft.dialogueIds;
+  const params = { startMs: 0, recordingFit: 'existing-gaps', rows: [
+    { ordinal: 1, text: 'Long', speakerName: 'Narrator', speakerType: 'narrator', existingDialogueId: long,
+      manualAudioAssetId: assetId, sourceStartMs: 20, sourceEndMs: 620 },
+    { ordinal: 2, text: 'Short', speakerName: 'Narrator', speakerType: 'narrator', existingDialogueId: short,
+      manualAudioAssetId: assetId, sourceStartMs: 800, sourceEndMs: 1200 },
+  ] };
+  expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({ ok: true, data: { canApply: true, rows: [
+    { dialogueId: long, status: 'fits', before: { endMs: 400 }, after: { startMs: 100, endMs: 700 } },
+    { dialogueId: short, status: 'fits', before: { endMs: 1800 }, after: { startMs: 1000, endMs: 1400 } },
+  ] } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  const tooLong = { ...params, rows: [{ ...params.rows[0]!, sourceEndMs: 1420 }, params.rows[1]!] };
+  expect(command({ name: 'dialogue.schedule.plan', ...tooLong })).toMatchObject({ ok: true, data: { canApply: false, rows: [
+    { dialogueId: long, status: 'needs-review' }, { dialogueId: short, status: 'fits' },
+  ] } });
+  expect(command({ name: 'dialogue.schedule.apply', ...tooLong })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: true, data: { changed: true } });
+  const after = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  expect(after.shots[0]).toEqual(before.project.shots[0]);
+  expect(after.shots[2]).toEqual(before.project.shots[2]);
+  expect(after.shots[1]!.dialogues.map(line => [line.id, line.startMs, line.endMs, !!line.audioClipId])).toEqual([
+    [long, 100, 700, true], [short, 1000, 1400, true], [missing, 2200, 2400, false],
+  ]);
+  expect(after.shots[1]!.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs])).toEqual([
+    [assetId, 100, 700, 20], [assetId, 1000, 1400, 800],
+  ]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: true, data: {
+    changed: false, rows: [{ status: 'already-bound' }, { status: 'already-bound' }],
+  } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+
+  const sequenceId = '14100000-0000-4000-8000-000000000004';
+  const occurrenceId = '14100000-0000-4000-8000-000000000005';
+  const cut = ProjectSchema.parse({ ...draft.project, editorialSequences: [{
+    id: sequenceId, name: 'Protected cut', occurrences: [{ id: occurrenceId, shotId: target.id, sourceInMs: 0, sourceOutMs: 500 }],
+  }] });
+  const cutCommand = open(cut, target.id);
+  expect(cutCommand({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({ ok: true, data: {
+    canApply: false, rows: [{ status: 'needs-review', editorialOccurrenceIds: [occurrenceId] }, { status: 'fits' }],
+  } });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(cut);
+});
+
+it('only fits an exact current stage speaker or an explicitly preserved offscreen actor', () => {
+  const service = new DialogueService();
+  const created = service.createManyTimed(fixture(), { shotId: IDS.shot, lines: [
+    { speakerType: 'character', characterId: IDS.character, text: 'Same face', startMs: 100, endMs: 400, durationMode: 'auto' },
+  ] });
+  const dialogueId = created.dialogueIds[0]!;
+  const casting = { ordinal: 1, text: 'Same face', speakerName: 'Character', speakerType: 'character',
+    characterId: IDS.character, speakerLayerId: IDS.layerChar, existingDialogueId: dialogueId, manualAudioAssetId: assetId,
+    sourceStartMs: 0, sourceEndMs: 500 };
+  const plan = (row: object) => ({ name: 'dialogue.schedule.plan', recordingFit: 'existing-gaps', startMs: 0, rows: [row] });
+  const original = open(created.project, IDS.shot);
+  expect(original(plan(casting))).toMatchObject({ ok: true, data: { canApply: true } });
+  expect(original(plan({ ...casting, characterId: undefined }))).toMatchObject({ ok: true, data: { canApply: false } });
+  expect(original(plan({ ...casting, speakerLayerId: undefined }))).toMatchObject({ ok: true, data: { canApply: false } });
+  expect(original(plan({ ...casting, speakerType: 'narrator', characterId: undefined, speakerLayerId: undefined })))
+    .toMatchObject({ ok: true, data: { canApply: false } });
+
+  const cloneId = '14100000-0000-4000-8000-000000000006';
+  const ambiguous = ProjectSchema.parse({ ...created.project, shots: created.project.shots.map(shot => ({
+    ...shot, layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: cloneId, name: '同名替身', zIndex: 100 }],
+  })) });
+  expect(open(ambiguous, IDS.shot)(plan(casting))).toMatchObject({ ok: true, data: { canApply: false } });
+  const locked = ProjectSchema.parse({ ...created.project, shots: created.project.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerChar ? { ...layer, locked: true } : layer),
+  })) });
+  expect(open(locked, IDS.shot)(plan(casting))).toMatchObject({ ok: true, data: { canApply: false } });
+  const offscreen = ProjectSchema.parse({ ...created.project, shots: created.project.shots.map(shot => ({
+    ...shot, dialogues: shot.dialogues.map(line => line.id === dialogueId ? { ...line, speakerLayerId: null } : line),
+  })) });
+  const offscreenCommand = open(offscreen, IDS.shot);
+  expect(offscreenCommand(plan({ ...casting, speakerLayerId: null }))).toMatchObject({ ok: true, data: { canApply: true } });
+  expect(offscreenCommand(plan(casting))).toMatchObject({ ok: true, data: { canApply: false } });
+});

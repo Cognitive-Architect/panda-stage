@@ -339,6 +339,7 @@ const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discri
 ]) };
 const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: TimeMsSchema.optional(),
   speechPace: z.number().positive().optional(), overlap: z.boolean().optional(),
+  recordingFit: z.literal('existing-gaps').optional(),
   rows: z.array(z.strictObject({
     ordinal: z.int().positive(), text: z.string().trim().min(1), speakerName: NameSchema,
     speakerType: z.enum(['character', 'narrator']), characterId: z.uuid().optional(),

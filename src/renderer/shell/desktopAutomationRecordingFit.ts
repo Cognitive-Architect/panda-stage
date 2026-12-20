@@ -1,0 +1,111 @@
+import { ProjectSchema, isNarratorDialogue, type Project } from '../../domain';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
+import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
+import { matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
+import { DialogueService } from '../../domain/services/DialogueService';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+type Schedule = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>;
+type Window = { startMs: number; endMs: number };
+const overlaps = (a: Window, b: Window) => a.startMs < b.endMs && b.startMs < a.endMs;
+
+export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
+  const { shotId } = command;
+  const original = project.shots.find(shot => shot.id === shotId);
+  if (!original || command.startMs !== 0 ||
+      command.gapMs !== undefined || command.speechPace !== undefined || command.overlap !== undefined ||
+      (command.name === 'dialogue.schedule.apply' && command.extendShotToMs !== undefined)) {
+    throw new Error('补录沿用原对白起点，不与重新排轴、允许重叠或延长镜头同时使用。');
+  }
+  const ids = new Set<string>();
+  const requests = command.rows.map((row, index) => {
+    const { existingDialogueId, manualAudioAssetId } = row;
+    if (!existingDialogueId || !manualAudioAssetId || row.episodeRange || row.durationMs !== undefined ||
+        ids.has(existingDialogueId)) {
+      throw new Error('补录须逐句明确不同的已有对白 ID、录音 ID；不要同时指定新时段。');
+    }
+    ids.add(existingDialogueId);
+    return { ...row, existingDialogueId, manualAudioAssetId, draftRowId: String(index + 1), sourceLineNumber: index + 1 };
+  });
+  const assets = new Map(project.assets.map(asset => [asset.id, asset]));
+  const existing = original.dialogues.map(line => ({ line,
+    voice: resolveDialogueVoiceParts(original, line, id => assets.get(id)),
+  }));
+  const occurrences = project.editorialSequences?.flatMap(sequence => sequence.occurrences.filter(
+    occurrence => occurrence.shotId === shotId,
+  )) ?? [];
+  const matches = matchDialogueAudioRows(project, requests, { shotId }).rows;
+  const service = new DialogueService();
+  const staged: Window[] = [];
+  let next = project;
+  const rows = matches.map((match, index) => {
+    const row = requests[index]!;
+    const found = existing.find(item => item.line.id === row.existingDialogueId);
+    const line = found?.line;
+    const base = { ordinal: row.ordinal, dialogueId: row.existingDialogueId, assetId: row.manualAudioAssetId,
+      sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs,
+      ...(line ? { before: { startMs: line.startMs, endMs: line.endMs } } : {}),
+    };
+    const blocked = (message: string) => ({ ...base, status: 'needs-review', message });
+    if (!line || !found || line.text !== row.text) return blocked('对白身份或原文已变；请重新确认录音对应句。');
+    const speaker = resolveDialogueSpeakerLayer(original, line);
+    const speakerMatches = isNarratorDialogue(line)
+      ? row.speakerType === 'narrator' && row.characterId === undefined && row.speakerLayerId === undefined
+      : row.speakerType === 'character' && row.characterId === line.characterId &&
+        ((line.speakerLayerId === null && row.speakerLayerId === null) ||
+          (speaker !== undefined && row.speakerLayerId === speaker.id));
+    if (!speakerMatches) return blocked('说话人或实例不能精确核对；请选择原说话人实例，或明确沿用已有画外声。');
+    if (!match.ready || match.durationMs === null || match.sourceStartMs === null || match.sourceEndMs === null) {
+      return blocked(match.issueMessage ?? '录音尚未就绪。');
+    }
+    const after = { startMs: line.startMs, endMs: line.startMs + match.durationMs };
+    const mouthPoseIds = original.timelineEvents.flatMap(event =>
+      event.type === 'mouth-pose' && event.dialogueId === line.id ? [event.id] : []);
+    const anchors = original.dialogueAnchors?.filter(anchor => anchor.dialogueId === line.id) ?? [];
+    const cues = original.effectCues?.filter(cue => cue.dialogueIds?.includes(line.id) ||
+      (cue.driver.kind === 'dialogue' && cue.driver.id === line.id) ||
+      (cue.driver.kind === 'dialogue-anchor' && anchors.some(anchor => anchor.id === cue.driver.id))) ?? [];
+    const evidence = { ...base, after, speakerLayerId: speaker?.id, mouthPoseIds,
+      anchorIds: anchors.map(anchor => anchor.id), reactionCueIds: cues.map(cue => cue.id),
+      editorialOccurrenceIds: occurrences.map(occurrence => occurrence.id),
+    };
+    const review = (message: string) => ({ ...evidence, status: 'needs-review', message });
+    if (line.audioClipId) {
+      const proven = found.voice.length === 1 ? found.voice[0] : undefined;
+      return !line.voiceSplice && proven && proven.clip.assetId === row.manualAudioAssetId &&
+        proven.clip.offsetMs === match.sourceStartMs && proven.startMs === after.startMs && proven.endMs === after.endMs &&
+        proven.clip.endMs === after.endMs && line.endMs === after.endMs
+        ? { ...evidence, status: 'already-bound', audioClipId: proven.clip.id }
+        : review('已有正式录音或局部换录，保留当前版本。');
+    }
+    if (project.shotFinals?.some(final => final.shotId === shotId) || speaker?.locked ||
+        line.preparedAudio || line.audioDurationMode !== 'auto' || line.endMs <= line.startMs ||
+        line.subtitleWindow || mouthPoseIds.length > 0 ||
+        (after.endMs !== line.endMs && (anchors.some(anchor => anchor.edge === 'end') || cues.length > 0))) {
+      return review('本句或相关镜头已有锁定、手修、待用录音或受影响的动作/声音锚点；保留原版。');
+    }
+    const crossesCut = occurrences.some(occurrence => [occurrence.sourceInMs, occurrence.sourceOutMs].some(
+      cut => cut > line.startMs && Math.min(after.endMs, line.endMs) <= cut && cut < Math.max(after.endMs, line.endMs),
+    ));
+    if (after.endMs > original.durationMs || crossesCut ||
+        existing.some(item => item.line.id !== line.id &&
+          ((item.line.endMs > item.line.startMs && overlaps(after, item.line)) || item.voice.some(voice => overlaps(after, voice)))) ||
+        staged.some(candidate => overlaps(after, candidate))) {
+      return review('录音不能只靠现有停顿放入，或改变剪辑切口处的声音；保留原版。');
+    }
+    try {
+      assertAvailable(row.manualAudioAssetId);
+      next = service.bindAudio(next, { shotId, dialogueId: line.id, assetId: row.manualAudioAssetId,
+        sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs });
+      staged.push(after);
+      return { ...evidence, status: 'fits' };
+    } catch (error) {
+      return review(error instanceof Error ? error.message : '录音无法安全绑定。');
+    }
+  });
+  const canApply = rows.every(row => row.status !== 'needs-review');
+  const receipt = { recordingFit: 'existing-gaps', canApply, rows };
+  if (command.name === 'dialogue.schedule.plan') return { project: null, receipt };
+  if (!canApply) throw new Error('有补录需要复核；本次没有改变工程。请先查看计划。');
+  return { project: next === project ? project : ProjectSchema.parse(next), receipt };
+}
