@@ -78,10 +78,15 @@ it('keeps real local film and editable project verification separate for each fr
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
     } } });
     const beforeFilm = await readFile(draft.outputPath);
-    await projects.save(draft.root, { ...draft.project, shots: draft.project.shots.map(shot => ({ ...shot, name: '另一端只改这一镜' })) });
+    const readArtifact = queue.inspectSeriesArtifact.bind(queue);
+    const duringFilmCheck = vi.spyOn(queue, 'inspectSeriesArtifact').mockImplementationOnce(async jobId => {
+      await projects.save(draft.root, { ...draft.project, shots: draft.project.shots.map(shot => ({ ...shot, name: '另一端只改这一镜' })) });
+      return readArtifact(jobId);
+    });
     expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'verified', handback: {
       savedProject: { status: 'different-version' }, file: 'original-verified',
     } } });
+    duringFilmCheck.mockRestore();
     expect(await readFile(draft.outputPath)).toEqual(beforeFilm);
     await rename(draft.outputPath, draft.outputPath + '.retained');
     expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'changed-or-unavailable', handback: {

@@ -270,13 +270,14 @@ export class SeriesDeliveryService {
     const row = await receipt();
     const series = row.series;
     if (!series || row.jobId !== jobId) throw new Error('找不到指定任务的本机交付回执。');
-    const savedProject = await this.checkEditableSource(row, series);
     const artifact = await this.queue.inspectSeriesArtifact(jobId);
     if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
       throw new Error('交付任务已变化，请重新核对这一份。');
     }
     const fileMissing = artifact.verification === 'changed-or-unavailable' &&
       await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
+    // Check the editable project after file inspection, which may take long enough for a save.
+    const savedProject = await this.checkEditableSource(row, series);
     const after = await receipt();
     const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
       tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
