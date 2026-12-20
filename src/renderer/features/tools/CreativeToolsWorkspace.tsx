@@ -44,7 +44,7 @@ export function CreativeToolsWorkspace({ session, shot, layer, suspended, onClos
     data-active-tool={tool} inert={suspended || undefined}>
     <header className="creative-tools-heading"><strong>{creativeToolLabel(tool)}</strong><span title={layer.name}>{layer.name}</span>
       <Button variant="secondary" onClick={onClose}>退出工具</Button></header>
-    <EffectCueControls shot={shot} />
+    <EffectCueControls shot={shot} onPreview={onPreview} />
     {tool === 'grid-array' ? <GridArrayPanel {...shared} onStageDraft={onArrayDraft} />
       : tool === 'background-tiles' ? <BackgroundTilesPanel {...shared} />
       : tool === 'curve-motion' ? <CurveMotionPanel {...shared} onStageDraft={onCurveDraft} />

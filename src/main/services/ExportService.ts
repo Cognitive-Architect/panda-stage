@@ -247,11 +247,14 @@ export interface IdleRenderResult {
   elapsedMs: number;
 }
 
-type IdleProgress = (completed: number, total: number) => void;
+type IdleResume = { identity: string; limit: number };
+export type IdleProgress = (completed: number, total: number, retained?: number, resume?: IdleResume) => void;
 
 interface ActiveJob {
   idleHints?: IdleShotHints;
   idleProgress?: IdleProgress;
+  idleRetainedFrames?: number;
+  idleResume?: IdleResume;
   jobId: string;
   controller: AbortController;
   acceptsCancellation: boolean;
@@ -291,7 +294,6 @@ export class ExportService {
   private foregroundRequest?: () => Promise<void>;
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
-  private readonly publishedVisuals = new ExportVisualCache();
   private readonly cacheBudget?: ExportCacheBudget;
   private cacheChange?: Promise<unknown>;
 
@@ -302,6 +304,7 @@ export class ExportService {
     private readonly mediaAdapter?: FullProbeMediaAdapter,
     private readonly visualIntermediate?: ExportVisualIntermediate,
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
+    private readonly publishedVisuals = new ExportVisualCache(),
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -309,7 +312,7 @@ export class ExportService {
   async manageExportCache(action: ExportCacheAction, root: string, projectId: string) {
     const budget = this.cacheBudget;
     const storage = this.visualIntermediate;
-    if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && this.activeJob)) return;
+    if (!budget || !storage || this.cacheChange || (action.kind !== 'inspect' && (this.activeJob || this.foregroundOwnsRenderer))) return;
     const clear = action.kind === 'clear' && action.scope === 'all';
     if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
@@ -321,7 +324,11 @@ export class ExportService {
     };
     if (action.kind === 'inspect') return run();
     const pending = this.cacheChange = run();
-    try { return await pending; } finally { this.cacheChange = undefined; }
+    try { return await pending; }
+    finally {
+      this.cacheChange = undefined;
+      this.notifyRendererAvailable();
+    }
   }
 
   getActiveJobId(): string | null {
@@ -475,7 +482,7 @@ export class ExportService {
   }
 
   private notifyRendererAvailable(): void {
-    if (!this.reservesFrameRenderer()) void this.foregroundRequest?.();
+    if (!this.cacheChange && !this.reservesFrameRenderer()) void this.foregroundRequest?.();
   }
 
   private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -1623,6 +1630,10 @@ export class ExportService {
       let visualReuse = createVisualReuse();
       let checkpointPath = this.renderer.visualCacheIdentity;
       let checkpointStatus = 'inactive';
+      // A short explicitly scoped idle shot is cheaper to resume from the
+      // existing bounded frame journal than from unfinished GOP staging.
+      // Leave longer, project-wide and formal encoder routes unchanged.
+      const idleFrameResume = idle && exportScope?.kind === 'shot' && record.totalFrames <= settings.fps * 2;
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
         if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
@@ -1635,7 +1646,7 @@ export class ExportService {
         return openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
           JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
           input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear,
-          reason => { checkpointStatus = reason; }, this.visualIntermediate.subtitleEnvironment);
+          reason => { checkpointStatus = reason; }, this.visualIntermediate.subtitleEnvironment, idleFrameResume);
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
@@ -1806,6 +1817,7 @@ export class ExportService {
           visualReuse: segments && !shotPayload ? undefined : visualReuse,
           checkpoint: () => !segments && cachePlan?.writable !== false && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
+          idleFrameResume,
           trace,
           write: (fileName, bytes, frameIndex) => {
             encoderInputFrames++;
@@ -1822,7 +1834,7 @@ export class ExportService {
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!input.candidate.stageSize && !restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
@@ -2421,6 +2433,7 @@ export class ExportService {
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       checkpoint?: () => ExportFrameCheckpoint | undefined;
       trace?: boolean;
+      idleFrameResume?: boolean;
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -2442,6 +2455,10 @@ export class ExportService {
     let totalBytes = 0;
     let reusedVisualFrames = 0;
     let resumedFrames = 0;
+    const retained = schedule?.idleFrameResume ? new Set<number>() : undefined;
+    active.idleRetainedFrames = retained ? 0 : undefined;
+    const prior = retained && schedule?.checkpoint?.();
+    active.idleResume = prior ? { identity: prior.attemptIdentity, limit: prior.storedPrefix(totalFrames) } : undefined;
     let previousStill: { key: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
@@ -2503,6 +2520,12 @@ export class ExportService {
         // yield even if the rest of its range needs no more real captures.
         const idleTurn = active.idleProgress ? schedule?.beforeCapture?.() : undefined;
         if (idleTurn) { await idleTurn; rendererLoaded = false; }
+        if (retained && !schedule?.checkpoint?.()) {
+          // A foreground handoff can change the raster environment.
+          retained.clear();
+          active.idleRetainedFrames = 0;
+          active.idleResume = undefined;
+        }
         record.phase = 'rendering';
         frameUpdate();
         if (schedule?.skipFrame && await schedule.skipFrame(frame.frameIndex)) {
@@ -2549,7 +2572,7 @@ export class ExportService {
           ...videoUpdate,
         };
         let frameBytes: Uint8Array;
-        let checkpointWrite: Promise<void> | undefined;
+        let checkpointWrite: Promise<boolean> | undefined;
         const heldKey = request.shotId && request.shotLocalTimeMs !== undefined
           ? schedule?.visualReuse?.keyFor(request.shotId, request.shotLocalTimeMs)
           : undefined;
@@ -2562,12 +2585,17 @@ export class ExportService {
           this.throwIfCancelled(active);
           if (heldKey !== schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) heldBytes = undefined;
         }
-        const frameCheckpoint = heldBytes ? undefined : schedule?.checkpoint?.();
+        const frameCheckpoint = !heldBytes || retained ? schedule?.checkpoint?.() : undefined;
         let checkpointBytes = frameCheckpoint ? await frameCheckpoint.read(frame.frameIndex) : undefined;
         if (checkpointBytes && frameCheckpoint !== schedule?.checkpoint?.()) checkpointBytes = undefined;
         if (checkpointBytes && !schedule?.rgbaAttemptId && config.width !== undefined && config.height !== undefined) {
           try { assertExportPngSize(checkpointBytes, config.width, config.height); }
           catch { checkpointBytes = undefined; }
+        }
+        if (!checkpointBytes && active.idleResume && frame.frameIndex < active.idleResume.limit) {
+          // A missing or corrupt entry ends the old prefix before redrawing it.
+          active.idleResume.limit = frame.frameIndex;
+          frameUpdate(true);
         }
         if (checkpointBytes) {
           this.throwIfCancelled(active);
@@ -2633,11 +2661,12 @@ export class ExportService {
             previousStill = { key: heldKey, bytes: frameBytes };
             schedule?.visualReuse?.retain(heldKey, frameBytes);
           }
-          if ((!heldKey || heldKey.startsWith('local:')) && frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
-            // Journal and encode the same accepted bytes concurrently within
-            // the existing pending-frame limit. Neither owns the other's state.
-            checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
-          }
+        }
+        if (!checkpointBytes && (retained || (!heldBytes && (!heldKey || heldKey.startsWith('local:')))) &&
+            frameCheckpoint && frameCheckpoint === schedule?.checkpoint?.()) {
+          // Journal and encode the same accepted bytes concurrently within
+          // the existing pending-frame limit. Neither owns the other's state.
+          checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
         }
 
         totalBytes += frameBytes.byteLength;
@@ -2645,13 +2674,20 @@ export class ExportService {
           : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);
         // Wait for both even on encoder failure so the accepted journal
         // finishes before any software fallback or subsequent export opens it.
-        const settled = checkpointWrite ? Promise.allSettled([sinkWrite, checkpointWrite]).then(([sink]) => {
+        const settled = checkpointWrite ? Promise.allSettled([sinkWrite, checkpointWrite]).then(([sink, journal]) => {
           if (sink.status === 'rejected') throw sink.reason;
-        }) : sinkWrite;
+          return journal.status === 'fulfilled' && journal.value;
+        }) : retained ? sinkWrite.then(() => Boolean(checkpointBytes)) : sinkWrite;
         const writeTask = settled.then(
-            () => {
+            inJournal => {
               record.completedFrames += 1;
-              frameUpdate(record.completedFrames === 1 || record.completedFrames === record.totalFrames);
+              if (retained && inJournal && frameCheckpoint === schedule?.checkpoint?.()) {
+                retained.add(frame.frameIndex);
+                let prefix = active.idleRetainedFrames ?? 0;
+                while (retained.delete(prefix)) prefix++;
+                active.idleRetainedFrames = prefix;
+              }
+              frameUpdate(Boolean(retained) || record.completedFrames === 1 || record.completedFrames === record.totalFrames);
             },
             (error: unknown) => {
               writeFailure =
@@ -2847,7 +2883,10 @@ export class ExportService {
 
   private emit(record: ExportJobRecord): void {
     if (this.activeJob?.idleProgress && this.activeJob.jobId === record.jobId) {
-      this.activeJob.idleProgress(record.completedFrames, record.totalFrames);
+      const progress = this.activeJob.idleProgress;
+      const retained = this.activeJob.idleRetainedFrames;
+      if (retained === undefined) progress(record.completedFrames, record.totalFrames);
+      else progress(record.completedFrames, record.totalFrames, retained, this.activeJob.idleResume);
       return;
     }
     const update: ExportJobUpdate = {

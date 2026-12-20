@@ -3,8 +3,8 @@ import { expect, it } from 'vitest';
 import { CharacterBoneService, CharacterEndEffectorLockService, evaluatedLayerWorldMatrix } from '../../../src/domain';
 import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { multiplyAffineMatrices } from '../../../src/shared/affine-matrix';
-import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
-import { groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
+import { adaptiveCharacterOf, buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../../helpers/boneTreeFixtures';
+import { auditBoneLocation, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
 import { RehearsalAuditReportSchema } from '../../../src/shared/rehearsal-observation-audit';
 import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { buildProject, IDS } from './testProject';
@@ -31,7 +31,7 @@ it('reports the first exact retained hint across chunks without converting camer
     outsideSelection: [{ startFrame: 0, endFrame: 19 }, { startFrame: 39, endFrame: 99 }],
     findings: [
       { code: 'off-canvas', frame: 32, evidence: 'geometry', firstCertainInRange: true },
-      { code: 'support-drift', frame: 32, evidence: 'world-support', distance: 250, firstCertainInRange: true },
+      { code: 'support-drift', frame: 32, evidence: 'world-support', boneId, distance: 250, firstCertainInRange: true },
     ],
   });
   expect(audit(samples.map(row => ({ ...row, support: { x: 100, y: 900 } })))).toMatchObject({
@@ -70,6 +70,19 @@ it('does not report a genuinely planted adaptive foot as drifting when the actor
   expect(Math.hypot(rig.clipCenter.x, rig.clipCenter.y)).toBeGreaterThan(1);
   const { leftFoot, leftThigh, leftShin } = LEG_PAIR_BONE_IDS;
   const address = { shotId: rig.shotId, layerId: rig.layerId, timeMs: 0 };
+  const shot = rig.project.shots.find(row => row.id === rig.shotId)!;
+  const locator = { timeMs: 0, layerIds: [rig.layerId], boneId: leftFoot };
+  expect(auditBoneLocation(rig.project, shot, locator)).toBe('native');
+  expect(auditBoneLocation(rig.project, shot, { ...locator, boneId: randomUUID() })).toBe('unavailable');
+  expect(auditBoneLocation(rig.project, shot, { ...locator, clipId: randomUUID() })).toBe('unavailable');
+  const character = adaptiveCharacterOf(rig.project, rig.characterId);
+  const donorId = randomUUID();
+  const borrowed = { ...shot, layers: shot.layers.map(layer => layer.id === rig.layerId ? {
+    ...layer, characterAppearance: { rig: { parts: character.parts, sourceRootTransform: character.sourceRootTransform,
+      bones: character.bones!.map(bone => bone.id === leftFoot ? { ...bone, id: donorId } : bone) } },
+  } : layer) };
+  expect(auditBoneLocation(rig.project, borrowed, { ...locator, boneId: donorId })).toBe('borrowed');
+  expect(auditBoneLocation(rig.project, borrowed, locator)).toBe('unavailable');
   const bones = new CharacterBoneService();
   const bent = bones.applyBonePose(
     bones.applyBonePose(rig.project, { ...address, boneId: leftThigh, autoKey: false }, { 'transform.rotationDeg': 25 }),
@@ -116,4 +129,26 @@ it('groups actual support sources across captured candidates without turning uno
   expect(groups.slice(1).every(group => group.entries.length === 1 && group.kind === 'note')).toBe(true);
   expect(groups.slice(1).map(group => ({ frame: group.entries[0]!.frame, retained: group.entries[0]!.retained })))
     .toEqual([{ frame: 5, retained: true }, { frame: 7, retained: false }]);
+});
+
+it('exempts only the chosen pair and authored overlap frames without hiding unrelated or missing evidence', () => {
+  const pair = [IDS.layerChar, IDS.layerAsset] as [string, string];
+  const third = randomUUID();
+  const overlap = (layerIds: string[]) => ({ code: 'layer-overlap' as const, severity: 'info' as const, layerIds, message: '锚点接近' });
+  const samples: AuditSample[] = [
+    { frameIndex: 20, shotTimeMs: frameTimeMs(20), layerIds: [...pair, third], truncated: false,
+      anomalies: [overlap([...pair].reverse()), overlap([pair[0], third]),
+        { code: 'off-canvas', severity: 'info', layerIds: [pair[1]], message: '出画' }] },
+    { frameIndex: 22, shotTimeMs: frameTimeMs(22), layerIds: pair, truncated: false, anomalies: [overlap(pair)] },
+    { frameIndex: 23, shotTimeMs: frameTimeMs(23), layerIds: pair, truncated: false, anomalies: [overlap(pair)] },
+  ];
+  const rules = { stagedOverlap: { layerIds: pair, startFrame: 20, endFrame: 22, reason: '刻意把道具举到脸前' } };
+  expect(RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: IDS.shot, requestedFrames: [20, 21, 22, 23],
+    finalShotFrame: 23, samples, rules, soundtrack: false }))).toMatchObject({
+    stagedOverlap: { ...rules.stagedOverlap, excluded: [{ startFrame: 20, endFrame: 20 }, { startFrame: 22, endFrame: 22 }] },
+    missingFrames: [{ startFrame: 21, endFrame: 21 }],
+    findings: [{ code: 'layer-overlap', frame: 20, layerIds: [pair[0], third] },
+      { code: 'off-canvas', frame: 20 }, { code: 'layer-overlap', frame: 23, layerIds: pair, firstCertainInRange: false }],
+    pictureReview: 'not-inspected',
+  });
 });

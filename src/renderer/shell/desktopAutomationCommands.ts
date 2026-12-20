@@ -48,6 +48,7 @@ import { evaluateLayerEffectStack } from '../../domain/layer-effect-stack';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
+import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1596,6 +1597,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
+      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs);
+      if (command.name === 'effects.retime.apply') {
+        if (plan.receipt.conflicts.length) return fail('COMMAND_FAILED', plan.receipt.conflicts[0]!);
+        if (plan.receipt.changed) editorProjectStore.editProject(() => plan.project, '移动接点与关联内容');
+      }
+      const { changed: wouldChange, ...receipt } = plan.receipt;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange });
     }
     if (command.name === 'effects.audio.timing') {
       editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');

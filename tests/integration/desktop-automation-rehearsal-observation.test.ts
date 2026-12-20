@@ -58,7 +58,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') },
       { id: lateAudioId, kind: 'audio', name: 'Later SFX', relativePath: 'assets/late.wav',
         mimeType: 'audio/wav', durationMs: 3000, sha256: createHash('sha256').update(sample).digest('hex') }] : [])],
-    shots: [{ ...source.shots[0], backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
+    shots: [{ ...source.shots[0], durationMs: 6000, backgroundLayerId: null, timelineMarkers, ...(testAudio && { audioClips: [
       { id: audioClipId, name: 'SFX', assetId: audioId, role: 'sfx', startMs: 0, endMs: 3000, offsetMs: 0, volume: 1 },
       { id: randomUUID(), name: 'Later SFX', assetId: lateAudioId, role: 'sfx',
         startMs: frameTimeMs(35, source.fps), endMs: 3000, offsetMs: 0, volume: 0.5 },
@@ -67,7 +67,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     layers: [{ ...source.shots[0]!.layers[2], depth: 0,
       shotMotion: { tracks: [{ target: { kind: 'layer', layerId: IDS.layerChar }, property: 'transform.offsetY',
         keys: [{ timeMs: 0, value: 0 }, { timeMs: frameTimeMs(31), value: 0 }, { timeMs: frameTimeMs(32), value: 4000 },
-          { timeMs: frameTimeMs(33), value: 0 }].map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
+          { timeMs: frameTimeMs(33), value: 0 }, { timeMs: frameTimeMs(110), value: 0 },
+          { timeMs: frameTimeMs(132), value: -220 }].map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
     }] }],
   });
   await mkdir(path.dirname(assetFile), { recursive: true });
@@ -518,6 +519,8 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(prioritized.jobId);
     onRenderedTime = undefined;
     expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
+      progress: { basis: 'main-admission-to-verified-artifacts', firstReadableFrameMs: expect.any(Number),
+        prioritiesReadableMs: expect.any(Number) },
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
         frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
     expect(firstDigest).toMatchObject({ ok: true, data: { status: 'running', imageReferences: 4,
@@ -525,6 +528,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ available: [{ startFrame: 27, endFrame: 27 }],
         missing: [{ startFrame: 20, endFrame: 26 }, { startFrame: 28, endFrame: 34 }] })) } });
     expect(prefix).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false,
+      progress: { firstPlayableMs: expect.any(Number) },
       prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i), prefixPlaybackPath: expect.any(String) } });
     expect(openedPrefix).toMatchObject({ ok: true, data: { playbackPath: expect.any(String) } });
     if (!openedPrefix?.ok) throw new Error('The playable prefix was not available during capture.');
@@ -570,7 +574,17 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     }
     const priorityResult = (await run('job.status', { jobId: prioritized.jobId })).data;
     expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,
-      priorityFrames: [27], priorityFramesReady: true });
+      priorityFrames: [27], priorityFramesReady: true,
+      progress: { projectionBuilds: 4, projectionReuses: testAudio ? 8 : 12,
+        firstReadableFrameMs: expect.any(Number), prioritiesReadableMs: expect.any(Number),
+        firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number), settledMs: expect.any(Number) },
+    });
+    const readiness = priorityResult.progress;
+    expect([readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+      readiness.fullReadyMs, readiness.settledMs]).toEqual([
+      readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+      readiness.fullReadyMs, readiness.settledMs,
+    ].sort((a, b) => a - b));
     const priorityWork = renderedTimes.slice(workBeforePriority);
     expect(priorityWork).toHaveLength(60);
     expect(priorityWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(27, project.fps)));
@@ -817,6 +831,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await observation.whenSettled(damaged.jobId);
     const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
     expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
+    expect(damagedResult.progress).not.toHaveProperty('prioritiesReadableMs');
+    expect(damagedResult.progress).not.toHaveProperty('firstPlayableMs');
+    expect(damagedResult.progress).not.toHaveProperty('fullReadyMs');
     expect(damagedResult.candidates[0].missing).toEqual([{ startFrame: 27, endFrame: 27 }]);
     const damagedDigest = (await run('rehearsal.frame.summary', { ...summaryRequest, jobId: damaged.jobId, focusFrames: [27] })).data;
     expect(damagedDigest).toMatchObject({ status: 'partial', focusIncomplete: [27],
@@ -830,6 +847,36 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect((await run('job.status', { jobId: repairedPriority.jobId })).data)
       .toMatchObject({ status: 'completed', priorityFramesReady: true });
     expect(renderedTimes.slice(beforeRepair)).toEqual([frameTimeMs(27, project.fps)]);
+
+    // Flash F01.1 frame order: yield a readable four-version F121
+    // before any of the other 56 final window captures.
+    const flash = { ...prioritized, jobId: randomUUID(),
+      continuous: { startFrame: 114, endFrame: 128, priorityFrames: [121], previewInitialPlayback: true } };
+    const beforeFlash = renderedTimes.length;
+    let handoff: ReturnType<typeof observation.readPriorityFrame> | undefined;
+    onRenderedTime = () => {
+      if (renderedTimes.length === beforeFlash + 5) {
+        handoff = observation.readPriorityFrame(flash.jobId, root, session, revision, 121);
+        // Hold the fifth request until the four priority PNGs have actually
+        // traversed Main's public read path, not just been acknowledged.
+        return handoff.then(read => {
+          expect(read).toMatchObject({ ok: true, data: { frameIndex: 121,
+            rows: flash.candidateIds.map(id => ({ id, pngBase64: expect.any(String) })) } });
+        });
+      }
+    };
+    expect((await run('rehearsal', { session, action: flash })).ok).toBe(true);
+    await observation.whenSettled(flash.jobId);
+    onRenderedTime = undefined;
+    expect(handoff).toBeDefined();
+    const flashWork = renderedTimes.slice(beforeFlash);
+    expect(flashWork).toHaveLength(60);
+    expect(flashWork.slice(0, 4)).toEqual(Array(4).fill(frameTimeMs(121, project.fps)));
+    expect(flashWork.slice(4)).not.toContain(frameTimeMs(121, project.fps));
+    expect((await run('job.status', { jobId: flash.jobId })).data).toMatchObject({
+      status: 'completed', completedCandidates: 4, priorityFramesReady: true,
+      progress: { projectionBuilds: 4, projectionReuses: 12 },
+    });
 
     const afterId = randomUUID();
     const confirmAction = { kind: 'confirm' as const, setId: started.setId,
@@ -859,3 +906,183 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await rm(dir, { recursive: true, force: true });
   }
 }, process.env.PANDA_STAGE_REAL_MIX === '1' ? 30_000 : 15_000);
+
+it('shares one busy rehearsal capture between the workbench and socket while each handle cancels and reads independently', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-share-observation-'));
+  const root = path.join(dir, 'story.pandastage');
+  const assetFile = path.join(root, 'assets/prop.png');
+  const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  const source = buildProject();
+  const shot = source.shots[0]!;
+  const project = ProjectSchema.parse({ ...source, shots: [{ ...shot, layers: shot.layers.filter(layer => layer.source.kind === 'asset')
+    .map(layer => layer.id !== IDS.layerAsset ? layer : {
+      ...layer, shotMotion: { tracks: [{
+        target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
+        keys: [{ timeMs: 0, value: 0 }, { timeMs: frameTimeMs(20, source.fps), value: 20 }]
+          .map(key => ({ ...key, interpolationToNext: 'linear' })),
+      }] },
+    }) }],
+    assets: source.assets.map(asset => asset.id === IDS.assetBg ? { ...asset, relativePath: 'assets/prop.png',
+      width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') } : asset),
+  });
+  await mkdir(path.dirname(assetFile), { recursive: true });
+  await writeFile(assetFile, png);
+  editorProjectStore.open(root, project);
+  const before = editorProjectStore.getSnapshot();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const captures: number[] = [];
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('The observation must use the formal renderer.'); },
+    loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+    renderFrame: async request => {
+      captures.push(request.shotLocalTimeMs!);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) };
+    },
+    cancelJob: () => true,
+  };
+  const service = new ExportService(renderer, new FileSystemService(dir));
+  let unblock!: () => void;
+  let onWait!: (signal: AbortSignal) => void;
+  let waiting = new Promise<AbortSignal>(resolve => { onWait = resolve; });
+  let held = true;
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, dir, () => true, signal => {
+    if (!held) return Promise.resolve();
+    onWait(signal);
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      unblock = () => { signal.removeEventListener('abort', abort); held = false; resolve(); };
+    });
+  });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir,
+    appVersion: 'test', frameObservation: observation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const firstId = randomUUID(), secondId = randomUUID();
+  try {
+    const sessionFile = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const submit = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+    const control = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1];
+    const event = { sender, senderFrame };
+    const started = (await run('rehearsal', { session, action: { kind: 'start', goal: '两端同看一组画面',
+      expectedRevision: revision, shotIds: [IDS.shot], variants: [{ label: 'Move', operations: [{
+        name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 20 } },
+      }] }] } })).data;
+    const candidateIds = [started.setId, started.candidates[0].id];
+    const action = { kind: 'observe', setId: started.setId, shotId: IDS.shot, candidateIds, expectedRevision: revision,
+      jobId: firstId, continuous: { startFrame: 10, endFrame: 11, priorityFrames: [10] },
+      output: { width: 2, height: 2 } };
+    expect(await submit(event, { name: 'rehearsal', session, action })).toEqual({ ok: true, data: { admitted: true } });
+    const busy = await waiting;
+    expect(captures).toEqual([]);
+    const attached = { ...action, jobId: secondId };
+    expect((await run('rehearsal', { session, action: attached })).data)
+      .toMatchObject({ jobId: secondId, status: 'running' });
+    expect((await run('rehearsal', { session, action: attached })).data.jobId).toBe(secondId);
+    await expect(run('rehearsal', { session, action: { ...attached, continuous: { ...attached.continuous, endFrame: 12 } } }))
+      .rejects.toThrow(/different rehearsal observation/);
+    await expect(run('rehearsal', { session: { ...session, instanceId: session.instanceId + 1 }, action: { ...attached, jobId: randomUUID() } }))
+      .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
+    const aside = { ...action, jobId: randomUUID(), continuous: { ...action.continuous, endFrame: 12 } };
+    expect((await run('rehearsal', { session, action: aside })).data).toMatchObject({ jobId: aside.jobId, queued: true });
+    expect((await run('job.cancel', { jobId: aside.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    const controls = { jobId: firstId, session, expectedRevision: revision };
+    expect(await control(event, { ...controls, operation: 'cancel' })).toMatchObject({ ok: true, data: { status: 'cancelled', candidates: [] } });
+    expect(await control(event, { ...controls, operation: 'open' })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(busy.aborted).toBe(false);
+    unblock();
+    await observation.whenSettled(secondId);
+    expect((await run('job.status', { jobId: secondId })).data).toMatchObject({
+      jobId: secondId, status: 'completed', completedCandidates: 2, priorityFramesReady: true,
+    });
+    expect(captures).toEqual([10, 10, 11, 11].map(frame => frameTimeMs(frame, project.fps)));
+    expect((await run('job.status', { jobId: firstId })).data).toMatchObject({ jobId: firstId, status: 'cancelled', candidates: [] });
+    const read = { session, expectedRevision: revision, shotId: IDS.shot, jobId: secondId, candidateId: candidateIds[0], frameIndex: 10 };
+    expect((await run('rehearsal.frame.read', read)).data).toMatchObject({ jobId: secondId, chunkBase64: Buffer.from(png).toString('base64') });
+    await expect(run('rehearsal.frame.read', { ...read, jobId: firstId })).rejects.toThrow(/不包含/);
+    expect(await observation.readPriorityFrame(secondId, root, { ...session, instanceId: session.instanceId + 1 }, revision, 10))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // A second group loses the native lease only when its last subscriber cancels.
+    held = true;
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const newer = { ...action, jobId: randomUUID() }, lastId = randomUUID();
+    await run('rehearsal', { session, action: newer });
+    const nextLease = await waiting;
+    await run('rehearsal', { session, action: { ...newer, jobId: lastId } });
+    const end = observation.whenSettled(newer.jobId);
+    expect((await run('job.cancel', { jobId: lastId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    expect(nextLease.aborted).toBe(false);
+    expect((await run('job.cancel', { jobId: newer.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    await end;
+    expect(nextLease.aborted).toBe(true);
+    expect(captures).toHaveLength(4);
+
+    // With a real admitted observation holding the next renderer turn, no
+    // queued priority can interrupt it. At the boundary, FIFO ties and the
+    // older replacement still win when the promotion allowance is spent.
+    waiting = new Promise(resolve => { onWait = resolve; });
+    const at = (frame: number, priority = false) => ({
+      ...action, jobId: randomUUID(), candidateIds: [started.setId],
+      continuous: { startFrame: frame, endFrame: frame, ...(priority && { priorityFrames: [frame] }) },
+    });
+    const blocker = at(1), oldest = at(2), next = at(3), replacement = at(4);
+    await run('rehearsal', { session, action: blocker });
+    const thirdLease = await waiting;
+    // More than a full receipt budget can join and leave the same live take.
+    for (let i = 0; i < 13; i++) {
+      const jobId = randomUUID();
+      expect((await run('rehearsal', { session, action: { ...blocker, jobId } })).data)
+        .toMatchObject({ jobId, status: 'running' });
+      expect((await run('job.cancel', { jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+      expect((await run('job.status', { jobId })).data).toMatchObject({ status: 'cancelled' });
+    }
+    expect(thirdLease.aborted).toBe(false);
+    for (const request of [oldest, next]) {
+      expect((await run('rehearsal', { session, action: request })).data).toMatchObject({ queued: true });
+    }
+    const observer = randomUUID();
+    await run('rehearsal', { session, action: { ...oldest, jobId: observer } });
+    const replace = { ...replacement, continuous: { ...replacement.continuous, replaceQueuedJobId: oldest.jobId } };
+    await expect(run('rehearsal', { session, action: replace })).rejects.toThrow(/只能替代/);
+    await run('job.cancel', { jobId: observer });
+    expect((await run('rehearsal', { session, action: replace })).data)
+      .toMatchObject({ replacesJobId: oldest.jobId, queued: true });
+    expect((await run('job.status', { jobId: oldest.jobId })).data)
+      .toMatchObject({ status: 'cancelled', replacedByJobId: replacement.jobId });
+    const urgent = [5, 6, 7, 8].map(frame => at(frame, true));
+    for (const request of urgent) {
+      expect((await run('rehearsal', { session, action: request })).data).toMatchObject({ queued: true });
+    }
+    const cancelled = at(9, true);
+    await run('rehearsal', { session, action: cancelled });
+    expect((await run('job.cancel', { jobId: cancelled.jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+    expect(thirdLease.aborted).toBe(false);
+    expect(captures).toHaveLength(4);
+
+    const done = Promise.all([blocker, replacement, next, ...urgent].map(({ jobId }) => observation.whenSettled(jobId)));
+    unblock();
+    await done;
+    expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15000);

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { IdleRenderService } from '../../src/main/services/IdleRenderService';
-import type { IdleRenderResult } from '../../src/main/services/ExportService';
+import type { IdleProgress, IdleRenderResult } from '../../src/main/services/ExportService';
 import { IdleRenderActionSchema } from '../../src/shared/export-idle';
 import { buildProject } from './domain/testProject';
 
@@ -174,5 +174,73 @@ it('starts over for the same cross-shot edit during preflight and for a changed 
   expect(running.aborted).toBe(true);
   expect(service.command(workTarget, { kind: 'status' })).toMatchObject({ phase: 'waiting', revision: 3 });
   finish();
+  service.stop();
+});
+
+it('keeps only the journalled prefix after input and a later-shot edit, yields to foreground, and invalidates shared edits', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const first = project.shots[0]!;
+  const later = { ...first, id: '30000000-0000-4000-8000-000000000099', name: 'Later',
+    layers: [], backgroundLayerId: null };
+  const workTarget = { ...target, projectId: project.id };
+  let snapshot = { project: { ...project, shots: [first, later] }, openInstanceId: target.instanceId,
+    revision: target.revision, dirty: false };
+  let available = true;
+  let settle!: () => void;
+  let active!: AbortSignal;
+  let progress!: IdleProgress;
+  const render = vi.fn(async (work: { revision: number }, signal: AbortSignal, report: typeof progress) => {
+    active = signal;
+    progress = report;
+    if (work.revision === 1) report(4, 12, 3, { identity: 'same', limit: 0 });
+    await new Promise<void>(resolve => { settle = resolve; });
+    report(9, 12, 9);
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => available, () => snapshot);
+  const current = () => service.command(workTarget, { kind: 'status' });
+  const edit = (next: typeof project) => {
+    snapshot = { ...snapshot, project: next, revision: snapshot.revision + 1, dirty: true };
+    service.changed(workTarget.root, project.id, workTarget.instanceId, snapshot.revision);
+  };
+  service.command(workTarget, { ...schedule, scope: { kind: 'shot', shotId: first.id } });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(current()).toMatchObject({ phase: 'rendering', completedFrames: 4, totalFrames: 12 });
+
+  available = false;
+  service.activity();
+  expect(active.aborted).toBe(true);
+  const editedLater = { ...later, layers: [{ ...first.layers[0]!, id: '40000000-0000-4000-8000-000000000099', x: 420 }] };
+  edit({ ...project, shots: [first, editedLater] });
+  settle();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(current()).toMatchObject({ phase: 'waiting', revision: 2, completedFrames: 3, totalFrames: 12, interruptions: 1 });
+  available = true;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  expect(render.mock.calls[1]?.[0]).toMatchObject({ revision: 2 });
+
+  expect(current()).toMatchObject({ phase: 'preparing', completedFrames: 3 });
+  progress(1, 12, 1, { identity: 'same', limit: 3 });
+  expect(current()).toMatchObject({ phase: 'rendering', completedFrames: 3 });
+  service.activity();
+  edit({ ...project, shots: [first, { ...editedLater, name: '再改后镜' }] });
+  expect(current()).toMatchObject({ phase: 'waiting', revision: 3, completedFrames: 3, interruptions: 2 });
+  settle();
+  await vi.advanceTimersByTimeAsync(400);
+  progress(1, 12, 1, { identity: 'same', limit: 3 });
+  expect(current()).toMatchObject({ completedFrames: 3 });
+  // A failed read shortens the prefix, even before a replacement frame is captured.
+  progress(1, 12, 1, { identity: 'same', limit: 1 });
+  expect(current()).toMatchObject({ completedFrames: 1 });
+  progress(0, 12, 0, { identity: 'different-renderer', limit: 3 });
+  expect(current()).toMatchObject({ completedFrames: 0 });
+  progress(3, 12, 3, { identity: 'different-renderer', limit: 3 });
+
+  edit({ ...project, assets: project.assets.map(asset => ({ ...asset, name: asset.name + ' 更新' })), shots: [first, editedLater] });
+  expect(current()).toMatchObject({ phase: 'waiting', revision: 4, completedFrames: 0 });
+  settle();
   service.stop();
 });

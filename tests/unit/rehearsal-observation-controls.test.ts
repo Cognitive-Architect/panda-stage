@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 
 const preload = vi.hoisted(() => ({
@@ -179,6 +180,112 @@ it('takes another observation while the first is running and cancels only the se
   }
 });
 
+
+it('records one candidate and only borrows after refreshing proof for the same range, size and revision', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  preload.invoke.mockReset();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const a = { id: crypto.randomUUID(), label: '候选 A' }, b = { id: crypto.randomUUID(), label: '候选 B' };
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const sourceReceipt = { revision: 4, status: 'completed', playbackAvailable: true,
+    candidates: [{ ...a, completedFrames: 19, totalFrames: 19, missing: [], verifiedMotionFrames: 19 }] };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt,
+      candidates: [{ ...a, completedFrames: 19, totalFrames: 19, missing: [] }] } })
+    .mockResolvedValueOnce({ ok: true, data: sourceReceipt })
+    .mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt, status: 'partial', flatMotionReuse: { status: 'verified' },
+      candidates: [{ ...b, completedFrames: 18, totalFrames: 19, missing: [{ startFrame: 38, endFrame: 38 }], reusedFrames: 8 }] } });
+  const render = (overrides: Partial<Parameters<typeof RehearsalObservationControls>[0]> = {}) => act(async () =>
+    root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [a], currentFrame: 20, frameCount: 72,
+      output: { width: 320, height: 240 }, submit, ...overrides,
+    })));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent === label);
+  try {
+    await render();
+    await act(async () => button('留存此版画格依据')!.click());
+    expect(button('沿用相同画格')).toBeUndefined();
+    expect(host.textContent).toContain('不能留存动作复用依据');
+    await act(async () => button('留存此版画格依据')!.click());
+    const old = submit.mock.calls[1]![0];
+    expect(old).toMatchObject({ candidateIds: [a.id], continuous: { startFrame: 20, endFrame: 38,
+      flatMotionReuse: { candidateId: a.id } } });
+    expect(old.continuous).not.toHaveProperty('reuseOf');
+    expect(host.textContent).toContain('可核验画格依据 19 帧');
+
+    await render({ candidates: [a, b] });
+    expect(button('沿用相同画格')).toBeUndefined();
+    const boxes = host.querySelectorAll<HTMLInputElement>('input[type=checkbox]');
+    await act(async () => boxes[0]!.click());
+    expect(button('沿用相同画格')).toBeDefined();
+    await render({ candidates: [a, b], revision: 5 });
+    expect(button('沿用相同画格')).toBeUndefined();
+    await render({ candidates: [a, b], shotId: crypto.randomUUID() });
+    expect(button('沿用相同画格')).toBeUndefined();
+    await render({ candidates: [a, b], followTargets: [{ layerId: crypto.randomUUID() }] });
+    expect(button('沿用相同画格')).toBeUndefined();
+    expect(button('留存此版画格依据')).toBeUndefined();
+    await render({ candidates: [a, b], output: { width: 640, height: 480 } });
+    expect(button('沿用相同画格')).toBeUndefined();
+    await render({ candidates: [a, b] });
+    const end = host.querySelectorAll<HTMLInputElement>('input[type=number]')[1]!;
+    async function setEnd(value: string) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(end, value);
+        end.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    await setEnd('39');
+    expect(button('沿用相同画格')).toBeUndefined();
+    await setEnd('38');
+
+    // A prop/range changed while the scoped status check was pending.
+    let returnStatus!: (result: { ok: true; data: typeof sourceReceipt & { jobId: string } }) => void;
+    preload.invoke.mockReturnValueOnce(new Promise(resolve => { returnStatus = resolve; }));
+    await act(async () => button('沿用相同画格')!.click());
+    expect(preload.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
+      operation: 'status', jobId: old.jobId, session, expectedRevision: 4,
+    });
+    await render({ candidates: [a, b], output: { width: 640, height: 480 } });
+    await act(async () => returnStatus({ ok: true, data: { ...sourceReceipt, jobId: old.jobId } }));
+    expect(submit).toHaveBeenCalledTimes(2);
+
+    await render({ candidates: [a, b] });
+    preload.invoke.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt, jobId: old.jobId } });
+    await act(async () => button('沿用相同画格')!.click());
+    const reuse = submit.mock.calls[2]![0];
+    expect(reuse).toMatchObject({ candidateIds: [b.id], continuous: { startFrame: 20, endFrame: 38, reuseOf: old.jobId,
+      flatMotionReuse: { candidateId: b.id, sourceCandidateId: a.id } } });
+    for (const action of [old, reuse]) {
+      expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action }).success).toBe(true);
+    }
+    expect(host.textContent).toContain('已沿用 8 帧');
+    expect(host.textContent).toContain('缺 F38 帧');
+    expect(button('补取缺帧')).toBeUndefined();
+    expect(button('连续对照')).toBeDefined();
+
+    // The trusted status loses proof (files/renderer changed) after the old
+    // completed result was cached. Do not fall through to a fresh render.
+    const history = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('观察任务'))!.querySelector('select')!;
+    await act(async () => { history.value = old.jobId; history.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(button('沿用相同画格')).toBeDefined();
+    preload.invoke.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt, jobId: old.jobId,
+      candidates: [{ ...a, completedFrames: 19, totalFrames: 19, missing: [] }] } });
+    await act(async () => button('沿用相同画格')!.click());
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(button('沿用相同画格')).toBeUndefined();
+    expect(button('留存此版画格依据')).toBeDefined();
+    expect(host.textContent).toContain('旧版画格依据已失效，没有开始取帧');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
 
 it('opens the playable prefix and scoped priority stills without advertising complete playback', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -478,6 +585,60 @@ it('lets the director request a 720p observation with the exact 440×520 follow 
       output: { width: 1280, height: 720 },
       continuous: expect.objectContaining({ priorityFrames: [121], follow: { width: 440, height: 520, targets: [{ layerId, boneId }] } }),
     }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('submits a named overlap exception for only the two chosen layers and current audit range', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID();
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: false, candidates: [] },
+  });
+  const field = (name: string) => [...host.querySelectorAll('label')].find(node => node.textContent?.startsWith(name))!;
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [], currentFrame: 20, frameCount: 72,
+      auditLayers: ids.map((id, i) => ({ id, label: '层' + i })), output: { width: 320, height: 240 }, submit,
+    })));
+    const button = [...host.querySelectorAll('button')].find(node => node.textContent === '取帧并查疑点')!;
+    const set = (index: number, id: string) => act(async () => {
+      const select = field('第 ' + (index + 1) + ' 层').querySelector('select')!;
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await set(0, ids[0]!);
+    await set(1, ids[0]!);
+    expect(button.disabled).toBe(true);
+    await set(1, ids[1]!);
+    expect(button.disabled).toBe(true);
+    await act(async () => {
+      const input = field('相叠理由').querySelector('input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '刻意挡脸');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ continuous: expect.objectContaining({
+      audit: { stagedOverlap: { layerIds: ids, startFrame: 20, endFrame: 38, reason: '刻意挡脸' } },
+    }) }));
+    const [, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(end, '39');
+      end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button.click());
+    expect(submit).toHaveBeenNthCalledWith(2, expect.objectContaining({ continuous: expect.objectContaining({
+      startFrame: 20, endFrame: 39, audit: {},
+    }) }));
+    expect(submit.mock.lastCall?.[0]).not.toMatchObject({ continuous: { audit: { stagedOverlap: expect.anything() } } });
   } finally {
     await act(async () => root.unmount());
     host.remove();

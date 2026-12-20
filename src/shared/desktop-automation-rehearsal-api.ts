@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
 import { AudioAssetSchema, ImageAssetSchema } from '../domain/models/asset';
-import { AnimationInterpolationSchema } from '../domain/models/animationKeys';
+import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
+import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
 import { MAX_OBSERVATION_SAMPLES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
@@ -23,6 +24,47 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+const BatchRankWeight = z.number().min(0.01).max(100);
+export const RehearsalBatchRankingSchema = z.strictObject({
+  candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length),
+  geometry: z.strictObject({
+    shotId: z.uuid(), layerId: z.uuid(), boneId: z.uuid().optional(), frameIndex: TimeMsSchema,
+    target: z.strictObject({ x: z.number().min(-100_000).max(100_000), y: z.number().min(-100_000).max(100_000) }),
+    scalePx: z.number().min(0.01).max(100_000), weight: BatchRankWeight,
+  }),
+  sound: RehearsalContactSoundSchema.extend({
+    shotId: z.uuid(), scaleMs: z.number().min(0.01).max(20_000), weight: BatchRankWeight,
+  }).optional(),
+});
+export type RehearsalBatchRanking = z.infer<typeof RehearsalBatchRankingSchema>;
+const MAX_GRID_CANDIDATES = 100;
+const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
+const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
+  .refine(values => new Set(values).size === values.length, 'Use distinct values on each variation axis.');
+const GridAxisSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...GridAxisFields, kind: z.literal('layer-root-key'), layerId: z.uuid(), timeMs: TimeMsSchema,
+    property: TransformAnimationPropertySchema, values: gridValues(z.number().finite()) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('camera-zoom'), timeMs: TimeMsSchema,
+    values: gridValues(ManualCameraPoseSchema.shape.zoom) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('audio-volume'), clipId: z.uuid(),
+    values: gridValues(z.number().min(0).max(2)) }),
+  z.strictObject({ ...GridAxisFields, kind: z.literal('artwork-source'), layerId: z.uuid(), originalAssetId: z.uuid(),
+    values: gridValues(z.uuid()) }),
+]);
+export const RehearsalBatchGridSchema = z.strictObject({
+  version: z.literal(1), labelPrefix: z.string().trim().min(1).max(110),
+  axes: z.array(GridAxisSchema).min(1).max(4),
+}).refine(({ axes }) => axes.reduce((count, axis) => count * axis.values.length, 1) <= MAX_GRID_CANDIDATES,
+  'A variation grid can produce up to 100 candidates.')
+  .refine(({ axes }) => new Set(axes.map(axis => axis.label)).size === axes.length &&
+    new Set(axes.map(axis => {
+      switch (axis.kind) {
+        case 'layer-root-key': return JSON.stringify([axis.kind, axis.shotId, axis.layerId, axis.timeMs, axis.property]);
+        case 'camera-zoom': return JSON.stringify([axis.kind, axis.shotId, axis.timeMs]);
+        case 'audio-volume': return JSON.stringify([axis.kind, axis.shotId, axis.clipId]);
+        case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
+      }
+    })).size === axes.length, 'Choose a unique label and native target for each axis.');
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(1).max(32),
@@ -166,6 +208,8 @@ const ObserveRehearsalActionSchema = z.strictObject({
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
+    reuseUnchangedShot: z.literal(true).optional(),
+    flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
     previewInitialPlayback: z.boolean().optional(),
     replaceQueuedJobId: z.uuid().optional(),
@@ -184,12 +228,15 @@ const ObserveRehearsalActionSchema = z.strictObject({
       occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
       tracks: FollowTracksSchema.optional(),
     }).optional(),
-  }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId }) =>
+  }).refine(({ startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
+    (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
+    (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || retryOf || replaceQueuedJobId) &&
+      Boolean(flatMotionReuse.sourceCandidateId) === Boolean(reuseOf)) &&
     endFrame >= startFrame && endFrame - startFrame < 2 * MAX_OBSERVATION_SAMPLES &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
-    [audit?.fixedSupport, audit?.intentionalSlide].every(rule => !rule || rule.endFrame >= rule.startFrame &&
+    [audit?.fixedSupport, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
     'Continuous observation requires up to two batches of consecutive frames.').optional(),
@@ -252,9 +299,11 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
-      variants: z.array(variant.extend({ direction: direction.optional() })).min(1),
+      variants: z.array(variant.extend({ direction: direction.optional() })).min(1).optional(),
+      grid: RehearsalBatchGridSchema.optional(),
       lockedPaths: z.array(z.array(RehearsalSelectorSchema).min(3).max(32)).min(1).max(32).optional(),
-      autoAdvance: z.literal(true).optional() }),
+      autoAdvance: z.literal(true).optional() }).refine(action => Boolean(action.variants) !== Boolean(action.grid),
+      'Choose exactly one of explicit variants or a parameter grid.'),
     z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
     z.strictObject({ kind: z.literal('batch-shortlist'), setId: z.uuid(),
@@ -262,7 +311,9 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional(),
       contactSound: RehearsalContactSoundSchema.extend({
         shotId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
-      }).optional() }),
+      }).optional(),
+      ranking: RehearsalBatchRankingSchema.optional(),
+    }).refine(action => !(action.ranking && action.contactSound), 'Choose weighted ranking or the standalone contact clock.'),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
       retryFailed: z.literal(true).optional() }),

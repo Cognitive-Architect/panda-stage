@@ -14,7 +14,8 @@ async function withComparisonPlayer(test: (player: {
   receiveTail: (update: RehearsalPlaybackTail | null) => void;
   decodeBoundary: (count?: number, error?: boolean) => void;
   overlayDraws: { source: string | null; alpha: number }[];
-}) => void | Promise<void>, pictured = false, opening = false, silentOpening = false, follow = false) {
+  differenceDraws: { source: string | null; operation: string }[];
+}) => void | Promise<void>, pictured = false, opening = false, silentOpening = false, follow = false, openingError = false) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-comparison-player-'));
   const view = new Window();
   try {
@@ -25,6 +26,7 @@ async function withComparisonPlayer(test: (player: {
     const file = await writeContinuousComparison(directory, 24, [
       { label: '原版', frames: frames('original') },
       { label: '候选', frames: frames('candidate'), audioPath: silentOpening ? undefined : path.join(directory, 'audition.wav'),
+        ...(openingError && { audioError: '开头选中的同期声已失效' }),
         ...(pictured && { alignment: { alignedFrames: [{ frameIndex: 23, timeMs: 958, deltaMs: 125 }], unmatchedReference: [], unmatchedCandidate: [] } }) },
       { label: '第二候选', follow, frames: frames('alternate'), audioPath: silentOpening ? undefined : path.join(directory, 'alternate.wav') },
     ], () => undefined, undefined, undefined, opening ? { endFrame: 29 } : undefined);
@@ -40,6 +42,7 @@ async function withComparisonPlayer(test: (player: {
     vi.spyOn(view.HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
     vi.spyOn(view.HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
     const overlayDraws: { source: string | null; alpha: number }[] = [];
+    const differenceDraws: { source: string | null; operation: string }[] = [];
     if (pictured) {
       Object.defineProperties(view.HTMLImageElement.prototype, {
         complete: { configurable: true, get(this: HTMLImageElement) { return this.hasAttribute('src'); } },
@@ -48,9 +51,15 @@ async function withComparisonPlayer(test: (player: {
       });
       const makeContext = (overlay: boolean) => ({
         globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
         clearRect() {},
-        drawImage(this: { globalAlpha: number }, image: HTMLImageElement) {
-          if (overlay) overlayDraws.push({ source: image.getAttribute('src'), alpha: this.globalAlpha });
+        fillRect() {},
+        drawImage(this: { globalAlpha: number; globalCompositeOperation: string }, image: HTMLImageElement) {
+          if (!overlay) return;
+          if (this.globalCompositeOperation === 'difference') differenceDraws.push({
+            source: image.getAttribute('src'), operation: this.globalCompositeOperation,
+          });
+          else overlayDraws.push({ source: image.getAttribute('src'), alpha: this.globalAlpha });
         },
       });
       const overlayContext = makeContext(true), laneContext = makeContext(false);
@@ -103,7 +112,7 @@ async function withComparisonPlayer(test: (player: {
           else image.onload?.(event);
         }
       },
-      overlayDraws, queuedCount: () => queued.size,
+      overlayDraws, differenceDraws, queuedCount: () => queued.size,
       advance: ms => {
         now += ms;
         for (const [id, redraw] of [...queued]) if (queued.delete(id)) redraw(now);
@@ -609,3 +618,110 @@ it('keeps both decoded boundaries ready when silent appends arrive well ahead of
     expect(frame()).toBe('F29');
     expect(allLanesVisible()).toBe(true);
   }, false, true, true));
+
+it('shows the previous frame of the chosen lane as a ghost and draws only valid same-time difference pairs', () =>
+  withComparisonPlayer(({ view, seek, frame, overlayDraws, differenceDraws }) => {
+    const doc = view.document;
+    const select = (id: string, value: string) => {
+      const input = doc.querySelector<HTMLSelectElement>(id)!;
+      input.value = value;
+      input.dispatchEvent(new view.Event('change'));
+    };
+    const at = (value: number) => {
+      seek.value = String(value);
+      seek.dispatchEvent(new view.Event('change'));
+    };
+    const picture = doc.querySelector('#overlay-picture')!;
+    const status = doc.querySelector('#overlay-status')!;
+    select('#overlay', '1');
+    select('#comparison-mode', 'ghost');
+    expect(picture.hasAttribute('hidden')).toBe(true);
+    expect(status.textContent).toContain('缺少相邻原景');
+    at(2); // Candidate F21 is missing, despite F22 being available.
+    expect(frame()).toBe('F22');
+    expect(picture.hasAttribute('hidden')).toBe(true);
+    at(4);
+    expect(picture.hasAttribute('hidden')).toBe(false);
+    expect(overlayDraws.slice(-2)).toEqual([
+      { source: 'candidate-4.png', alpha: 1 }, { source: 'candidate-3.png', alpha: .32 },
+    ]);
+    select('#comparison-mode', 'difference');
+    expect(differenceDraws).toEqual([{ source: null, operation: 'difference' }]); // The second layer is flattened on the common backing.
+    expect(overlayDraws.at(-1)).toEqual({ source: 'original-4.png', alpha: 1 });
+    at(2);
+    expect(picture.hasAttribute('hidden')).toBe(true);
+    expect(status.textContent).toContain('原景尺寸不同');
+    expect(differenceDraws).toHaveLength(1);
+    select('#comparison-mode', 'overlay');
+    at(4);
+    expect(overlayDraws.slice(-2)).toEqual([
+      { source: 'original-4.png', alpha: 1 }, { source: 'candidate-4.png', alpha: .5 },
+    ]);
+  }, true));
+
+it('plays the exact reverse and bounce frames at a legal custom speed without attempting reverse audio', () =>
+  withComparisonPlayer(async ({ view, seek, listen, audio, play, frame, status, advance, playLabel }) => {
+    const media = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    const select = (id: string, value: string) => {
+      const input = view.document.querySelector<HTMLInputElement | HTMLSelectElement>(id)!;
+      input.value = value;
+      input.dispatchEvent(new view.Event('change'));
+      return input;
+    };
+    listen.value = '1';
+    listen.dispatchEvent(new view.Event('change'));
+    select('#direction', 'reverse');
+    select('#speed', 'custom');
+    select('#custom-speed', '1.5');
+    expect(select('#custom-speed', '3').value).toBe('1.5');
+    seek.value = '5';
+    seek.dispatchEvent(new view.Event('change'));
+    play();
+    expect(frame()).toBe('F25');
+    advance(40);
+    expect(frame()).toBe('F24');
+    advance(32);
+    expect(frame()).toBe('F23');
+    expect(status()).toContain('只看画面');
+    expect(media).not.toHaveBeenCalled();
+    play();
+    select('#speed', '1');
+    select('#direction', 'bounce');
+    play();
+    advance(171);
+    expect(frame()).toBe('F27');
+    advance(43);
+    expect(frame()).toBe('F26');
+    play();
+    advance(120);
+    expect(frame()).toBe('F26');
+    play();
+    advance(43);
+    expect(frame()).toBe('F25');
+    advance(300);
+    expect(frame()).toBe('F20');
+    expect(playLabel()).toBe('播放');
+    expect(media).not.toHaveBeenCalled();
+    select('#direction', 'forward');
+    play();
+    expect(media).toHaveBeenCalledOnce();
+    await Promise.resolve();
+    expect(frame()).toBe('F20');
+  }));
+
+it('does not start sound from a tail if the opening selected lane explicitly lost its audio', () =>
+  withComparisonPlayer(({ view, listen, audio, play, frame, status, advance, receiveTail, decodeBoundary }) => {
+    const media = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    listen.value = '1';
+    listen.dispatchEvent(new view.Event('change'));
+    expect(status()).toContain('同期声已失效');
+    play();
+    advance(380);
+    expect(frame()).toBe('F27');
+    receiveTail(growth);
+    decodeBoundary();
+    expect(frame()).toBe('F28');
+    expect(status()).toContain('同期声已失效');
+    expect(audio.hasAttribute('src')).toBe(false);
+    expect(media).not.toHaveBeenCalled();
+  }, false, true, true, false, true));

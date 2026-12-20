@@ -1,6 +1,6 @@
 import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview } from '../../shared/production-feedback-draft';
-import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner,
+import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -360,7 +360,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -1196,6 +1196,10 @@ export async function startDesktopAutomation(options: {
           message: 'Review connection closed. Recheck the same operation ID.' });
         return;
       }
+      // This commit was explicitly authorised and has already been sent. Keep its original
+      // collector only through the existing deadline, without resending the edit.
+      if (request?.collectRehearsalReceipt && [...pending.values()].filter(row =>
+        row.collectRehearsalReceipt && row.socket?.destroyed).length <= server.maxConnections) return;
       if (request) clearTimeout(request.timer);
       pending.delete(activeRequestId);
     });
@@ -1279,7 +1283,10 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'session.info') {
-        reply({ ok: true, data: { ...identity, ...(stream ? { stream: true } : {}) } });
+        const editor = options.getWindow();
+        reply({ ok: true, data: { ...identity, processId: process.pid,
+          editorReady: Boolean(editor && !editor.isDestroyed() &&
+            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}) } });
         return;
       }
       if (command.name === 'export.queue' || command.name === 'export.derive') {
@@ -2353,6 +2360,31 @@ export async function startDesktopAutomation(options: {
             );
             return;
           }
+          if (action.kind === 'confirmation') {
+            const projectId = command.session.projectId;
+            void directorReviews.list(projectId, scope.root, action.afterReviewId, action.limit).then(async page => {
+              const selection = action.selection;
+              const records = page.reviews.flatMap(row => row.status === 'recorded' && row.confirmedRehearsal?.setId === selection.setId &&
+                row.confirmedRehearsal.candidateId === selection.candidateId && row.confirmedRehearsal.candidateVersion === selection.candidateVersion
+                ? [row] : []);
+              const saved = records.length ? await savedProductionProject(scope.root, projectId).catch(() => undefined) : undefined;
+              const matches = await Promise.all(records.map(async ({ reviewId, title, shotIds, capture }) => {
+                const savedTargets = !saved || !capture ? 'unverifiable' :
+                  await verifyProductionRecoveryProof({ kind: 'director', reviewId, ...capture }, saved,
+                    id => directorReviews.get(projectId, scope.root, id)) ? 'match' : 'not-verified';
+                return { reviewId, title, shotIds, capture, savedTargets };
+              }));
+              if (socket.destroyed) return;
+              readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
+                if (!current.ok) { reply(current); return; }
+                if (current.root !== scope.root) { reply(failure('STALE_SESSION', 'The active Project root changed.')); return; }
+                reply({ ok: true, data: { status: matches.length ? 'recorded' : page.nextReviewId ? 'more-pages' : 'not-proven',
+                  selection, matches, nextReviewId: page.nextReviewId,
+                  unreadable: page.reviews.filter(row => row.status === 'unavailable').length } });
+              });
+            }).catch(() => reply(failure('UNAVAILABLE', 'Could not verify a recorded confirmation. Do not repeat an unknown write.')));
+            return;
+          }
           void directorReviews.get(command.session.projectId, scope.root, action.reviewId).then(async receipt => {
             if (socket.destroyed) return;
             if (action.kind === 'reverse' || action.kind === 'restore') {
@@ -2533,7 +2565,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { observeAfter, candidateId, acceptPartialMedia } = command.action;
+        const { observeAfter, setId, candidateId, acceptPartialMedia } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -2600,9 +2632,12 @@ export async function startDesktopAutomation(options: {
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
-              if (verified.success && JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
+              if (verified.success && data.candidateId === candidateId &&
+                  JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
                 try {
-                  const withCapture = DirectorReceiptSchema.parse({ ...verified.data, capture: {
+                  const withCapture = DirectorReceiptSchema.parse({ ...verified.data, confirmedRehearsal: {
+                    setId, candidateId, candidateVersion: stored.source.candidateVersion,
+                  }, capture: {
                     sessionId, instanceId: command.session.instanceId, beforeRevision, afterRevision: data.revision,
                   } });
                   await directorReviews.save(command.session.projectId, scope.root, withCapture);
@@ -2668,8 +2703,11 @@ export async function startDesktopAutomation(options: {
         cameraBorrowReference?: CameraBorrowReference): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
+        const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const timer = setTimeout(() => complete(requestId, bindLateDirector
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
+          : collectRehearsalReceipt
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The candidate confirmation is not yet proven. Look up its original selection; do not repeat it.' }
           : command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
@@ -2684,6 +2722,7 @@ export async function startDesktopAutomation(options: {
         activeRequestId = requestId;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
+          ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
           onComplete: (result, fromRenderer) => {
             if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
             if (!projectResult) { reply(result); return; }

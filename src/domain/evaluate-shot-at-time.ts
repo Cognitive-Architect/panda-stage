@@ -1250,11 +1250,11 @@ function evaluatePreparedShot(
         })
       : undefined;
     const clip = layer.shotMotion;
-    const clipTimeMs =
-      clip?.graphicBasis && options?.graphicFrameTimeMs !== undefined
-        ? options.graphicFrameTimeMs
-        : timeMs;
     const rootMotionClip = layerRootMotionClip(layer);
+    // Floor-rounded export frames must still hit authored image root keys.
+    // Keep legacy events and other layer clocks on the requested sample time.
+    const useAuthoredFrame = clip?.graphicBasis || (layer.source.kind === 'asset' && rootMotionClip);
+    const clipTimeMs = useAuthoredFrame ? options?.graphicFrameTimeMs ?? timeMs : timeMs;
     const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
     const authoredAnimationValues = clip?.graphicBasis ? shotMotionValues
       : clip?.adaptiveBasis || clip?.nodeBases

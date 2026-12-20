@@ -2,11 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -16,6 +17,12 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+
+async function readJsonLine(lines: AsyncIterator<string>) {
+  const next = await lines.next();
+  if (next.done || typeof next.value !== 'string') throw new Error('The desktop stream closed before its reply.');
+  return JSON.parse(next.value);
+}
 
 it('reads a fragmented UTF-8 command, then a complete command on the same connection', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-fragments-'));
@@ -40,9 +47,9 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       socket.write(packet.subarray(split, -1));
       await new Promise(resolve => setTimeout(resolve, 15));
       socket.write(packet.subarray(-1));
-      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id, result: { ok: true } });
+      expect(await readJsonLine(lines)).toMatchObject({ id, result: { ok: true } });
       socket.write(frame(nextId, { name: 'session.info' }));
-      expect(JSON.parse((await lines.next()).value)).toMatchObject({ id: nextId, result: { ok: true } });
+      expect(await readJsonLine(lines)).toMatchObject({ id: nextId, result: { ok: true } });
     } finally {
       socket.destroy();
     }
@@ -129,7 +136,7 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
 });
 
 async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
-  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>) {
+  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -141,7 +148,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
     userData: dir, appVersion: 'stream-test', exportJobs,
-    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
@@ -149,7 +156,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
   const require = createRequire(import.meta.url);
   const { packagedProbeEnvironment } = require('../../scripts/verify-installed-automation-stream.cjs') as {
-    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile: string): Record<string, string>;
+    packagedProbeEnvironment(env: Record<string, string>, launcher: string, sessionFile?: string): Record<string, string>;
   };
   const launcher = 'C:/Panda Stage/resources/automation/panda-live.cmd';
   const sessionFile = 'C:/Test Session/session.json';
@@ -162,6 +169,8 @@ it('probes the shipped Windows launcher without resolving installed Node or inhe
     SystemRoot: 'C:\\Windows', TEMP: 'C:\\Windows\\Temp', PATH: 'C:\\Windows\\System32;C:\\Windows',
     PANDA_STREAM_PROBE_LAUNCHER: launcher, PANDA_STREAM_PROBE_SESSION: sessionFile,
   });
+  expect(packagedProbeEnvironment({ SystemRoot: 'C:\\Windows', PANDA_STREAM_PROBE_SESSION: 'stale' }, launcher))
+    .not.toHaveProperty('PANDA_STREAM_PROBE_SESSION');
 });
 
 it('returns two correlated replies before EOF through the packaged bootstrap and waits for a clean exit', async () => {
@@ -209,6 +218,302 @@ it('returns two correlated replies before EOF through the packaged bootstrap and
     await rm(dir, { force: true, recursive: true });
   }
 }, 20_000);
+
+it('accepts a cold verification only for the launcher-started, ready desktop with no Project', async () => {
+  const { verifyColdStream } = createRequire(import.meta.url)('../../scripts/verify-installed-automation-stream.cjs') as {
+    verifyColdStream(launch: (mode: 'sessions' | 'stream') => ReturnType<typeof spawn>): Promise<object>;
+  };
+  // These are deliberately fake launcher receipts. The startup state machine
+  // and the Windows release/installer itself are separate verification layers.
+  const launch = (kind: 'cold' | 'already-live' | 'reused' | 'different-session' | 'open-project') => {
+    const invocations: string[] = [];
+    const run = verifyColdStream(mode => {
+      invocations.push(mode);
+      const fixture = mode === 'sessions'
+        ? "console.log(JSON.stringify({ok:true,data:{sessions:" + (kind === 'already-live' ? '[{sessionId:"running"}]' : '[]') + "}}));"
+        : `
+          const assert = require('node:assert/strict');
+          const input = require('node:readline').createInterface({input:process.stdin});
+          const identity = { sessionId: 'local-fixture', protocol: ${DESKTOP_AUTOMATION_PROTOCOL}, appVersion: 'test' };
+          let read = 0;
+          input.on('line', (line) => {
+            const request = JSON.parse(line);
+            assert.deepEqual(request.command, ++read === 1 ? { name: 'session.info' } :
+              { name: 'capabilities', prefix: 'state', limit: 1 });
+            const data = read === 1 ? { ...identity, stream: true, editorReady: true } : {
+              ...identity, sessionId: ${JSON.stringify(kind === 'different-session' ? 'another-session' : 'local-fixture')},
+              commands: [{ name: 'state', registered: true, availability: ${JSON.stringify(kind === 'open-project'
+                ? { status: 'available' } : { status: 'blocked', reason: 'NO_PROJECT' })} }],
+            };
+            const timing = { reusedConnection: read === 2,
+              ...(read === 1 ? { startupToReadyMs: 103, startedEditor: ${JSON.stringify(kind === 'reused' ? false : true)} } : {}) };
+            console.log(JSON.stringify({ id: request.id, result: { ok: true, data }, timing }));
+          });
+          input.on('close', () => assert.equal(read, 2));
+        `;
+      return spawn(process.execPath, ['-e', fixture], { stdio: ['pipe', 'pipe', 'ignore'] });
+    });
+    return { run, invocations };
+  };
+  const cold = launch('cold');
+  await expect(cold.run).resolves.toEqual({ noLiveSessionsAtPreflight: true, startedEditor: true, editorReady: true,
+    openedProject: false, startupToReadyMs: 103, exitCode: 0, replies: [
+      { id: 'session-a', ok: true, stdinOpen: true, reusedConnection: false },
+      { id: 'capability-b', ok: true, stdinOpen: true, reusedConnection: true },
+    ] });
+  expect(cold.invocations).toEqual(['sessions', 'stream']);
+  const active = launch('already-live');
+  await expect(active.run).rejects.toThrow('requires no live desktop session');
+  expect(active.invocations).toEqual(['sessions']);
+  await expect(launch('reused').run).rejects.toThrow('did not prove it started this editor');
+  await expect(launch('different-session').run).rejects.toThrow('identity changed');
+  await expect(launch('open-project').run).rejects.toThrow('no Project opened');
+}, 20_000);
+
+it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundled stream and reuses the live editor on the next invocation', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-start-'));
+  const dir = path.join(home, 'Panda Stage');
+  await mkdir(dir);
+  vi.stubEnv('APPDATA', home);
+  vi.stubEnv('XDG_CONFIG_HOME', home);
+  const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs') as {
+    runDesktopAutomationCli(args: string[], output: Writable, input: PassThrough, start: () => Promise<number>,
+      acquireStartupGate?: () => Promise<{ close(): void } | undefined>): Promise<number>;
+  };
+  let stopper: (() => void) | undefined, ready = false, onProbe: (() => void) | undefined;
+  const signal = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const exposed = signal();
+  const start = vi.fn(async () => {
+    // Leave both a no-descriptor window and an advertised-but-not-ready window.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const wire = await openWire(dir, ({ sessionId }) => ({ ok: true, data: { session: { sessionId } } }), undefined, () => { onProbe?.(); return ready; });
+    stopper = wire.stop;
+    exposed.resolve();
+    return process.pid;
+  });
+  // Windows uses the real named pipe; Linux shell sandbox denies Unix-domain listens.
+  let held = false;
+  const mockGate = async () => {
+    if (held) return undefined;
+    held = true;
+    return { close: () => { held = false; } };
+  };
+  const readRun = async (args: string[], streaming = false) => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const lines = reader[Symbol.asyncIterator]();
+    const run = runDesktopAutomationCli(args, output, input, start, process.platform === 'win32' ? undefined : mockGate);
+    try {
+      if (!streaming) {
+        const response = await readJsonLine(lines);
+        expect(await run).toBe(1);
+        return response;
+      }
+      const responses = [];
+      for (const [id, command] of [['one', { name: 'session.info' }], ['two', { name: 'query', target: { kind: 'project' } }]]) {
+        input.write(JSON.stringify({ id, command, timings: true }) + '\n');
+        const response = await readJsonLine(lines);
+        expect(input.writableEnded).toBe(false);
+        expect(response, JSON.stringify(response)).toMatchObject({ id, result: { ok: true }, timing: { reusedConnection: id === 'two' } });
+        responses.push(response);
+      }
+      expect(responses[1].result.data.session.sessionId).toBe(responses[0].result.data.sessionId);
+      input.end();
+      expect(await run).toBe(0);
+      return responses;
+    } finally { input.end(); reader.close(); output.destroy(); }
+  };
+  try {
+    expect(await readRun(['--session', randomUUID(), 'stream'])).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+    expect(await readRun(['stream', '{}'])).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    expect(start).not.toHaveBeenCalled();
+    const parallel = Promise.all([readRun(['stream'], true), readRun(['stream'], true)]);
+    await Promise.race([exposed.promise, parallel.then(() => { throw new Error('Streams returned before editor launch'); })]);
+    const whileStarting = readRun(['stream'], true);
+    const observed = await Promise.race([whileStarting.then(() => 'premature'), new Promise(resolve => setTimeout(() => resolve('waiting'), 300))]);
+    ready = true;
+    expect(observed).toBe('waiting');
+    const [concurrent, joining] = await Promise.all([parallel, whileStarting]);
+    const starters = [...concurrent, joining].filter(replies => replies[0].timing.startedEditor === true);
+    expect(starters).toHaveLength(1);
+    expect(starters[0]![1].timing).not.toHaveProperty('startedEditor');
+    const reused = await readRun(['stream'], true);
+    expect(reused[0].timing).not.toHaveProperty('startedEditor');
+    expect(start).toHaveBeenCalledTimes(1);
+    const other = await openWire(dir, () => { throw new Error('ambiguous selection must not dispatch'); });
+    try {
+      expect(await readRun(['stream'])).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally { other.stop(); }
+
+    ready = false;
+    const waitingProbe = signal();
+    onProbe = waitingProbe.resolve;
+    const pendingWarm = readRun(['stream']);
+    await waitingProbe.promise;
+    // Let the authenticated starting-session response arrive before replacing it.
+    await new Promise(resolve => setTimeout(resolve, 35));
+    stopper?.();
+    stopper = undefined;
+    const replacement = await openWire(dir, () => { throw new Error('do not adopt a replacement'); });
+    try {
+      expect(await pendingWarm).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally { replacement.stop(); }
+  } finally {
+    stopper?.();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it.skipIf(process.platform === 'darwin')('waits for a slow packaged session before starting or choosing an editor', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-slow-'));
+  const dir = path.join(home, 'Panda Stage');
+  await mkdir(dir);
+  vi.stubEnv('APPDATA', home);
+  vi.stubEnv('XDG_CONFIG_HOME', home);
+  const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs');
+  const start = vi.fn(async () => { throw new Error('The existing editor is still active.'); });
+  const sessionId = randomUUID();
+  const result = { ok: true, data: { sessionId, protocol: 1, appVersion: 'slow', editorReady: true } };
+  const server = createServer(socket => {
+    const lines = createInterface({ input: socket });
+    lines.once('line', line => {
+      const { stream } = JSON.parse(line);
+      if (stream) socket.end(JSON.stringify({ id: stream.id, result }) + '\n');
+      else setTimeout(() => { if (!socket.destroyed) socket.end(JSON.stringify(result)); }, 800);
+    });
+  });
+  async function probe() {
+    const input = new PassThrough(), output = new PassThrough();
+    input.end(JSON.stringify({ id: 'info', command: { name: 'session.info' } }) + '\n');
+    await runDesktopAutomationCli(['stream'], output, input, start, async () => ({ close() {} }));
+    return JSON.parse(output.read().toString());
+  }
+  let other: Awaited<ReturnType<typeof openWire>> | undefined;
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing TCP port.');
+    await writeFile(path.join(dir, 'desktop-automation-' + sessionId + '.json'), JSON.stringify({
+      protocol: 1, port: address.port, credential: 'a'.repeat(64),
+    }));
+    expect(await probe()).toMatchObject({ id: 'info', result });
+    other = await openWire(dir, () => { throw new Error('Do not select the fastest editor.'); });
+    expect(await probe()).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    other?.stop();
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10_000);
+
+it('returns bounded parallel reads by ID without overtaking bind or writes', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-parallel-'));
+  const projectId = randomUUID(), shotId = randomUUID();
+  const arrivals: number[] = [];
+  const controls = new Map<number, () => void>();
+  const waitFor = async (count: number) => {
+    const until = Date.now() + 4000;
+    while (controls.size < count && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(controls.size).toBe(count);
+  };
+  const wire = await openWire(dir, ({ command, sessionId }) => {
+    if (command.name === 'query' && command.target.kind === 'shots') {
+      const offset = command.target.offset ?? 0;
+      arrivals.push(offset);
+      return new Promise(resolve => controls.set(offset, () => resolve({ ok: true, data: { offset } })));
+    }
+    if (command.name === 'query' && command.target.kind === 'project') {
+      arrivals.push(100);
+      return { ok: true, data: { session: { sessionId, projectId, instanceId: 7 }, revision: 8 } };
+    }
+    if (command.name === 'shot.rename') {
+      expect(command.expectedRevision).toBe(8);
+      arrivals.push(101);
+      return { ok: true, data: { revision: 9 } };
+    }
+    throw new Error('Unexpected command');
+  });
+  const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', wire.file, 'stream'],
+    { stdio: ['pipe', 'pipe', 'ignore'] });
+  const reader = createInterface({ input: child.stdout });
+  const lines = reader[Symbol.asyncIterator]();
+  const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
+  const next = () => readJsonLine(lines);
+  try {
+    // An opted-in write is rejected at framing and never reaches Main.
+    send({ id: 'invalid', parallelRead: true, command: { name: 'shot.rename', shotId, title: '不可写' } });
+    expect(await next()).toMatchObject({ id: 'invalid', result: { ok: false, code: 'CLI_ERROR' } });
+    for (let offset = 0; offset < 5; offset++) send({ id: 'read-' + offset, parallelRead: true,
+      command: { name: 'query', target: { kind: 'shots', offset, limit: 1 } } });
+    send({ id: 'bind', command: { name: 'bind', projectId, instanceId: 7 } });
+    send({ id: 'write', useBoundProject: true, command: { name: 'shot.rename', shotId, title: '剪辑' } });
+    await waitFor(4);
+    expect(arrivals.slice().sort()).toEqual([0, 1, 2, 3]);
+    controls.get(2)!();
+    expect(await next()).toMatchObject({ id: 'read-2', result: { ok: true, data: { offset: 2 } } });
+    await waitFor(5);
+    expect(arrivals).not.toContain(100);
+    for (const offset of [4, 1, 3, 0]) {
+      controls.get(offset)!();
+      expect(await next()).toMatchObject({ id: 'read-' + offset, result: { ok: true, data: { offset } } });
+    }
+    expect(await next()).toMatchObject({ id: 'bind', result: { ok: true } });
+    expect(await next()).toMatchObject({ id: 'write', result: { ok: true, data: { revision: 9 } } });
+    expect(arrivals.slice(-2)).toEqual([100, 101]);
+  } finally {
+    child.stdin.end(); child.kill(); reader.close(); wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);
+
+it('does not clear a healthy project binding when only a parallel read socket drops', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-parallel-drop-'));
+  const projectId = randomUUID(), sessionId = randomUUID(), shotId = randomUUID();
+  const sockets = new Set<import('node:net').Socket>();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    const frames = createInterface({ input: socket });
+    frames.on('line', line => {
+      const { stream: { id }, command } = JSON.parse(line);
+      if (command.name === 'job.status') { socket.destroy(); return; }
+      const data = command.name === 'query' ? { session: { sessionId, projectId, instanceId: 2 }, revision: 4 }
+        : { session: command.session, revision: command.expectedRevision + 1 };
+      socket.write(JSON.stringify({ id, result: { ok: true, data } }) + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const file = path.join(dir, 'session.json');
+  const { port } = server.address() as import('node:net').AddressInfo;
+  await writeFile(file, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port, credential: 'a'.repeat(64) }));
+  const output = await new Promise<string>((resolve, reject) => {
+    const child = execFile(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'],
+      (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin!.end([
+      { id: 'bind', command: { name: 'bind', projectId, instanceId: 2 } },
+      { id: 'drop', parallelRead: true, command: { name: 'job.status', jobId: randomUUID() } },
+      { id: 'write', useBoundProject: true, command: { name: 'shot.rename', shotId, title: '镜头' } },
+    ].map(frame => JSON.stringify(frame)).join('\n') + '\n');
+  }).finally(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  expect(output.trim().split('\n').map(line => JSON.parse(line))).toMatchObject([
+    { id: 'bind', result: { ok: true } },
+    { id: 'drop', result: { ok: false, code: 'UNAVAILABLE' } },
+    { id: 'write', result: { ok: true, data: { session: { projectId, instanceId: 2 }, revision: 5 } } },
+  ]);
+}, 8000);
 
 function startClient(file: string) {
   const child = spawn(process.execPath, [path.resolve('scripts/panda-live.cjs'), '--session-file', file, 'stream'], { stdio: ['pipe', 'pipe', 'ignore'] });
@@ -531,13 +836,14 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
   try {
     expect((await client.send({ name: 'watch', status: { name: 'job.cancel', jobId } })).result)
       .toMatchObject({ ok: false, code: 'CLI_ERROR' });
-    const { id } = await watch(jobId);
-    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'progress',
+    const { id, result } = await watch(jobId);
+    expect(result).toMatchObject({ data: { watching: id, kind: 'receipt', sequence: 0 } });
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'progress', sequence: 1,
       result: { ok: true, data: { status: 'running', completedFrames: 4, totalFrames: 8 } } });
     const identity = await client.send({ name: 'session.info' });
     expect(identity.id).not.toBe(id);
     expect(identity.result).toMatchObject({ ok: true, data: { sessionId: wire.sessionId } });
-    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'settled',
+    expect(await client.event()).toMatchObject({ id, event: 'receipt', state: 'settled', sequence: 2,
       result: { ok: true, data: { status: 'completed', completedFrames: 8 } } });
     expect(polls).toBe(3);
     expect((await client.send({ name: 'unwatch', watchId: id })).result.data).toEqual({ released: false });
@@ -552,8 +858,8 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
     expect(await client.event()).toMatchObject({ id: active.id, state: 'progress' });
     expect((await client.send({ name: 'unwatch', watchId: active.id })).result.data).toEqual({ released: true });
     const expired = await watch(ongoingId);
-    expect(await client.event()).toMatchObject({ id: expired.id, state: 'progress' });
-    expect(await client.event()).toMatchObject({ id: expired.id, state: 'expired', result: { ok: false, code: 'TIMEOUT' } });
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'progress', sequence: 1 });
+    expect(await client.event()).toMatchObject({ id: expired.id, state: 'expired', sequence: 2, result: { ok: false, code: 'TIMEOUT' } });
     expect(formalRequest).not.toHaveBeenCalled();
   } finally {
     client.stop();
@@ -628,6 +934,45 @@ it('ACKs only an actually captured projection, reports versioned updates and sto
   } finally {
     client.stop();
     wire.stop();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 10_000);
+
+it('watches verified shot and object snapshots without replaying unrelated revisions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-scoped-watch-'));
+  const project = buildProject();
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), project);
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file);
+  let reconnected: ReturnType<typeof startClient> | undefined;
+  try {
+    const identity = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const shot = { name: 'watch', projection: { name: 'query', snapshot: identity, target: { kind: 'shot', shotId: IDS.shot } },
+      intervalMs: 250, timeoutMs: 4000 };
+    const object = { ...shot, projection: { ...shot.projection, target: { kind: 'object', shotId: IDS.shot, layerId: IDS.layerAsset } } };
+    expect((await client.send({ ...object, delivery: 'delta' })).result.ok).toBe(false);
+    const watchShot = await client.send(shot), watchObject = await client.send(object);
+    expect(watchShot.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, shot: { id: IDS.shot } } } });
+    expect(watchObject.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, object: { id: IDS.layerAsset } } } });
+    editorProjectStore.editProject(before => ({ ...before, shots: before.shots.map(row => row.id === IDS.shot
+      ? { ...row, name: '新镜头' } : row) }), 'rename Shot');
+    expect(await client.event()).toMatchObject({ id: watchShot.id, event: 'projection', sequence: 1, state: 'updated',
+      result: { data: { revision: revision + 1, shot: { name: '新镜头' } } } });
+    editorProjectStore.editProject(before => ({ ...before, shots: before.shots.map(row => row.id === IDS.shot
+      ? { ...row, layers: row.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, name: '新对象名' } : layer) } : row) }), 'rename object');
+    // If an unchanged-object emission had been queued on shot rename, this is not the expected revision/value.
+    expect(await client.event()).toMatchObject({ id: watchObject.id, event: 'projection', sequence: 1, state: 'updated',
+      result: { data: { revision: revision + 2, object: { name: '新对象名' } } } });
+    client.stop();
+    reconnected = startClient(wire.file);
+    expect((await reconnected.send(object)).result).toMatchObject({ ok: true, data: { sequence: 0,
+      initial: { revision: revision + 2, object: { id: IDS.layerAsset, name: '新对象名' } } } });
+    editorProjectStore.open(path.join(dir, 'another.pandastage'), project);
+    expect(await reconnected.event()).toMatchObject({ event: 'projection', sequence: 1, state: 'unavailable',
+      result: { ok: false, code: 'STALE_SESSION' } });
+  } finally {
+    reconnected?.stop(); client.stop(); wire.stop(); editorProjectStore.clear();
     await rm(dir, { force: true, recursive: true });
   }
 }, 10_000);

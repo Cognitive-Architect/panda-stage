@@ -16,7 +16,7 @@ function call(port, request, timeout = 23_000) {
     let response = '';
     socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
     socket.on('data', chunk => { response += chunk; });
-    socket.once('timeout', () => socket.destroy(new Error('Desktop command timed out.')));
+    socket.once('timeout', () => socket.destroy(Object.assign(new Error('Desktop command timed out.'), { code: 'ETIMEDOUT' })));
     socket.once('error', reject);
     socket.once('end', () => {
       try { resolve(JSON.parse(response)); } catch { reject(new Error('The desktop editor returned an invalid result.')); }
@@ -148,7 +148,7 @@ const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'par
 
 function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
   const transport = streamTransport(descriptor);
-  let paused, deadline, stopped = false, last;
+  let paused, deadline, stopped = false, last, sequence = 0;
   function stop() {
     if (stopped) return;
     stopped = true;
@@ -160,7 +160,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
   async function notify(state, result) {
     if (stopped) return;
     if (state !== 'progress') stop();
-    await emit({ id, event: 'receipt', state, result });
+    await emit({ id, event: 'receipt', state, sequence: ++sequence, result });
   }
   async function poll() {
     try {
@@ -193,7 +193,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       deadline = setTimeout(() => {
         // Stop observation even if a poll or stdout write is still in flight.
         stop();
-        void emit({ id, event: 'receipt', state: 'expired', result: { ok: false, code: 'TIMEOUT',
+        void emit({ id, event: 'receipt', state: 'expired', sequence: ++sequence, result: { ok: false, code: 'TIMEOUT',
           message: 'The local watch ended. The formal job was not stopped; read its current status.' } }).catch(() => undefined);
       }, timeoutMs);
       void poll();
@@ -202,12 +202,14 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
   };
 }
 
+const scopedProjectionKinds = new Set(['shot', 'object']);
 const projectionUnavailable = message => ({ ok: false, code: 'UNAVAILABLE', message });
 
 function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, delta = false, resumeFrom) {
   const transport = streamTransport(descriptor);
   const { revision, ...identity } = command.snapshot;
-  let pending, deadline, stopped = false, last, lastHeader;
+  const scoped = scopedProjectionKinds.has(command.target.kind);
+  let pending, deadline, stopped = false, last, lastHeader, sequence = 0;
   let lastRevision = resumeFrom?.revision ?? -1, lastToken = resumeFrom?.contextToken;
   function stop() {
     if (stopped) return;
@@ -223,19 +225,30 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
     if (!result.ok) return result;
     const actual = result.data;
     const scope = actual?.session;
-    const modeMatches = actual?.contextMode === 'snapshot' || (delta && actual?.contextMode === 'delta' &&
-      lastToken && actual.baseContextToken === lastToken && actual.baseRevision === lastRevision);
+    const projectionMatches = scoped
+      ? command.target.kind === 'shot' ? actual?.shot?.id === command.target.shotId
+        : actual?.shotId === command.target.shotId && actual?.object?.id === command.target.layerId
+      : (actual?.contextMode === 'snapshot' || (delta && actual?.contextMode === 'delta' &&
+          lastToken && actual.baseContextToken === lastToken && actual.baseRevision === lastRevision)) &&
+        actual.sections && typeof actual.sections === 'object' && !Array.isArray(actual.sections) &&
+        (!delta || actual.contextToken === null || typeof actual.contextToken === 'string');
     if (!scope || scope.sessionId !== identity.sessionId || scope.projectId !== identity.projectId ||
         scope.instanceId !== identity.instanceId || !Number.isSafeInteger(actual.revision) ||
         actual.revision < lastRevision || (guard.revision !== undefined && actual.revision !== guard.revision) ||
-        !modeMatches || !actual.sections || typeof actual.sections !== 'object' ||
-        (delta && actual.contextToken !== null && typeof actual.contextToken !== 'string') ||
-        Array.isArray(actual.sections)) {
+        !projectionMatches) {
       return { ok: false, code: 'STALE_SESSION', message: 'The projection no longer matches the selected Project snapshot.' };
     }
     return result;
   }
   function accept(result) {
+    if (scoped) {
+      const { shot, object, camera, revision } = result.data;
+      const encoded = JSON.stringify({ shot, object, camera });
+      const changed = encoded !== last;
+      last = encoded;
+      lastRevision = revision;
+      return changed;
+    }
     const { contextMode, contextToken, sections, ...header } = result.data;
     delete header.baseRevision;
     delete header.baseContextToken;
@@ -252,14 +265,14 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   }
   async function terminal(state, result) {
     stop();
-    await emit({ id, event: 'projection', state, result });
+    await emit({ id, event: 'projection', state, result, ...(scoped && { sequence: ++sequence }) });
   }
   async function poll() {
     try {
       const result = await read(identity);
       if (stopped) return;
       if (!result.ok) return await terminal('unavailable', result);
-      if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result });
+      if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result, ...(scoped && { sequence: ++sequence }) });
       if (!stopped) pending = setTimeout(() => void poll(), intervalMs);
     } catch {
       if (!stopped) await terminal('unavailable', projectionUnavailable(
@@ -289,14 +302,19 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   };
 }
 
+const parallelStreamReads = new Set(['query', 'state', 'session.info', 'capabilities', 'job.status']);
+const MAX_PARALLEL_STREAM_READS = 4;
 const streamHelp = {
   name: 'stream',
-  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?}. Read replies by id; EOF closes the client.',
+  startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
+  framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?,parallelRead?}. Read replies by id; EOF closes the client.',
+  parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
+    ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
     sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
     bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
-    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
+    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context, shot or object query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
     unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
   },
 };
@@ -343,15 +361,70 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       if (transport !== candidate) candidate.close();
     }
   }
+  const parallel = new Map();
+  let outputError;
+  let parallelRecovery;
+  const drain = async () => {
+    await Promise.all(parallel.values());
+    parallelRecovery = undefined;
+    if (outputError) throw outputError;
+  };
+
+  async function dispatchParallel(frame, includeStartup) {
+    const readTransport = streamTransport(descriptor);
+    try {
+      let answer;
+      if (needsRebind) {
+        answer = { result: { ok: false, code: 'SESSION_REQUIRED', message: 'Verify and bind the intended desktop session first.' } };
+      } else {
+        try {
+          answer = await readTransport.send(frame.command, frame.timings === true);
+          if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await (parallelRecovery ??= recovery());
+        } catch {
+          // The expendable read socket can fail while the original editor
+          // binding and its watchers remain healthy. Only explicit auth
+          // rejection above invalidates shared state.
+          answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not read the selected desktop. No command was repeated.' } };
+        }
+      }
+      await writeResult(output, { id: frame.id, ...answer, ...(includeStartup && answer.timing
+        ? { timing: { ...answer.timing, ...startupTiming } } : {}) });
+    } finally { readTransport.close(); }
+  }
+
   try {
     for await (const line of streamLines(input)) {
+      let parsed;
+      try { parsed = JSON.parse(line); } catch { /* existing serial error receipt handles invalid JSON */ }
+      if (parsed?.parallelRead === true) {
+        const id = typeof parsed.id === 'string' && parsed.id.length <= 128 && parsed.id || null;
+        if (id && parallel.has(id)) {
+          await parallel.get(id);
+          await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR', message: 'A parallel read already used this in-flight ID.' } });
+        } else if (!id || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
+            watches.has(id) || (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
+            (parsed.useBoundProject !== undefined && parsed.useBoundProject !== false) ||
+            Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key))) {
+          await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR',
+            message: 'parallelRead only accepts an explicit unbound query, state, session.info, capabilities or job.status with a unique request ID.' } });
+        } else {
+          if (parallel.size >= MAX_PARALLEL_STREAM_READS) await Promise.race(parallel.values());
+          if (outputError) throw outputError;
+          const includeStartup = first && parsed.timings === true;
+          first = false;
+          parallel.set(id, dispatchParallel(parsed, includeStartup).catch(error => { outputError ??= error; })
+            .finally(() => parallel.delete(id)));
+        }
+        continue;
+      }
+      if (parallel.size || parallelRecovery) await drain();
       let id = null, response, startWatch;
       try {
-        const parsed = JSON.parse(line);
         if (parsed && typeof parsed.id === 'string' && parsed.id.length <= 128) id = parsed.id;
         if (!id || !parsed.command || Array.isArray(parsed.command) ||
           typeof parsed.command.name !== 'string' ||
-          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject'].includes(key)) ||
+          Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key)) ||
+          (parsed.parallelRead !== undefined && parsed.parallelRead !== false) ||
           (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
@@ -381,10 +454,11 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           else if (watches.size >= 4) answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'At most four watches may be active.' } };
           else if (projection) {
             const query = parsed.useBoundProject ? withBoundProject(projection, bound) : projection;
-            if (query.name !== 'query' || query.target?.kind !== 'production-context' ||
-                query.target.incremental !== undefined || !query.snapshot ||
+            const scoped = scopedProjectionKinds.has(query.target?.kind);
+            if (query.name !== 'query' || (!scoped && query.target?.kind !== 'production-context') ||
+                query.target.incremental !== undefined || !query.snapshot || (scoped && delivery !== undefined) ||
                 Object.keys(query).some(key => !['name', 'snapshot', 'target'].includes(key))) {
-              throw new Error('watch projection requires a full production-context query with a snapshot identity or useBoundProject.');
+              throw new Error('watch projection requires a production-context, shot or object query with a snapshot identity or useBoundProject. Only production-context supports delta.');
             }
             const watch = projectionWatcher(descriptor, query, id, intervalMs, timeoutMs,
               frame => writeResult(output, frame), () => watches.delete(id), delivery === 'delta', resumeFrom);
@@ -393,7 +467,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             else {
               watches.set(id, watch);
               startWatch = watch.start;
-              answer = { result: { ok: true, data: { watching: id, kind: 'projection', initial: initial.data } } };
+              answer = { result: { ok: true, data: { watching: id, kind: 'projection', initial: initial.data, ...(scoped && { sequence: 0 }) } } };
             }
           } else {
             if (parsed.useBoundProject || !watchedReceiptCommands.has(status.name) ||
@@ -403,7 +477,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
             watches.set(id, watch);
             startWatch = watch.start;
-            answer = { result: { ok: true, data: { watching: id } } };
+            answer = { result: { ok: true, data: { watching: id, kind: 'receipt', sequence: 0 } } };
           }
         } else if (request.name === 'unwatch') {
           if (parsed.useBoundProject || Object.keys(request).length !== 2 || typeof request.watchId !== 'string') {
@@ -491,8 +565,8 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       startWatch?.();
     }
   } finally {
-    stopWatches();
-    transport.close();
+    try { await drain(); }
+    finally { stopWatches(); transport.close(); }
   }
   return 0;
 }
@@ -552,7 +626,7 @@ function defaultSessionDirs() {
   return ['Panda Stage', 'panda-stage'].map(name => path.join(appData, name));
 }
 
-async function discover(dir) {
+async function discover(dir, deadline) {
   let files;
   try { files = await fs.readdir(dir, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
@@ -563,13 +637,20 @@ async function discover(dir) {
     const results = await Promise.all(candidates.slice(offset, offset + 16).map(async entry => {
       try {
         const descriptor = await readDescriptor(path.join(dir, entry.name));
-        const result = await command(descriptor, 'session.info', {}, 700);
+        // A packaged auto-start must resolve every candidate before deciding
+        // that no editor (or just one editor) is live. Share one startup budget.
+        const timeout = deadline === undefined ? 700 : Math.max(1, Math.ceil(deadline - performance.now()));
+        const result = await command(descriptor, 'session.info', {}, timeout);
         const data = result.ok && result.data;
         if (data && data.protocol === descriptor.protocol &&
             data.sessionId === SESSION_FILENAME.exec(entry.name)[1] && typeof data.appVersion === 'string') {
-          return { descriptor, info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
+          return { descriptor, processId: data.processId, editorReady: data.editorReady,
+            info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
         }
-      } catch { /* Disconnected or stale local session. */ }
+      } catch (error) {
+        if (deadline !== undefined && error.code === 'ETIMEDOUT') throw error;
+        // Disconnected or stale local session.
+      }
       return null;
     }));
     for (const session of results) if (session) live.push(session);
@@ -580,7 +661,7 @@ async function discover(dir) {
 async function findLiveSessions(options) {
   const file = options['--session-file'];
   const folder = options['--session-dir'] ?? (file && path.dirname(path.resolve(file)));
-  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
   if (file && !SESSION_FILENAME.test(path.basename(file))) {
     // Explicit custom descriptor paths still participate, but only after a live identity handshake.
     try {
@@ -800,7 +881,59 @@ async function runFlaBatch(descriptor, input, folder) {
     step.status === 'completed' && step.result?.data?.allSucceeded !== false) && !writesPaused } };
 }
 
-async function main(args, output, input) {
+// No data flows over this local startup gate. The OS releases it when a
+// launcher exits, so stale lock files cannot prevent a future cold start.
+function tryDesktopStartupGate() {
+  const directory = path.resolve(defaultSessionDirs()[0]);
+  const key = createHash('sha256').update(directory.toLowerCase()).digest('hex').slice(0, 32);
+  const address = '\\\\.\\pipe\\panda-stage-start-' + key;
+  return new Promise((resolve, reject) => {
+    const gate = net.createServer(socket => socket.destroy());
+    gate.once('error', error => error.code === 'EADDRINUSE' ? resolve(undefined) : reject(error));
+    gate.listen(address, () => resolve(gate));
+  });
+}
+
+async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
+  const expiry = performance.now() + 15_000;
+  const discoverSessions = async () => (await Promise.all(defaultSessionDirs().map(dir => discover(dir, expiry)))).flat();
+  let gate, pid, selectedId;
+  try {
+    let live = await discoverSessions();
+    do {
+      if (live.length > 1) return { ok: false, code: 'SESSION_REQUIRED',
+        message: 'More than one desktop session is live. Select one with --session; no command was sent.' };
+      const session = live[0];
+      if (session && pid === undefined) {
+        selectedId ??= session.info.sessionId;
+        if (session.info.sessionId !== selectedId) return { ok: false, code: 'STALE_SESSION',
+          message: 'The desktop session changed while starting. Select the intended editor explicitly; no command was sent.' };
+        if (session.editorReady !== false) return { ok: true, session };
+      } else if (session?.processId === pid && session?.editorReady === true) {
+        return { ok: true, session, startedEditor: true };
+      }
+      if (!session && !gate && !selectedId) {
+        gate = await acquireStartupGate();
+        if (gate) {
+          // A concurrent launcher may have created the session before we got the gate.
+          live = await discoverSessions();
+          if (!live.length && performance.now() < expiry) pid = await startEditor();
+          else continue;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 125));
+      live = await discoverSessions();
+    } while (performance.now() < expiry);
+    return { ok: false, code: 'UNAVAILABLE',
+      message: 'The desktop did not become ready. Check sessions and select the intended editor; no command was sent.' };
+  } catch (error) {
+    if (error.code !== 'ETIMEDOUT') throw error;
+    return { ok: false, code: 'SESSION_REQUIRED',
+      message: 'An editor did not answer in time. Check sessions and select the intended editor explicitly; no command was sent.' };
+  } finally { if (gate) gate.close(); }
+}
+
+async function main(args, output, input, startEditor, acquireStartupGate) {
   const options = {};
   while (['--session-file', '--session-dir', '--session', '--image-dir'].includes(args[0])) {
     const flag = args.shift();
@@ -814,13 +947,21 @@ async function main(args, output, input) {
     throw new Error('Usage: node panda-live.cjs [--session-dir <folder> | --session-file <file>] [--session <id>] <command> [JSON | - | --params-file <file>]');
   }
   if (name === 'help' && rawParams === 'stream' && !options['--image-dir']) return streamHelpResult();
+  if (name === 'stream' && (rawParams || options['--image-dir'])) {
+    throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
+  }
   const discoveryStarted = performance.now();
-  let descriptor;
+  let descriptor, startedEditor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
+  } else if (name === 'stream' && startEditor && !options['--session-dir'] && !options['--session']) {
+    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate);
+    if (!ready.ok) return ready;
+    descriptor = ready.session.descriptor;
+    startedEditor = ready.startedEditor;
   } else {
     const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
-    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
     if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
     const chosen = options['--session']
       ? sessions.find(session => session.info.sessionId === options['--session'])
@@ -830,9 +971,9 @@ async function main(args, output, input) {
     descriptor = chosen.descriptor;
   }
   if (name === 'stream') {
-    if (rawParams || options['--image-dir']) throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
     return runStream(descriptor, () => findLiveSessions(options), input, output, {
       discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
+      ...(startedEditor && { startedEditor: true }),
     });
   }
   let params = {};
@@ -875,10 +1016,10 @@ async function main(args, output, input) {
   return result;
 }
 
-async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin) {
+async function runDesktopAutomationCli(args, output = process.stdout, input = process.stdin, startEditor, acquireStartupGate = tryDesktopStartupGate) {
   let result;
   try {
-    result = await main(args, output, input);
+    result = await main(args, output, input, startEditor, acquireStartupGate);
     if (typeof result === 'number') return result;
   } catch (error) {
     result = { ok: false, code: 'CLI_ERROR', message: error.message };

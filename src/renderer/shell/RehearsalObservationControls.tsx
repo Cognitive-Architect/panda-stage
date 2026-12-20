@@ -1,6 +1,6 @@
 import { observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { RehearsalFollowMethodSchema, type ObserveRehearsalAction, type RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -21,6 +21,7 @@ export type ObservedContactTarget = z.infer<typeof ObservedContact>;
 export type ContactJump = { kind: 'contact' } | { kind: 'action'; eventId: string } |
   { kind: 'audio'; id: string } | { kind: 'camera'; timeMs: number };
 const ObservationReceipt = z.object({
+  jobId: z.uuid().optional(),
   revision: z.int().nonnegative(),
   status: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
   playbackAvailable: z.boolean(),
@@ -31,9 +32,11 @@ const ObservationReceipt = z.object({
   methodTrial: z.literal('preview-only').optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
+  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']) }).optional(),
   sheetError: z.string().optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
+    verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
     error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
     followFallbackFrames: z.array(z.int().nonnegative()).optional(),
@@ -41,6 +44,8 @@ const ObservationReceipt = z.object({
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
+const verifiedMotionCandidate = (receipt: Receipt, candidateId: string) =>
+  receipt.status === 'completed' && receipt.candidates.some(row => row.id === candidateId && row.verifiedMotionFrames && !row.missing.length);
 type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true };
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
@@ -81,6 +86,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
     {report.geometryIncomplete && <p>部分求值缺帧或对象不全，首个疑点仅代表现有证据。</p>}
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
+    {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
+      {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
     {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，跳过固定支撑检查。</p>}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
@@ -90,7 +97,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
       {finding.actualOffsetMs !== undefined && ' · 排程偏移 ' + finding.actualOffsetMs + ' ms，预期 ' + finding.expectedOffsetMs + ' ms'}
       {jump && <Button variant="secondary" onClick={() => jump({
         timeMs: finding.timeMs, layerIds: finding.layerIds, clipId: finding.clipId,
-      })}>回跳</Button>}
+        ...(finding.boneId && { boneId: finding.boneId }),
+      })}>{finding.boneId ? '定位支撑帧' : '回跳'}</Button>}
     </li>)}</ul>
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
@@ -158,6 +166,7 @@ export function RehearsalObservationControls({
   const [supportKey, setSupportKey] = useState('');
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
+  const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
   const [expectedOffset, setExpectedOffset] = useState(0);
   const [noteCategory, setNoteCategory] = useState<keyof typeof AuthoredReviewIssueLabels>('seam');
   const [note, setNote] = useState('');
@@ -181,6 +190,11 @@ export function RehearsalObservationControls({
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const { sessionId, projectId, instanceId } = session;
   const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId]);
+  const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => row.id)]);
+  const overlap = overlapDraft.scope === overlapScope ? overlapDraft : { scope: overlapScope, first: '', second: '', reason: '' };
+  const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
+  const overlapValid = overlap.first !== overlap.second && Boolean(overlap.reason.trim()) &&
+    [overlap.first, overlap.second].every(id => auditLayers?.some(layer => layer.id === id));
   const entries = history?.scope === scope ? history.entries : [];
   const selected = entries.find(entry => entry.action.jobId === jobId);
   const expired = selected?.expired;
@@ -253,11 +267,12 @@ export function RehearsalObservationControls({
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
-  async function perform(action: ObserveRehearsalAction) {
+  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>) {
     if (busy) return;
     setBusy(true);
     setSubmissionError(undefined);
     try {
+      if (verifySource && !await verifySource()) return;
       const response = await submit(action);
       if (!response.ok) {
         setSubmissionError({ scope, message: response.message });
@@ -324,7 +339,7 @@ export function RehearsalObservationControls({
   const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
   const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
   const canReuseGroup = Boolean(receipt && !running && !invalid && !followInvalid && chosen.length && acceptedAction?.shotId === shotId &&
-    priorRange && !priorRange.audit && overlapStart <= overlapEnd &&
+    priorRange && !priorRange.audit && !priorRange.flatMotionReuse && overlapStart <= overlapEnd &&
     acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
     priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
     receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id) &&
@@ -334,12 +349,83 @@ export function RehearsalObservationControls({
       acceptedAction.candidateIds.length !== selectedCandidates.length ||
       selectedCandidates.some(id => !acceptedAction.candidateIds.includes(id))));
 
+  const motionTarget = !invalid && !followTargets?.length && !alignFootContactLayerId && chosen.length === 1
+    ? chosen[0] : undefined;
+  const motionEvidence = priorRange?.flatMotionReuse;
+  const motionSource = acceptedAction && motionTarget && motionEvidence && receipt?.status === 'completed' &&
+    receipt.revision === revision && acceptedAction.expectedRevision === revision && acceptedAction.setId === setId &&
+    acceptedAction.shotId === shotId && acceptedAction.candidateIds.length === 1 &&
+    acceptedAction.candidateIds[0] === motionEvidence.candidateId && motionEvidence.candidateId !== motionTarget.id &&
+    !priorRange.audit && !priorRange.follow && !priorRange.alignFootContactLayerId &&
+    priorRange.startFrame === first && priorRange.endFrame === last &&
+    acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
+    verifiedMotionCandidate(receipt, motionEvidence.candidateId)
+    ? { jobId: acceptedAction.jobId, candidateId: motionEvidence.candidateId } : undefined;
+  const motionBinding = motionSource && motionTarget && JSON.stringify([scope, shotId, motionSource.jobId, motionSource.candidateId,
+    motionTarget.id, first, last, output.width, output.height, currentFrame]);
+  const latestMotionBinding = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    latestMotionBinding.current = motionBinding;
+    return () => { latestMotionBinding.current = undefined; };
+  }, [motionBinding]);
+
+  async function verifyFlatMotionSource(source: NonNullable<typeof motionSource>, binding: string) {
+    // A settled history entry is not live proof. Recheck Main ownership and
+    // renderer epoch before sending a command that might otherwise render anew.
+    const order = ++requestOrder.current;
+    const gone = () => setSubmissionError({ scope, message: '旧版画格依据已失效，没有开始取帧。请重新留存依据。' });
+    const unavailable = () => setSubmissionError({ scope, message: '暂时无法核验旧版画格，没有开始取帧。' });
+    try {
+      const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+        operation: 'status', jobId: source.jobId, session, expectedRevision: revision,
+      });
+      if (latestMotionBinding.current !== binding) return false;
+      if (!result.ok) {
+        if (result.code === 'NOT_FOUND' || result.code === 'REVISION_CONFLICT' || result.code === 'STALE_SESSION') {
+          markExpired(source.jobId);
+          gone();
+        } else unavailable();
+        return false;
+      }
+      const next = ObservationReceipt.parse(result.data);
+      if (next.jobId !== source.jobId || next.revision !== revision) {
+        markExpired(source.jobId);
+        gone();
+        return false;
+      }
+      updateEntry(source.jobId, entry => applyReceipt(entry, next, order));
+      if (verifiedMotionCandidate(next, source.candidateId)) return true;
+      gone();
+      return false;
+    } catch {
+      if (latestMotionBinding.current === binding) unavailable();
+      return false;
+    }
+  }
+
+  function startFlatMotion(borrow: boolean) {
+    if (!motionTarget || (borrow && (!motionSource || !motionBinding))) return;
+    const source = borrow ? motionSource : undefined;
+    return perform({
+      kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+      candidateIds: [motionTarget.id], output,
+      continuous: { startFrame: first, endFrame: last, previewInitialPlayback: true,
+        ...(Number.isInteger(currentFrame) && currentFrame >= first && currentFrame <= last
+          ? { priorityFrames: [currentFrame] } : {}),
+        ...(source && { reuseOf: source.jobId }),
+        flatMotionReuse: { candidateId: motionTarget.id, ...(source && { sourceCandidateId: source.candidateId }) },
+      },
+    }, source && motionBinding ? () => verifyFlatMotionSource(source, motionBinding) : undefined);
+  }
+
   function start(context?: { shot: AdjacentShot; edge: 'previous' | 'next' }, audit = false, reuseOf?: string) {
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from) return;
+    if (to < from || (audit && overlapRequested && !overlapValid)) return;
     const rules = audit ? {
+      ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
+        startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
         ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
@@ -364,7 +450,8 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (expired || !acceptedAction?.continuous || acceptedAction.expectedRevision !== revision) return;
+    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.flatMotionReuse ||
+        acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
@@ -427,6 +514,9 @@ export function RehearsalObservationControls({
       {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
         复用原组画格
       </Button>}
+      {motionTarget && (motionSource
+        ? <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(true)}>沿用相同画格</Button>
+        : <Button variant="secondary" disabled={busy} onClick={() => void startFlatMotion(false)}>留存此版画格依据</Button>)}
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
         onChange={event => setJobId(event.target.value)}>
         {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
@@ -444,7 +534,8 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
+      {receipt && !running && !priorRange?.flatMotionReuse &&
+        (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
@@ -510,6 +601,16 @@ export function RehearsalObservationControls({
         </select></label>}
       {support && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
         onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
+      {!!auditLayers && auditLayers.length > 1 && <details><summary>允许本段两层有意相叠</summary>
+        {(['first', 'second'] as const).map((key, index) => <label key={key}>第 {index + 1} 层
+          <select value={overlap[key]} disabled={busy} onChange={event => setOverlapDraft({ ...overlap, [key]: event.currentTarget.value })}>
+            <option value="">选择图层</option>
+            {auditLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
+          </select></label>)}
+        <label>相叠理由<input maxLength={120} value={overlap.reason} disabled={busy}
+          onChange={event => setOverlapDraft({ ...overlap, reason: event.currentTarget.value })} /></label>
+        {overlapRequested && !overlapValid && <p role="alert">须选择两个不同图层并填写理由。</p>}
+      </details>}
       {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
         onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
         {soundChecks.map(({ cueId, clipId, label }) =>
@@ -547,7 +648,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || (overlapRequested && !overlapValid) ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>
@@ -570,12 +671,24 @@ export function RehearsalObservationControls({
           {entry.missingFrames.length + entry.supportUnchecked.length + entry.outsideSelection.length > 0 && ' · 含未查范围（见留档）'}
           {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
-              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source }, receipt.revision, entry.candidateId)}>回跳</Button>}
+              { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
+                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
         </p>)}
       </details>)}
     </details> : null}
+    {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'invalidated' &&
+      <p role="status">渲染环境已变化，旧画格不再作为依据。</p>}
+    {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'fresh' &&
+      <p role="status">未能核验可沿用的画格，按当前版本重新取帧。</p>}
+    {!running && receipt?.status === 'completed' && motionEvidence && !motionEvidence.sourceCandidateId &&
+      !receipt.candidates.some(row => row.id === motionEvidence.candidateId && row.verifiedMotionFrames) &&
+      <p role="status">画格已取，但当前镜头或渲染环境不能留存动作复用依据。</p>}
     {receipt && <ul aria-live="polite">
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
+        {!running && motionEvidence?.candidateId === row.id && row.verifiedMotionFrames
+          ? ' · 可核验画格依据 ' + row.verifiedMotionFrames + ' 帧' : ''}
+        {!running && motionEvidence?.candidateId === row.id && receipt.flatMotionReuse?.status === 'verified' &&
+          row.reusedFrames !== undefined && ' · 已沿用 ' + row.reusedFrames + ' 帧'}
         {row.error ? ' · ' + row.error : ''}
         {!!row.followFallbackFrames?.length && ' · 未定位或跳过：' +
           row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}

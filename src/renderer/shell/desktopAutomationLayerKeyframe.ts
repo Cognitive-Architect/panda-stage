@@ -2,7 +2,7 @@ import {
   canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
-import { planOrdinaryLayerPopShake } from '../../domain/ordinary-layer-performance';
+import { captureSecondShake, planOrdinaryLayerPopShake, planSecondShakeRevision } from '../../domain/ordinary-layer-performance';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
@@ -22,6 +22,20 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
     }).project : next.project;
     return { ...next, project: withHold, label: '生成图片弹入双抖演出', value: {
       ...next.value, action: edit.kind, phases: plan.phases,
+      secondShakeReceipt: captureSecondShake(withHold, shotId, layerId, plan.phases.secondShake[0]!, edit.shakeFrames),
+    } };
+  }
+
+  if (edit.kind === 'revise-second-shake') {
+    const keys = planSecondShakeRevision(project, shotId, layerId, edit.receipt, edit.amplitude);
+    const next = edit.preview ? project : applyDesktopLayerKeyframe(project, {
+      ...command, edit: { kind: 'replace-authored', keys },
+    }).project;
+    return { project: next, label: '仅返工图片第二抖', value: {
+      shotId, layerId, action: edit.kind, timeDomain: 'shot-local', preview: !!edit.preview, keys,
+      ...(!edit.preview && {
+        secondShakeReceipt: captureSecondShake(next, shotId, layerId, edit.receipt.startFrame, edit.receipt.shakeFrames),
+      }),
     } };
   }
 

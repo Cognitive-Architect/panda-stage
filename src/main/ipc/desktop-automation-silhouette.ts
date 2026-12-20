@@ -1,4 +1,5 @@
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
+import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 
 function readAlpha(bytes: Uint8Array, width: number, height: number) {
   if (bytes.length < 24) throw new Error('Incomplete silhouette PNG.');
@@ -83,9 +84,11 @@ type SilhouetteMeasurement = {
   farthestTipPixel?: { x: number; y: number } | null;
 };
 
-export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array, frontPng: Uint8Array,
-  includeProtrusion = false): SilhouetteMeasurement {
-  const tip = readAlpha(tipPng, width, height), torso = readAlpha(torsoPng, width, height), front = readAlpha(frontPng, width, height);
+export function measureSilhouetteAlpha(width: number, height: number, tipPng: Uint8Array, torsoPng: Uint8Array, frontPng: Uint8Array | undefined,
+  includeProtrusion = false, clippedTipPng?: Uint8Array): SilhouetteMeasurement {
+  const tip = readAlpha(tipPng, width, height), torso = readAlpha(torsoPng, width, height);
+  const front = frontPng && readAlpha(frontPng, width, height);
+  const clippedTip = clippedTipPng && readAlpha(clippedTipPng, width, height);
   const bounds = includeProtrusion ? { left: width, top: height, right: -1, bottom: -1, outsideRows: new Uint8Array(height) } : undefined;
   let tipPixels = 0, torsoPixels = 0, outsideTorsoPixels = 0, tipAlpha = 0, transmittedAlpha = 0;
   for (let offset = 3; offset < tip.length; offset += 4) {
@@ -101,11 +104,44 @@ export function measureSilhouetteAlpha(width: number, height: number, tipPng: Ui
     if (!body) outsideTorsoPixels++;
     tipAlpha += alpha;
     // Source-over alpha transmittance is independent of the art colors.
-    transmittedAlpha += alpha * (255 - front[offset]!);
+    const visibleTipAlpha = clippedTip ? Math.min(alpha, clippedTip[offset]!) : alpha;
+    transmittedAlpha += visibleTipAlpha * (255 - (front?.[offset] ?? 0));
   }
   const protrusion = bounds ? tipPixels && torsoPixels && outsideTorsoPixels
     ? farthestOutsidePixel(tip, torso, width, bounds)
     : { protrusionPx: tipPixels && torsoPixels ? 0 : null, farthestTipPixel: null } : undefined;
   return { tipPixels, torsoPixels, outsideTorsoPixels: tipPixels && torsoPixels ? outsideTorsoPixels : null,
     visibleAlphaFraction: tipAlpha ? transmittedAlpha / (255 * tipAlpha) : null, ...protrusion };
+}
+
+type SampleEvidence = { shotTimeMs: number; status: string; outsideTorsoPixels?: number | null; visibleAlphaFraction?: number | null };
+
+/** Only consecutive measured native frames share an interval. A point sample
+ * off that grid is still evidence, but cannot bridge any unobserved frame. */
+export function summarizeSilhouetteCoverage(samples: readonly SampleEvidence[], fps: number) {
+  const intervals = (matches: (sample: SampleEvidence) => boolean) => {
+    const result: { startMs: number; endMs: number; durationMs: number; samples: number }[] = [];
+    let previousFrame: number | undefined;
+    for (const sample of [...samples].sort((left, right) => left.shotTimeMs - right.shotTimeMs)) {
+      if (sample.status !== 'measured' || !matches(sample)) {
+        previousFrame = undefined;
+        continue;
+      }
+      const index = frameIndexForTimeMs(sample.shotTimeMs, fps);
+      const frame = frameTimeMs(index, fps) === sample.shotTimeMs ? index : undefined;
+      const last = result.at(-1);
+      if (last && frame !== undefined && previousFrame === frame - 1) {
+        last.endMs = sample.shotTimeMs;
+        last.durationMs = last.endMs - last.startMs;
+        last.samples++;
+      } else result.push({ startMs: sample.shotTimeMs, endMs: sample.shotTimeMs, durationMs: 0, samples: 1 });
+      previousFrame = frame;
+    }
+    return result;
+  };
+  return { requestedSamples: samples.length,
+    unknownTimesMs: samples.filter(sample => sample.status !== 'measured').map(sample => sample.shotTimeMs),
+    measuredIntervals: intervals(() => true),
+    protrudingIntervals: intervals(sample => (sample.outsideTorsoPixels ?? 0) > 0),
+    fullyOccludedIntervals: intervals(sample => sample.visibleAlphaFraction === 0) };
 }

@@ -1,9 +1,10 @@
 import { useState, useSyncExternalStore } from 'react';
 import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
+import { planEffectCueRetime } from '../../../domain/services/EffectCueRetimeService';
 import { AudioClipService } from '../../../domain/services/AudioClipService';
 import { bindEffectCue, effectDrivers, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
-import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
 import { useTimelineUi } from '../timeline/timelineUiStore';
@@ -34,12 +35,15 @@ function ContactSoundPicker({ project, clip, apply }: { project: Project; clip: 
   </details>;
 }
 
-export function EffectCueControls({ shot }: { shot: Shot }) {
+export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?: (project: Project, timeMs: number) => void }) {
   const { currentTimeMs } = useTimelineUi();
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   const [markerName, setMarkerName] = useState('');
   const [driverKey, setDriverKey] = useState('');
   const [error, setError] = useState('');
+  const [retime, setRetime] = useState<{ shotId: string; snapshot: EditorProjectSnapshot;
+    result: ReturnType<typeof planEffectCueRetime> }>();
+  const shownRetime = retime?.shotId === shot.id && retime.snapshot === snapshot ? retime.result : undefined;
   const drivers = effectDrivers(shot);
   const driver = drivers.find(row => JSON.stringify(row.driver) === driverKey)?.driver;
   const run = (edit: () => void) => {
@@ -79,6 +83,43 @@ export function EffectCueControls({ shot }: { shot: Shot }) {
       {cue.audioClipIds.length ? ` · ${cue.audioClipIds.length} 段声音` : ''}
       {' '}<Button type="button" variant="secondary" onClick={() => run(() =>
         editorProjectStore.editProject(project => unbindEffectCue(project, shot.id, cue.id), '解除特效关联'))}>解除关联</Button>
+      {(cue.driver.kind === 'event' || (cue.driver.kind === 'marker' &&
+        shot.timelineMarkers?.some(marker => marker.id === cue.driver.id && !marker.footContact))) && snapshot &&
+      <Button type="button" variant="secondary" onClick={() => run(() => {
+        setRetime(undefined);
+        const live = editorProjectStore.getEditingSnapshot();
+        if (!live || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
+        setRetime({ snapshot, shotId: shot.id, result: planEffectCueRetime(live.project, shot.id, cue.id, currentTimeMs) });
+      })}>查看移到播放头的影响</Button>}
+      {shownRetime?.receipt.cueId === cue.id && <div aria-label="接点移动预览">
+        <p>接点 {shownRetime.receipt.fromMs} → {shownRetime.receipt.toMs} ms</p>
+        {shownRetime.receipt.conflicts.map(message => <p key={message} role="alert">{message}</p>)}
+        {(shownRetime.receipt.following.length > 0 || shownRetime.receipt.fixed.length > 0) && <ul>
+          {([...shownRetime.receipt.following.map(row => ({ ...row, status: '随接点移动' })),
+            ...shownRetime.receipt.fixed.map(row => ({ ...row, status: row.kind === 'audio' ? '时间锁定' : '时间不变' }))]).slice(0, 12)
+            .map((row, index) => <li key={index}>{row.label}：{row.status}{row.beforeMs !== undefined &&
+              (row.afterMs !== row.beforeMs ? ` · ${row.beforeMs} → ${row.afterMs} ms` : ` · ${row.beforeMs} ms`)}</li>)}
+          {shownRetime.receipt.following.length + shownRetime.receipt.fixed.length > 12 && <li>
+            随动 {shownRetime.receipt.following.length} 项，不变 {shownRetime.receipt.fixed.length} 项
+          </li>}
+        </ul>}
+        {!shownRetime.receipt.changed && shownRetime.receipt.conflicts.length === 0 && <p>已在目标位置。</p>}
+        {shownRetime.receipt.changed && <>
+          {onPreview && <Button type="button" variant="secondary" onClick={() => run(() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新预览。');
+            onPreview(shownRetime.project, shownRetime.receipt.toMs);
+          })}>试播</Button>}
+          <Button type="button" variant="secondary" onClick={() => run(() => {
+            if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新预览。');
+            editorProjectStore.editProject(project => {
+              const plan = planEffectCueRetime(project, shot.id, cue.id, shownRetime.receipt.toMs);
+              if (plan.receipt.conflicts.length) throw new Error(plan.receipt.conflicts[0]);
+              return plan.project;
+            }, '移动接点与关联内容');
+            setRetime(undefined);
+          })}>采用此移动</Button>
+        </>}
+      </div>}
       {cue.audioClipIds.length > 0 && <ul>{cue.audioClipIds.flatMap(id => {
         const clip = shot.audioClips.find(item => item.id === id);
         if (!clip) return [];

@@ -802,10 +802,12 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
   }), () => { throw new Error('Timing triage must not render.'); });
   const audioEdit = (edit: unknown) => ({ name: 'audio.edit', shotId: IDS.shot, clipId, edit });
   const move = (startMs: number) => audioEdit({ kind: 'move', startMs });
+  const catchPoint = (x: number) => ({ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': x } } });
   expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '只核对接住时钟', shotIds: [IDS.shot], variants: [
     { label: '偏晚', direction: '导演偏好', operations: [move(600)] },
-    { label: '对时', direction: '另一方向', operations: [move(550)] },
-    { label: '同向也对时', direction: '另一方向', operations: [move(555)] },
+    { label: '对时', direction: '另一方向', operations: [move(550), catchPoint(40)] },
+    { label: '同向也对时', direction: '另一方向', operations: [move(555), catchPoint(30)] },
     { label: '静音', direction: '静音方向', operations: [audioEdit({ kind: 'mute', muted: true })] },
     { label: '未送检', direction: '也对时', operations: [move(545)] },
     { label: '未生成', direction: '还在排队', operations: [move(551)] },
@@ -832,6 +834,33 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
   expect(run({ ...select, contactSound: { ...contactSound, shotId: randomUUID() } }))
     .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
   expect(run({ ...select, contactSound: { ...contactSound, candidateIds: [randomUUID()] } }))
+    .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  const geometry = { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 500, y: 600 }, scalePx: 10, weight: 10 };
+  const sound = { shotId: IDS.shot, cueId, clipId, expectedOffsetMs: 50, scaleMs: 10, weight: 1 };
+  const ranking = { geometry, sound, candidateIds: contactSound.candidateIds };
+  expect(run({ ...select, ranking })).toMatchObject({ ok: true, data: {
+    basis: 'weighted-stage-point-and-optional-authored-clock',
+    recommendations: [{ id: late }, { id: sameDirection }, { id: onTime }],
+    ranking: { pixelCapture: false, soundReview: 'not-listened', candidatesRequested: 5, candidatesReady: 4,
+      candidatesMeasured: 4, candidatesScored: 3, notReadyIds: [pending], rows: [
+        { id: late, status: 'scored', geometry: { distancePx: 0 }, sound: { errorMs: 50 } },
+        { id: onTime, status: 'scored', geometry: { point: { x: 540, y: 600 }, distancePx: 40 }, sound: { errorMs: 0 } },
+        { id: sameDirection, status: 'scored', geometry: { distancePx: 30 }, sound: { errorMs: 5 } },
+        { id: muted, status: 'insufficient-evidence', geometry: { status: 'checked' }, sound: { status: 'unavailable' } },
+      ] },
+  } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, weight: 1 }, sound: { ...sound, weight: 10 } }, limit: 1 }))
+    .toMatchObject({ ok: true, data: { recommendations: [{ id: onTime }] } });
+  expect(run({ ...select, ranking: { ...ranking, sound: undefined, candidateIds: [muted] } })).toMatchObject({ ok: true, data: {
+    recommendations: [{ id: muted, error: 0 }], ranking: { soundReview: 'not-requested', candidatesScored: 1 },
+  } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, boneId: randomUUID() } } }))
+    .toMatchObject({ ok: true, data: { recommendations: [], ranking: { candidatesScored: 0,
+      rows: [expect.objectContaining({ status: 'insufficient-evidence', geometry: { status: 'unavailable' } }),
+        expect.anything(), expect.anything(), expect.anything()] } } });
+  expect(run({ ...select, ranking: { ...ranking, geometry: { ...geometry, frameIndex: 1000 } } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run({ ...select, ranking: { ...ranking, candidateIds: [unselected, randomUUID()] } }))
     .toMatchObject({ ok: false, code: 'NOT_FOUND' });
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
@@ -931,7 +960,7 @@ it('advances a registered batch without further requests and stops before crossi
   }
 });
 
-it('uses distinct verified picture choices in one bounded batch without replacing other instances', () => {
+it.each(['explicit', 'grid'])('uses distinct verified picture choices in one bounded batch without replacing other instances (%s)', planKind => {
   const initialFixture = buildProject();
   const shot = initialFixture.shots[0]!;
   const layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
@@ -959,13 +988,18 @@ it('uses distinct verified picture choices in one bounded batch without replacin
   });
   const begin = { kind: 'start-batch', planId: setId, shotIds: [IDS.shot], expectedRevision, goal: '同一位置试两张画' };
   expect(run({ ...begin, variants: [{ label: '不声明具体位置', operations: [picture(extras[0]!)] }] })).toMatchObject({ ok: false });
-  expect(run({ ...begin, variants: [...extras, randomUUID()].map((id, i) => ({
+  const values = [...extras, randomUUID()];
+  expect(run({ ...begin, ...(planKind === 'grid' ? { grid: { version: 1, labelPrefix: '画稿', axes: [
+    { kind: 'artwork-source', label: '换画稿', shotId: IDS.shot, layerId: layer.id, originalAssetId, values },
+  ] } } : { variants: values.map((id, i) => ({
     label: '画稿 ' + i, operations: [picture(id, [{ layerId: layer.id }])],
-  })) })).toMatchObject({ ok: true, data: { pending: 3 } });
+  })) }) })).toMatchObject({ ok: true, data: { pending: 3 } });
   const page = run({ kind: 'batch-status', setId });
   if (!page.ok) throw new Error(page.message);
   const ids = (page.data.rows as { id: string }[]).map(row => row.id);
   expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: ids })).toMatchObject({ ok: true, data: { ready: 2, failed: 1 } });
+  expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: ids, retryFailed: true }))
+    .toMatchObject({ ok: true, data: { rows: [{ id: ids[0], attempts: 1 }, { id: ids[1], attempts: 1 }, { id: ids[2], attempts: 2 }] } });
   for (let i = 0; i < extras.length; i++) {
     expect(run({ kind: 'preview', setId, candidateId: ids[i], shotId: IDS.shot }).ok).toBe(true);
     expect(preview?.shots[0]?.layers.find(row => row.id === layer.id)?.source).toEqual({ kind: 'asset', assetId: extras[i] });
@@ -978,4 +1012,71 @@ it('uses distinct verified picture choices in one bounded batch without replacin
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
   run({ kind: 'release', setId });
+});
+
+it('expands a compact parameter grid to 100 stable native rehearsal rows without applying them', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-parameter-grid.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const expectedRevision = initial.revision, planId = randomUUID();
+  let preview: Project | undefined;
+  const raw = (action: unknown) => ({ sessionId: session.sessionId, requestId: randomUUID(),
+    deadlineMs: Date.now() + 5000, appVersion: 'test', command: { name: 'rehearsal', session, action } });
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(raw(action)),
+    candidate => { preview = candidate; return true; });
+  const data = (action: unknown) => {
+    const reply = run(action);
+    if (!reply.ok) throw new Error(reply.message);
+    return reply.data;
+  };
+  const x = { kind: 'layer-root-key', label: '前景位移', shotId: IDS.shot, layerId: IDS.layerAsset,
+    timeMs: 500, property: 'transform.offsetX', values: Array.from({ length: 10 }, (_, i) => (i + 1) * 10) };
+  const zoom = { kind: 'camera-zoom', label: '摄影机放大', shotId: IDS.shot, timeMs: 500,
+    values: Array.from({ length: 10 }, (_, i) => (i + 1) / 5) };
+  const grid = { version: 1, labelPrefix: '不同时机位移', axes: [x, zoom] };
+  const plan = { kind: 'start-batch', planId, expectedRevision, shotIds: [IDS.shot], goal: '图层和运镜并排试', grid };
+  const rawVariant = { label: '旧式显式候选', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 10 } } }] };
+  expect(DesktopAutomationRendererRequestSchema.safeParse(raw({ ...plan, variants: [rawVariant] })).success).toBe(false);
+  expect(DesktopAutomationRendererRequestSchema.safeParse(raw({ ...plan, grid: { ...grid, axes: [x, zoom, {
+    ...zoom, label: '次镜运镜', timeMs: 1000, values: [1, 2],
+  }] } })).success).toBe(false);
+  expect(DesktopAutomationRendererRequestSchema.safeParse(raw({ ...plan, grid: { ...grid, axes: [x, {
+    ...x, label: '冲突的位移',
+  }] } })).success).toBe(false);
+  expect(run({ ...plan, grid: { ...grid, axes: [x, { ...zoom, timeMs: 501 }] } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(run({ ...plan, grid: { ...grid, axes: [x, { ...zoom, shotId: randomUUID() }] } }))
+    .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  try {
+    expect(data(plan)).toMatchObject({ setId: planId, total: 100, pending: 100 });
+    const status = (offset: number) => data({ kind: 'batch-status', setId: planId, offset, limit: 1 });
+    const first = status(0).rows as { id: string }[];
+    const last = status(99).rows as { id: string }[];
+    expect(first).toMatchObject([{ gridRow: { number: 1, parameters: [
+      { label: '前景位移', value: 10 }, { label: '摄影机放大', value: 0.2 },
+    ] } }]);
+    expect(status(1).rows).toMatchObject([{ gridRow: { number: 2, parameters: [
+      { label: '前景位移', value: 10 }, { label: '摄影机放大', value: 0.4 },
+    ] } }]);
+    expect(last).toMatchObject([{ gridRow: { number: 100, parameters: [
+      { label: '前景位移', value: 100 }, { label: '摄影机放大', value: 2 },
+    ] } }]);
+    expect(data(plan)).toMatchObject({ setId: planId, total: 100, pending: 100 });
+    expect(status(99).rows).toEqual(last);
+    expect(run({ ...plan, grid: { ...grid, axes: [zoom, x] } })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const alter = { kind: 'batch-advance', expectedRevision, setId: planId, candidateIds: [last[0]!.id] };
+    expect(data(alter)).toMatchObject({ ready: 1, pending: 99, rows: [{ id: last[0]!.id, attempts: 1,
+      gridRow: { number: 100 } }] });
+    expect(data({ ...alter, retryFailed: true })).toMatchObject({ ready: 1, pending: 99, rows: [{ attempts: 1 }] });
+    data({ kind: 'preview', setId: planId, candidateId: last[0]!.id, shotId: IDS.shot });
+    expect(preview?.shots[0]?.camera?.keys).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, zoom: 2 })]));
+    expect(preview?.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 100 })]));
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    run({ kind: 'release', setId: planId });
+  }
 });

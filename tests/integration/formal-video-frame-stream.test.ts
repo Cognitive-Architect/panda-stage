@@ -356,3 +356,106 @@ it('estimates reuse and exports silent MP4 without expanding nested audio occurr
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+it('resumes a short scoped idle render from accepted pixels after input and an unrelated later shot edit', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-scoped-idle-resume-'));
+  try {
+    const base = buildProject();
+    const first = base.shots[0]!;
+    const shot = ProjectSchema.parse({ ...base, shots: [{
+      ...first, durationMs: 500, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: first.layers.map(layer => layer.zIndex !== 1 ? layer : {
+        ...layer, shotMotion: { tracks: [{
+          target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+          keys: [{ timeMs: 0, value: 0 }, { timeMs: 458, value: 48 }]
+            .map(key => ({ ...key, interpolationToNext: 'linear' })),
+        }] },
+      }),
+    }] }).shots[0]!;
+    const later = { ...shot, id: crypto.randomUUID(), backgroundLayerId: null, layers: [] };
+    const project = ProjectSchema.parse({ ...base, shots: [shot, later] });
+    const width = 16, height = 16, fps = 24;
+    const pngBytes = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4) });
+    const media = project.assets.filter(asset => asset.kind === 'image').map(asset => ({
+      assetId: asset.id, kind: 'image' as const, mimeType: 'image/png', bytes: pngBytes,
+    }));
+    const mediaManifest = media.map(({ bytes, ...item }) => ({
+      ...item, sha256: createHash('sha256').update(bytes).digest('hex'),
+    }));
+    const captures: number[] = [];
+    const interrupt = new AbortController();
+    let stopAfterPrefix = true;
+    const renderer: FrameRenderer = {
+      supportsRawRgba: true,
+      loadProbe: async () => { throw new Error('Expected formal renderer'); },
+      loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+      renderFrame: async request => {
+        if (stopAfterPrefix && request.frameIndex >= 3) {
+          // At most one additional capture can be in flight before its predecessor commits.
+          await new Promise<never>((_, reject) => {
+            const rejectIfAborted = () => reject(interrupt.signal.reason);
+            if (interrupt.signal.aborted) rejectIfAborted();
+            else interrupt.signal.addEventListener('abort', rejectIfAborted, { once: true });
+          });
+        }
+        captures.push(request.frameIndex);
+        return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height,
+          rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : request.frameIndex) };
+      },
+      cancelJob: () => true,
+    };
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    adapter.getResumeEncoderIdentity = async () => 'scoped-idle-fixture';
+    const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'gpu'));
+    const targetPath = path.join(root, 'never-published.mp4');
+    const input = (model: typeof project) => ({ media, candidate: {
+      project: model, projectId: model.id, projectRoot: root, openInstanceId: 1, dirtyAtCapture: true,
+      cameraMode: 'static', mediaManifest, scope: { kind: 'shot', shotId: shot.id },
+      outputIntent: { targetPath, overwriteApproved: false },
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
+    } }) as unknown as FrozenExportInput;
+
+    let identity: string | undefined;
+    const pending = service.renderIdle(input(project), interrupt.signal, (_completed, _total, retained, resume) => {
+      if (retained === 3) {
+        identity = resume?.identity;
+        interrupt.abort();
+      }
+    });
+    await expect(pending).rejects.toThrow();
+    expect(interrupt.signal.aborted).toBe(true);
+    expect(captures).toEqual([0, 1, 2]);
+    stopAfterPrefix = false;
+
+    captures.length = 0;
+    const unrelated = ProjectSchema.parse({ ...project, shots: [shot, { ...later, name: '后镜另改' }] });
+    expect(identity).toBeTruthy();
+    const second = new AbortController();
+    let reloaded: { identity: string; limit: number } | undefined;
+    await expect(service.renderIdle(input(unrelated), second.signal, (completed, _total, _retained, resume) => {
+      if (completed === 1) {
+        reloaded = resume;
+        second.abort();
+      }
+    })).rejects.toThrow();
+    expect(second.signal.aborted).toBe(true);
+    expect(reloaded).toEqual({ identity, limit: 3 });
+    expect(captures).toEqual([]);
+    const resumed = await service.renderIdle(input(unrelated), new AbortController().signal, () => {});
+    expect(resumed).toMatchObject({ status: 'ready', totalFrames: 12, renderedFrames: 9, encoderInputFrames: 12 });
+    expect(captures).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    captures.length = 0;
+    const changedShot = { ...shot, layers: shot.layers.map((layer, index) => index === 0 ? { ...layer, x: layer.x + 1 } : layer) };
+    const changed = ProjectSchema.parse({ ...project, shots: [changedShot, later] });
+    await expect(service.renderIdle(input(changed), new AbortController().signal, () => {}))
+      .resolves.toMatchObject({ status: 'ready', totalFrames: 12, renderedFrames: 12 });
+    expect(captures).toEqual(Array.from({ length: 12 }, (_, i) => i));
+    await expect(readFile(targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);

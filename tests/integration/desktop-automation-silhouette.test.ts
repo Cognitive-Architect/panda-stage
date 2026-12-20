@@ -21,6 +21,7 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     const tip = { ...base.shots[0]!.layers[1]!, zIndex: 2 };
     const torso = { ...tip, id: randomUUID(), zIndex: 1, x: 80 };
     const front = { ...tip, id: randomUUID(), zIndex: 3, x: 150 };
+    const matte = { ...tip, id: randomUUID(), zIndex: 4, x: 300, maskTargets: [tip.id] };
     const asset = path.join(root, 'assets', 'picture.png');
     await mkdir(path.dirname(asset), { recursive: true });
     const image = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(40, 55, 70, 255) });
@@ -53,7 +54,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         if (observedLayers.length === 1) await held;
         const data = new Uint8Array(captured.width * captured.height * 4);
         const x = layerIds.includes(torso.id) ? 0 : (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
-        if (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83) data[4 * x + 3] = 255;
+        if (layerIds.length && !layerIds.includes(matte.id) &&
+            (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83)) data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
           pngBytes: Uint8Array.from(encodeRgbaPng({ width: captured.width, height: captured.height, data })) };
       },
@@ -75,6 +77,8 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     expect(observations.request(cmd, root)).toMatchObject({ ok: true, data: { status: 'completed', measuredSamples: 2,
       protrusionBasis: 'native-pixel-centers',
       peakAmongMeasuredSamples: { shotTimeMs: 42, protrusionPx: 2, farthestTipPixel: { x: 2, y: 0 } },
+      coverage: { requestedSamples: 2, unknownTimesMs: [], measuredIntervals: [{ startMs: 0, endMs: 42, durationMs: 42, samples: 2 }],
+        protrudingIntervals: [{ startMs: 0, endMs: 42 }], fullyOccludedIntervals: [{ startMs: 0, endMs: 42 }] },
       frameSamples: [0, 42].map((shotTimeMs, i) => ({ shotTimeMs, status: 'measured', tipPixels: 1, torsoPixels: 1,
         outsideTorsoPixels: 1, visibleAlphaFraction: 0, protrusionPx: i + 1, farthestTipPixel: { x: i + 1, y: 0 } })) } });
     expect(observedLayers).toEqual([[tip.id], [tip.id], [torso.id], [torso.id], [front.id], [front.id]]);
@@ -111,11 +115,42 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     expect(observedLayers).toHaveLength(6);
     snapshot = { ...snapshot, revision: 4, project };
     const emptyId = randomUUID();
-    observations.request({ ...cmd, jobId: emptyId, expectedRevision: 4, samples: { kind: 'times', timesMs: [0, 83] } }, root);
+    observations.request({ ...cmd, jobId: emptyId, expectedRevision: 4,
+      samples: { kind: 'sequence', startFrame: 0, count: 4 } }, root);
     await observations.whenSettled(emptyId);
     expect(observations.inspect({ name: 'job.status', jobId: emptyId })).toMatchObject({ ok: true, data: {
-      status: 'partial', measuredSamples: 1, peakAmongMeasuredSamples: { shotTimeMs: 0 },
-      frameSamples: [{ status: 'measured' }, { status: 'unknown', tipPixels: 0, torsoPixels: 1, outsideTorsoPixels: null }],
+      status: 'partial', measuredSamples: 3, peakAmongMeasuredSamples: { shotTimeMs: 42 },
+      frameSamples: [{ status: 'measured' }, { status: 'measured' },
+        { status: 'unknown', tipPixels: 0, torsoPixels: 1, outsideTorsoPixels: null }, { status: 'measured' }],
+      coverage: { unknownTimesMs: [83], protrudingIntervals: [
+        { startMs: 0, endMs: 42, durationMs: 42, samples: 2 }, { startMs: 125, endMs: 125, durationMs: 0, samples: 1 },
+      ], fullyOccludedIntervals: [{ startMs: 0, endMs: 42 }, { startMs: 125, endMs: 125 }] },
+    } });
+    const masked = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0]!,
+      layers: [tip, torso, front, matte],
+    }] });
+    snapshot = { ...snapshot, project: masked, revision: 5 };
+    const maskedId = randomUUID();
+    observations.request({ ...cmd, jobId: maskedId, expectedRevision: 5,
+      samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(maskedId);
+    expect(observedLayers.slice(-4)).toEqual([[tip.id], [torso.id], [front.id], [tip.id, matte.id]]);
+    expect(observations.inspect({ name: 'job.status', jobId: maskedId })).toMatchObject({ ok: true, data: {
+      status: 'completed', tipVisibilityBasis: 'formal-coverage-mask',
+      frameSamples: [{ status: 'measured', protrusionPx: 1, visibleAlphaFraction: 0 }],
+    } });
+    const noFront = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0]!,
+      layers: [tip, torso, { ...front, visible: false }],
+    }] });
+    snapshot = { ...snapshot, project: noFront, revision: 6 };
+    const openId = randomUUID();
+    observations.request({ ...cmd, jobId: openId, expectedRevision: 6,
+      samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(openId);
+    expect(observedLayers.slice(-2)).toEqual([[tip.id], [torso.id]]);
+    expect(observations.inspect({ name: 'job.status', jobId: openId })).toMatchObject({ ok: true, data: {
+      status: 'completed', foregroundBasis: 'no-drawable-layer',
+      frameSamples: [{ status: 'measured', visibleAlphaFraction: 1 }],
     } });
     observations.cancelActiveCapture();
   } finally {

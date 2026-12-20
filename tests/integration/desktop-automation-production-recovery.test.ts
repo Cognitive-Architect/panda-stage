@@ -539,7 +539,10 @@ it.each([false, true])('rechecks an acknowledged no-change prerequisite against 
     expect(reconciled.data).toMatchObject({ eligible: saveTitle ? ['dialogue', 'independent'] : ['independent'],
       units: expect.arrayContaining([expect.objectContaining({ id: 'nochange', state: saveTitle ? 'verified' : 'unknown' })]) });
     await wire.run('production.resume', { ...parameters, expectedRevision: 0 });
-    await expect.poll(() => dispatched).toEqual(saveTitle ? ['dialogue', 'independent'] : ['independent']);
+    // Dispatch precedes the final recovery journal write. Wait for its receipt
+    // before checking the full dispatch list and removing the directory.
+    await expect.poll(async () => (await wire!.run('production.status', parameters)).data.status).toBe('partial');
+    expect(dispatched).toEqual(saveTitle ? ['dialogue', 'independent'] : ['independent']);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text)
       .toBe(saveTitle ? '只有前置已存才修改' : '原对白');
   } finally {
@@ -793,8 +796,9 @@ it('revalidates the actual native same-value X receipt after a saved same-frame 
     await projects.save(doc.projectRoot, saved);
     await reopen();
     await wire.run('production.resume', { ...identity(), expectedRevision: 0 });
-    await expect.poll(async () => (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!.dialogues[0]!.text).toBe('续作对白');
+    await expect.poll(async () => (await wire!.run('production.status', identity())).data.status).toBe('partial');
     const reopened = (await projects.openReadOnly(doc.projectRoot)).project.shots[0]!;
+    expect(reopened.dialogues[0]!.text).toBe('续作对白');
     expect(reopened.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks)
       .toEqual(expect.arrayContaining([
         expect.objectContaining({ property: 'transform.offsetX', keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 55 })]) }),

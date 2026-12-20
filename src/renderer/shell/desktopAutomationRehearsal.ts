@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
+import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
@@ -17,6 +17,8 @@ import { prepareDirectorReview, recordDirectorSourceSelections } from './desktop
 import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
+import { frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { scoreRehearsalBatchCandidate } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
@@ -40,11 +42,15 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
+type BatchStart = Extract<Action, { kind: 'start-batch' }>;
+type Grid = NonNullable<BatchStart['grid']>;
+type GridRow = { number: number; parameters: readonly { label: string; value: string | number }[] };
+type BatchVariant = Variant & { direction?: string; gridRow?: GridRow };
 type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
   followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; combined?: true };
 
-type BatchRow = { id: string; label: string; direction?: string; operations?: Variant['operations']; cost: number; attempts: number;
+type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
 
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
@@ -81,6 +87,8 @@ type Editor = {
 const sets = new Map<string, Set>();
 const CHANGE_BUDGET = 8 * 1024 * 1024;
 const BATCH_ROW_COST = 256;
+const retainedBatchRowCost = (row: Pick<BatchRow, 'gridRow'>) =>
+  BATCH_ROW_COST + (row.gridRow ? JSON.stringify(row.gridRow).length * 2 : 0);
 let boundProject: Command['session'] | undefined;
 let batchTurn: ReturnType<typeof setTimeout> | undefined;
 let lastRunBatchId: string | undefined;
@@ -136,6 +144,37 @@ function scheduleRehearsalBatchTurn() {
 
 function isExplicitBatchArtwork(operation: Variant['operations'][number]) {
   return operation.name === 'shot.artwork-return' && operation.input.targets?.every(target => target.partId === undefined);
+}
+
+function gridStep(axis: Grid['axes'][number], index: number): Variant['operations'][number] {
+  const shot = { shotId: axis.shotId };
+  switch (axis.kind) {
+    case 'layer-root-key': return { ...shot, name: 'layer.keyframe', layerId: axis.layerId,
+      edit: { kind: 'upsert', timeMs: axis.timeMs, values: { [axis.property]: axis.values[index]! } } };
+    case 'camera-zoom': return { ...shot, name: 'camera.edit',
+      edit: { kind: 'key.set', timeMs: axis.timeMs, changes: { zoom: axis.values[index]! } } };
+    case 'audio-volume': return { ...shot, name: 'audio.edit', clipId: axis.clipId,
+      edit: { kind: 'volume', volume: axis.values[index]! } };
+    case 'artwork-source': return { ...shot, name: 'shot.artwork-return',
+      input: { originalAssetId: axis.originalAssetId, replacementAssetId: axis.values[index]!, targets: [{ layerId: axis.layerId }] } };
+  }
+}
+
+function expandBatchGrid(grid: Grid): BatchVariant[] {
+  const count = grid.axes.reduce((product, axis) => product * axis.values.length, 1);
+  return Array.from({ length: count }, (_, row) => {
+    // Mixed radix in declaration order: the last selected axis changes fastest.
+    let stride = count, remainder = row;
+    const indexes = grid.axes.map(axis => {
+      stride /= axis.values.length;
+      const index = Math.floor(remainder / stride);
+      remainder %= stride;
+      return index;
+    });
+    const number = row + 1;
+    return { label: `${grid.labelPrefix} ${number}`, operations: grid.axes.map((axis, i) => gridStep(axis, indexes[i]!)),
+      gridRow: { number, parameters: grid.axes.map((axis, i) => ({ label: axis.label, value: axis.values[indexes[i]!]! })) } };
+  });
 }
 
 function ordinaryArtworkChanges(base: Project, result: Project, shotIds: readonly string[]) {
@@ -388,8 +427,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
       failed: rows.filter(row => row.status === 'failed').length, released: rows.filter(row => row.status === 'released').length };
   }
-  const batchRow = ({ id, label, direction, status, attempts, error }: BatchRow) =>
-    ({ id, label, ...(direction && { direction }), status, attempts, ...(error && { error }) });
+  const batchRow = ({ id, label, direction, gridRow, status, attempts, error }: BatchRow) =>
+    ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
     if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue'))
       throw new Error('喜剧节拍请从当前镜头另开现场排练。');
@@ -690,9 +729,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (existing.batch?.signature === signature) return result({ status: 'batch-registered', ...batchProgress(existing) });
         return { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
       }
-      if (new Set(action.shotIds).size !== action.shotIds.length ||
+      if (action.grid?.axes.some(axis => {
+        if (axis.kind !== 'camera-zoom') return false;
+        const { fps, shots } = editor.current.project;
+        const shot = shots.find(row => row.id === axis.shotId);
+        return !shot || resolveTimelineFrameTime(axis.timeMs, shot.durationMs, fps) !== axis.timeMs;
+      })) return { ok: false, code: 'INVALID_REQUEST', message: '摄影机参数轴必须指向镜头内准确的原生帧。' };
+      const variants: BatchVariant[] = action.grid ? expandBatchGrid(action.grid) : action.variants ?? [];
+      if (!variants.length || new Set(action.shotIds).size !== action.shotIds.length ||
           action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id)) ||
-          action.variants.some(variant => variant.operations.some(operation =>
+          variants.some(variant => variant.operations.some(operation =>
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
               operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
               !isExplicitBatchArtwork(operation)) ||
@@ -711,8 +757,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (action.autoAdvance && !editor.readLive)
         return { ok: false, code: 'UNAVAILABLE', message: '此工作台无法核对后台排练的实时工程身份。' };
-      const rows: BatchRow[] = action.variants.map(({ label, direction, operations }) => ({
-        id: crypto.randomUUID(), label, direction, operations, cost: BATCH_ROW_COST + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
+      const rows: BatchRow[] = variants.map(({ label, direction, gridRow, operations }) => ({
+        id: crypto.randomUUID(), label, direction, gridRow, operations, cost: retainedBatchRowCost({ gridRow }) + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
         revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
@@ -811,11 +857,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (editor.current.revision !== set.revision) {
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
       }
-      const { contactSound } = action;
+      const { contactSound, ranking } = action;
       if (contactSound && !set.shotIds.includes(contactSound.shotId)) {
         return { ok: false, code: 'INVALID_REQUEST', message: '接触声音检查只适用于排练组中的镜头。' };
       }
-      const selected = contactSound && new Set(contactSound.candidateIds);
+      if (ranking) {
+        const shot = set.base.shots.find(row => row.id === ranking.geometry.shotId);
+        if (!shot || !set.shotIds.includes(shot.id) || !shot.layers.some(row => row.id === ranking.geometry.layerId) ||
+            frameTimeMs(ranking.geometry.frameIndex, set.base.fps) >= shot.durationMs ||
+            (ranking.sound && !set.shotIds.includes(ranking.sound.shotId))) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '加权初选须指定排练范围内的真实图层、镜头内帧及接触声镜头。' };
+        }
+      }
+      const scopeIds = ranking?.candidateIds ?? contactSound?.candidateIds;
+      const selected = scopeIds && new Set(scopeIds);
       const scoped = selected ? set.batch.rows.filter(row => selected.has(row.id)) : set.batch.rows;
       if (selected && scoped.length !== selected.size) {
         return { ok: false, code: 'NOT_FOUND', message: '候选编号不属于这组排练。' };
@@ -825,14 +880,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
-      const ranked = [];
+      const ranked: { row: BatchRow; version: number; tier: number; error?: number }[] = [];
       const timingEntries = [];
+      const evidence = [];
       let duplicates = 0, unchanged = 0;
       for (const row of ready) {
         const candidate = set.candidates.get(row.id);
         if (!candidate?.changes.length) {
           unchanged++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'unchanged' });
+          if (ranking) evidence.push({ id: row.id, status: 'unchanged' });
           continue;
         }
         // Deduplicate actual native differences before any optional timing triage.
@@ -843,9 +900,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (duplicateOf) {
           duplicates++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'duplicate', duplicateOf });
+          if (ranking) evidence.push({ id: row.id, status: 'duplicate', duplicateOf });
           continue;
         }
         signatures.set(signature, row.id);
+        if (ranking) {
+          const score = scoreRehearsalBatchCandidate(candidate.project, ranking);
+          evidence.push({ id: row.id, version: candidate.version, ...score,
+            status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
+          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error });
+          continue;
+        }
         let tier = 0;
         if (contactSound) {
           const shot = candidate.project.shots.find(item => item.id === contactSound.shotId);
@@ -862,14 +927,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         ranked.push({ row, version: candidate.version, tier });
       }
+      if (ranking) ranked.sort((a, b) => (a.error ?? 0) - (b.error ?? 0));
       const directions = new Set<string>();
       const recommendations = [];
       const tiers = contactSound ? [0, 1, 2] : [0];
       for (const tier of tiers) {
         const distinct = [], overflow = [];
-        for (const { row, version, tier: entryTier } of ranked) {
+        for (const { row, version, tier: entryTier, error } of ranked) {
           if (entryTier !== tier) continue;
-          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }) };
+          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }),
+            ...(error !== undefined && { error }) };
           if (!row.direction || directions.has(row.direction)) {
             if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
           } else {
@@ -882,8 +949,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (recommendations.length === limit) break;
       }
       return result({ status: 'batch-shortlist', ...batchProgress(set),
-        basis: contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
+        basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
+          contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
         duplicates, unchanged, recommendations,
+        ...(ranking && { ranking: { geometry: ranking.geometry,
+          ...(ranking.sound && { sound: ranking.sound }),
+          pixelCapture: false, soundReview: ranking.sound ? 'not-listened' : 'not-requested',
+          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged,
+          candidatesScored: ranked.length, rows: evidence, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }),
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
@@ -905,7 +978,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const planCost = row.cost;
         // Convert reservation to actual delta size, and preserve only failed
         // instructions for explicit retry. Siblings are never regenerated.
-        row.cost = BATCH_ROW_COST;
+        row.cost = retainedBatchRowCost(row);
         row.attempts++;
         try {
           for (const operation of operations) {
@@ -1557,7 +1630,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             return { ok: false, code: 'REVISION_CONFLICT', message: '观察版本已变化，请重新观察该候选。' };
           }
           const shot = preview.shots.find(row => row.id === action.shotId);
-          if (!shot || location.timeMs >= shot.durationMs || location.layerIds.some(id => !shot.layers.some(row => row.id === id)) ||
+          if (!shot || auditBoneLocation(preview, shot, location) === 'unavailable' || location.timeMs >= shot.durationMs || location.layerIds.some(id => !shot.layers.some(row => row.id === id)) ||
               (location.clipId && !shot.audioClips.some(row => row.id === location.clipId)) ||
               (location.source && !matchesAuditNoteSource(shot, location.timeMs, location.source, location.layerIds[0]))) {
             return { ok: false, code: 'COMMAND_FAILED', message: '该候选中没有相同的帧或对象，请重新观察。' };
@@ -1705,7 +1778,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const row = set.batch?.rows.find(row => row.id === action.candidateId);
           if (row) {
             row.status = 'released';
-            row.cost = BATCH_ROW_COST;
+            row.cost = retainedBatchRowCost(row);
             delete row.operations;
             delete row.error;
           }

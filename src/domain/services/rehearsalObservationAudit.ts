@@ -1,7 +1,9 @@
-import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
+import { resolveCharacterBoneTree } from '../character-bone-pose';
+import { activeRiglessAppearance, effectiveRigGeometry, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import type { EvaluatedLayer } from '../evaluate-shot-at-time';
 import type { Project } from '../models/project';
 import { effectDriverTime } from '../models/effectCue';
@@ -72,10 +74,18 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   let supportCertain = true;
   let anchor: Points | undefined;
   const uncheckedSupport: number[] = [];
+  const expectedOverlap = rules.stagedOverlap;
+  const excludedOverlapFrames = new Set<number>();
   for (const frame of requestedFrames) {
     const sample = received.get(frame);
     if (!sample || sample.truncated) geometryComplete = false;
     for (const anomaly of sample?.anomalies ?? []) {
+      if (expectedOverlap && anomaly.code === 'layer-overlap' && anomaly.layerIds.length === 2 &&
+          frame >= expectedOverlap.startFrame && frame <= expectedOverlap.endFrame &&
+          expectedOverlap.layerIds.every(id => anomaly.layerIds.includes(id))) {
+        excludedOverlapFrames.add(frame);
+        continue;
+      }
       const key = [anomaly.code, ...[...anomaly.layerIds].sort()].join(':');
       note(key, { code: anomaly.code, evidence: 'geometry', frame, timeMs: sample!.shotTimeMs,
         layerIds: [...anomaly.layerIds], message: anomaly.message, firstCertainInRange: geometryComplete });
@@ -94,7 +104,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     const distance = Math.hypot(sample.support.x - anchor.x, sample.support.y - anchor.y);
     if (distance > (rule.tolerance ?? 2)) note('support:' + rule.layerId, {
       code: 'support-drift', evidence: 'world-support', frame, timeMs: sample.shotTimeMs,
-      layerIds: [rule.layerId], message: 'Fixed ground check: the selected bone moved in stage-world space.',
+      layerIds: [rule.layerId], boneId: rule.boneId, message: 'Fixed ground check: the selected bone moved in stage-world space.',
       firstCertainInRange: supportCertain && rule.startFrame >= startFrame, distance,
     });
   }
@@ -114,6 +124,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    ...(expectedOverlap && { stagedOverlap: { ...expectedOverlap, excluded: rehearsalAuditRanges([...excludedOverlapFrames]) } }),
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),
     authoredNotes: (rules.notes ?? []).map(note => {
@@ -165,6 +176,22 @@ export function groupRehearsalAuditSources(
   }
   return [...groups.values()].sort((left, right) => right.entries.length - left.entries.length ||
     Math.min(...left.entries.map(row => row.frame)) - Math.min(...right.entries.map(row => row.frame)));
+}
+
+export function auditBoneLocation(project: Project, shot: Shot, locator: RehearsalAuditLocator):
+  'no-bone' | 'native' | 'borrowed' | 'unavailable' {
+  if (!locator.boneId) return 'no-bone';
+  if (locator.layerIds.length !== 1 || locator.source || locator.clipId) return 'unavailable';
+  const layer = shot.layers.find(row => row.id === locator.layerIds[0]);
+  const source = layer?.source;
+  if (!layer || source?.kind !== 'character') return 'unavailable';
+  const character = project.characters.find(row => row.id === source.characterId);
+  if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, layer)) return 'unavailable';
+  const tree = resolveCharacterBoneTree(resolveEffectiveRig(character, layer));
+  if (!tree.ok || !tree.byId.has(locator.boneId)) return 'unavailable';
+  // The pose renderer sees borrowed rigs, but the docked edit controls are
+  // still backed by the Character definition. Do not point them at a donor key.
+  return effectiveRigGeometry(character, layer) ? 'borrowed' : 'native';
 }
 
 export const auditNoteSourceKey = (frame: number, source: AuthoredReviewSource, layerId?: string) => JSON.stringify([frame, source.kind, source.id, layerId]);
