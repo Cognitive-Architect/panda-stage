@@ -9,7 +9,7 @@ import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/serv
 import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
-import type { RepairScope } from '../../shared/rehearsal-repair-api';
+import type { MainRepairBudget, RepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
@@ -95,6 +95,7 @@ type Editor = {
   prepareConfirmation?: true;
   confirmationId?: string;
   voiceLevelVerified?: true;
+  mainRepairBudget?: MainRepairBudget;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number) => boolean;
   commit: (project: Project, label?: string) => number;
@@ -570,20 +571,26 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     }
     if (action.kind === 'repair-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新确认对象范围。' };
+      const budget = action.scope.durableLocalBudget && editor.mainRepairBudget?.kind === 'start' ? editor.mainRepairBudget : undefined;
+      if (action.scope.durableLocalBudget && !budget)
+        return { ok: false, code: 'UNAVAILABLE', message: '持续试修须通过本地正式次数记录。' };
       const context = repairSource(editor.current.project, action.scope);
       const set: Set = { id: crypto.randomUUID(), goal: '只复查获准的单次脚部支撑', shotIds: [action.scope.shotId],
         base: editor.current.project, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: true }, candidates: new Map(),
-        repair: { scope: action.scope, started: Date.now(), attempts: 0, observedCurves: new Map(), previewed: new Map() } };
+        repair: { scope: budget ? { ...action.scope, maxAttempts: budget.limit } : action.scope, started: Date.now(), attempts: budget?.consumed ?? 0, observedCurves: new Map(), previewed: new Map() } };
       const original = makeCandidate(set, '原版 · 不改动', set.base, []);
       sets.set(set.id, set);
       return result({ status: 'repair-ready', setId: set.id, revision: set.revision, source: { shotId: action.scope.shotId,
         layerId: action.scope.layerId, markerId: context.mark.id, actionEventId: action.scope.sourceEventId,
-        frames: { startFrame: context.first, endFrame: context.last } }, tier: action.scope.tier, attempts: 0,
+        frames: { startFrame: context.first, endFrame: context.last } }, tier: action.scope.tier, attempts: budget?.consumed ?? 0,
+        ...(budget && { durableBudget: { consumed: budget.consumed, known: budget.known, limit: budget.limit } }),
         ...(repairPermits(action.scope.tier, 'suggest') && { hypotheses: ['校地面', ...(action.scope.alternate ? ['换支点'] : [])] }),
         candidates: [summary(original, set.base)] });
     }
     if (action.kind === 'repair-batch') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请复核各项范围。' };
+      if (action.items.some(item => sets.get(item.setId)?.repair?.scope.durableLocalBudget))
+        return { ok: false, code: 'INVALID_REQUEST', message: '已记账的事项每次只接受一项试修，不通过批量执行。' };
       return result({ status: 'repair-batch', revision: editor.current.revision, items: action.items.map(({ setId, attempt }) => {
         const tier = sets.get(setId)?.repair?.scope.tier;
         return { setId, result: tier !== 'continuous'
@@ -1358,15 +1365,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'INVALID_REQUEST', message: '当前授权只允许观察或建议，不允许试修。' };
         if (set.revision !== editor.current.revision || action.expectedRevision !== set.revision)
           return { ok: false, code: 'REVISION_CONFLICT', message: '试修范围绑定原修订，请重新选定范围。' };
+        const permit = editor.mainRepairBudget;
+        const tracked = repair.scope.durableLocalBudget;
+        if (tracked && (permit?.kind !== 'reserved' || permit.setId !== set.id))
+          return { ok: false, code: 'UNAVAILABLE', message: '没有对应的本地试修次数回执；请重新打开本处。' };
+        if (tracked && permit) repair.attempts = Math.max(repair.attempts, permit.consumed);
         if (repair.accepted) return result({ status: 'repair-stopped', reason: 'already-applied', ...repairReceipt() });
         if (!repair.stopped && Date.now() - repair.started >= repair.scope.maxElapsedMs) repair.stopped = 'time-cap';
-        if (!repair.stopped && repair.attempts >= repair.scope.maxAttempts) repair.stopped = 'attempt-cap';
+        if (!tracked && !repair.stopped && repair.attempts >= repair.scope.maxAttempts) repair.stopped = 'attempt-cap';
         if (repair.stopped) return result({ status: 'repair-stopped', reason: repair.stopped, ...repairReceipt() });
         const alternate = action.attempt.cause === 'alternate-support';
         const support = alternate ? repair.scope.alternate : repair.scope.ground;
         if (alternate && (!support || action.attempt.groundLocalYOffset !== undefined))
           return { ok: false, code: 'INVALID_REQUEST', message: '没有授权该替代支点，或在同一候选混用了两种原因。' };
-        repair.attempts++;
+        if (!tracked) repair.attempts++;
         let candidate: Candidate | undefined;
         try {
           candidate = build(set, { label: alternate ? '换支点' : '校地面', operations: [{

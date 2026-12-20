@@ -172,7 +172,9 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 排练里的「按限定范围复查或试修」或 `rehearsal.repair-start` 声明 `scope`：`shotId/layerId/markerId/sourceEventId/footBoneId`、含两端的零起帧 `range:{startFrame,endFrame}`、可选 `protectedRanges`、可选 `ground/alternate:{layerId,markId}`、`tier/maxAttempts/maxElapsedMs/maxCostMinor:0`。五档是 `observe/suggest/trial/local/continuous`；额外操作权限逐档增加。试修只可增加这一脚的独立原生动作，不改原动作、意外情况以外的保护段、标记、面部、镜头切点和其他效果。无对象授权、跨范围、碰保护区、尝试未经批准的支点均拒绝。
 
-`repair-derive` 传 `setId/expectedRevision/attempt`；`attempt` 选择 `cause:"ground"|"alternate-support"`，并传 `heelLiftDeg/delayFrames`，可在校地面时附 `groundLocalYOffset`。有支撑面时用其自身 Y 轴单位（随父级旋转、缩放或翻转），无支撑面时用舞台 Y 单位；不是屏幕或缩放后的像素。它只生成候选，不改共享地面标记；`repair-batch` 传 `items:[{setId,attempt}]`，只调度逐项已获连续权限的候选，某一项停止不阻塞其他项。先成功打开同一候选、同一版本及修订的正式原速预览，再用 `repair-review` 记导演判断 `improved/no-gain/worse/uncertain`。无改进、往返同样的曲线、超时、超过次数或难判都只停该项并保留原版和已出的候选；没有外部服务、自动购买或自动审美判断。
+原生脚部 `rehearsal / repair-start` 的正式连续授权默认记账（工作台显式传 `scope.durableLocalBudget:true`，旧命令省略此字段也不能绕过）。同一桌面按原工程位置、Project、镜头及抬跟标记保留最多三次本地派发；更换假设或重新打开不重置。先占用，再交原生试修；未得到结果仍计次。`durableBudget.consumed / known / limit` 区分已占用、已登记原生结果和本次授权上限。此模式仅支持逐项 `repair-derive`，不允许走旧的递归 `repair-batch`；其他手动模式原样保留。重开须从当前镜头重新授权，旧候选只按既有留存入口回看；无改善、反复等停止判定仍只限当次会话，不会冒充跨次结论。不自动采纳、不修脸、不调用外部服务。
+
+`repair-derive` 传 `setId/expectedRevision/attempt`；`attempt` 选择 `cause:"ground"|"alternate-support"`，并传 `heelLiftDeg/delayFrames`，可在校地面时附 `groundLocalYOffset`。有支撑面时用其自身 Y 轴单位（随父级旋转、缩放或翻转），无支撑面时用舞台 Y 单位；不是屏幕或缩放后的像素。它只生成候选，不改共享地面标记；已登记的正式连续事项请逐项调用 `repair-derive`；旧 `repair-batch` 不能派发这些事项。先成功打开同一候选、同一版本及修订的正式原速预览，再用 `repair-review` 记导演判断 `improved/no-gain/worse/uncertain`。无改进、往返同样的曲线、超时、超过次数或难判都只停该项并保留原版和已出的候选；没有外部服务、自动购买或自动审美判断。
 
 采纳仍用正式 `rehearsal.confirm`，已审阅改善且档位至少是 `local` 才能传 `repairApproval:true`；需要共享影响授权时仍要明确 `authorizeSharedImpact:true`。正式留存、素材核对和选择撤回沿用原流程（工作台「采纳记录」或相应 `director.review` 回执）；较差版本可在保存重开后单独撤回，未采纳留存重开只供回看，不继承旧授权。
 

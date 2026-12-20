@@ -14,7 +14,15 @@ export const RepairScopeSchema = z.strictObject({
   maxAttempts: z.int().min(1).max(8), maxElapsedMs: z.int().min(1).max(3_600_000),
   // This capability cannot authorize any paid or remote call.
   maxCostMinor: z.literal(0),
-});
+  durableLocalBudget: z.literal(true).optional(),
+}).refine(scope => !scope.durableLocalBudget || scope.tier === 'continuous',
+  'Durable attempt accounting applies only to explicitly authorized continuous repair.');
+const BudgetCounts = { consumed: z.int().min(0).max(3), known: z.int().min(0).max(3), limit: z.int().min(1).max(3) };
+export const MainRepairBudgetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('start'), ...BudgetCounts }),
+  z.strictObject({ kind: z.literal('reserved'), setId: z.uuid(), ...BudgetCounts }),
+]);
+export type MainRepairBudget = z.infer<typeof MainRepairBudgetSchema>;
 export type RepairScope = z.infer<typeof RepairScopeSchema>;
 export const RepairVerdictSchema = z.enum(['improved', 'no-gain', 'worse', 'uncertain']);
 export const RepairAttemptSchema = z.strictObject({

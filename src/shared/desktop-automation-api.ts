@@ -1,4 +1,5 @@
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
+import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
@@ -1764,6 +1765,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   rehearsalDraft: RehearsalDraftSchema.optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
   rehearsalConfirmationId: z.uuid().optional(),
+  mainRepairBudget: MainRepairBudgetSchema.optional(),
 }).strict();
 
 // Read-only, same authenticated Project instance as the formal CLI feedback.

@@ -12,6 +12,8 @@ import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
 import { RehearsalAdoptionProofSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { createRepairBudgetStore } from './desktop-automation-repair-budget';
+import type { MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
@@ -349,6 +351,9 @@ export async function startDesktopAutomation(options: {
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
+  const repairBudget = createRepairBudgetStore(options.userData);
+  const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
+    limit: number; revision: number; instanceId: number }>();
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
@@ -2468,6 +2473,81 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal') {
+        const action = command.action;
+        const starting = action.kind === 'repair-start' && action.scope.tier === 'continuous' ? action : undefined;
+        const deriving = action.kind === 'repair-derive' && trackedRepairs.get(action.setId) ? action : undefined;
+        const tracked = deriving && trackedRepairs.get(deriving.setId);
+        if (starting || deriving && tracked) {
+          if (deriving && tracked && (deriving.expectedRevision !== tracked.revision || command.session.instanceId !== tracked.instanceId)) {
+            reply(failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。'));
+            return;
+          }
+          if (command.session.sessionId !== sessionId) {
+            reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+            return;
+          }
+          const expectedRevision = (starting ?? deriving)!.expectedRevision;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            const bound = { root: scope.root, projectId: command.session.projectId };
+            void (async () => {
+              if (socket.destroyed) return;
+              if (starting) {
+                const { shotId, markerId, maxAttempts } = starting.scope;
+                const directory = await repairBudget.locate({ ...bound, shotId, markerId });
+                const status = await repairBudget.read(directory);
+                const limit = Math.min(3, maxAttempts);
+                // Continuous is the agent-driven scope. Older callers that omit
+                // the flag must not opt out of accounting for the same suspicion.
+                const trackedStart = { ...command, action: { ...starting,
+                  scope: { ...starting.scope, durableLocalBudget: true as const } } };
+                dispatch(readyWindow, trackedStart, undefined, result => {
+                  if (result.ok && result.data.status === 'repair-ready' && typeof result.data.setId === 'string') {
+                    const original = z.object({ shotId: z.uuid(), markerId: z.uuid() }).safeParse(result.data.source);
+                    if (!original.success || original.data.shotId !== shotId || original.data.markerId !== markerId ||
+                        result.data.revision !== starting.expectedRevision)
+                      return failure('REVISION_CONFLICT', '未核对到原脚部试修范围。');
+                    trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit,
+                      revision: starting.expectedRevision, instanceId: command.session.instanceId });
+                    if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
+                  }
+                  return result;
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { kind: 'start', ...status, limit });
+                return;
+              }
+              if (!deriving || !tracked) return;
+              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId });
+              if (directory !== tracked.directory) {
+                reply(failure('REVISION_CONFLICT', '同一疑点的工程位置已变，请重新授权。'));
+                return;
+              }
+              const reservation = await repairBudget.reserve(directory, tracked.limit);
+              if (!reservation) {
+                const status = await repairBudget.read(directory);
+                reply({ ok: true, data: { status: 'repair-stopped', reason: 'attempt-cap', attempts: status.consumed,
+                  durableBudget: { ...status, limit: tracked.limit } } });
+                return;
+              }
+              // The Renderer still checks the original revision and its exact
+              // set before work. A lost dispatch/result never frees the slot.
+              if (socket.destroyed) return;
+              dispatch(readyWindow, command, undefined, async result => {
+                if (!result.ok) return result;
+                const outcome = result.data.status === 'repair-candidate' ? 'candidate'
+                  : result.data.status === 'repair-no-candidate' ? 'no-candidate'
+                  : result.data.status === 'repair-stopped' ? 'stopped' : undefined;
+                const status = outcome ? await repairBudget.settle(directory, reservation, outcome).catch(() => reservation.budget)
+                  : reservation.budget;
+                return { ...result, data: { ...result.data, attempts: status.consumed,
+                  durableBudget: { ...status, limit: tracked.limit } } };
+              }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+              { kind: 'reserved', setId: deriving.setId, ...reservation.budget, limit: tracked.limit });
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法核对本地试修记录；未继续试修。')));
+          });
+          return;
+        }
+      }
       if (command.name === 'rehearsal' && command.action.kind === 'observe') {
         const action = command.action;
         const requestRehearsal = options.frameObservation?.requestRehearsal;
@@ -2796,7 +2876,7 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
@@ -2847,6 +2927,7 @@ export async function startDesktopAutomation(options: {
             ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
             ...(typeof rehearsalConfirmation === 'string' ? { rehearsalConfirmationId: rehearsalConfirmation } : {}),
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
+            ...(mainRepairBudget ? { mainRepairBudget } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

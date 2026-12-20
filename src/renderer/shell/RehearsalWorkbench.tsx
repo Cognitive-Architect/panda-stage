@@ -377,7 +377,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       const additions = data.flatMap(row => row.status === 'repair-candidate' ? [row.candidate as Candidate] : []);
       showCandidates(setId, previous => [...previous, ...additions]);
       const status = data.at(-1);
-      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' });
+      setRepair({ ...repair, attempts: Number(status?.attempts ?? repair.attempts), stopped: status?.status === 'repair-stopped' && status.reason !== 'attempt-cap' });
       if (status?.status === 'repair-stopped') setNotice('本处停止：' + String(status.reason) + '。已有候选与未查范围保留。');
       else if (typeof status?.message === 'string') setNotice(status.message);
     })();
@@ -511,20 +511,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} startRepair={(scope, operation) => handle(async run => {
         const opened = await run({ kind: 'repair-start', expectedRevision: revision, scope });
         showCandidates(String(opened.setId), opened.candidates as Candidate[]);
-        setRepair({ scope, motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames }, attempts: 0 });
+        setRepair({ scope, motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames }, attempts: Number(opened.attempts ?? 0) });
         if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />
     {repair && <section aria-label="单次脚部复查">
       <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>
-      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修。未自动判断听感或观感，未查范围不计为通过。</p>
-      {!repair.stopped && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
+      <p>{repair.attempts}/{repair.scope.maxAttempts} 次本地试修{repair.scope.durableLocalBudget ? '已占用（结果未知仍计次）' : ''}。未自动判断听感或观感，未查范围不计为通过。</p>
+      {!repair.stopped && repair.attempts < repair.scope.maxAttempts && ['trial', 'local', 'continuous'].includes(repair.scope.tier) && <div className="rehearsal-workbench-row">
         <label>{repair.scope.ground ? '地面局部 Y 偏移' : '舞台 Y 偏移'} <input type="number" min={-32} max={32} value={groundLocalYOffset}
           onChange={event => setGroundLocalYOffset(Number(event.target.value))} /></label>
         <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
           onClick={() => handle(run => deriveRepairs(run, ['ground']))}>试校地面</Button>
         {repair.scope.alternate && <Button variant="secondary" disabled={pending}
           onClick={() => handle(run => deriveRepairs(run, ['alternate-support']))}>试换支点</Button>}
-        {repair.scope.alternate && repair.scope.tier === 'continuous' && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
+        {repair.scope.alternate && repair.scope.tier === 'continuous' && !repair.scope.durableLocalBudget && <Button variant="secondary" disabled={pending || Math.abs(groundLocalYOffset) > 32}
           onClick={() => handle(run => deriveRepairs(run, ['ground', 'alternate-support']))}>同时试修两种原因</Button>}
       </div>}
     </section>}
