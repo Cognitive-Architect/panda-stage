@@ -42,6 +42,7 @@ import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
+import { EditorialCueRetimeBatchSchema } from '../domain/models/editorialCueRetimeBatch';
 import { EffectDriverSchema, EffectRetimeAudioPolicySchema, FootContactEditSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
@@ -1043,6 +1044,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape }),
   z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
+  z.strictObject({ name: z.literal('editorial.cue-retime-batch.plan'), ...Scene, expectedRevision: TimeMsSchema,
+    input: EditorialCueRetimeBatchSchema, preview: z.enum(['original', 'candidate']).optional() }),
+  z.strictObject({ name: z.literal('editorial.cue-retime-batch.apply'), ...Scene, expectedRevision: TimeMsSchema,
+    input: EditorialCueRetimeBatchSchema }),
   z.strictObject({ name: z.literal('effects.retime.plan'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,

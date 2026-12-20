@@ -1,5 +1,5 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
-import { planEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
+import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
@@ -1648,6 +1648,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'editorial.cue-retime-batch.plan' || command.name === 'editorial.cue-retime-batch.apply') {
+      const plan = planEditorialCueRetimeBatch(current.project, command.input);
+      const ready = plan.receipt.status === 'ready';
+      if (command.name === 'editorial.cue-retime-batch.apply' && ready)
+        editorProjectStore.editProject(() => plan.project, '一次采纳整段接点改时');
+      const mode = command.name === 'editorial.cue-retime-batch.plan' ? command.preview : undefined;
+      const view = mode && (mode === 'original' || ready) ? editorialView(mode === 'original' ? current.project : plan.project, command.input.sequenceId) : undefined;
+      const first = view && editorialClock(view).spans[0];
+      const previewed = !!first && !!view && previewDraft(view, first.shot.id, 'project',
+        plan.receipt.status === 'ready' ? { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: Math.max(0, Math.min(...plan.receipt.steps.flatMap(step => [step.fromFrame, step.toFrame]))
+            * 1000 / plan.receipt.fps - 600) } : undefined);
+      // Planned Take IDs are transient; only adopted receipts identify saved Takes.
+      const receipt = plan.receipt.status === 'ready' && command.name === 'editorial.cue-retime-batch.plan'
+        ? { ...plan.receipt, takes: undefined } : plan.receipt;
+      return outcome(current.revision, { ...receipt, wouldChange: ready, ...(mode ? { previewed: previewed ? mode : false } : {}) });
     }
     if (command.name === 'editorial.cue-retime.plan' || command.name === 'editorial.cue-retime.apply') {
       const plan = planEditorialCueRetime(current.project, command);

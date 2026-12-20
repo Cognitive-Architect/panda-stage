@@ -1,8 +1,9 @@
 import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effectCue';
-import type { Project } from '../models/project';
+import { ProjectSchema, type Project } from '../models/project';
+import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch } from '../models/editorialCueRetimeBatch';
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
@@ -18,6 +19,7 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   const picked = span?.occurrence;
   const original = project.shots.find(row => row.id === picked?.shotId);
   if (!sequence || !span || !picked || !original) throw new Error('未找到指定出镜；不按源镜自动选择。');
+  if (picked.exchange?.gap) throw new Error('剪辑交换占位不含可改时的正式出镜；原版保留。');
   assertShotEditable(project, original.id);
   const existing = project.shotTakes?.find(row => row.shotId === original.id);
   if (picked.takeId && !existing?.takes.some(take => take.id === picked.takeId))
@@ -86,4 +88,106 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
     occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId } : row) });
   return { project: result, takeId, receipt: { ...native.receipt, sequenceId: sequence.id, occurrenceId: picked.id, shotId: original.id,
     fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null } };
+}
+
+type BatchPlanRow = ReturnType<typeof planEditorialCueRetime>['receipt'] & { fixedOmitted: number; followingOmitted: number };
+const MAX_BATCH_PREVIEW_FOLLOWERS = 24;
+type Sweep = { kind: 'event' | 'audio' | 'marker'; id: string; startFrame: number; endFrame: number };
+type BatchConflict = { step: number; occurrenceId: string; cueId: string;
+  kind: 'native' | 'protected-frame' | 'shared-change'; message: string;
+  sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
+const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
+
+function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): Sweep[] {
+  const time = (localMs: number) => editorialTimeForSource(span, localMs);
+  const ceiling = (timeMs: number) => exportFrameIndexAtOrAfter(timeMs, fps);
+  const timed = <T extends { id: string }>(kind: Sweep['kind'], before: readonly T[], updated: readonly T[],
+    limits: (row: T) => [number, number]) => {
+    const next = new Map(updated.map(row => [row.id, row]));
+    return before.flatMap(prior => {
+      const row = next.get(prior.id);
+      if (!row || stableReceiptJson(row) === stableReceiptJson(prior)) return [];
+      const [a, b] = limits(prior), [c, d] = limits(row);
+      const startMs = time(Math.min(a, c)), firstAtOrAfter = ceiling(startMs);
+      // A sound can enter between video samples: protect the entire frame
+      // interval it audibly touches, not only the next sampled picture.
+      const startFrame = exportFrameTimeMs(firstAtOrAfter, fps) > startMs ? firstAtOrAfter - 1 : firstAtOrAfter;
+      return [{ kind, id: row.id, startFrame, endFrame: Math.max(startFrame + 1, ceiling(time(Math.max(b, d)))) }];
+    });
+  };
+  return [
+    ...timed('event', span.shot.timelineEvents, after.shot.timelineEvents, row => [row.startMs, row.endMs]),
+    ...timed('audio', span.shot.audioClips, after.shot.audioClips, row => [row.startMs, row.endMs]),
+    ...timed('marker', span.shot.timelineMarkers ?? [], after.shot.timelineMarkers ?? [], row => [row.timeMs, row.timeMs + 1]),
+  ];
+}
+
+/** Rehearse explicit native moves in order, publish exactly one complete candidate, or keep the original. */
+export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueRetimeBatch) {
+  const input = EditorialCueRetimeBatchSchema.parse(raw);
+  const view = editorialView(project, input.sequenceId);
+  const durationMs = editorialClock(view).durationMs;
+  const totalFrames = exportFrameIndexAtOrAfter(durationMs, project.fps);
+  const protectedFrames = [...input.protectedFrames ?? []].sort((a, b) =>
+    protectionOrder.indexOf(a.reason) - protectionOrder.indexOf(b.reason) || a.startFrame - b.startFrame);
+  if (protectedFrames.some(range => range.endFrame > totalFrames))
+    throw new Error('导演声明的保护区超出作品帧范围，未改动。');
+  const touched = new Set<string>();
+  const createdTakes = new Set<string>();
+  const finalTakes = new Map<string, string>();
+  const priorTakes = new Map<string, string | null>();
+  const rows: BatchPlanRow[] = [];
+  let draft = project;
+  for (const [index, step] of input.steps.entries()) {
+    const at = { step: index + 1, occurrenceId: step.occurrenceId, cueId: step.cueId };
+    const blocked = (conflict: BatchConflict) => ({
+      project,
+      receipt: { status: 'blocked' as const, sequenceId: input.sequenceId, fps: project.fps,
+        declaredProtectedFrames: protectedFrames, checkedSteps: rows.length, conflict },
+    });
+    try {
+      const current = editorialClock(editorialView(draft, input.sequenceId)).spans
+        .find(row => row.occurrence?.id === step.occurrenceId);
+      const plan = planEditorialCueRetime(draft, { ...step, sequenceId: input.sequenceId });
+      const after = editorialClock(editorialView(plan.project, input.sequenceId)).spans
+        .find(row => row.occurrence?.id === step.occurrenceId);
+      if (!current || !after) throw new Error('该出镜已不可核对。');
+      if (stableReceiptJson(current.shot.dialogues) !== stableReceiptJson(after.shot.dialogues) ||
+          stableReceiptJson(current.shot.dialogueAnchors) !== stableReceiptJson(after.shot.dialogueAnchors))
+        throw new Error('正式对白或锚点会变化；未移动。');
+      const sweeps = retimeSweeps(current, after, project.fps);
+      if (!sweeps.length) throw new Error('未核对到正式接点内容的移动。');
+      for (const protectedFrame of protectedFrames) {
+        const sweep = sweeps.find(row => row.startFrame < protectedFrame.endFrame && protectedFrame.startFrame < row.endFrame);
+        if (sweep) return blocked({ ...at, kind: 'protected-frame', sweep, protectedFrame,
+          message: '移动会经过导演声明的保护区，原版和未采纳动作均保留。' });
+      }
+      for (const sweep of sweeps) {
+        const key = step.occurrenceId + ':' + sweep.kind + ':' + sweep.id;
+        if (touched.has(key)) return blocked({ ...at, kind: 'shared-change', sweep,
+          message: '两个接点会改同一段关联内容；未按顺序叠加。' });
+        touched.add(key);
+      }
+      if (!priorTakes.has(step.occurrenceId)) priorTakes.set(step.occurrenceId, plan.receipt.previousTakeId);
+      const { fixed, following, ...receipt } = plan.receipt;
+      rows.push({ ...receipt, previousTakeId: priorTakes.get(step.occurrenceId)!,
+        fixed: fixed.slice(0, MAX_BATCH_PREVIEW_FOLLOWERS), following: following.slice(0, MAX_BATCH_PREVIEW_FOLLOWERS),
+        fixedOmitted: Math.max(0, fixed.length - MAX_BATCH_PREVIEW_FOLLOWERS),
+        followingOmitted: Math.max(0, following.length - MAX_BATCH_PREVIEW_FOLLOWERS) });
+      draft = plan.project;
+      createdTakes.add(plan.takeId);
+      finalTakes.set(step.occurrenceId, plan.takeId);
+    } catch (error) {
+      return blocked({ ...at, kind: 'native', message: (error instanceof Error ? error.message : String(error)).slice(0, 600) });
+    }
+  }
+  // The native single-occurrence planner makes a Take for each step. Keep only
+  // the final candidate for each occurrence, plus every pre-existing Take.
+  const used = new Set(finalTakes.values());
+  const candidate = ProjectSchema.parse({ ...draft, shotTakes: draft.shotTakes?.map(set => ({
+    ...set, takes: set.takes.filter(take => !createdTakes.has(take.id) || used.has(take.id)),
+  })) });
+  return { project: candidate, receipt: { status: 'ready' as const, sequenceId: input.sequenceId, fps: project.fps,
+    declaredProtectedFrames: protectedFrames, checkedSteps: rows.length, steps: rows,
+    takes: [...finalTakes].map(([occurrenceId, takeId]) => ({ occurrenceId, takeId })) } };
 }
