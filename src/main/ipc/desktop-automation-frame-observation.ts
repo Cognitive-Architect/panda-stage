@@ -311,7 +311,7 @@ type Batch = {
   methodTrial?: true;
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
-  playback?: { owner: Job; path: string };
+  playback?: { owner: Job; path: string; audible: ReadonlyMap<string, Soundtrack> };
   frozenRequest?: string;
   sharedKey?: string;
   consumers?: Set<string>;
@@ -699,6 +699,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         ? [[frame.frameIndex, { frame, job }] as const] : []) ?? [];
     }) ?? []);
   };
+  const verifiedPlayback = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
+    const playback = batch.playback;
+    if (!playback || invalidateStaleContinuous(batch) || invalidateFlatReuse(batch)) return;
+    // The immutable HTML already points at these WAVs. Never hand it out
+    // again if the corresponding captured picture or sound lost its proof.
+    for (const [laneId, sound] of playback.audible) {
+      if (retained.get(laneId)?.size !== batch.continuousFrames?.length ||
+          !verifiedFrameReader(sound.owner)(sound.path)) return;
+    }
+    return verifiedFrameReader(playback.owner)(playback.path);
+  };
   const verifiedPrefix = (batch: Batch, retained: ReadonlyMap<string, ReturnType<typeof retainedContinuousFrames>>) => {
     const prefix = batch.prefixPlayback;
     if (!prefix || batch.cancelling || invalidateFlatReuse(batch) ||
@@ -792,6 +803,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       [row.id, retainedContinuousFrames(batch, row.id)] as const));
     const pictureRows = retainedAuditPicture(batch, retained);
     const prefix = verifiedPrefix(batch, retained);
+    const playback = verifiedPlayback(batch, retained);
     const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
       void _;
       return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence };
@@ -812,9 +824,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ...(batch.motionReuse && { flatMotionReuse: batch.motionReuse }),
     mode: batch.mode, ...(progress && { progress }),
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
-      playbackAvailable: Boolean(!batch.invalidated && !invalidateFlatReuse(batch) && batch.playback &&
-        verifiedFrameReader(batch.playback.owner)(batch.playback.path)),
-      ...(!gui && !batch.invalidated && batch.playback && { playbackPath: verifiedFrameReader(batch.playback.owner)(batch.playback.path) }),
+      playbackAvailable: Boolean(playback),
+      ...(!gui && playback && { playbackPath: playback }),
       ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
       ...(prefix?.audioUnavailable && { prefixAudioUnavailable: true }) }),
     ...(batch.sheet && !invalidateFlatReuse(batch) && { contactSheetPath: verifiedFrameReader(batch.sheet.owner)(batch.sheet.contactSheetPath),
@@ -839,7 +850,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             ...(frame && { path: frame.frame.path, shotTimeMs: frame.frame.shotTimeMs,
               width: frame.frame.width, height: frame.frame.height }), region: continuous.regions[offset] ?? null };
         });
-        const audioPath = !batch.invalidated && continuous.soundtrack && verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
+        const audioPath = !missing.length && continuous.soundtrack &&
+          verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
+        const audioError = continuous.audioError ?? (continuous.soundtrack && !audioPath
+          ? missing.length ? '本版画格不齐，完整同期声不可试听。' : '本版同期声已失效，只能静音查看。'
+          : undefined);
         const followFallbackFrames = batch.methodTrial && batch.status !== 'running'
           ? frames.filter(frame => frame.path && !frame.region).map(frame => frame.frameIndex) : undefined;
         const alignment = batch.alignment && continuous.contacts && (() => {
@@ -856,7 +871,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...(!gui && { frames }), ...(followFallbackFrames && { followFallbackFrames }), missing, totalFrames: frames.length, completedFrames: available.size,
           ...(continuous.borrowedFrames && { reusedFrames: [...available].filter(([index, { job }]) =>
             continuous.borrowedFrames?.get(index) === job).length }),
-          ...(!gui && audioPath && { audioPath }), ...(continuous.audioError && { audioError: continuous.audioError }),
+          ...(!gui && audioPath && { audioPath }), ...(audioError && { audioError }),
           ...(error && { error: gui ? '本版未能取全，请查看缺帧范围。' : error }), status: batch.status === 'running' ? 'running'
             : !missing.length ? 'completed' : batch.cancelling ? 'cancelled' : available.size ? 'partial' : 'failed' };
       }
@@ -1826,15 +1841,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               const audioOwners = continuous.jobs.filter(job => job.owned && job.status === 'completed');
               const owner = audioOwners.find(job => !batch.borrowedJobs?.has(job)) ?? audioOwners[0];
               const initial = stage === 'prefix';
-              const previewFrames = initial ? frameIndexes!.slice(0, MAX_OBSERVATION_SAMPLES) : undefined;
-              const prefixCaptures = previewFrames && retainedContinuousFrames(batch, variant.id);
-              const hasPrefix = !previewFrames || previewFrames.every(frame => prefixCaptures?.has(frame));
-              if (owner && hasPrefix && (initial || !continuous.soundtrack) && !batch.cancelling) {
+              const audibleFrames = initial ? frameIndexes!.slice(0, MAX_OBSERVATION_SAMPLES) : frameIndexes!;
+              if (owner && (initial || !continuous.soundtrack) && !batch.cancelling) {
                 try {
                   // Bound audio on disk, not just with the player's RAF. A
                   // backgrounded window must not play into unrendered frames.
-                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, target,
-                    times[0]!, (previewFrames ?? frameIndexes!).at(-1)!, batch, initial);
+                  const mix = continuousSoundtrack(preview, target, times[0]!, audibleFrames.at(-1)!);
+                  if (!mix) continue;
+                  const retained = retainedContinuousFrames(batch, variant.id);
+                  if (audibleFrames.some(frame => !retained.has(frame))) {
+                    const message = '本版画格不齐，完整同期声不可试听。';
+                    if (initial) continuous.prefixAudioError = message;
+                    else continuous.audioError = message;
+                    continue;
+                  }
+                  const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, mix, batch, initial);
                   if (soundtrack) {
                     if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
                     else continuous.soundtrack = { owner, path: soundtrack };
@@ -1965,7 +1986,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               })) : [],
             })), (file, identity) => { owned.files.set(file, identity); },
               batch.borrowedJobs?.has(owner) ? batch.id : undefined, referenceLane);
-            if (!batch.cancelling && !invalidateFlatReuse(batch)) batch.playback = { owner, path: playbackPath };
+            if (!batch.cancelling && !invalidateFlatReuse(batch)) {
+              const audible = new Map(rows.flatMap(row => {
+                const soundtrack = batch.continuousRows!.get(row.id)?.soundtrack;
+                return 'audioPath' in row && row.audioPath && soundtrack ? [[row.id, soundtrack] as const] : [];
+              }));
+              batch.playback = { owner, path: playbackPath, audible };
+            }
           }
         }
       } catch (error) {
@@ -2045,11 +2072,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (selectExportAudioGroups(audition, range).some(group => group.clips.length)) return { audition, scope };
     }
 
-    async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project, target: Shot,
-      startTimeMs: number, endFrame: number, currentBatch: Batch, initial: boolean): Promise<string | undefined> {
-      const mix = continuousSoundtrack(project, target, startTimeMs, endFrame);
-      if (!mix) return;
-      const { audition, scope } = mix;
+    async function prepareContinuousSoundtrack(owner: Job, baseline: Snapshot, project: Project,
+      { audition, scope }: NonNullable<ReturnType<typeof continuousSoundtrack>>, currentBatch: Batch, initial: boolean): Promise<string | undefined> {
       if (!exporter.renderObservationSoundtrack || !owner.owned) throw new Error('No rehearsal soundtrack adapter.');
       const store = makePreparation(budget, currentBatch.frozenMedia, { root: projectRoot, baseline, project: audition });
       const controller = new AbortController();
@@ -2232,7 +2256,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const auditedLanes = batch.audit ? lanes.flatMap(lane => {
         const track = batch.continuousRows?.get(lane.id)?.soundtrack;
         const audit = auditContinuousLane(batch, lane.id, lane.frames,
-          Boolean(!batch.invalidated && track && verifiedFrameReader(track.owner)(track.path)));
+          Boolean(lane.frames.size === frames.length && !batch.invalidated && track && verifiedFrameReader(track.owner)(track.path)));
         if (!audit) return [];
         const findings = audit.findings.slice(0, findingsPerLane).map(finding => ({
           ...finding, retainedFrame: lane.frames.has(finding.frame),
@@ -2472,10 +2496,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (action === 'open') {
         if (consumer?.cancelled) return fail('NOT_FOUND', '此观察已取消，请重新观察。');
-        const playbackPath = !invalidateStaleContinuous(batch) && !invalidateFlatReuse(batch) &&
-          batch.playback && verifiedFrameReader(batch.playback.owner)(batch.playback.path);
-        if (playbackPath) return ok({ playbackPath });
         const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
+        const playbackPath = verifiedPlayback(batch, retained);
+        if (playbackPath) return ok({ playbackPath });
         const prefix = verifiedPrefix(batch, retained);
         return prefix?.file ? ok({ playbackPath: prefix.file, ...(prefix.audioUnavailable && { prefixAudioUnavailable: true }) })
           : fail('NOT_FOUND', prefix?.audioUnavailable ? '开头同期声已失效，静音预览不可用。' : '对照播放已不可用，请重新观察。');

@@ -883,6 +883,32 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       candidateId: candidateIds[1], expectedRevision: revision, directorNote: '落地',
       observeAfter: { jobId: afterId, shotId: IDS.shot, samples: { kind: 'frames' as const, frameIndexes: [18] }, delivery: 'geometry' as const },
     };
+    if (testAudio) {
+      // A hole must not publish unbounded audio for a partial lane. An
+      // independent lane with all its pictures still offers its real WAV.
+      const gap = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 2),
+        continuous: { startFrame: 20, endFrame: 25 } };
+      dropFirstChunkFrame = true;
+      expect((await run('rehearsal', { session, action: gap })).ok).toBe(true);
+      await observation.whenSettled(gap.jobId);
+      const result = (await run('job.status', { jobId: gap.jobId })).data;
+      expect(result).toMatchObject({ status: 'partial', playbackAvailable: true });
+      expect(result.candidates[0]).toMatchObject({ missing: [{ startFrame: 23, endFrame: 23 }],
+        audioError: '本版画格不齐，完整同期声不可试听。' });
+      expect(result.candidates[0]).not.toHaveProperty('audioPath');
+      expect((await sound.probeAudioFile(result.candidates[1].audioPath)).durationSeconds).toBeCloseTo(6 / project.fps, 2);
+      const page = await readFile(result.playbackPath, 'utf8');
+      expect(page.match(/"audioSrc":"[^"]+\.wav"/gu)).toHaveLength(1);
+      expect(page).toContain('"audioSrc":null');
+      // A previously emitted page is immutable. Reopening it must fail when
+      // its audible lane no longer owns one of the pictures it depends on.
+      await unlink(result.candidates[1].frames[4].path);
+      const invalidated = (await run('job.status', { jobId: gap.jobId })).data;
+      expect(invalidated.playbackAvailable).toBe(false);
+      expect(invalidated).not.toHaveProperty('playbackPath');
+      expect(invalidated.candidates[1]).not.toHaveProperty('audioPath');
+      expect(observation.controls(gap.jobId, root, session, revision, 'open')).toMatchObject({ ok: false });
+    }
     let confirmation = (await run('rehearsal', { session, action: confirmAction })).data;
     if (confirmation.status === 'retention-incomplete') {
       // This observation fixture may simulate source reads instead of
