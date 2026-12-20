@@ -13,7 +13,8 @@ import { LayerService } from '../../src/domain/services/LayerService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { resolveLayerParentBindingAtTime } from '../../src/domain/layer-parent-space';
-import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { exportFrameTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -146,7 +147,7 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     ], false);
     const reusedSource = ProjectSchema.parse({ ...authoredReach, editorialSequences: [{ ...authoredReach.editorialSequences![0],
       occurrences: [...frames, { ...frames[0], id: repeated }] }] });
-    const runCompare = (project: Project, preview?: 'original' | 'proposal', expectedOffset = 0) => {
+    const runCompare = (project: Project, preview?: 'original' | 'proposal', expectedOffset = 0, pickupFrame = 17) => {
       editor.open(root, project);
       const before = editor.getSnapshot()!;
       const sessionId = randomUUID();
@@ -155,7 +156,7 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
         appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
         command: { name: 'editorial.sequence', session: { projectId: project.id, sessionId, instanceId: editor.getProjectInstanceId() },
           action: { kind: 'pickup.compare', expectedRevision: before.revision + expectedOffset,
-            input: { ...input, pickupFrame: 17 }, preview } },
+            input: { ...input, pickupFrame }, preview } },
       }), show);
       expect(editor.getSnapshot()).toBe(before);
       expect(editor.history.getSnapshot().undoCount).toBe(0);
@@ -202,6 +203,34 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
       expect(blocked.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
       expect(blocked.show).not.toHaveBeenCalled();
     }
+    // A native endpoint still exists at 1000 ms, but the preceding frame
+    // is the last delivered picture from the outgoing occurrence.
+    const latePickupFrame = 23;
+    const latePickup = frameTimeMs(latePickupFrame);
+    const lateLift = frameTimeMs(24);
+    const leftHandAtGround = { x: actor.x + ground.x - startWrist.x, y: actor.y + ground.y - startWrist.y };
+    const lateReach = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
+      { timeMs: frameTimeMs(22), point: { x: actor.x, y: actor.y } },
+      { timeMs: latePickup, point: leftHandAtGround },
+      { timeMs: lateLift, point: { x: actor.x, y: actor.y } },
+    ], false);
+    const lateAuthored = layers.setParentKey(lateReach, left.id, prop.id, latePickup, actor.id, target);
+    const directCut = { ...lateAuthored, activeEditorialSequenceId: sequenceId };
+    expect(mapProjectTime(directCut, exportFrameTimeMs(23))).toMatchObject({ occurrenceId: outgoingOccurrenceId, shotLocalTimeMs: 958 });
+    expect(mapProjectTime(directCut, exportFrameTimeMs(24))).toMatchObject({ occurrenceId: incomingOccurrenceId, shotLocalTimeMs: 0 });
+    expect(run(lateAuthored)).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
+    const beyondCut = runCompare(lateReach, 'proposal', 0, latePickupFrame);
+    expect(beyondCut.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
+    expect(beyondCut.show).not.toHaveBeenCalled();
+    const spedUp = ProjectSchema.parse({ ...lateAuthored, editorialSequences: [
+      { ...lateAuthored.editorialSequences![0], occurrences: [{ ...frames[0], rate: 2 }, frames[1]] },
+    ] });
+    expect(run(spedUp)).toMatchObject({ ok: true, data: { status: 'candidate-only', reason: expect.stringContaining('变速') } });
+    const retimed = runCompare(spedUp, 'proposal', 0, latePickupFrame);
+    expect(retimed.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
+    expect(retimed.show).not.toHaveBeenCalled();
+
+    expect(trial.result).toMatchObject({ ok: true, data: { heldUntilFrame: 23, outgoingLastSourceMs: 958 } });
     const previouslyPicked = runCompare(already, 'proposal');
     expect(previouslyPicked.result).toMatchObject({ ok: true, data: { status: 'already-authored' } });
     expect(previouslyPicked.show).not.toHaveBeenCalled();

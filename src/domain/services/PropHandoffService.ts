@@ -543,19 +543,20 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
 
 /** Add only native grip ownership to an existing flight; never pull either hand or prop into place. */
 export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch) {
-  return planNativeAlignedGrip(project, shotId, raw, false);
+  return planNativeAlignedGrip(project, shotId, raw);
 }
 
 /** Candidate-only tail hold for a previously authored reach after a proved landing. */
-export function planAuthoredPropTailHold(project: Project, shotId: string, raw: Omit<AuthoredPropCatch, 'releaseFrame'>) {
+export function planAuthoredPropTailHold(project: Project, shotId: string, raw: Omit<AuthoredPropCatch, 'releaseFrame'>, lastVisibleSourceMs: number) {
   const shot = project.shots.find(row => row.id === shotId);
-  if (!shot) throw new Error('未找到指定落地镜头。');
-  const finalFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs, project.fps), project.fps);
-  return planNativeAlignedGrip(project, shotId, { ...raw, releaseFrame: finalFrame }, true);
+  if (!shot || lastVisibleSourceMs >= shot.durationMs) throw new Error('未找到指定落地镜头的有效末帧。');
+  const finalFrame = frameIndexForTimeMs(lastValidFrameTime(lastVisibleSourceMs, project.fps), project.fps);
+  return planNativeAlignedGrip(project, shotId, { ...raw, releaseFrame: finalFrame }, lastVisibleSourceMs);
 }
 
-function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPropCatch, holdThroughTail: boolean) {
+function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPropCatch, lastVisibleSourceMs?: number) {
   const input = AuthoredPropCatchSchema.parse(raw);
+  const holdThroughTail = lastVisibleSourceMs !== undefined;
   assertShotEditable(project, shotId);
   const shot = project.shots.find(row => row.id === shotId);
   const prop = shot?.layers.find(row => row.id === input.propId);
@@ -608,7 +609,7 @@ function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPr
   const times = new Set<number>();
   const verificationEnd = holdThroughTail ? shot.durationMs : releaseMs;
   const within = (time: number) => { if (time >= startMs && time < verificationEnd) times.add(time); };
-  if (holdThroughTail) { within(releaseMs); within(verificationEnd - 1); }
+  if (lastVisibleSourceMs !== undefined) { within(releaseMs); within(lastVisibleSourceMs); within(verificationEnd - 1); }
   const edge = (time: number) => { within(time - 1); within(time); within(time + 1); };
   for (let frame = input.frame; frame < input.releaseFrame; frame++) {
     const frameMs = frameTimeMs(frame);

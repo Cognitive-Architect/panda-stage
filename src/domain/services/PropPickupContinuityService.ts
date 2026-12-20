@@ -7,9 +7,11 @@ import { ProjectSchema, type Project } from '../models/project';
 import { PropPickupComparisonSchema, type PropPickupComparison, type PropPickupContinuity } from '../models/propPickupContinuity';
 import type { Shot } from '../models/shot';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { mapProjectTime } from '../selectors/projectTime';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime,
+  resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { planAuthoredPropTailHold } from './PropHandoffService';
 import { shotTakeOverrides } from './RehearsalChanges';
@@ -23,10 +25,11 @@ const visible = (row: ReturnType<typeof evaluateShotAtTime>['layers'][number] | 
   row?.visible && row.opacity > 0.01 && !row.control && !row.parentSpaceUnavailable &&
   !row.parentAttachmentFallback && row.effectiveCameraSpace !== 'screen' ? row : undefined;
 
-function sample(project: Project, shot: Shot, timeMs: number) {
-  return projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project)).layers;
+function sample(project: Project, shot: Shot, timeMs: number, outputFrame = false) {
+  const options = outputFrame ? { graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) } : undefined;
+  return projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project, options)).layers;
 }
-function heldHand(project: Project, shot: Shot, prop: Layer, input: Hand, timeMs: number) {
+function heldHand(project: Project, shot: Shot, prop: Layer, input: Hand, timeMs: number, outputFrame = false) {
   const actor = shot.layers.find(layer => layer.id === input.actorLayerId);
   const characterId = actor?.source.kind === 'character' && actor.source.characterId;
   const character = project.characters.find(row => row.id === characterId);
@@ -36,7 +39,7 @@ function heldHand(project: Project, shot: Shot, prop: Layer, input: Hand, timeMs
   const binding = resolveLayerParentBindingAtTime(prop, timeMs);
   if (!hand?.partId || binding.parentLayerId !== actor.id || binding.parentAttachment?.target.kind !== 'character-part' ||
     binding.parentAttachment.target.partId !== hand.partId) return;
-  const scene = sample(project, shot, timeMs);
+  const scene = sample(project, shot, timeMs, outputFrame);
   const object = visible(scene.find(row => row.id === prop.id)), body = visible(scene.find(row => row.id === actor.id));
   const nativeBone = body?.characterBonePose?.find(bone => bone.boneId === hand.id)?.world;
   if (!object || !body || !nativeBone || !sameDepth(object.effectiveDepth, body.effectiveDepth)) return;
@@ -50,7 +53,8 @@ function heldHand(project: Project, shot: Shot, prop: Layer, input: Hand, timeMs
 /** Read only: this proves a grounded/held continuity gap, not a motion solve
  * or an inference about the original actor's intention. */
 export function inspectPropPickupContinuity(project: Project, input: PropPickupContinuity) {
-  const clock = editorialClock(editorialView(project, input.sequenceId));
+  const view = editorialView(project, input.sequenceId);
+  const clock = editorialClock(view);
   const left = clock.spans.find(row => row.occurrence?.id === input.outgoingOccurrenceId);
   const right = left && clock.spans[left.index + 1];
   if (!left || !right || right.occurrence?.id !== input.incomingOccurrenceId || left.shot.id === right.shot.id) {
@@ -89,9 +93,22 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   const outcome = { sourceId: input.sourceId, label: input.outcomeLabel, version: source?.adaptation?.version,
     outcome: 'miss' as const, basis: 'authored-outcome-only' as const };
   const frameAt = (frame: number) => frameTimeMs(frame, project.fps);
-  const last = lastValidFrameTime(left.shot.durationMs, project.fps);
+  // The cut belongs to the next occurrence. A legal authoring key at the
+  // outgoing Shot's own duration can still be absent from its delivered frames.
+  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, project.fps);
+  const outgoingTime = exportFrameTimeMs(incomingFrame - 1, project.fps);
+  const incomingTime = exportFrameTimeMs(incomingFrame, project.fps);
+  const lastOutgoing = mapProjectTime(view, outgoingTime);
+  const firstIncoming = mapProjectTime(view, incomingTime);
+  if (outgoingTime < left.startMs || incomingTime >= right.endMs ||
+    lastOutgoing.occurrenceId !== input.outgoingOccurrenceId || firstIncoming.occurrenceId !== input.incomingOccurrenceId ||
+    lastOutgoing.transition || firstIncoming.transition) {
+    return candidate('切点两侧没有可分别核对的前镜末帧和后镜首帧。');
+  }
+  const last = lastOutgoing.shotLocalTimeMs;
+  const first = firstIncoming.shotLocalTimeMs;
   const landingMs = frameAt(input.landingFrame);
-  const endFrame = frameIndexForTimeMs(last, project.fps);
+  const endFrame = frameIndexForTimeMs(lastValidFrameTime(last, project.fps), project.fps);
   if (endFrame - input.landingFrame < 1 || endFrame - input.landingFrame > 24) {
     return candidate('只核对切镜前 2–25 帧内、已指定的落地与后续动作。');
   }
@@ -102,8 +119,8 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
     layer.source.kind === 'asset' && layer.source.assetId === asset.id).map(layer => layer.id));
   const outgoingCopies = originalCopies(left.shot);
   const incomingCopies = originalCopies(right.shot);
-  const groundAt = (timeMs: number) => {
-    const at = sample(project, left.shot, timeMs);
+  const groundAt = (timeMs: number, outputFrame = false) => {
+    const at = sample(project, left.shot, timeMs, outputFrame);
     const prop = visible(at.find(row => row.id === before.id)), surface = visible(at.find(row => row.id === groundLayer.id));
     if (!prop || !surface || at.filter(row => outgoingCopies.has(row.id) && visible(row)).length !== 1 ||
       !sameDepth(prop.effectiveDepth, surface.effectiveDepth)) return;
@@ -129,19 +146,19 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   }
   const evidence = { assetBasis: 'same-registered-project-asset' as const, assetBytesVerified: false,
     poseBasis: 'native-model-samples' as const, approach: [approach[0], approach[1]] };
-  if (sample(project, right.shot, 0).filter(row => incomingCopies.has(row.id) && visible(row)).length !== 1) {
+  if (sample(project, right.shot, first, true).filter(row => incomingCopies.has(row.id) && visible(row)).length !== 1) {
     return candidate('下一镜开头有遮挡失效或多个同素材的可见实例。');
   }
-  const incomingHeld = heldHand(project, right.shot, after, input.incomingHand, 0);
+  const incomingHeld = heldHand(project, right.shot, after, input.incomingHand, first, true);
   if (!incomingHeld) return candidate('下一镜开头没有核到指定真手骨与握点的正式持有。');
-  const parentChanges = (before.parentKeys ?? []).filter(key => key.timeMs > landingMs && key.timeMs <= last && key.parentLayerId);
+  const parentChanges = (before.parentKeys ?? []).filter(key => key.timeMs > landingMs && key.timeMs <= left.sourceOutMs && key.parentLayerId);
   if (parentChanges.length) {
     const joined = parentChanges[0]!;
     const fromGround = groundAt(joined.timeMs - 1);
     const startHeld = input.outgoingHand && heldHand(project, left.shot, before, input.outgoingHand, joined.timeMs);
-    const endHeld = input.outgoingHand && heldHand(project, left.shot, before, input.outgoingHand, last);
-    const atEnd = groundAt(last);
-    if (parentChanges.length !== 1 || resolveLayerParentBindingAtTime(before, joined.timeMs - 1).parentLayerId ||
+    const endHeld = input.outgoingHand && heldHand(project, left.shot, before, input.outgoingHand, last, true);
+    const atEnd = groundAt(last, true);
+    if (joined.timeMs > last || parentChanges.length !== 1 || resolveLayerParentBindingAtTime(before, joined.timeMs - 1).parentLayerId ||
       !startHeld || !endHeld || startHeld.characterId !== incomingHeld.characterId || !fromGround || !atEnd ||
       distance(fromGround.point, fromGround.ground) > tolerance || distance(atEnd.point, atEnd.ground) <= tolerance) {
       return candidate('落地后已有归属键或动作，不能重复补拍；请先核对现有过渡。');
@@ -175,13 +192,14 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   }
   if (times.size > 128) return candidate('落地至切镜间的关键边界过密；保留现有动作。');
   for (const timeMs of times) {
-    const at = groundAt(timeMs);
+    const at = groundAt(timeMs, timeMs === last);
     if (!at || resolveLayerParentBindingAtTime(before, timeMs).parentLayerId ||
       distance(at.point, at.ground) > tolerance || distance(at.point, landing.point) > tolerance) {
       return candidate('落地至切镜的实际状态在变化，不能断定缺少捡起。');
     }
   }
   return { status: 'missing-pickup' as const, ...detail, outcome, assetId: asset.id, landingMs, incomingHeld, evidence,
+    outgoingLastSourceMs: last,
     suggestedOrder: ['保留漏接与落地', '再补捡起', '转身及视线过渡需另外试演'] };
 }
 
@@ -210,7 +228,7 @@ export function planPropPickupComparison(project: Project, raw: PropPickupCompar
     hold = planAuthoredPropTailHold(project, outgoing.id, {
       propId: input.outgoingPropId, receiverId: actor.id, handId: input.outgoingHand.handBoneId,
       markId: input.outgoingHand.gripMarkId, frame: input.pickupFrame,
-    });
+    }, proof.outgoingLastSourceMs);
   } catch (error) {
     return blocked(error instanceof Error ? '已有原生拾取姿势尚不可用：' + error.message : '已有原生拾取姿势尚不可用。');
   }
