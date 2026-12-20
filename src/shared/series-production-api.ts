@@ -1,3 +1,4 @@
+import { SeriesQuotaPolicySchema, SeriesQuotaBatchActionSchema, SeriesQuotaReceiptSchema } from './series-quota-api';
 import { z } from 'zod';
 import { SeriesEpisodeOptionsSchema } from '../domain/models/seriesTemplate';
 import { DirectorCameraModeSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
@@ -75,7 +76,7 @@ const SubmissionBrief = SeriesProductionBriefSchema.partial({ freedom: true, del
 export const SeriesBatchSubmissionSchema = z.strictObject({
   batchId: z.uuid(), parentDirectory: Location, templateRoot: Location,
   brief: SubmissionBrief.optional(),
-  presetId: z.uuid().optional(),
+  presetId: z.uuid().optional(), quotaPolicy: SeriesQuotaPolicySchema.optional(),
   episodes: z.array(SeriesEpisodeProductionInputSchema).min(1).max(12)
     .refine(rows => new Set(rows.map(row => row.episode.episodeId)).size === rows.length &&
       new Set(rows.map(row => row.name.toLocaleLowerCase())).size === rows.length &&
@@ -97,6 +98,7 @@ const SeriesPropFillReceiptSchema = z.strictObject({
 });
 export type SeriesPropFillReceipt = z.infer<typeof SeriesPropFillReceiptSchema>;
 export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
+  SeriesQuotaBatchActionSchema,
   z.strictObject({ kind: z.literal('plan'), value: SeriesBatchSubmissionSchema.safeExtend({
     brief: SubmissionBrief,
   }) }),
@@ -164,7 +166,7 @@ const SeriesContinuePreview = z.strictObject({ episodeId: z.uuid(), savedAt: z.s
   hasConflicts: z.boolean(), changed: z.boolean(),
 });
 export type SeriesContinuePreview = z.infer<typeof SeriesContinuePreview>;
-export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(),
+export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional() });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),

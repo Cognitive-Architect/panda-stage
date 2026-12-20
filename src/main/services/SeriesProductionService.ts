@@ -1,3 +1,5 @@
+import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
+import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
@@ -48,7 +50,7 @@ const Receipt = z.strictObject({
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional() });
+  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
 const validId = z.uuid();
@@ -56,7 +58,8 @@ const validId = z.uuid();
 const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-const publicReceipt = ({ batchId, templateVersionId, episodes, planning }: Journal) => ({ batchId, templateVersionId, planning, episodes: episodes.map(row => ({
+const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }: Journal) => ({ batchId, templateVersionId, planning,
+  ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodes.map(row => ({
   name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
   storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
   ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
@@ -157,6 +160,7 @@ export class SeriesProductionService {
       maxBytes: MAX_RECORD, label: 'Series production journal' });
   }
   private lock<T>(id: string, action: () => Promise<T>): Promise<T> {
+    id = id.toLowerCase();
     const head = this.fileLocks.get(id) ?? Promise.resolve();
     const result = head.catch(() => undefined).then(action);
     this.fileLocks.set(id, result);
@@ -205,11 +209,22 @@ export class SeriesProductionService {
       });
       return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
     }
+    if (action.kind === 'quota') return this.lock(action.batchId.toLowerCase(), async () => {
+      const journal = await this.require(action.batchId);
+      if (!journal.quota) throw new Error('此批次没有可操作的本地额度计划。');
+      const quota = reviseSeriesQuota(journal.quota, action.operation);
+      if (quota === journal.quota) return publicReceipt(journal);
+      const next = { ...journal, quota };
+      await this.write(next);
+      return publicReceipt(next);
+    });
     if (action.kind === 'submit' || action.kind === 'plan') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
         throw new Error('请给出模板和分集存放目录的绝对路径。');
       if (request.brief?.source === 'saved-episodes') throw new Error('此计划应从已保存的原批次读取。');
+      const quota = request.quotaPolicy && initializeSeriesQuota(request.quotaPolicy,
+        new Set(request.episodes.map(row => row.episode.episodeId)));
       const inspect = async (template: Project) => {
         const spec = template.seriesTemplate!.spec;
         const preset = request.presetId ? await this.loadPreset(request.presetId, spec.seriesId) : undefined;
@@ -256,7 +271,7 @@ export class SeriesProductionService {
             attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } };
         });
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
-          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning };
+          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning, quota };
         await this.write(record);
         return record;
       });

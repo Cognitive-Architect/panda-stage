@@ -175,6 +175,30 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
         {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running}
           onClick={() => void selectEpisode(row.episodeId)}>局部续作</button>}
       </li>})}</ul>}
+      {receipt?.quota && <details>
+        <summary>批次本地额度</summary>
+        <p>只记录当前桌面主进程内的额度分配，不是外部服务许可，不会发出调用或收费。</p>
+        <ul>{receipt.quota.batch.map(row => {
+          const label = row.metric.kind === 'money' ? `${row.metric.currency} 最小货币单位`
+            : row.metric.kind === 'model-call' ? '模型调用次数' : '生图次数';
+          return <li key={label}>{label}：已用 {row.used}，预留 {row.reserved}，未决 {row.unknown}，
+            可分配 {row.available} / {row.limit}</li>;
+        })}</ul>
+        {receipt.quota.episodes.map(episode => <p key={episode.episodeId}>
+          {receipt.episodes.find(item => item.episodeId === episode.episodeId)?.name ?? episode.episodeId}：
+          {episode.totals.map(row => (row.metric.kind === 'money' ? row.metric.currency
+            : row.metric.kind === 'model-call' ? '模型' : '生图') + ` 可分配 ${row.available} / ${row.limit}`).join('；')}
+        </p>)}
+        <details><summary>按操作追溯（{receipt.quota.operations.length}）</summary>
+          <ul>{receipt.quota.operations.map(row => <li key={row.operationId}>
+            {receipt.episodes.find(item => item.episodeId === row.episodeId)?.name ?? row.episodeId}
+            {' · '}{row.operationId}{' · '}{row.executorId}{' · '}
+            {{ reserved: '预留', unknown: '结果待核对', released: '未用释放', settled: '已结算' }[row.state]}
+            {' · '}{(row.charged ?? row.amounts).map(amount => (amount.metric.kind === 'money' ? amount.metric.currency
+              : amount.metric.kind === 'model-call' ? '模型' : '生图') + ' ' + amount.units).join('、')}
+          </li>)}</ul>
+        </details>
+      </details>}
       {receipt && <SeriesRoughCutReviewPanel key={receipt.batchId} batchId={receipt.batchId} episodes={receipt.episodes}
         busy={busy} invoke={invoke} onOpen={onOpen} onContinue={(episodeId, gap) => void selectEpisode(episodeId, gap)} />}
       {selectedEpisode && editing && <fieldset disabled={busy || !!running}>

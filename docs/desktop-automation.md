@@ -209,6 +209,14 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 审片疑点的回跳保留版本身份。原版回编辑时间轴；固定支撑漂移会带上实际测量的骨点，原版的原生骨骼可直接选中；借用骨架只定位图层和帧并明示编辑限制。仍不猜测造成位移的编辑属性。候选版按同一修订和实际帧在只读预览中停住，不采纳候选，也不把候选独有对象伪装成当前工程对象。Agent 从观察回执取 `candidateId`、`shotId` 和所观察修订；调用 `rehearsal / preview` 时可传 `auditLocation: {revision,timeMs,layerIds,clipId?,source?}`。位置失效时请重新观察；缺帧和未检查区不计作已经看过。
 
+### 多集协作：本地额度分配
+
+`series.production / submit` 可选 `value.quotaPolicy`，分别声明批次和各分集的 `limits: [{metric,units}]`。额度单位是 `{kind:"model-call"}`、`{kind:"image-generation"}` 或 `{kind:"money",currency:"USD"}`；金额用最小货币单位整数。每个获准分集在 `episodes` 内写明 `episodeId`、`authorizationRef`、`limits`，并可用 `protectedHolds` 在开工前为关键戏保留 `{episodeId,operationId,amounts}`。这不是服务授权；授权引用是本地会话的非秘密标识，不能填账号密钥。
+
+用 `series.production / quota {batchId,operation}` 记录本地操作。每个 `operation` 都指定 `episodeId,operationId,executorId,authorizationRef`。动作 `reserve` 带 `amounts`；`release` 只释放尚未用的预留；`record-unknown` 带原未决回执 `evidenceRef`，之后重开仍占额度；只有 `settle` 携最终 `evidenceRef` 及逐项 `charged` 可结算，无用量的原额度项填 0。同一结果重复核对不重复结算，不同内容或其他操作不能重用同一最终回执。开工前的保留额度以 `batch-plan` 为执行者，只有同一授权分集可处理。重复 `reserve` 返回既有状态，并不重新授权。
+
+工作台通过「查询批次 → 批次本地额度」和 `status` 共读已用、预留、未决和可分配。分集的实际可分配值取批次余额与本集余额的较小值；原本集余额仍列为 `episodeHeadroom`。只保证同一桌面主进程中的多执行者串行；不适用于跨独立主进程协同，也不会发出服务请求、授权下单或承担真实费用。未知结果不能当作失败重放。
+
 ## 系列场记
 
 「对白属性 → 局部换录与原速比较」只使用已导入的本地录音，不调用合成服务。圈定镜头内的半开目标区间、填写字词/呼吸标签，再选替录素材和它自己的源时间区间。Agent 用带会话与工程修订的 `dialogue.voice.splice.plan` 对照同一 `selection {label,selected:{startMs,endMs},replacement:{assetId,startMs,endMs},protectedSilences?}`。固定版不移动句尾，过长则明确提示截尾，较短留下静默；顺延版只调整本句后半与适用的自动字幕时钟，不移动其他对白、镜头、音乐或事件。手动字幕范围、说话对象及口型手修保留。选版若侵入下一句、受保护静默或影响已绑定的开门/音效触发点，就不应用。对画、音乐和音效相对位置的影响以真实原速预览为准，不自动猜词或挪播放点。
