@@ -518,7 +518,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         { state: 'queued' as const, hasStarted: undefined, reason: 'INTERRUPTED' },
       ]) {
         const resumed = new SeriesDeliveryService(projects, { command: async () => ({
-          ...pausedDelivery, ...prior, attempts: 0,
+          ...pausedDelivery, ...prior, attempts: 0, phase: undefined,
         }), submitMany: queue.submitMany.bind(queue), retarget: queue.retarget.bind(queue), inspectSeriesArtifact: unexpectedProbe });
         const priorReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => resumed);
         expect((await priorReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
