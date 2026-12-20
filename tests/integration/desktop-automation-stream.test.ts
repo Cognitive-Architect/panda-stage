@@ -638,6 +638,21 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
       variants: [{ label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] }],
     })).result).toMatchObject({ ok: true, data: { revision: before.revision + 3, pending: 1 } });
     expect((await send({ kind: 'release', setId: planId })).result.ok).toBe(true);
+    const sequenceId = randomUUID();
+    const startSequence = (id: string) => send({ kind: 'start-sequence', planId: id, goal: '连续试排',
+      shotIds: [IDS.shot], variant: { label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] } });
+    expect((await startSequence(sequenceId)).result)
+      .toMatchObject({ ok: true, data: { setId: sequenceId, revision: before.revision + 3 } });
+    await vi.waitFor(async () => expect((await send({ kind: 'sequence-status', setId: sequenceId })).result)
+      .toMatchObject({ ok: true, data: { status: 'ready', completed: 1, revision: before.revision + 3 } }));
+    expect((await client.send(rename('D'), true)).result).toMatchObject({ ok: true, data: { revision: before.revision + 4 } });
+    expect((await send({ kind: 'sequence-status', setId: sequenceId })).result)
+      .toMatchObject({ ok: true, data: { status: 'ready', revision: before.revision + 3 } });
+    const followSequence = randomUUID();
+    expect((await startSequence(followSequence)).result)
+      .toMatchObject({ ok: true, data: { setId: followSequence, revision: before.revision + 4 } });
+    expect((await send({ kind: 'release', setId: sequenceId })).result.ok).toBe(true);
+    expect((await send({ kind: 'release', setId: followSequence })).result.ok).toBe(true);
   } finally {
     client.stop();
     wire.stop();

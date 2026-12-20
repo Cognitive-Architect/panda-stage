@@ -56,6 +56,12 @@ type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridR
 type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-revision' | 'stopped-error';
 type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']>; edit: Editor['edit'] };
 
+type SequencePlan = {
+  signature: string; total: number; completed: number; cost: number;
+  status: 'running' | 'ready' | 'failed' | 'stopped-revision' | 'stopped-session';
+  runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
+  failure?: { step: number; operation: string; message: string };
+};
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
@@ -70,6 +76,7 @@ type Set = {
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
+  sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { mode?: 'style-camera'; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
@@ -94,16 +101,47 @@ let batchTurn: ReturnType<typeof setTimeout> | undefined;
 let lastRunBatchId: string | undefined;
 const AUTO_BATCH_TURN_MS = 24;
 const AUTO_BATCH_ITEMS_PER_TURN = 2;
+const SEQUENCE_STEPS_PER_TURN = 12;
+// Per-turn work stays on the native Project operations; do not accidentally
+// admit an operation that starts its own background, history or media workflow.
+const SEQUENCE_OPERATIONS = new Set<Variant['operations'][number]['name']>([
+  'layer.controller.create-and-bind', 'layer.edit', 'layer.keyframe', 'camera.edit',
+  'character.bone.keyframe', 'character.face.keyframe', 'character.part.keyframe',
+  'audio.place', 'audio.edit', 'effects.marker.set', 'effects.audio.timing',
+]);
 
 function scheduleRehearsalBatchTurn() {
-  if (batchTurn !== undefined || ![...sets.values()].some(set => set.batch?.runner)) return;
+  if (batchTurn !== undefined || ![...sets.values()].some(set => set.batch?.runner || set.sequence?.runner)) return;
   batchTurn = setTimeout(() => {
     batchTurn = undefined;
-    const active = [...sets.values()].filter(set => set.batch?.runner);
+    const active = [...sets.values()].filter(set => set.batch?.runner || set.sequence?.runner);
     if (!active.length) return;
     const previous = active.findIndex(set => set.id === lastRunBatchId);
     const set = active[(previous + 1) % active.length]!;
     lastRunBatchId = set.id;
+    const sequence = set.sequence;
+    if (sequence?.runner) {
+      const { session, readLive, advance } = sequence.runner;
+      try {
+        const live = readLive();
+        if (!live || live.instanceId !== session.instanceId || live.project.id !== session.projectId ||
+            boundProject?.sessionId !== session.sessionId || boundProject.projectId !== session.projectId ||
+            boundProject.instanceId !== session.instanceId) {
+          sequence.status = 'stopped-session';
+        } else if (live.revision !== set.revision) {
+          sequence.status = 'stopped-revision';
+        } else advance();
+      } catch {
+        sequence.status = 'failed';
+      } finally {
+        if (sequence.status !== 'running') {
+          sequence.cost = 256;
+          delete sequence.runner;
+        }
+        scheduleRehearsalBatchTurn();
+      }
+      return;
+    }
     const batch = set.batch!;
     const runner = batch.runner!;
     const finish = (status: AutoBatchStatus) => {
@@ -414,11 +452,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function use(set: Set) {
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512) +
-      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2) ?? 0);
+      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2) ?? 0) +
+      (set.sequence?.cost ?? 0);
   }
   function totalUse() {
     return [...sets.values()].reduce((total, set) => total + use(set), 0);
   }
+  function sequenceProgress(set: Set) {
+    const sequence = set.sequence!;
+    const candidate = sequence.status === 'ready' && set.candidates.get(set.id);
+    return { status: sequence.status, setId: set.id, revision: set.revision,
+      completed: sequence.completed, remaining: sequence.total - sequence.completed, total: sequence.total,
+      ...(sequence.failure && { failure: sequence.failure }),
+      ...(candidate && { candidate: summary(candidate, set.base) }) };
+  }
+
   function batchProgress(set: Set) {
     const rows = set.batch!.rows;
     return { setId: set.id, revision: set.revision, total: rows.length,
@@ -725,6 +773,64 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
+    if (action.kind === 'start-sequence') {
+      if (editor.current.revision !== action.expectedRevision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请重新读取后排练。' };
+      const signature = bytesToHex(sha256(JSON.stringify(action)));
+      const existing = sets.get(action.planId);
+      if (existing) return existing.sequence?.signature === signature ? result(sequenceProgress(existing)) :
+        { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
+      if (!editor.readLive) return { ok: false, code: 'UNAVAILABLE', message: '无法核对后台排练的工程身份。' };
+      const { shotIds, variant, goal, expectedRevision: revision, planId } = action;
+      if (new Set(shotIds).size !== shotIds.length ||
+          shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id && !shot.sharedSceneLink))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '请声明不重复、未附接共享布景的现有镜头。' };
+      }
+      const unsupported = variant.operations.findIndex(operation =>
+        !SEQUENCE_OPERATIONS.has(operation.name) || !('shotId' in operation) || !shotIds.includes(operation.shotId));
+      if (unsupported !== -1) return { ok: false, code: 'INVALID_REQUEST',
+        message: `第 ${unsupported + 1} 项不属于整段排练可用的原生编辑或不在声明镜头中。` };
+      const base = editor.current.project;
+      let draft = base;
+      const inputCost = JSON.stringify(variant.operations).length * 2 + 256;
+      const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: 0, cost: inputCost };
+      const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
+      if (totalUse() + use(set) > CHANGE_BUDGET)
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+      sequence.runner = { session, readLive: editor.readLive, advance: () => {
+        const end = Math.min(sequence.completed + SEQUENCE_STEPS_PER_TURN, sequence.total);
+        let phase: 'edit' | 'checkpoint' | 'finalize' = 'edit';
+        try {
+          while (sequence.completed < end) {
+            draft = editor.edit(draft, variant.operations[sequence.completed]!);
+            sequence.completed++;
+          }
+          phase = 'checkpoint';
+          const direct = rehearsalChanges(base, draft, shotIds);
+          sequence.cost = inputCost + JSON.stringify(direct).length * 2;
+          if (totalUse() > CHANGE_BUDGET) throw new Error('试算结果超出排练容量。');
+          if (sequence.completed !== sequence.total) return;
+          phase = 'finalize';
+          // Follow linked events only after the complete edit, exactly as the
+          // short rehearsal path does. No native history or preview yet exists.
+          const project = followEffectCues(base, draft);
+          const authored = changeKeys(direct);
+          const following = project === draft ? [] : rehearsalChanges(draft, project, shotIds).filter(change => !authored.has(pathKey(change.path)));
+          sequence.cost = 256;
+          makeCandidate(set, variant.label, project, [], [], false, changeKeys(following), [], set.id);
+          sequence.status = 'ready';
+        } catch (error) {
+          const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
+          sequence.failure = { step: sequence.completed + (failed ? 1 : 0),
+            operation: failed?.name ?? phase, message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
+          sequence.status = 'failed';
+        }
+      } };
+      sets.set(set.id, set);
+      scheduleRehearsalBatchTurn();
+      return result(sequenceProgress(set));
+    }
+
     if (action.kind === 'start-batch') {
       if (action.expectedRevision !== editor.current.revision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新确认百版计划。' };
@@ -859,6 +965,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (action.kind === 'sequence-status') {
+      return set.sequence ? result(sequenceProgress(set)) :
+        { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+    }
+    if (set.sequence && set.sequence.status !== 'ready' && (action.kind !== 'release' || action.candidateId))
+      return { ok: false, code: 'UNAVAILABLE', message: '整段排练尚无完整候选，不能回看或采纳局部结果。' };
     if (action.kind === 'batch-shortlist') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
       if (editor.current.revision !== set.revision) {
