@@ -210,9 +210,22 @@ export function planSeatSupport(saved: Project, raw: SeatSupportInput, createId 
   result = recordLocalOverrideOnLinkedShot(result, shotId, layerId, ['hierarchy']);
   const finalShot = result.shots.find(row => row.id === shotId)!;
   const finalPrepared = prepareShot(result, finalShot);
-  for (let frame = sitFrame; frame < recoveryFrame; frame++) {
-    const stage = projectShotDialogueVisual(result, finalShot, evaluatePreparedShotAtTime(finalPrepared, frameTimeMs(frame)));
+  for (let frame = approachFrame; frame < recoveryFrame; frame++) {
+    const original = samples[frame - approachFrame]!;
+    // Existing authored locks aren't owned by the seating pass. Protect locks
+    // proven satisfied in the original native pose, even when callers didn't
+    // request a new limb lock. An intentionally airborne/unlocked frame stays so.
+    const protectedLocks = (actorLayer.endEffectorLocks ?? []).filter(lock =>
+      (!lock.activeRange || (original.time >= lock.activeRange.startMs && original.time < lock.activeRange.endMs)) &&
+      original.performer.characterBonePose?.some(bone => bone.boneId === lock.boneId) &&
+      !original.performer.endEffectorResiduals?.some(residual => residual.lockId === lock.id));
+    if (frame < sitFrame && !protectedLocks.length) continue;
+    const stage = projectShotDialogueVisual(result, finalShot, evaluatePreparedShotAtTime(finalPrepared, original.time));
     const performer = requireWorldLayer(stage.layers.find(row => row.id === layerId), '角色');
+    if (protectedLocks.some(lock => !performer.characterBonePose?.some(bone => bone.boneId === lock.boneId) ||
+      performer.endEffectorResiduals?.some(residual => residual.lockId === lock.id))) {
+      throw new Error(`第 ${frame} 帧的入座会破坏原有的手脚锁定；可挪近座面、调整握点或改交接方式。没有改动原姿势。`);
+    }
     const targets = seatedTargets.get(frame);
     if (targets && (distance(sampleMark(performer, hipMark).start, targets.hip) > marksTolerance ||
       distance(sampleMark(performer, backMark).start, targets.back) > marksTolerance)) throw new Error('正式求值未达到臀背支撑点，未改工程。');
