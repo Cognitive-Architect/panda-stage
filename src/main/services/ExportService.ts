@@ -1546,6 +1546,15 @@ export class ExportService {
       intervals[name] = Math.round(now - lastMark);
       lastMark = now;
     };
+    const measure = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const start = performance.now();
+      try { return await work(); }
+      finally {
+        const end = performance.now();
+        intervals[name] = (intervals[name] ?? 0) + Math.round(end - start);
+        lastMark = end;
+      }
+    };
 
     try {
       await assertOutputTargetUnchanged();
@@ -1682,6 +1691,12 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
+      const probeDelivery = (file: string) => measure('probeMs', async () => {
+        const result = await adapter.probeVideo(file, signal);
+        if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
+        this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
+        return result;
+      });
       const fallbacks: string[] = [];
       let restoredVideo = false;
       let restoredProbe: VideoProbeResult | undefined;
@@ -1696,14 +1711,13 @@ export class ExportService {
       let reusedSoundtrack = false;
       if (audioMixPlan && await currentEdition()?.restore(finalOutputStagingPath, signal)) {
         try {
-          const probe = await adapter.probeVideo(finalOutputStagingPath, signal);
-          this.assertFormalProbeMatches(probe, settings, record.totalFrames, audioMixPlan);
+          mark('restoreEditionMs');
+          const probe = await probeDelivery(finalOutputStagingPath);
           if (!currentEdition()) throw new Error('Picture environment changed during restore.');
           restoredProbe = probe;
           restoredVideo = restoredEdition = reusedSoundtrack = true;
           record.completedFrames = record.totalFrames;
           record.diagnostics = [...(record.diagnostics ?? []), '已验证并复用同版成片。'];
-          mark('restoreEditionMs');
         } catch {
           await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
           this.throwIfCancelled(active);
@@ -1712,8 +1726,15 @@ export class ExportService {
       }
       if (!restoredVideo && await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
         try {
-          const silentProbe = await adapter.probeVideo(silentVideoPath, signal);
-          this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
+          let silentProbe: VideoProbeResult;
+          if (publishesPicture) {
+            mark('restoreEncodedVideoMs');
+            silentProbe = await probeDelivery(silentVideoPath);
+          } else {
+            silentProbe = await adapter.probeVideo(silentVideoPath, signal);
+            this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
+            mark('restoreEncodedVideoMs');
+          }
           if (!this.visualIntermediate?.active || checkpointPath !== this.renderer.visualCacheIdentity) {
             throw new Error('The raster environment changed while checking the retained track.');
           }
@@ -1721,7 +1742,6 @@ export class ExportService {
           if (publishesPicture) restoredProbe = silentProbe;
           record.completedFrames = record.totalFrames;
           record.diagnostics = [...(record.diagnostics ?? []), audioMixPlan ? '已复用画轨，按本次音频重新混音。' : '已复用画轨。'];
-          mark('restoreEncodedVideoMs');
         } catch {
           await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
           fallbacks.push('picture-track-verification');
@@ -1953,10 +1973,13 @@ export class ExportService {
             if (pipeError) throw pipeError;
             mark('encoderTailMs');
             if (h264Encoder) {
-              const hardwareProbe = await adapter.probeVideo(silentVideoPath, active.controller.signal);
-              this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
-              silentHardwareProbe = hardwareProbe;
-              mark('hardwareVerificationMs');
+              if (publishesPicture) {
+                silentHardwareProbe = await probeDelivery(silentVideoPath);
+              } else {
+                const hardwareProbe = await adapter.probeVideo(silentVideoPath, signal);
+                this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
+                mark('hardwareVerificationMs');
+              }
             }
           }
         } catch (error) {
@@ -2034,6 +2057,7 @@ export class ExportService {
           encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
           elapsedMs: Math.round(performance.now() - startedAt) };
       }
+      const deliveryPath = finalOutputStagingPath;
       if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
         this.emit(record);
@@ -2041,11 +2065,9 @@ export class ExportService {
         let retainedSoundtrackRejected = false;
         if (adapter.attachVerifiedSoundtrack && await currentEdition()?.restoreSoundtrack(source, signal)) {
           try {
-            await adapter.attachVerifiedSoundtrack(silentVideoPath, source, finalOutputStagingPath, signal);
-            mark('attachSoundtrackMs');
-            const result = await adapter.probeVideo(finalOutputStagingPath, signal);
-            this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
-            restoredProbe = result;
+            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, source, deliveryPath, signal));
+            intervals.attachSoundtrackMs = intervals.muxMs!;
+            restoredProbe = await probeDelivery(deliveryPath);
             reusedSoundtrack = true;
           } catch {
             this.throwIfCancelled(active);
@@ -2061,8 +2083,7 @@ export class ExportService {
               adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
             const mixed = path.join(jobDirectory, 'independent-soundtrack.m4a');
             try {
-              await adapter.renderFormalMp4Soundtrack(audioMixPlan, mixed, signal);
-              mark('mixSoundtrackMs');
+              await measure('mixSoundtrackMs', () => adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, signal));
               if (recovery === currentEdition() && await recovery.retainSoundtrack(mixed, signal)) {
                 preparedSoundtrack = mixed;
               }
@@ -2075,11 +2096,10 @@ export class ExportService {
           if (preparedSoundtrack && adapter.attachVerifiedSoundtrack) {
             // A packaging failure leaves the verified mix and picture in their
             // private cache locations. No user output is touched before final probe.
-            await adapter.attachVerifiedSoundtrack(silentVideoPath, preparedSoundtrack, finalOutputStagingPath, signal);
+            const soundtrack = preparedSoundtrack;
+            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrack, deliveryPath, signal));
             try {
-              const probe = await adapter.probeVideo(finalOutputStagingPath, signal);
-              this.assertFormalProbeMatches(probe, settings, record.totalFrames, audioMixPlan);
-              restoredProbe = probe;
+              restoredProbe = await probeDelivery(deliveryPath);
             } catch {
               this.throwIfCancelled(active);
               await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
@@ -2088,28 +2108,16 @@ export class ExportService {
             }
           }
           if (!preparedSoundtrack) {
-            await adapter.muxAudioMix!({
-              videoPath: silentVideoPath, audioMixPlan, outputPath: finalOutputStagingPath, overwrite: false,
-            }, signal);
+            await measure('muxMs', () => adapter.muxAudioMix!({
+              videoPath: silentVideoPath, audioMixPlan, outputPath: deliveryPath, overwrite: false,
+            }, signal));
           }
-          mark('muxMs');
         }
         this.throwIfCancelled(active);
       }
       record.phase = 'probing';
       this.emit(record);
-      const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await adapter.probeVideo(
-        finalOutputStagingPath,
-        active.controller.signal,
-      );
-      if (webmAlpha) await adapter.verifyWebmAlphaDecode!(finalOutputStagingPath, active.controller.signal);
-      this.assertFormalProbeMatches(
-        probe,
-        input.candidate.renderSettings,
-        record.totalFrames,
-        audioMixPlan,
-      );
-      mark('probeMs');
+      const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await probeDelivery(deliveryPath);
       this.throwIfCancelled(active);
       if (!restoredEdition && currentEdition()) {
         await edition?.retain(finalOutputStagingPath, signal);
