@@ -20,7 +20,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 
-it('joins verified independent GOPs, rerenders only the edited interval and reconstructs rejected assembly', async () => {
+it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and safely recovers (target kbps: %s)', async (videoBitrateKbps) => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-closed-gop-'));
   vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
   try {
@@ -30,6 +30,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
       ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
     const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const segmentEncoder = vi.spyOn(adapter, 'encodeIndependentMp4Segment');
     const mediaRoot = path.join(root, 'owned-cache');
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
@@ -92,7 +93,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       },
       cancelJob: () => true,
     };
-    const deliver = async (name: string, doc: typeof project, replaceTexture = false) => {
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target = videoBitrateKbps) => {
       const outputPath = path.join(root, name + '.mp4');
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
       captures = [];
@@ -103,7 +104,7 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
       const result = await service.startFormalExport({ media: frozen, candidate: {
         project: doc, projectId: doc.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath: outputPath, overwriteApproved: false },
-        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps }, 'mp4'),
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, videoBitrateKbps: target }, 'mp4'),
       } } as unknown as FrozenExportInput, async () => {}).completion;
       return { result, outputPath, captures: [...captures] };
     };
@@ -111,6 +112,10 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(initial.result.deliveryWarnings ?? [], initial.result.diagnostics?.join('；')).toEqual([]);
     expect(initial.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
     expect(initial.captures).toHaveLength(108);
+    expect(segmentEncoder).toHaveBeenCalledTimes(3);
+    expect(segmentEncoder.mock.calls.map(([request]) => request.videoBitrateKbps)).toEqual(
+      Array.from({ length: 3 }, () => videoBitrateKbps),
+    );
     const revised = await deliver('revised', edited);
     expect(revised.result).toMatchObject({ render: { encodedSegmentsReused: 2, encodedFramesReused: 60 },
       probe: { hasAudio: true, frameCount: 108, fps } });
@@ -160,6 +165,14 @@ it('joins verified independent GOPs, rerenders only the edited interval and reco
     expect(fallback.result.deliveryWarnings?.join(' ')).toContain('按原方式导出');
     expect(fallback.result.diagnostics).toContain('独立 MP4：片段拼接失败。');
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
+    rejectedJoin = false;
+    if (videoBitrateKbps !== undefined) {
+      const otherRate = await deliver('different-bitrate', edited, false, 5000);
+      expect(otherRate.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
+      expect(otherRate.captures).toHaveLength(108);
+      expect(segmentEncoder.mock.calls.slice(-3).map(([request]) => request.videoBitrateKbps)).toEqual([5000, 5000, 5000]);
+    }
+
   } finally {
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });

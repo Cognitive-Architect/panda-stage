@@ -390,7 +390,8 @@ export class ExportService {
     const adapter = this.mediaAdapter;
     if (candidate.stageSize || !storage?.active || !adapter || this.renderer.directTargetOutput ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || !('format' in settings) ||
-        settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined)) {
+        settings.format !== 'mp4' || ('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && process.platform === 'win32' &&
+          process.env.PANDA_STAGE_EXPORT_H264_ENCODER && this.supportsRawFrames(settings))) {
       return { status: 'unavailable', reason: 'unsupported-profile' };
     }
     const scope = candidate.scope ?? { kind: 'project' as const };
@@ -1852,7 +1853,7 @@ export class ExportService {
             const result = await runIndependentMp4({
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, raw: shotPayload === 'rgba' },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba' },
               adapter: {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),

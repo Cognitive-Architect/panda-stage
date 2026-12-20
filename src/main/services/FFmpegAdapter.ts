@@ -1609,6 +1609,7 @@ export class FFmpegAdapter {
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
     rawVideo?: { width: number; height: number };
+    videoBitrateKbps?: number;
     reordered?: boolean;
   }, input: Readable, signal: AbortSignal): Promise<void> {
     if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
