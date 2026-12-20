@@ -251,6 +251,9 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     // rendering its neighbors or disclosing their camera/audio context.
     const actorOnly = await series(mainSearch);
     expect(actorOnly.ok && (actorOnly.data.rows as SeriesPerformanceSearchRow[])[0]?.source?.context).toBeUndefined();
+    expect(await series.searchFrameProof(exact, otherProject, otherRoot)).toBeUndefined();
+    expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot)).toMatchObject({ ok: false });
+    expect(renders).toHaveLength(0);
     expect(await series({ ...mainSearch, terms: ['稳住上身'] }, targetScope)).toMatchObject({
       ok: true, data: { rows: [{ reason: '稳住上身', status: 'verified' }] },
     });
@@ -287,6 +290,10 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const view = { name: 'series.continuity', seriesId: 'series', action: 'observe-performance',
       episodeId: 'e2', occurrence, timeMs: 200, jobId: randomUUID() } as const;
     const uiView = WorkbenchPerformanceRequestSchema.parse({ editor: targetScope, command: view });
+    expect(await series.searchFrameProof(exact, otherProject, otherRoot)).toEqual(occurrence.token);
+    expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot))
+      .toMatchObject({ ok: true, data: { status: 'queued' } });
+    expect(renders.pop()).toEqual({ projectId: staged.id, shotId: IDS.shot, timeMs: 200 });
     expect(await series(uiView.command, uiView.editor)).toMatchObject({ ok: true, data: { png: expect.stringContaining('data:image/png') } });
     expect(renders).toEqual([{ projectId: staged.id, shotId: IDS.shot, timeMs: 200 }]);
     expect(await readFile(path.join(moved, 'project.json'), 'utf8')).toBe(beforePreview);
@@ -301,6 +308,8 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       approvalScope: { kind: 'series' }, performanceUsage: 'example' })).toMatchObject({ withdrawn: true });
     finishStill('data:image/png;base64,fixture');
     expect(await pendingStill).toEqual({ ok: false, code: 'INVALID_REQUEST', message: '表演认可或保存来源已变化，请重新查找。' });
+    expect(await series.searchFrameProof(exact, otherProject, otherRoot)).toBeUndefined();
+    expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot)).toMatchObject({ ok: false });
     expect(await series(mainSearch, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });
     readStill = async () => 'data:image/png;base64,fixture';
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),

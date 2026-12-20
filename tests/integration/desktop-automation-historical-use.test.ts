@@ -215,9 +215,22 @@ it('maps a saved role action to explicitly different Part IDs and evaluates the 
         }], historicalUse: { seriesId, resourceRecordId, sourceProjectId, sourceRoot, sourceProjectUpdatedAt,
           placement: { kind: 'character-action', shotId, layerId: target.layer.id, startMs: 0, endMs: 750, playbackRate: 2 } } },
     });
+    const actionOnly = request().command;
+    if (actionOnly.name !== 'resource.apply') throw new Error('Expected Action import.');
+    expect(await authorizeDesktopHistoricalSource(actionOnly, series)).toBe(false);
+    expect(await authorizeDesktopHistoricalSource(actionOnly, series, old.doc.projectRoot)).toBe(false);
+    await sourceSeries({ action: 'withdraw-approval', resourceRecordId: 'reaction' });
+    expect(await sourceSeries({ action: 'locate-resource', resourceRecordId: 'reaction' })).toEqual({ evidenceStatus: 'not-approved' });
+    expect(await authorizeDesktopHistoricalSource(actionOnly, series, next.doc.projectRoot)).toBe(false);
+    await sourceSeries({ action: 'approve-resource', resourceRecordId: 'reaction',
+      approval: { director: '导演', scope: { kind: 'work', episodeId: 'next' } } });
+    expect(await sourceSeries({ action: 'locate-resource', resourceRecordId: 'reaction' })).toEqual({ evidenceStatus: 'not-approved' });
+    expect(await sourceSeries({ action: 'locate-resource', resourceRecordId: 'reaction', target: {
+      episodeId: 'next', characterId: next.actorId,
+    } })).toMatchObject({ evidenceStatus: 'verified', historicalUseSource: { resourceRecordId: 'reaction' } });
     const apply = async (raw: ReturnType<typeof request>) => {
       if (raw.command.name !== 'resource.apply') throw new Error();
-      expect(await authorizeDesktopHistoricalSource(raw.command, series)).toBe(true);
+      expect(await authorizeDesktopHistoricalSource(raw.command, series, next.doc.projectRoot)).toBe(true);
       const revision = store.getSnapshot()!.revision;
       return executeDesktopResourceCommand(raw, raw.command, { selectResourceSource: async () => { throw new Error('unused'); } }, {
         preview: async params => importer.previewImport(params),

@@ -1,13 +1,18 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { DesktopSeriesCommand } from '../../shared/desktop-automation-series-api';
 
+import type { createDesktopAutomationSeries } from './desktop-automation-series';
+
 type ResourceApply = Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.apply' }>;
 /** Resolve the authoritative series record just before the editor dispatches its write. */
 export async function authorizeDesktopHistoricalSource(command: ResourceApply,
-  runSeries: (command: DesktopSeriesCommand) => Promise<DesktopAutomationResult>): Promise<boolean> {
+  runSeries: ((command: DesktopSeriesCommand) => Promise<DesktopAutomationResult>) &
+    Pick<ReturnType<typeof createDesktopAutomationSeries>, 'authorizeHistoricalAction'>, targetRoot?: string): Promise<boolean> {
   const expected = command.historicalUse;
   const selected = command.resources[0];
   if (!expected || command.resources.length !== 1 || !selected) return false;
+  if (selected.kind === 'character-action') return !!targetRoot &&
+    runSeries.authorizeHistoricalAction(expected, selected.id, { projectId: command.session.projectId, root: targetRoot });
   const located = await runSeries({ name: 'series.continuity', action: 'locate-resource',
     seriesId: expected.seriesId, resourceRecordId: expected.resourceRecordId });
   if (!located.ok || located.data.evidenceStatus !== 'verified') return false;

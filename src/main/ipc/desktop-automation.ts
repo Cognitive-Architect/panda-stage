@@ -2172,11 +2172,22 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        void authorizeDesktopHistoricalSource(command, seriesContinuity).then(accepted => {
-          if (socket.destroyed) return;
-          if (!accepted) reply(failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.'));
-          else dispatch(readyWindow, command);
-        }, () => reply(failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.')));
+        const run = async (targetRoot?: string) => {
+          try {
+            const accepted = await authorizeDesktopHistoricalSource(command, seriesContinuity, targetRoot);
+            if (socket.destroyed) return;
+            if (!accepted) return failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.');
+            dispatch(readyWindow, command);
+          } catch {
+            return failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.');
+          }
+        };
+        if (command.resources[0]?.kind === 'character-action') {
+          dispatch(readyWindow, { name: 'query', target: { kind: 'project' } }, AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+            const scope = checkedProjectRoot(result, command.session, command.expectedRevision);
+            return scope.ok ? run(scope.root) : scope;
+          });
+        } else void run().then(result => { if (result) reply(result); });
         return;
       }
       if (command.name === 'resource.library') {

@@ -794,14 +794,16 @@ async function initialize(): Promise<void> {
     },
     openMuseHistory: async ({ range, frameMs }, snapshot) => {
       if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
+      const proof = await seriesContinuity.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
+      if (!proof) throw new Error('旧作不再获准回看整镜。');
       const jobId = randomUUID();
       const pending = await seriesContinuity.observeSearchFrame(range, frameMs, jobId, snapshot.project, snapshot.projectRoot);
       if (!pending.ok) throw new Error(pending.message);
       await frameObservationJobs.whenSettled(jobId);
+      const currentProof = await seriesContinuity.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
       const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
       if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
-        active?.project.id !== snapshot.project.id ||
-        !await seriesContinuity.searchApprovedRange(range, snapshot.project, snapshot.projectRoot))
+        active?.project.id !== snapshot.project.id || currentProof !== proof)
         throw new Error('工程或旧作许可范围已改变。');
       const ready = frameObservationJobs.inspect({ name: 'job.status', jobId });
       const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
