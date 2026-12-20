@@ -1,13 +1,15 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, buildFormalExportAudioMixPlan, ProjectSchema, type Project } from '../../src/domain';
 import { ExportPreparationService, type TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
-import { NodeExportPreparationFileStore } from '../../src/main/services/ExportPreparationFileStore';
+import { frozenAssetPath, NodeExportPreparationFileStore } from '../../src/main/services/ExportPreparationFileStore';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { ExportService, type FrameRenderer, type FullProbeExportResult } from '../../src/main/services/ExportService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -16,6 +18,7 @@ import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSys
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { QueueReceiptSchema } from '../../src/shared/export-queue';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
@@ -41,12 +44,13 @@ const image = (red: number) => Uint8Array.from(encodeRgbaPng({
   data: Uint8Array.from({ length: 16 * 16 * 4 }, (_, index) => [red, 41, 47, 255][index % 4]!),
 }));
 
-it('publishes the frozen two-shot picture and audio across an editor save and restores the playable old film if commit fails', async () => {
+it('keeps frozen A isolated from live B and protects the playable old film through queue and replacement failures', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-frozen-delivery-')));
   vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
   let resumeCapture: (() => void) | undefined;
   let pendingCompletion: Promise<FullProbeExportResult> | undefined;
   let current: TrackedProjectSnapshot | null = null;
+  let queue: ExportQueue | undefined;
   const preparation = new ExportPreparationService({
     fileStore: new NodeExportPreparationFileStore(path.join(root, 'preparations')),
     getCurrentProjectSnapshot: () => current,
@@ -194,7 +198,76 @@ it('publishes the frozen two-shot picture and audio across an editor save and re
     await expect(preparation.acquireCandidateForExport(failedSnapshotId)).rejects.toThrow('PROJECT_SNAPSHOT_CHANGED');
     expect(await readFile(filmB)).toEqual(oldBytes);
     expect(await frames(filmB, '0:a:0')).toBe(oldVoice);
+
+    // A separate persisted acceptance must still use only its owned media
+    // after reopening the queue. B is playable and has the same live asset
+    // paths/IDs, but its different bytes cannot fill a hole in A.
+    const queueRoot = path.join(root, 'queue');
+    const queueStore = new ExportQueueStore(queueRoot, {
+      encryptStringAsync: async value => Buffer.from(value),
+      decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+    }, { getCurrentProjectSnapshot: () => current });
+    queue = new ExportQueue(queueStore, exporter);
+    await queue.open();
+    await queue.command({ kind: 'pause' });
+    const scheduled: Array<{ jobId: string; revision: number; filename: string; byteLength: number; sha256: string }> = [];
+    for (const assetId of [secondImageId, audioId]) {
+      await editAndSave(a, aImage, audioA, assetId === secondImageId ? 6 : 7);
+      if (!current) throw new Error('Expected the authored A snapshot.');
+      const jobId = randomUUID();
+      await queue.submit(projectRoot, current, { jobId, outputPath: filmB, startPaused: true,
+        target: { format: 'mp4', output: options, overwrite: true, scope: { kind: 'project' } } });
+      await vi.waitFor(async () => expect(await queue!.command({ kind: 'status', jobId }))
+        .toMatchObject({ projectName: 'A', state: 'paused', attempts: 0 }), { timeout: 5000 });
+      const paused = QueueReceiptSchema.parse(await queue.command({ kind: 'status', jobId }));
+      if (!paused.snapshotId) throw new Error('Expected persistent freeze evidence.');
+      const frozen = await queueStore.candidate(paused.snapshotId, jobId);
+      const asset = frozen.mediaManifest.find(entry => entry.assetId === assetId);
+      if (!asset) throw new Error('Expected an owned A asset.');
+      const filename = frozenAssetPath(path.join(queueRoot, paused.snapshotId), asset.contentHandleId, asset.mimeType);
+      const original = await readFile(filename);
+      expect(sha(original)).toBe(asset.sha256);
+      scheduled.push({ jobId, revision: paused.revision, filename, byteLength: original.byteLength, sha256: asset.sha256 });
+    }
+    await editAndSave(b, bImage, audioB, 8);
+    expect((await new ProjectService().open(projectRoot)).project.name).toBe('B');
+    expect(await readFile(path.join(projectRoot, 'assets', 'listener.png'))).toEqual(Buffer.from(bImage));
+    expect(await readFile(path.join(projectRoot, 'assets', 'tone.wav'))).toEqual(audioB);
+    await unlink(scheduled[0]!.filename);
+    // Equally long B audio is insufficient: only A's frozen hash is valid.
+    expect(audioB.byteLength).toBe(scheduled[1]!.byteLength);
+    expect(sha(audioB)).not.toBe(scheduled[1]!.sha256);
+    await writeFile(scheduled[1]!.filename, audioB);
+    queue.close();
+    queue = new ExportQueue(queueStore, exporter);
+    await queue.open();
+    const started = vi.spyOn(exporter, 'startFormalExport');
+    const rendererCapture = vi.spyOn(renderer, 'renderFrame');
+    try {
+      for (const { jobId } of scheduled) await queue.command({ kind: 'resume', jobId });
+      await queue.command({ kind: 'resume' });
+      const verifyUnavailable = async (item: typeof scheduled[number]) => {
+        await vi.waitFor(async () => {
+          const state = await queue!.command({ kind: 'status', jobId: item.jobId });
+          expect(state).toMatchObject({ state: 'attention', reason: 'FROZEN_INPUT_UNAVAILABLE',
+            projectName: 'A', revision: item.revision, attempts: 1 });
+          expect(state).not.toHaveProperty('media');
+          expect(state).not.toHaveProperty('completedAt');
+        }, { timeout: 5000 });
+      };
+      await Promise.all(scheduled.map(verifyUnavailable));
+      expect(await queue.command({ kind: 'retry', jobId: scheduled[0]!.jobId }))
+        .toMatchObject({ state: 'queued', attempts: 0 });
+      await verifyUnavailable(scheduled[0]!);
+      // Image verification is eager; audio holds its exact owned locator
+      // until AV preparation. Neither fault lets frame rendering begin.
+      expect(started.mock.calls.map(([input]) => input.candidate.attemptId)).toEqual([scheduled[1]!.jobId]);
+      expect(rendererCapture).not.toHaveBeenCalled();
+      expect(await readFile(filmB)).toEqual(oldBytes);
+      expect(await frames(filmB, '0:a:0')).toBe(oldVoice);
+    } finally { started.mockRestore(); rendererCapture.mockRestore(); }
   } finally {
+    queue?.close();
     resumeCapture?.();
     await pendingCompletion?.catch(() => undefined);
     await preparation.dispose();
