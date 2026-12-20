@@ -1,4 +1,8 @@
 import { ProjectSchema, isNarratorDialogue, type Project } from '../../domain';
+import { occurrenceId } from '../../domain/composition-audio-occurrences';
+import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
+import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
+import { resolveEditorialAudioMix, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
@@ -8,6 +12,72 @@ import type { DesktopAutomationRendererRequest } from '../../shared/desktop-auto
 type Schedule = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>;
 type Window = { startMs: number; endMs: number };
 const overlaps = (a: Window, b: Window) => a.startMs < b.endMs && b.startMs < a.endMs;
+
+type RecordedWindow = { dialogueId: string; clipId: string; before: Window; after: Window };
+
+function mixCovers(clips: EditorialMixClip[], expected: Window) {
+  let end = expected.startMs;
+  for (const clip of clips) {
+    if (clip.volume <= 0) continue;
+    const bounds = clip.gainEnvelope;
+    // A fade endpoint may be silent. A positive-length silent span is not
+    // audible coverage, even if the clip's container covers that interval.
+    const windows = bounds?.length ? bounds.slice(1).flatMap((point, index) => {
+      const start = bounds[index]!;
+      return start.gain > 0 || point.gain > 0 ? [{ startMs: start.timeMs, endMs: point.timeMs }] : [];
+    }) : [clip];
+    for (const window of windows) {
+      if (window.startMs <= end) end = Math.max(end, window.endMs);
+    }
+    if (end >= expected.endMs) return true;
+  }
+  return false;
+}
+
+function incompleteEditorialRecordings(project: Project, shotId: string, recordings: RecordedWindow[]) {
+  const blocked = new Set<string>();
+  if (!recordings.length) return blocked;
+  for (const sequence of project.editorialSequences ?? []) {
+    if (!sequence.occurrences.some(occurrence => occurrence.shotId === shotId)) continue;
+    const view = editorialView(project, sequence.id);
+    const expected = new Map<string, Window & { dialogueId: string }>();
+    for (const span of editorialClock(view).spans) {
+      if (!span.occurrence || span.shot.id !== shotId) continue;
+      const source = { startMs: span.sourceInMs, endMs: span.sourceOutMs };
+      const sourceIds = new Set(span.shot.audioClips.map(clip => clip.id));
+      const relevant = recordings.filter(recording => !blocked.has(recording.dialogueId) &&
+        sourceIds.has(recording.clipId) && (overlaps(source, recording.before) || overlaps(source, recording.after)));
+      if (!relevant.length) continue; // Other passages, or a take with its own recording, remain unchanged.
+      const projected = new Map(editorialAudioForSpan(view, span).map(clip => [clip.id, clip]));
+      for (const { dialogueId, clipId, after } of relevant) {
+        const id = occurrenceId(span.occurrence.id, [], clipId);
+        const clip = projected.get(id);
+        if (!clip || source.startMs > after.startMs || after.endMs > source.endMs) {
+          blocked.add(dialogueId);
+          continue;
+        }
+        // Keep an authored delay into the next picture when the actual mix
+        // still includes the complete recording. Only the sequence bounds
+        // (not the picture cut by itself) can truncate that shifted interval.
+        const shift = span.startMs + (span.occurrence.dialogueOffsetMs ?? 0);
+        expected.set(id, { dialogueId, startMs: clip.startMs + shift, endMs: clip.endMs + shift });
+      }
+    }
+    if (!expected.size) continue;
+    const byId = new Map<string, EditorialMixClip[]>();
+    for (const clip of resolveEditorialAudioMix(view)?.clips ?? []) {
+      const id = clip.mixSourceClipId ?? clip.id;
+      if (!expected.has(id)) continue;
+      const pieces = byId.get(id);
+      if (pieces) pieces.push(clip);
+      else byId.set(id, [clip]);
+    }
+    for (const [id, range] of expected) {
+      if (!mixCovers(byId.get(id) ?? [], range)) blocked.add(range.dialogueId);
+    }
+  }
+  return blocked;
+}
 
 export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
   const { shotId } = command;
@@ -37,8 +107,9 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
   const matches = matchDialogueAudioRows(project, requests, { shotId }).rows;
   const service = new DialogueService();
   const staged: Window[] = [];
+  const recordings: RecordedWindow[] = [];
   let next = project;
-  const rows = matches.map((match, index) => {
+  const prepared = matches.map((match, index) => {
     const row = requests[index]!;
     const found = existing.find(item => item.line.id === row.existingDialogueId);
     const line = found?.line;
@@ -72,11 +143,13 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
     const review = (message: string) => ({ ...evidence, status: 'needs-review', message });
     if (line.audioClipId) {
       const proven = found.voice.length === 1 ? found.voice[0] : undefined;
-      return !line.voiceSplice && proven && proven.clip.assetId === row.manualAudioAssetId &&
-        proven.clip.offsetMs === match.sourceStartMs && proven.startMs === after.startMs && proven.endMs === after.endMs &&
-        proven.clip.endMs === after.endMs && line.endMs === after.endMs
-        ? { ...evidence, status: 'already-bound', audioClipId: proven.clip.id }
-        : review('已有正式录音或局部换录，保留当前版本。');
+      if (line.voiceSplice || !proven || proven.clip.assetId !== row.manualAudioAssetId ||
+          proven.clip.offsetMs !== match.sourceStartMs || proven.startMs !== after.startMs || proven.endMs !== after.endMs ||
+          proven.clip.endMs !== after.endMs || line.endMs !== after.endMs) {
+        return review('已有正式录音或局部换录，保留当前版本。');
+      }
+      recordings.push({ dialogueId: line.id, clipId: proven.clip.id, before: line, after });
+      return { ...evidence, status: 'already-bound', audioClipId: proven.clip.id };
     }
     if (project.shotFinals?.some(final => final.shotId === shotId) || speaker?.locked ||
         line.preparedAudio || line.audioDurationMode !== 'auto' || line.endMs <= line.startMs ||
@@ -95,14 +168,22 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
     }
     try {
       assertAvailable(row.manualAudioAssetId);
-      next = service.bindAudio(next, { shotId, dialogueId: line.id, assetId: row.manualAudioAssetId,
+      const candidate = service.bindAudio(next, { shotId, dialogueId: line.id, assetId: row.manualAudioAssetId,
         sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs });
+      const clipId = candidate.shots.find(shot => shot.id === shotId)?.dialogues.find(dialogue => dialogue.id === line.id)?.audioClipId;
+      if (!clipId) return review('找不到本次补录的正式音轨。');
+      next = candidate;
+      recordings.push({ dialogueId: line.id, clipId, before: line, after });
       staged.push(after);
       return { ...evidence, status: 'fits' };
     } catch (error) {
       return review(error instanceof Error ? error.message : '录音无法安全绑定。');
     }
   });
+  const incomplete = incompleteEditorialRecordings(next, shotId, recordings);
+  const rows = prepared.map(row => incomplete.has(row.dialogueId) ? {
+    ...row, status: 'needs-review', message: '实际出镜或作品混音不能完整播放本句录音；保留原版，请比较剪辑或混音方案。',
+  } : row);
   const canApply = rows.every(row => row.status !== 'needs-review');
   const receipt = { recordingFit: 'existing-gaps', canApply, rows };
   if (command.name === 'dialogue.schedule.plan') return { project: null, receipt };

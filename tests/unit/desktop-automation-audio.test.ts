@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { DialogueService, evaluateShotAtTime, LayerService, ProjectSchema, projectShotDialogueVisual, ShotService, type Project } from '../../src/domain';
+import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMix';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -533,6 +534,60 @@ it('fits one longer and one shorter recording into existing pauses by dialogue I
     canApply: false, rows: [{ status: 'needs-review', editorialOccurrenceIds: [occurrenceId] }, { status: 'fits' }],
   } });
   expect(editorProjectStore.getSnapshot()!.project).toEqual(cut);
+});
+
+it('checks every relevant appearance against the formal mix instead of certifying a clipped recording', () => {
+  const shots = new ShotService();
+  const original = shots.setDuration(fixture(), IDS.shot, 1200);
+  const project = shots.create(original, { name: 'Listener', durationMs: 1100 });
+  const created = new DialogueService().createManyTimed(project, { shotId: IDS.shot, lines: [
+    { speakerType: 'narrator', text: 'Complete line', startMs: 100, endMs: 700, durationMode: 'auto' },
+  ] });
+  const dialogueId = created.dialogueIds[0]!;
+  const sequenceId = '14100000-0000-4000-8000-000000000010';
+  const first = { id: '14100000-0000-4000-8000-000000000011', shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1100 };
+  const repeat = { ...first, id: '14100000-0000-4000-8000-000000000012' };
+  const listener = { ...first, id: '14100000-0000-4000-8000-000000000013', shotId: project.shots.at(-1)!.id };
+  const cut = (occurrences: object[], audioMix?: object) => ProjectSchema.parse({ ...created.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '正式剪辑', occurrences, audioMix }] });
+  const params = { recordingFit: 'existing-gaps', startMs: 0, rows: [{
+    ordinal: 1, text: 'Complete line', speakerName: 'Narrator', speakerType: 'narrator', existingDialogueId: dialogueId,
+    manualAudioAssetId: assetId, sourceStartMs: 10, sourceEndMs: 810,
+  }] };
+  for (const rejected of [
+    cut([{ ...first, sourceOutMs: 350 }, listener]),
+    cut([first, listener, { ...repeat, sourceInMs: 200 }]),
+    cut([{ ...first, dialogueOffsetMs: -300 }, listener]),
+    cut([listener, { ...first, dialogueOffsetMs: 300 }]),
+    cut([first, listener], { buses: { dialogue: { gain: 1, keys: [
+      { timeMs: 100, gain: 1 }, { timeMs: 500, gain: 0 }, { timeMs: 1000, gain: 0 },
+    ] } } }),
+  ]) {
+    const command = open(rejected, IDS.shot);
+    const before = editorProjectStore.getSnapshot();
+    expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({
+      ok: true, data: { canApply: false, rows: [{ status: 'needs-review', after: { startMs: 100, endMs: 900 } }] },
+    });
+    expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: false });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  }
+
+  // The complete source is present; an authored delay can carry it across
+  // the next picture cut as long as it still fits on the mix's actual clock.
+  const command = open(cut([{ ...first, dialogueOffsetMs: 400 }, listener, { ...repeat, sourceInMs: 950 }]), IDS.shot);
+  expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({
+    ok: true, data: { canApply: true, rows: [{ status: 'fits' }] },
+  });
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: true, data: { changed: true } });
+  const adopted = editorProjectStore.getSnapshot()!.project;
+  expect(resolveEditorialAudioMix(adopted)?.clips.filter(clip => clip.assetId === assetId)).toEqual([
+    expect.objectContaining({ startMs: 500, endMs: 1300, offsetMs: 10 }),
+  ]);
+  expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({
+    ok: true, data: { changed: false, rows: [{ status: 'already-bound' }] },
+  });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });
 
 it('only fits an exact current stage speaker or an explicitly preserved offscreen actor', () => {
