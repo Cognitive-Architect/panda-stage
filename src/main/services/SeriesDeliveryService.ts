@@ -1,6 +1,7 @@
+import type { z } from 'zod';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
-import type { Project } from '../../domain/models/project';
+import { ProjectSchema, type Project } from '../../domain/models/project';
 import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
@@ -10,7 +11,7 @@ import { resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
-  type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+  type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
 import type { SeriesArtifactHandback, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -65,6 +66,26 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
       occurrences: [{ ...occurrence, transitionIn: undefined, dialogueOffsetMs: undefined }], subtitleCues: [] },
   ] }, id);
   return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
+}
+
+function prepareTemporaryTake(project: Project, sequenceId: string | undefined,
+  selection: NonNullable<z.infer<typeof SeriesDeliverySourceSchema>['temporaryTake']>) {
+  const sequence = sequenceId && editorialSequence(project, sequenceId);
+  const occurrence = sequence && sequence.occurrences.find(row => row.id === selection.occurrenceId);
+  if (!sequence || !occurrence || occurrence.exchange?.gap)
+    throw new Error('试映需要此保存剪法中的确切有效出镜。');
+  if (occurrence.takeId || occurrence.selectionReasonTakeId || occurrence.rehearsalDraft ||
+      project.shotFinals?.some(row => row.shotId === occurrence.shotId))
+    throw new Error('该出镜已有选版或定稿，不用未决试映替换。');
+  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
+  const take = set?.takes.find(row => row.id === selection.takeId && row.id !== set.activeId);
+  if (!take) throw new Error('找不到该镜头已保存的非现用候选。');
+  const copy = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(row => row !== sequence ? row : {
+    ...row, occurrences: row.occurrences.map(item => item !== occurrence ? item : {
+      ...item, takeId: take.id, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined,
+    }),
+  }) });
+  return { project: copy, tag: { ...selection, shotId: occurrence.shotId, takeName: take.name, status: 'unresolved' as const } };
 }
 
 export class SeriesDeliveryService {
@@ -162,6 +183,7 @@ export class SeriesDeliveryService {
       return unavailable('not-linked');
     if (query.expectedSourceSignature && series.sourceSignature !== query.expectedSourceSignature)
       return unavailable('original-version-mismatch');
+    if (row.series?.temporaryTake) return unavailable('temporary-sample');
     const retargeted = (value: typeof row) => value.retargets?.some(item => item.state === 'applying' || item.state === 'applied');
     if (retargeted(row)) return unavailable('target-revised');
     if (row.state !== 'completed') {
@@ -293,8 +315,14 @@ export class SeriesDeliveryService {
       const original = row.series;
       if (!original) throw new Error('该任务不是系列交付。');
       if (original.audioStem) throw new Error('WAV 分轨不能更换冻结目标；原任务可在原位置确认后重试。');
+      if (original.temporaryTake && request.mode === 'frozen') {
+        const target = path.parse(request.outputPath);
+        if (target.ext.toLowerCase() !== '.' + row.format || !target.name.endsWith('-未决试映'))
+          throw new Error('试映改目标须维持原格式和「-未决试映」标记，不冒充正式成片。');
+      }
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
+      if (original.temporaryTake) throw new Error('临时试映仅能沿用原冻结稿；更换来源请重新建试映。');
       if (original.approval?.kind === 'master') throw new Error('已确认的母版只可重试原冻结稿；新保存版需另行确认母版。');
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
       const root = await readSourceRoot(original.projectRoot);
@@ -418,7 +446,9 @@ export class SeriesDeliveryService {
         if (sourceSignature !== await readSourceSignature(file) || project.id !== source.projectId ||
           project.updatedAt !== source.expectedUpdatedAt || source.expectedSourceSignature && source.expectedSourceSignature !== sourceSignature) throw new Error('已保存工程版本已变化，请重新预览。');
         if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列，请重新读取工程并选择剪法。');
-        const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
+        if (source.temporaryTake && !source.expectedSourceSignature) throw new Error('试映需要预览时明确的保存源版本。');
+        const temporary = source.temporaryTake ? prepareTemporaryTake(project, sequence?.id, source.temporaryTake) : undefined;
+        const sourceView = temporary?.project ?? (!sequence ? { ...project, activeEditorialSequenceId: undefined } : project);
         const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
         const assignments: QueueSubmission[] = [];
         for (const [presetIndex, preset] of source.presets.entries()) {
@@ -426,6 +456,8 @@ export class SeriesDeliveryService {
             const jobId = expectedJobs[presetIndex]!;
             const previous = existingById.get(jobId);
             if (previous) { result.push({ existing: true, ...previous }); continue; }
+            if (temporary && (preset.approval?.kind === 'master' || preset.format === 'gif' || !preset.output.audio))
+              throw new Error('未决试映只可输出有声格式的粗剪，不可作为母版。');
             if (preset.approval?.kind === 'master' && !source.expectedSourceSignature)
               throw new Error('确认母版前，必须读取这份已保存内容的指纹。');
             // A missing specification never mixes newly read material into a
@@ -438,11 +470,18 @@ export class SeriesDeliveryService {
               fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
             const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
               selectedRange: source.selectedRange, profileId: profile?.id } : { kind: 'project' as const };
-            const inspection = preset.approval ? cutReview(sourceView, scope) : undefined;
+            if (temporary) {
+              const { spans } = resolveExportScope(sourceView, scope);
+              if (!spans.some(span => span.occurrence?.id === temporary.tag.occurrenceId && span.occurrence.takeId === temporary.tag.takeId))
+                throw new Error('所选出镜或候选不在试映输出范围。');
+            }
+            const approval = temporary ? { kind: 'rough-cut' as const } : preset.approval;
+            const inspection = approval ? cutReview(sourceView, scope) : undefined;
             const durationMs = inspection?.durationMs ?? resolveExportScope(sourceView, scope).durationMs;
             const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
               preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
-            const filename = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            const selectedName = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            const filename = temporary ? selectedName + '-未决试映' : selectedName;
             if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
             const outputPath = path.join(directory, `${filename}.${preset.format}`);
             const key = outputPath.normalize('NFKC').toLocaleLowerCase();
@@ -456,7 +495,8 @@ export class SeriesDeliveryService {
             const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
               sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
               profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
-              ...(preset.approval ? { approval: preset.approval, review: inspection?.review } : {}),
+              ...(approval ? { approval, review: inspection?.review } : {}),
+              ...(temporary ? { temporaryTake: temporary.tag } : {}),
               productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
             const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
               startPaused: batch.startPaused });

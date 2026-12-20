@@ -1,0 +1,136 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { readFrozenMediaBytes, type FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
+import type { z } from 'zod';
+import type { SeriesDeliverySourceSchema } from '../../src/shared/series-delivery-api';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { resolveExportScope } from '../../src/shared/export-types';
+import { QueuePageSchema } from '../../src/shared/export-queue';
+
+function pcmWave(tone: number) {
+  const bytes = Buffer.alloc(44 + 8000 * 2);
+  bytes.write('RIFF'); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34);
+  bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
+  for (let i = 0; i < 8000; i++) bytes.writeInt16LE(Math.round(2000 * Math.sin(2 * Math.PI * tone * i / 8000)), 44 + i * 2);
+  return bytes;
+}
+
+it('freezes audible alternate media for only the chosen sample occurrence and never changes the saved show', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-temporary-delivery-'));
+  const projects = new ProjectService();
+  const store = new ExportQueueStore(path.join(directory, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  const start = vi.fn(() => { throw new Error('Paused test deliveries must not render.'); });
+  let queue = new ExportQueue(store, { getActiveJobId: () => null, getJob: () => null, startFormalExport: start,
+    startPngSequenceExport: start, cancelJob: () => false, interruptIdle: async () => undefined });
+  try {
+    const seed = await projects.createAt(directory, '结尾试映', { name: '结尾试映' });
+    const withShot = new ShotService().create(seed.project, { name: '同源两次出镜', durationMs: 1000 });
+    const base = withShot.shots.at(-1)!;
+    const assets = await Promise.all([200, 370].map(async tone => {
+      const bytes = pcmWave(tone);
+      const relativePath = 'assets/tone-' + tone + '.wav';
+      await writeFile(path.join(seed.projectRoot, relativePath), bytes);
+      return { id: randomUUID(), name: 'tone-' + tone, kind: 'audio' as const, mimeType: 'audio/wav',
+        relativePath, durationMs: 1000, sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    const clip = { id: randomUUID(), name: '原声', role: 'sfx' as const, assetId: assets[0]!.id,
+      startMs: 0, endMs: 900, offsetMs: 0, volume: 1 };
+    const source = { ...base, audioClips: [clip] };
+    const alternate = { ...source, audioClips: [{ ...clip, assetId: assets[1]!.id }] };
+    const [sequenceId, occurrenceId, pinnedSibling, currentTake, sampleTake] = Array.from({ length: 5 }, () => randomUUID()) as [string, string, string, string, string];
+    const saved = await projects.save(seed.projectRoot, { ...withShot, assets, shots: [source],
+      editorialSequences: [{ id: sequenceId, name: '前后同镜', range: { startMs: 1000, endMs: 2000 }, occurrences: [
+        { id: occurrenceId, shotId: source.id, sourceInMs: 0, sourceOutMs: 1000 },
+        { id: pinnedSibling, shotId: source.id, sourceInMs: 0, sourceOutMs: 1000, takeId: currentTake },
+      ] }], activeEditorialSequenceId: sequenceId,
+      shotTakes: [{ shotId: source.id, activeId: currentTake, takes: [
+        { id: currentTake, name: '正式当前演法', overrides: [] },
+        { id: sampleTake, name: '候选新音效', overrides: shotTakeOverrides(source, alternate) },
+      ] }],
+    });
+    const projectFile = path.join(saved.projectRoot, 'project.json'), original = await readFile(projectFile);
+    await queue.open();
+    const service = new SeriesDeliveryService(projects, queue);
+    const normalSource: z.infer<typeof SeriesDeliverySourceSchema> = { projectRoot: saved.projectRoot, projectId: saved.project.id, expectedUpdatedAt: saved.project.updatedAt, sequenceId,
+      expectedSourceSignature: createHash('sha256').update(original).digest('hex'), presets: [
+        { id: randomUUID(), label: '试听', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 64, height: 36 } },
+      ] };
+    const sample = { ...normalSource, temporaryTake: { occurrenceId, takeId: sampleTake, reason: '结尾仍未决定' } };
+    const batch = { batchId: randomUUID(), directory, pattern: '{episode}-{sequence}-{preset}', sources: [sample], startPaused: true };
+    const preview = (overrides: Partial<typeof sample>) => service.command({ kind: 'preview', batch: { ...batch, sources: [{ ...sample, ...overrides }] } });
+    expect(await preview({ expectedSourceSignature: undefined })).toMatchObject({ results: [{ error: expect.stringContaining('保存源版本') }] });
+    expect(await preview({ selectedRange: true })).toMatchObject({ results: [{ error: expect.stringContaining('不在试映输出范围') }] });
+    expect(await preview({ temporaryTake: { ...sample.temporaryTake, occurrenceId: pinnedSibling } })).toMatchObject({ results: [{ error: expect.stringContaining('已有选版') }] });
+    expect(await preview({ temporaryTake: { ...sample.temporaryTake, takeId: currentTake } })).toMatchObject({ results: [{ error: expect.stringContaining('非现用候选') }] });
+    expect(await preview({ presets: [{ ...sample.presets[0]!, approval: { kind: 'master', approved: true } }] }))
+      .toMatchObject({ results: [{ error: expect.stringContaining('不可作为母版') }] });
+    expect(await preview({ presets: [{ ...sample.presets[0]!, output: { ...sample.presets[0]!.output, audio: false } }] }))
+      .toMatchObject({ results: [{ error: expect.stringContaining('有声格式') }] });
+    expect(await preview({})).toMatchObject({ results: [{ outputPath: expect.stringContaining('未决试映.mp4'), series: {
+      approval: { kind: 'rough-cut' }, temporaryTake: { ...sample.temporaryTake, status: 'unresolved' },
+    } }] });
+    expect(QueuePageSchema.parse(await service.command({ kind: 'status', batchId: batch.batchId })).items).toHaveLength(0);
+    const originalBatch = { ...batch, batchId: randomUUID(), sources: [normalSource] };
+    for (const next of [batch, originalBatch]) await service.command({ kind: 'submit', batch: next });
+    await vi.waitFor(async () => {
+      for (const next of [batch, originalBatch]) expect(QueuePageSchema.parse(await service.command({ kind: 'status',
+        batchId: next.batchId })).items[0]).toMatchObject({ state: 'paused', snapshotId: expect.any(String) });
+    });
+    queue.close();
+    queue = new ExportQueue(store, { getActiveJobId: () => null, getJob: () => null, startFormalExport: start,
+      startPngSequenceExport: start, cancelJob: () => false, interruptIdle: async () => undefined });
+    await queue.open();
+    const reopened = new SeriesDeliveryService(projects, queue);
+    const [sampleJob, originalJob] = await Promise.all([batch, originalBatch].map(async item =>
+      QueuePageSchema.parse(await reopened.command({ kind: 'status', batchId: item.batchId })).items[0]!));
+    const [sampled, normal] = await Promise.all([sampleJob!, originalJob!].map(row => store.acquire(row.snapshotId!, row.jobId)));
+    const shotAudio = ({ candidate }: FrozenExportInput) => {
+      if (!candidate.scope) throw new Error('Expected frozen delivery scope.');
+      return resolveExportScope(candidate.project, candidate.scope).spans.map(span => span.shot.audioClips[0]!.assetId);
+    };
+    expect(shotAudio(sampled!)).toEqual([assets[1]!.id, assets[0]!.id]);
+    expect(shotAudio(normal!)).toEqual([assets[0]!.id, assets[0]!.id]);
+    expect(sampled!.candidate.mediaManifest).toContainEqual(expect.objectContaining({ assetId: assets[1]!.id, sha256: assets[1]!.sha256 }));
+    expect(normal!.candidate.mediaManifest.some(item => item.assetId === assets[1]!.id)).toBe(false);
+    const sound = sampled!.media.find(item => item.assetId === assets[1]!.id);
+    expect(sound?.kind).toBe('audio');
+    if (!sound) throw new Error('Expected captured WAV bytes.');
+    expect(Buffer.from(await readFrozenMediaBytes(sound))).toEqual(pcmWave(370));
+    expect(await readFile(projectFile)).toEqual(original);
+    expect((await readdir(directory)).some(entry => entry.endsWith('.mp4'))).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(await reopened.inspectOriginalForEpisode({ episodeId: randomUUID(), deliveryBatchId: batch.batchId, jobId: sampleJob!.jobId },
+      { projectRoot: saved.projectRoot, projectId: saved.project.id })).toMatchObject({ reason: 'temporary-sample', originalFileVerified: false });
+    await expect(reopened.command({ kind: 'retarget', request: { jobId: sampleJob!.jobId, operationId: randomUUID(),
+      outputPath: path.join(directory, '正式成片.mp4'), mode: 'frozen' } })).rejects.toThrow('未决试映');
+    await expect(reopened.command({ kind: 'retarget', request: { jobId: sampleJob!.jobId, operationId: randomUUID(),
+      outputPath: path.join(directory, '另存-未决试映.webm'), mode: 'frozen' } })).rejects.toThrow('原格式');
+    await expect(reopened.command({ kind: 'retarget', request: { jobId: sampleJob!.jobId, operationId: randomUUID(),
+      outputPath: path.join(directory, '重做.mp4'), mode: 'reprepare', expectedSavedAt: saved.project.updatedAt } })).rejects.toThrow('沿用原冻结稿');
+    await queue.command({ kind: 'pause' });
+    expect(await reopened.command({ kind: 'retarget', request: { jobId: originalJob!.jobId, operationId: randomUUID(),
+      outputPath: path.join(directory, '普通改目标.mp4'), mode: 'frozen' } })).toMatchObject({ outputPath: expect.stringContaining('普通改目标.mp4') });
+    expect(await reopened.command({ kind: 'retarget', request: { jobId: sampleJob!.jobId, operationId: randomUUID(),
+      outputPath: path.join(directory, '另存-未决试映.mp4'), mode: 'frozen' } })).toMatchObject({
+      outputPath: expect.stringContaining('另存-未决试映.mp4'), series: { temporaryTake: { takeId: sampleTake } },
+    });
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    queue.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
+  }
+});

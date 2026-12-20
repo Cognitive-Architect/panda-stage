@@ -22,10 +22,13 @@ export const SeriesDeliveryPresetSchema = z.strictObject({
   output: ExportOutputConfigurationSchema,
   profileId: Id.optional(), approval: Approval.optional(),
 });
+const TemporaryTake = z.strictObject({
+  occurrenceId: Id, takeId: Id, reason: z.string().trim().min(1).max(180),
+});
 export const SeriesDeliverySourceSchema = z.strictObject({
   projectRoot: Path, projectId: Id, expectedUpdatedAt: z.string().min(1).max(80),
   expectedSourceSignature: Revision.optional(),
-  sequenceId: Id.optional(), selectedRange: z.boolean().optional(),
+  sequenceId: Id.optional(), selectedRange: z.boolean().optional(), temporaryTake: TemporaryTake.optional(),
   presets: z.array(SeriesDeliveryPresetSchema).min(1).max(8)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length, '同一个源不能重复提交同一规格。'),
 });
@@ -39,6 +42,7 @@ export const SeriesDeliveryTagSchema = z.strictObject({
   batchId: Id, requestFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
   projectRoot: Path, sourceUpdatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u),
   bake: z.strictObject({ kind: z.literal('otio-occurrence'), occurrenceId: Id }).optional(),
+  temporaryTake: TemporaryTake.extend({ shotId: Id, takeName: z.string(), status: z.literal('unresolved') }).optional(),
   sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), selectedRange: z.boolean().optional(), presetId: Id, presetName: z.string(),
   productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
   output: ExportOutputConfigurationSchema,
@@ -62,7 +66,7 @@ export const OriginalSeriesDeliveryProofSchema = OriginalSeriesDeliveryQuerySche
   next: z.enum(['inspect-existing', 'skip-completed', 'verify-first']),
   reason: z.enum(['not-linked', 'queue-unavailable', 'original-version-mismatch', 'target-revised',
     'pending', 'progress-reported', 'no-terminal-proof', 'file-changed-or-unavailable', 'no-media-proof',
-    'historical-version', 'original-verified']),
+    'historical-version', 'temporary-sample', 'original-verified']),
   originalFileVerified: z.boolean(),
   frames: z.strictObject({ completed: z.int().nonnegative(), total: z.int().positive() }).optional(),
 });

@@ -217,6 +217,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
         {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
           'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
+        {series?.temporaryTake && <span> · 未决试映：{series.temporaryTake.takeName} · {series.temporaryTake.reason}</span>}
         {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
         {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
         {receipt?.series && <button type="button" disabled={busy} onClick={() => void operate(async () => {

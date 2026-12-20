@@ -89,6 +89,7 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
           pending: '请查看原任务', 'progress-reported': '只报告原任务进度，未证明可从此帧续作',
           'no-terminal-proof': '原任务没有确切的终态凭证', 'file-changed-or-unavailable': '成片文件已变化或不可用',
           'no-media-proof': '原记录缺少成片证据', 'historical-version': '原成片仍在，但不是当前剪辑或暂时无法核对当前剪辑',
+          'temporary-sample': '未决试映不是原正式交付',
           'original-verified': '已核对原输出文件及其绑定的当前保存版本' }[row.reason]}
           {row.frames && ` · ${row.frames.completed}/${row.frames.total} 帧`}</p>
       </section>)}

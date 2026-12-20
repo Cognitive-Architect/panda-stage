@@ -738,6 +738,8 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 `series.delivery / inspect-artifact` 按 `jobId` 核对实际本机文件的原发布身份，才返回编码、宽高、帧率、帧数、时长和实际探测的音轨；文件被换掉、遗失或旧回执未探测时为未知。规格与已核对结果分开；媒体探测不代表人工听看。批次 `status` 可分页（`offset`, `limit`）；`retry-item` 和 `cancel-item` 给出原 `batchId` 和具体 `jobId`，复用同一个队列，不重做其他项。已开始冻结的剪法不会从后来工程补造遗漏的同批规格；已分配失败项沿原回执重试，新规格需另行确认。
 
+单集未决结尾试映仍走 `series.delivery / preview / submit`。每份保存源传 `sequenceId / expectedSourceSignature`，可显式附一个 `temporaryTake:{occurrenceId,takeId,reason}`。只接受该出镜所属镜头中已保存的非现用演法；已有点名选版、排练留档或镜头定稿时不换。仅冻结试映副本的这个出镜，保留原声和候选中实际存在的媒体语义；不写当前工程、定稿或偏好。仅开启音轨的 MP4 / WebM 粗剪，文件名（含冻结改目标）带「-未决试映」，不当原正式交付；可复用原冻结任务，换新保存版须另建试映。
+
 `series.delivery / inspect-artifact` 每次只核对指定队列任务。返回的 `handback` 将可重开的原生保存版、电影文件身份、粗剪／本机母版的原提交标记分开；工程已换版、文件缺失或换过目标时不要用同名文件顶替。音轨是留档探测证据，不代表已实听、声道和片尾通过。整个检查只读，从「交付检查」可按成片秒数沿用同一冻结来源查询（命令为 `export.queue / provenance`）；只有实际留档且当前打开同一工程目录时才能打开关联排练。待决候选不会被标成已解决，也不会自动发布或覆盖任何产物。
 
 可编辑工程使用正式「另存工程副本」独立授权，不从视频回推工程。现有 `export.derive / audio` 只从已经交付的原文件提取混音，不是对白、音乐、音效独立分轨。本机交付不涉及上传或外部发布。
