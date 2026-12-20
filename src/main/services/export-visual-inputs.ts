@@ -1,3 +1,4 @@
+import { editorialSpeechTimings } from '../../domain/selectors/editorialSpeech';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { crosscutCaptionVisualInputs } from '../../domain/services/EditorialPresentationService';
 import { createHash, randomUUID } from 'node:crypto';
@@ -65,8 +66,9 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   Reflect.deleteProperty(catalog, 'shotSplitReceipts');
   Reflect.deleteProperty(catalog, 'editorialSequences');
   const sequence = editorialSequence(project);
+  const speechTiming = sequence ? editorialSpeechTimings(project) : undefined;
   const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues,
-    crosscutCaptions: crosscutCaptionVisualInputs(project), occurrences: sequence.occurrences.map(row => ({
+    crosscutCaptions: crosscutCaptionVisualInputs(project), speechTiming: speechTiming?.size ? [...speechTiming] : undefined, occurrences: sequence.occurrences.map(row => ({
     // The scoped Shot list already contains the resolved takes in occurrence order.
     // Take identity alone (e.g. an isolated SFX version) cannot change those pixels.
     id: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,

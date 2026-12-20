@@ -1,3 +1,4 @@
+import { editorialSpeechShot } from '../../domain/selectors/editorialSpeech';
 /**
  * Pure, store-free helpers behind the Stage 1B product preview overlay.
  *
@@ -576,6 +577,7 @@ export function projectProductPreviewDialogue(
   evaluatedShot: EvaluatedShot,
   activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
+  occurrenceId?: string,
 ): EvaluatedShot {
   return projectShotDialogueVisual(
     project,
@@ -583,6 +585,7 @@ export function projectProductPreviewDialogue(
     evaluatedShot,
     activeDialogueId,
     dialogueSilence,
+    editorialSpeechShot(project, shot, occurrenceId),
   );
 }
 

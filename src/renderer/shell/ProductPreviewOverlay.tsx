@@ -719,13 +719,14 @@ export function ProductPreviewOverlay({
         evaluatedShot,
         undefined,
         dialogueSilence,
+        range === 'project' ? projectPosition.occurrenceId : undefined,
       );
       recordPreviewDuration('mouth-projection', startedAt, {
         timeMs: evaluatedShot.timeMs,
       });
       return projected;
     },
-    [dialogueSilence, evaluatedShot, outputLayerId, project, shot],
+    [dialogueSilence, evaluatedShot, outputLayerId, project, projectPosition.occurrenceId, range, shot],
   );
   const editorialCaptions = range === 'project' && !outputLayerId ? sequenceSubtitleCaptions(project, displayedTimeMs) : undefined;
   const caption = editorialCaptions !== undefined ? null : activeCue?.text ?? null;

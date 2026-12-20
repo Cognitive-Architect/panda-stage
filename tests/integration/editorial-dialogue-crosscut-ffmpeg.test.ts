@@ -5,11 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
-import { DialogueService, ProjectSchema, ShotService } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, ProjectSchema, ShotService } from '../../src/domain';
 import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 import type { EditorialOccurrence, EditorialSequence } from '../../src/domain/models/editorialSequence';
-import { selectDialoguePerformanceBySpeakerLayer } from '../../src/domain/selectors/dialogue-speaker';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../src/domain/selectors/editorialMix';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
@@ -17,6 +16,8 @@ import { editorialSubtitles, sequenceSubtitleCaptions } from '../../src/domain/s
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { resolveExportScope } from '../../src/shared/export-types';
@@ -50,7 +51,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
     const project = ProjectSchema.parse({ ...withListeners, id: native.id, name: native.name,
       assets: [...speaker.assets, { kind: 'audio', id: assetId, name: '原录音', mimeType: 'audio/wav',
         relativePath: 'assets/voice.wav', durationMs: 1200 }],
-      characters: [...speaker.characters, { ...speaker.characters[0]!, id: listener, name: '听者',
+      characters: [...speaker.characters.map(row => row.id === IDS.character ? { ...row, mouthOpenAssetId: IDS.assetChar2 } : row), { ...speaker.characters[0]!, id: listener, name: '听者',
         defaultVoiceProfileId: listenerVoice, defaultExpressionId: listenerExpression,
         expressions: [{ id: listenerExpression, name: '正常', assetId: IDS.assetChar }] }],
       voiceProfiles: [...speaker.voiceProfiles, { ...speaker.voiceProfiles[0]!, id: listenerVoice, characterId: listener }],
@@ -66,7 +67,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
     const [sourceShot, firstListener, secondListener] = dialogue.project.shots;
     const clipId = dialogue.audioClipIds[0]!;
     const lineId = dialogue.dialogueIds[0]!;
-    const identified = { layer: IDS.layerChar, shot: sourceShot!.id, line: lineId };
+    const identified = { layer: IDS.layerChar, shot: sourceShot!.id };
 
     let sessionId = randomUUID();
     const mutate = (action: { kind: 'save'; sequence: EditorialSequence } |
@@ -117,17 +118,29 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       expect(sequenceSubtitleCaptions(view, startMs)).toMatchObject([{ id: occurrenceId(sourceOccurrence.id, [], lineId), text: word }]);
       expect(sequenceSubtitleCaptions(view, startMs + 899)).toMatchObject([{ text: word }]);
       expect(sequenceSubtitleCaptions(view, startMs + 900)).toEqual([]);
-      const liveSpeech = (t: number) => {
+      const picture = (t: number) => {
         const frame = mapProjectTime(view, t);
-        return { shot: frame.shot!.id, speaking: selectDialoguePerformanceBySpeakerLayer(view, frame.shot!,
-          frame.shotLocalTimeMs, () => true) };
+        const preview = projectProductPreviewDialogue(view, frame.shot!,
+          evaluateShotAtTime(frame.shot!, frame.shotLocalTimeMs, view), undefined, undefined, frame.occurrenceId);
+        const exported = evaluateExportShotAtTime(view, frame.shot!, frame.shotLocalTimeMs,
+          undefined, undefined, undefined, undefined, frame.occurrenceId);
+        const open = (layers: typeof preview.layers) => layers.filter(layer => layer.mouthOverrideAssetId === IDS.assetChar2).map(layer => layer.id);
+        expect(open(exported.layers)).toEqual(open(preview.layers));
+        return { shot: frame.shot!.id, open: open(preview.layers) };
       };
-      const speakerStart = sequence.occurrences[0]!.id === sourceOccurrence.id ? 0 : 1000;
-      expect(liveSpeech(Math.max(speakerStart + 200, startMs)).speaking.get(identified.layer)?.line.id).toBe(identified.line);
+      if (key !== 'lead') {
+        expect(picture(startMs - 1).open).toEqual([]);
+        expect(picture(startMs).open).toEqual([identified.layer]);
+        expect(picture(200).open).toEqual([]);
+      } else {
+        expect(picture(startMs).shot).not.toBe(identified.shot);
+        expect(picture(startMs).open).toEqual([]); // voice leads before the speaker appears
+        expect(picture(1000).open).toEqual([identified.layer]); // attack phase started at 620ms, not on the cut
+      }
       for (const time of cuts) {
-        const before = liveSpeech(time - 1), after = liveSpeech(time);
+        const before = picture(time - 1), after = picture(time);
         expect(before.shot).not.toBe(after.shot);
-        for (const frame of [before, after].filter(row => row.shot !== identified.shot)) expect(frame.speaking.size).toBe(0);
+        for (const frame of [before, after].filter(row => row.shot !== identified.shot)) expect(frame.open).toEqual([]);
       }
       const wav = path.join(folder, key + '.wav');
       const output = path.join(folder, key + '.mp4');
@@ -160,6 +173,16 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     expect((await render(recut)).equals(original)).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(dialogue.project.shots);
+    const retained = editorialView(editorProjectStore.getSnapshot()!.project, recut.sequence.id);
+    const authored = ProjectSchema.parse({ ...retained, shots: retained.shots.map(shot => shot.id !== IDS.shot ? shot :
+      { ...shot, timelineEvents: [...shot.timelineEvents, { id: randomUUID(), type: 'mouth-cue', layerId: IDS.layerChar,
+        startMs: 200, endMs: 200, state: 'open' }] }) });
+    const explicit = mapProjectTime(authored, 200);
+    expect(evaluateExportShotAtTime(authored, explicit.shot!, explicit.shotLocalTimeMs,
+      undefined, undefined, undefined, undefined, explicit.occurrenceId).layers.find(row => row.id === IDS.layerChar))
+      .toMatchObject({ mouthOverrideAssetId: IDS.assetChar2 });
+    expect(sequenceSubtitleCaptions(authored, 200)).toEqual([]); // manual mouth motion does not move the voice or caption
+
   } finally {
     editorProjectStore.clear();
     await rm(folder, { recursive: true, force: true });

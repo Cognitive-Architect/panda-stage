@@ -416,6 +416,7 @@ function projectResolvedMouth(
   activeByLayer: FrameDialoguePerformance,
   activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
+  speechShot: Shot = shot,
 ): EvaluatedShot {
   const timeMs = evaluatedShot.timeMs;
   const hasAnyMouthCue = shot.timelineEvents.some(
@@ -445,7 +446,7 @@ function projectResolvedMouth(
   // A targeted mouth preview can isolate a fallback/cue without stopping
   // independent dedicated talking tracks elsewhere in the shot.
   const dedicatedByLayer = activeDialogueId === undefined ? activeByLayer
-    : resolveFrameDialoguePerformance(project, shot, evaluatedShot);
+    : resolveFrameDialoguePerformance(project, speechShot, evaluatedShot);
   for (const [layerId, { line, voice }] of dedicatedByLayer) {
     if (line.autoSpeechDisabled || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
     const { clip, asset } = voice;
@@ -651,9 +652,10 @@ export function projectShotDialogueVisual(
   evaluatedShot: EvaluatedShot,
   explicitActiveDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
+  speechShot: Shot = shot,
 ): EvaluatedShot {
-  const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, explicitActiveDialogueId);
-  const withMouth = projectResolvedMouth(project, shot, evaluatedShot, active, explicitActiveDialogueId, dialogueSilence);
+  const active = resolveFrameDialoguePerformance(project, speechShot, evaluatedShot, explicitActiveDialogueId);
+  const withMouth = projectResolvedMouth(project, shot, evaluatedShot, active, explicitActiveDialogueId, dialogueSilence, speechShot);
   const withHead = projectResolvedHeadMotion(project, withMouth, active);
   if (!withHead.layers.some(({ headGroupTransform }) => headGroupTransform)) return withHead;
   const hasActiveAttachment = shot.layers.some((layer) => {
