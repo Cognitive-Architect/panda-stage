@@ -244,16 +244,23 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
     (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0);
   const free = new Set(records.map((_, i) => i)
     .sort((a, b) => compareSlots(b, a)).slice(0, slotLimit));
+  const allowed = new Set(free);
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
     const repeatOf = chunk.shotId ? seen.get(key) : undefined;
     if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
     seen.set(key, index);
-    const slot = records.findIndex((record, index) => free.has(index) && record &&
-      (record.key === key || record.key === chunk.legacyKey));
+    const hasKey = (record: typeof records[number]) => record &&
+      (record.key === key || record.key === chunk.legacyKey);
+    const slot = records.findIndex((record, index) => free.has(index) && hasKey(record));
     free.delete(slot);
-    return { key, hit: slot >= 0, slot };
+    if (slot >= 0) return { key, hit: true, slot };
+    // Describe the preflight evidence only. A missing index entry alone does
+    // not tell us whether a segment was evicted or a render setting changed.
+    const miss = !slotLimit || records.some((record, index) => !allowed.has(index) && hasKey(record))
+      ? 'slot-budget' as const : 'no-indexed-match' as const;
+    return { key, hit: false, slot, miss };
   });
   // Retain previous versions when space permits, evict oldest entries first.
   const unused = [...free].sort(compareSlots);

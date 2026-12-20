@@ -6,7 +6,8 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('estimated'), route: z.enum(['track', 'segments']),
     totalFrames: Count, encodedReuseFrames: Count, encoderInputFrames: Count,
-    ranges: z.array(z.strictObject({ shotId: z.string(), fromFrame: Count, endFrameExclusive: Count })),
+    ranges: z.array(z.strictObject({ shotId: z.string(), fromFrame: Count, endFrameExclusive: Count,
+      reason: z.enum(['slot-budget', 'no-indexed-match']).optional() })),
   }),
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;

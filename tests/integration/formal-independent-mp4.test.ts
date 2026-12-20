@@ -237,7 +237,7 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       const input = { media, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
-        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false, videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
       if (idle) {
         const events = vi.fn();
@@ -259,12 +259,13 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
       const decoded = (await run(executable, ['-v', 'error', '-i', targetPath, '-f', 'framemd5', '-'])).stdout;
       return { captures, result, decoded, estimate };
     };
+    vi.stubEnv('PANDA_STAGE_EXPORT_H264_ENCODER', '');
     const cold = await deliver('cold', 0, 'reuse');
     expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames: 127, encoderInputFrames: 127, encodedReuseFrames: 0 });
     expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: 127 });
     const changed = await deliver('changed', 90, 'reuse');
     expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: 121,
-      ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127 }] });
+      ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127, reason: 'no-indexed-match' }] });
     expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);
     expect(changed.result.exportStats).toMatchObject({ renderedByShot: { [first.id]: 0, [secondId]: 6 },
       encodedReuseFrames: 121, encoderInputFrames: 6, fallbacks: [] });
@@ -277,6 +278,7 @@ it('keeps fractional shot cuts and reuses unaffected RGBA segments around an int
     expect(warmed.captures).toEqual([]);
     expect(warmed.decoded).toEqual(fresh.decoded);
   } finally {
+    vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);

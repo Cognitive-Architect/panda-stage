@@ -427,11 +427,12 @@ export class ExportService {
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
     let encoderInputFrames = 0;
     layout.forEach(({ from, count, shotId }, i) => {
-      if (matches[i]!.hit) return;
+      const { hit, miss } = matches[i]!;
+      if (hit) return;
       encoderInputFrames += count;
       const last = ranges.at(-1);
-      if (last && last.shotId === shotId && last.endFrameExclusive === from) last.endFrameExclusive += count;
-      else ranges.push({ shotId: shotId!, fromFrame: from, endFrameExclusive: from + count });
+      if (last && last.shotId === shotId && last.endFrameExclusive === from && last.reason === miss) last.endFrameExclusive += count;
+      else ranges.push({ shotId: shotId!, fromFrame: from, endFrameExclusive: from + count, ...(miss && { reason: miss }) });
     });
     return { status: 'estimated', route: 'segments', totalFrames, encodedReuseFrames: totalFrames - encoderInputFrames,
       encoderInputFrames, ranges };
