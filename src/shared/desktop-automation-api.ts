@@ -1172,6 +1172,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('dialogue.voice.splice.analyze'), ...GuardedScene, dialogueId: z.uuid(), apply: z.boolean().optional() }),
   z.strictObject({ name: z.literal('dialogue.voice.splice.plan'), ...GuardedScene, dialogueId: z.uuid(),
     selection: DialogueVoiceSpliceInputSchema.omit({ shotId: true, dialogueId: true }) }),
+  z.strictObject({ name: z.literal('dialogue.alignment.inspect'), ...GuardedScene,
+    recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
+    lines: z.array(z.strictObject({ ordinal: z.int().positive(), text: z.string().trim().min(1).max(1000) })).min(1).max(100),
+    timing: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('manual') }),
+      z.strictObject({ kind: z.literal('srt'), text: z.string().max(128_000) }),
+      z.strictObject({ kind: z.literal('time-table'), cues: z.array(z.strictObject({
+        text: z.string().trim().min(1).max(1000), startMs: TimeMsSchema, endMs: TimeMsSchema,
+      })).max(300) }),
+    ]),
+  }),
   z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
     styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),

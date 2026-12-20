@@ -661,3 +661,49 @@ it('applies scoped speech, overlapping responses and voiced thoughts without sil
   expect(moved.audioClips.filter(item => item.id !== next!.audioClipId)).toEqual(current.audioClips.filter(item => item.id !== next!.audioClipId));
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });
+
+it('reviews supplied transcript bounds without guessing or overwriting confirmed native dialogue', () => {
+  const service = new ShotService();
+  const first = service.setDuration(fixture(), IDS.shot, 9125);
+  const draft = service.create(first, { name: '校对场', durationMs: 2200 });
+  const target = draft.shots.at(-1)!;
+  const project = new DialogueService().createManyTimed(draft, { shotId: target.id, lines: [
+    { speakerType: 'narrator', text: '已确认原文', startMs: 10, endMs: 500, audioAssetId: assetId },
+  ] }).project;
+  const read = open(project, target.id);
+  const request = { name: 'dialogue.alignment.inspect', recordingAssetId: assetId, recordingEpisodeStartMs: 9000, lines: [
+    { ordinal: 1, text: '开头跨镜' }, { ordinal: 2, text: '好。' }, { ordinal: 3, text: '另一句' },
+    { ordinal: 4, text: '漏掉了' }, { ordinal: 5, text: '空一会儿' }, { ordinal: 6, text: '好' },
+  ] };
+  const before = editorProjectStore.getSnapshot()!;
+  const cues = [
+    { text: '开头跨镜', startMs: 100, endMs: 180 }, { text: '好！', startMs: 250, endMs: 500 },
+    { text: '另一句', startMs: 400, endMs: 600 }, { text: '好', startMs: 800, endMs: 950 },
+    { text: '空一会儿', startMs: 1720, endMs: 1900 }, { text: '超出录音', startMs: 1900, endMs: 2100 },
+  ];
+  expect(read({ ...request, timing: { kind: 'time-table', cues } })).toMatchObject({ ok: true, data: {
+    source: 'time-table', recognized: false, method: 'supplied-text-review', sourceReviewRange: { startMs: 125, endMs: 2000 },
+    issues: [{ block: 6 }],
+    rows: [
+      { status: 'crosses-cut' },
+      { status: 'repeated', candidateCount: 2, candidates: [
+        { manualAudioAssetId: assetId, sourceStartMs: 250, sourceEndMs: 500, episodeRange: { startMs: 9250, endMs: 9500 } },
+        { episodeRange: { startMs: 9800, endMs: 9950 } },
+      ] },
+      { status: 'overlap' }, { status: 'missing', candidates: [] },
+      { status: 'exact-text-needs-listening', candidates: [{ sourceStartMs: 1720, episodeRange: { startMs: 10720, endMs: 10900 } }] },
+      { status: 'repeated', candidateCount: 2 },
+    ],
+  } });
+  expect(read({ ...request, lines: [{ ordinal: 1, text: '空一会儿' }], timing: { kind: 'srt',
+    text: '1\n无效时间\n坏标记\n\n2\n00:00:01,720 --> 00:00:01,900\n空一会儿\n\n3\n00:00:00,400 --> 00:00:00,500\n先说\n' } })).toMatchObject({ ok: true, data: {
+    source: 'srt', issues: [{ block: 1 }],
+    rows: [{ status: 'exact-text-needs-listening', candidates: [{ chronologicalCandidateIndex: 2, sourceStartMs: 1720, sourceEndMs: 1900 }] }],
+  } });
+  expect(read({ ...request, timing: { kind: 'manual' } })).toMatchObject({ ok: true, data: {
+    rows: request.lines.map(() => ({ status: 'manual', candidateCount: 0 })),
+  } });
+  expect(read({ ...request, recordingEpisodeStartMs: 0, timing: { kind: 'manual' } })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});

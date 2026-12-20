@@ -1,5 +1,6 @@
 import { planEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
+import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
@@ -866,6 +867,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'dialogue.voice.splice.plan') {
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
+    }
+    if (command.name === 'dialogue.alignment.inspect') {
+      editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
+      return { ok: true, data: { revision: current.revision, ...inspectDialogueAlignment(current.project, command) } };
     }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
       const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));

@@ -1,0 +1,57 @@
+import type { Project } from '../../domain';
+import { editorialClock } from '../../domain/selectors/editorialClock';
+import { isAudioAssetReady } from '../../domain/services/AutoSubtitleAudioService';
+import { inspectSrt } from '../../domain/services/EditorialPresentationService';
+import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+
+type Alignment = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.alignment.inspect' }>;
+const key = (text: string) => text.normalize('NFKC').toLocaleLowerCase().replace(/[\p{P}\s]/gu, '');
+const overlaps = (a: { startMs: number; endMs: number }, b: { startMs: number; endMs: number }) =>
+  a.startMs < b.endMs && a.endMs > b.startMs;
+
+export function inspectDialogueAlignment(project: Project, { shotId, recordingAssetId, recordingEpisodeStartMs, lines, timing }: Alignment) {
+  const asset = project.assets.find(row => row.id === recordingAssetId);
+  if (asset?.kind !== 'audio' || !isAudioAssetReady(asset) || !asset.durationMs)
+    throw new Error('请选择本工程中已就绪、时长明确的录音。');
+  const span = !project.activeEditorialSequenceId && editorialClock(project).spans.find(row => row.shot.id === shotId);
+  if (!span) throw new Error('录音校对仅支持原工程顺序下明确的目标镜头。');
+  if (!Number.isSafeInteger(recordingEpisodeStartMs + asset.durationMs)) throw new Error('录音在整集中的结束时间溢出。');
+  const startMs = Math.max(0, span.startMs - recordingEpisodeStartMs);
+  const endMs = Math.min(asset.durationMs, span.endMs - recordingEpisodeStartMs);
+  if (endMs <= startMs) throw new Error('录音不覆盖该镜头，请核对整集起点。');
+  if (new Set(lines.map(line => line.ordinal)).size !== lines.length) throw new Error('剧本行序号重复。');
+
+  const srt = timing.kind === 'srt' ? inspectSrt(timing.text, asset.durationMs) : undefined;
+  const raw = timing.kind === 'time-table' ? timing.cues : srt?.cues ?? [];
+  if (raw.length > 300) throw new Error('当前检查最多处理 300 条时间标记。');
+  const issues = [...srt?.issues ?? []];
+  const cues = raw.flatMap((cue, index) => {
+    if (cue.endMs <= cue.startMs || cue.endMs > asset.durationMs!) {
+      issues.push({ block: index + 1, message: '时间标记超出录音，请手工校正。' });
+      return [];
+    }
+    return [{ ...cue, key: key(cue.text) }];
+  }).sort((a, b) => a.startMs - b.startMs)
+    .map((cue, index) => ({ ...cue, chronologicalCandidateIndex: index + 1 }));
+  const keyed = lines.map(line => ({ line, key: key(line.text) }));
+  return {
+    recordingAssetId, source: timing.kind, method: 'supplied-text-review', recognized: false, sourceReviewRange: { startMs, endMs },
+    issues: issues.slice(0, 40),
+    rows: keyed.map(({ line, key: normalized }) => {
+      // Match within the addressed shot or detect a marked cue crossing its cut.
+      const candidates = normalized ? cues.filter(cue => cue.key === normalized && overlaps(cue, { startMs, endMs })) : [];
+      const repeated = Boolean(normalized) && keyed.filter(row => row.key === normalized).length > 1;
+      const status = timing.kind === 'manual' ? 'manual' : !candidates.length ? 'missing'
+        : candidates.length > 1 || repeated ? 'repeated'
+        : candidates[0]!.startMs < startMs || candidates[0]!.endMs > endMs ? 'crosses-cut'
+        : cues.some(cue => cue.chronologicalCandidateIndex !== candidates[0]!.chronologicalCandidateIndex && overlaps(cue, candidates[0]!)) ? 'overlap'
+        : 'exact-text-needs-listening';
+      return { ...line, status, candidateCount: candidates.length,
+        candidates: candidates.slice(0, 8).map(cue => ({
+          chronologicalCandidateIndex: cue.chronologicalCandidateIndex, text: cue.text, manualAudioAssetId: asset.id,
+          sourceStartMs: cue.startMs, sourceEndMs: cue.endMs,
+          episodeRange: { startMs: recordingEpisodeStartMs + cue.startMs, endMs: recordingEpisodeStartMs + cue.endMs },
+        })) };
+    }),
+  };
+}
