@@ -70,6 +70,7 @@ type SequencePlan = {
   failure?: { step: number; operation: string; message: string };
   retained?: RetainedRehearsalSequence;
   reusedPrefix?: number;
+  candidateId?: string;
   inputCost: number;
 };
 type Set = {
@@ -106,7 +107,6 @@ type Editor = {
 };
 
 const sets = new Map<string, Set>();
-// A released sequence can be staged again with identical public IDs and revision.
 // Bind Main's async checks to the actual prepared candidate, without retaining
 // released candidates or exposing a second user-facing candidate ID.
 const preparedConfirmations = new WeakMap<Candidate, string>();
@@ -495,7 +495,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function sequenceProgress(set: Set) {
     const sequence = set.sequence!;
-    const candidate = sequence.status === 'ready' && set.candidates.get(set.id);
+    const candidate = sequence.status === 'ready' && sequence.candidateId && set.candidates.get(sequence.candidateId);
     return { status: sequence.status, setId: set.id, revision: set.revision,
       completed: sequence.completed, remaining: sequence.total - sequence.completed, total: sequence.total,
       ...(sequence.failure && { failure: sequence.failure }),
@@ -950,7 +950,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const authored = changeKeys(direct);
           const following = project === draft ? [] : rehearsalChanges(draft, project, shotIds).filter(change => !authored.has(pathKey(change.path)));
           sequence.cost = 256;
-          makeCandidate(set, variant.label, project, [], [], false, changeKeys(following), [], set.id);
+          // The group ID denotes Original in continuous observation. Reserve it
+          // and use the same candidate ID for stills, playback and confirmation.
+          let candidateId = crypto.randomUUID();
+          while (candidateId === set.id) candidateId = crypto.randomUUID();
+          makeCandidate(set, variant.label, project, [], [], false, changeKeys(following), [], candidateId);
+          sequence.candidateId = candidateId;
           sequence.status = 'ready';
         } catch (error) {
           const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
@@ -1993,10 +1998,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (repair?.scope.durableLocalBudget && !editor.prepareConfirmation && !checkedRepair('confirm'))
           return { ok: false, code: 'UNAVAILABLE', message: '没有对应的本地试修核对回执；没有采纳候选。' };
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };
-        const candidate = find(action.candidateId);
-        if (editor.confirmationId && preparedConfirmations.get(candidate) !== editor.confirmationId) {
+        const prepared = set.candidates.get(action.candidateId);
+        if (editor.confirmationId && (!prepared || preparedConfirmations.get(prepared) !== editor.confirmationId)) {
           return { ok: false, code: 'REVISION_CONFLICT', message: 'The prepared rehearsal changed. Review the current candidate before confirming.' };
         }
+        const candidate = prepared ?? find(action.candidateId);
         const current = editor.current.project;
         // A policy that matches the old state may not produce a native diff;
         // never let later changes to that unchanged dependency slip through.

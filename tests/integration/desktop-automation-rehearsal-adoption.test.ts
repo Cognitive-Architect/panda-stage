@@ -135,13 +135,15 @@ it('checks without history or retention, and never accepts missing required live
         goal: '同编号替换', variant: { label: '导演检查的版本', operations: [
           { name: 'audio.edit', shotId: secondId, clipId: sfxClipId, edit },
         ] } });
-      const demand = { kind: 'confirm', expectedRevision: revision, setId: planId, candidateId: planId, ...(adoption && { adoption }) };
       await rehearsal(step({ kind: 'rename', title: '原有音色' }));
       const ready = async () => await vi.waitFor(async () => {
-        expect(await rehearsal({ kind: 'sequence-status', setId: planId }))
-          .toMatchObject({ status: 'ready', candidate: { id: planId, version: 1 } });
+        const status = await rehearsal({ kind: 'sequence-status', setId: planId });
+        expect(status).toMatchObject({ status: 'ready', candidate: { id: expect.any(String), version: 1 } });
+        expect(status.candidate.id).not.toBe(planId);
+        return status.candidate.id as string;
       });
-      await ready();
+      const candidateId = await ready();
+      const demand = { kind: 'confirm', expectedRevision: revision, setId: planId, candidateId, ...(adoption && { adoption }) };
       let finish: (() => void) | undefined;
       holdFinalConfirmation = complete => { finish = complete; };
       const pending = rehearsal(demand).then(data => ({ data }), (error: unknown) => ({ error }));
@@ -149,7 +151,7 @@ it('checks without history or retention, and never accepts missing required live
       try {
         expect(await rehearsal({ kind: 'release', setId: planId })).toMatchObject({ status: 'released' });
         await rehearsal(step({ kind: 'replace-source', assetId: voiceId }));
-        await ready();
+        expect(await ready()).not.toBe(candidateId);
       } finally { finish?.(); }
       expect(await pending).toMatchObject({ error: { stdout: expect.stringContaining('REVISION_CONFLICT') } });
       expect(editorProjectStore.getSnapshot()).toBe(before);

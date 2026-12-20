@@ -792,25 +792,33 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     await bind(); // the CLI intentionally invalidates its revision cache after a conflict
 
     const paste = vi.spyOn(LayerMotionService.prototype, 'pastePoseSnapshot');
+    let correctedCandidateId: string;
     try {
       const continued = await continueLast();
       if (!continued.ok) throw new Error(JSON.stringify(continued));
       expect(continued).toMatchObject({ ok: true, data: { status: 'running', completed: 48, reusedPrefix: 48 } });
-      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: corrected }))
-        .toMatchObject({ ok: true, data: { status: 'ready', reusedPrefix: 48, readOnly: true, completed: 49, candidate: { id: corrected } } }));
+      correctedCandidateId = await vi.waitFor(async () => {
+        const reply = await send({ kind: 'sequence-status', setId: corrected });
+        expect(reply).toMatchObject({ ok: true, data: { status: 'ready', reusedPrefix: 48, readOnly: true,
+          completed: 49, candidate: { id: expect.any(String) } } });
+        if (!reply.ok) throw new Error(reply.message);
+        const id = reply.data.candidate.id as string;
+        expect(id).not.toBe(corrected);
+        return id;
+      });
       expect(paste).toHaveBeenCalledTimes(1);
       expect(paste.mock.calls[0]?.[1]).toMatchObject({ timeMs: 542 });
     } finally { paste.mockRestore(); }
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
-    expect(await send({ kind: 'compare', setId: corrected, candidateIds: [corrected] })).toMatchObject({ ok: true });
+    expect(await send({ kind: 'compare', setId: corrected, candidateIds: [correctedCandidateId] })).toMatchObject({ ok: true });
     const beforeConfirmation = editorProjectStore.getSnapshot();
     await writeFile(imagePath, 'changed original media after ready');
-    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected, acceptPartialMedia: true }))
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: correctedCandidateId, acceptPartialMedia: true }))
       .toMatchObject({ ok: false, code: 'UNAVAILABLE', message: expect.stringContaining('只可回看') });
     await writeFile(imagePath, plate);
-    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected }))
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: correctedCandidateId }))
       .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-    expect(await send({ kind: 'retain', setId: corrected, candidateId: corrected }))
+    expect(await send({ kind: 'retain', setId: corrected, candidateId: correctedCandidateId }))
       .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
@@ -852,11 +860,17 @@ it('recalls retained failed sequences across editor reopen, only from the origin
       if (!refreshed.ok) throw new Error(JSON.stringify(refreshed));
       expect((await client.send(refreshed.data.command)).result).toMatchObject({ ok: true,
         data: { status: 'running', completed: 0, total: 49 } });
-      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: freshId }))
-        .toMatchObject({ ok: true, data: { status: 'ready', completed: 49, candidate: { id: freshId } } }));
+      const freshCandidateId = await vi.waitFor(async () => {
+        const reply = await send({ kind: 'sequence-status', setId: freshId });
+        expect(reply).toMatchObject({ ok: true, data: { status: 'ready', completed: 49, candidate: { id: expect.any(String) } } });
+        if (!reply.ok) throw new Error(reply.message);
+        const id = reply.data.candidate.id as string;
+        expect(id).not.toBe(freshId);
+        return id;
+      });
       expect(freshSteps).toHaveBeenCalledTimes(49);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-      expect(await send({ kind: 'confirm', setId: freshId, candidateId: freshId }))
+      expect(await send({ kind: 'confirm', setId: freshId, candidateId: freshCandidateId }))
         .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
       expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('等待重排时的新手修');

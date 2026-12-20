@@ -43,6 +43,25 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
       goal: '两镜排演', expectedRevision: initial.revision, variant: { label: '整段', operations } });
     const status = (setId: string) => expectOk({ kind: 'sequence-status', setId });
     const preview = (setId: string, candidateId: string) => expectOk({ kind: 'preview', setId, candidateId, shotId: last.id });
+    const readCandidate = (setId: string) => {
+      const response = status(setId);
+      expect(response).toMatchObject({ status: 'ready', candidate: { id: expect.any(String) } });
+      const id = (response.candidate as { id: string }).id;
+      expect(id).not.toBe(setId);
+      return id;
+    };
+    const assertObservation = (setId: string, candidateId: string) => {
+      const observation = { kind: 'observe', setId, shotId: last.id, expectedRevision: initial.revision };
+      const still = expectOk({ ...observation, jobId: randomUUID(), candidateIds: [candidateId],
+        samples: { kind: 'times', timesMs: [frameTimeMs(12)] } }).variants as Array<{ changes: unknown[] }>;
+      expect(still[0]).toMatchObject({ id: candidateId, label: '整段' });
+      expect(still[0]?.changes.length).toBeGreaterThan(0);
+      const continuous = expectOk({ ...observation, jobId: randomUUID(), candidateIds: [setId, candidateId],
+        continuous: { startFrame: 11, endFrame: 13 } });
+      expect(continuous.variants).toEqual([{ id: setId, label: '原版', version: 1, changes: [] }, still[0]]);
+      expect(run({ kind: 'confirm', setId, candidateId: setId, expectedRevision: initial.revision }))
+        .toMatchObject({ ok: false });
+    };
     const release = (setId: string) => expectOk({ kind: 'release', setId });
 
     // Same effective 48 operations as the ordinary synchronous candidate.
@@ -56,8 +75,10 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     await vi.advanceTimersByTimeAsync(24);
     expect(status(exact)).toMatchObject({ status: 'running', completed: 12, remaining: 36 });
     await vi.advanceTimersByTimeAsync(24 * 3);
-    expect(status(exact)).toMatchObject({ status: 'ready', completed: 48, candidate: { id: exact } });
-    preview(exact, exact);
+    expect(status(exact)).toMatchObject({ status: 'ready', completed: 48 });
+    const exactCandidate = readCandidate(exact);
+    assertObservation(exact, exactCandidate);
+    preview(exact, exactCandidate);
     expect(projection!.shots).toEqual(reference.shots);
     release(exact);
 
@@ -85,13 +106,17 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     expect(run({ kind: 'confirm', setId: candidate, candidateId: candidate, expectedRevision: initial.revision }))
       .toMatchObject({ ok: false });
     await vi.advanceTimersByTimeAsync(24);
-    expect(status(candidate)).toMatchObject({ status: 'ready', completed: 49, remaining: 0, candidate: { id: candidate } });
-    preview(candidate, candidate);
+    expect(status(candidate)).toMatchObject({ status: 'ready', completed: 49, remaining: 0 });
+    const candidateId = readCandidate(candidate);
+    expect(expectOk(start(candidate, [...first48, reaction])))
+      .toMatchObject({ status: 'ready', candidate: { id: candidateId } });
+    assertObservation(candidate, candidateId);
+    preview(candidate, candidateId);
     const finalShot = projection!.shots.find(shot => shot.id === last.id)!;
     const projected = evaluateShotAtTime(finalShot, frameTimeMs(12), projection!);
     expect(projected.layers.find(layer => layer.id === controls[1])?.x).toBeCloseTo(project.width / 2 - 30);
     expect(editorProjectStore.getSnapshot()).toBe(initial);
-    expect(expectOk({ kind: 'confirm', setId: candidate, candidateId: candidate, expectedRevision: initial.revision }))
+    expect(expectOk({ kind: 'confirm', setId: candidate, candidateId, expectedRevision: initial.revision }))
       .toMatchObject({ changed: true, revision: initial.revision + 1 });
     const applied = editorProjectStore.getSnapshot()!.project;
     expect(applied.shots).toEqual(projection!.shots);
