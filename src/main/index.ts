@@ -654,7 +654,7 @@ async function initialize(): Promise<void> {
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
-      getSeriesDelivery: () => projectService && productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
+      getSeriesDelivery: () => seriesDelivery,
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
