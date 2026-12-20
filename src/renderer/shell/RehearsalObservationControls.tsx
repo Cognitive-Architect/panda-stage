@@ -128,24 +128,31 @@ export interface RehearsalObservationControlsProps {
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
   editorialObservation?: { id: string; label: string; frameCount: number;
-    reviewOccurrences?: readonly { id: string; label: string; first: number; last: number }[] };
+    reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[] };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
   jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string) => void;
+  jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToEditorialClue, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
   const [editorialDraft, setEditorialDraft] = useState<{ sequenceId: string; first: string; last: string }>();
   const editorial = editorialObservation;
-  const [clueOccurrence, setClueOccurrence] = useState('');
+  const { sessionId, projectId, instanceId } = session;
+  const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId, shotId]);
+  const clueScope = JSON.stringify([scope, editorial?.id]);
+  const [clueBinding, setClueBinding] = useState<{ scope: string; occurrenceId: string; takeId: string | null }>();
+  const clueSelection = clueBinding?.scope === clueScope && editorial?.reviewOccurrences?.find(row =>
+    row.id === clueBinding.occurrenceId && (row.takeId ?? null) === clueBinding.takeId);
+  const clueOccurrence = clueSelection ? clueSelection.id : '';
   const [clueFrame, setClueFrame] = useState('');
   const [clueCategory, setClueCategory] = useState<'binding' | 'timing' | 'composition'>('composition');
   const [clueNote, setClueNote] = useState('');
@@ -153,7 +160,7 @@ export function RehearsalObservationControls({
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
   const [clueAirborne, setClueAirborne] = useState(false);
-  const clueAppearance = editorial?.reviewOccurrences?.find(row => row.id === clueOccurrence);
+  const clueAppearance = clueSelection || undefined;
   const clueNative = auditSources?.find(row => row.kind + ':' + row.id === clueSource);
   const clue = EditorialReviewClueSchema.safeParse({
     occurrenceId: clueOccurrence, frame: clueFrame.trim() ? Number(clueFrame) : NaN, category: clueCategory,
@@ -217,8 +224,6 @@ export function RehearsalObservationControls({
     (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
-  const { sessionId, projectId, instanceId } = session;
-  const scope = JSON.stringify([sessionId, projectId, instanceId, revision, setId]);
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => row.id)]);
   const overlap = overlapDraft.scope === overlapScope ? overlapDraft : { scope: overlapScope, first: '', second: '', reason: '' };
   const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
@@ -581,7 +586,8 @@ export function RehearsalObservationControls({
           <p>选择实际出镜与疑点帧。取前后邻帧、原版及所选候选，按正式混音试听，不更改工程。</p>
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
-            setClueOccurrence(event.target.value); setClueAirborne(false);
+            setClueBinding(appearance ? { scope: clueScope, occurrenceId: appearance.id, takeId: appearance.takeId ?? null } : undefined);
+            setClueAirborne(false);
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
@@ -607,6 +613,13 @@ export function RehearsalObservationControls({
               candidateIds: selectedCandidates, output, continuous: { editorialSequenceId: editorial.id,
                 editorialReview: clue.data, startFrame: Math.max(0, clue.data.frame - 1), endFrame: Math.min(editorial.frameCount - 1, clue.data.frame + 1) } });
           }}>定位疑点并比较邻帧</Button>
+          {jumpToEditorialClue && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
+            if (clue.success && clueValid && clueAppearance) {
+              jumpToEditorialClue(editorial.id, clue.data, revision, clueAppearance.takeId ?? null);
+            }
+          }}>在当前序列定位疑点</Button>}
+          {clueBinding && !clueSelection && <p role="status">作品版本已变，请重新选择实际出镜。</p>}
+          {jumpToEditorialClue && <p>当前序列打开在指定画格并暂停，不表示已核查；原版及候选的冻结邻帧仍用上方对照。</p>}
         </details>}
       </details>}
       {adjacentShots?.previous && <Button disabled={busy}
@@ -758,6 +771,12 @@ export function RehearsalObservationControls({
     {receipt?.editorialReview && <p>F{receipt.editorialReview.frame} · {receipt.editorialReview.note}。预期：{receipt.editorialReview.expectation}。
       {' '}{({ binding: '绑定不等于可见。', timing: '记录时点不等于实际听感。', composition: '对象存在不等于最终可见，需人工查看画格。' })[receipt.editorialReview.category]}
       {' '}{receipt.playbackAvailable ? '打开播放对照可看前后邻帧。' : '还没有可打开的播放对照；缺失可从同一出镜重取。'}</p>}
+    {receipt?.editorialReview && receipt.revision === revision && priorRange?.editorialSequenceId &&
+      priorRange.editorialSequenceId === editorial?.id && priorRange.editorialReview &&
+      jumpToEditorialClue && !running && <Button variant="secondary" disabled={busy}
+        onClick={() => jumpToEditorialClue(priorRange.editorialSequenceId!, priorRange.editorialReview!, receipt.revision)}>
+        在当前序列定位本次疑点
+      </Button>}
     {receipt && <ul aria-live="polite">
       {receipt.candidates.map((row, i) => <li key={i}>{row.label}：{row.completedFrames}/{row.totalFrames}
         {!running && motionEvidence?.candidateId === row.id && row.verifiedMotionFrames

@@ -712,20 +712,23 @@ it('submits the selected sequence frames independently of Shot-local playback', 
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
   const editorialSequenceId = crypto.randomUUID(), firstAppearance = crypto.randomUUID(), nextAppearance = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
-  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
-    ok: true, data: { revision: 4, status: 'partial', playbackAvailable: true,
+  const jumpToEditorialClue = vi.fn();
+  const firstTake = crypto.randomUUID(), newerTake = crypto.randomUUID();
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementation(async action => ({
+    ok: true, data: { revision: 4, status: 'partial', playbackAvailable: true, editorialReview: action.continuous?.editorialReview,
       candidates: [{ id: candidateId, label: '后镜闪躲', completedFrames: 2, totalFrames: 3,
         missing: [{ startFrame: 22, endFrame: 22 }], audioError: '本版画格不齐，完整同期声不可试听。' }] },
-  });
+  }));
   try {
-    await act(async () => root.render(createElement(RehearsalObservationControls, {
-      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '后镜闪躲' }],
-      editorialObservation: { id: editorialSequenceId, label: '处于当前活动序列', frameCount: 120, reviewOccurrences: [
+    const render = (revision: number, sequenceId = editorialSequenceId, takeId = firstTake) => act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision, session, candidates: [{ id: candidateId, label: '后镜闪躲' }],
+      editorialObservation: { id: sequenceId, label: '处于当前活动序列', frameCount: 120, reviewOccurrences: [
         { id: firstAppearance, label: '较早出镜', first: 20, last: 25 },
-        { id: nextAppearance, label: '第二次出镜', first: 40, last: 55 },
+        { id: nextAppearance, label: '第二次出镜', first: 40, last: 55, takeId },
       ] },
-      currentFrame: 3, frameCount: 8, output: { width: 320, height: 240 }, submit,
+      currentFrame: 3, frameCount: 8, output: { width: 320, height: 240 }, submit, jumpToEditorialClue,
     })));
+    await render(4);
     const details = [...host.querySelectorAll('details')].find(section => section.textContent?.includes('跨切对照'))!;
     const [start, end] = details.querySelectorAll('input');
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -762,14 +765,40 @@ it('submits the selected sequence frames independently of Shot-local playback', 
     expect(frame!.value).toBe('40');
     await act(async () => editInput(frame!, '23'));
     expect(submitClue.disabled).toBe(true);
+    const jump = [...options.querySelectorAll('button')].find(row => row.textContent === '在当前序列定位疑点')!;
+    expect(jump.disabled).toBe(true);
     await act(async () => editInput(frame!, '41'));
+    await act(async () => jump.click());
+    const clue = { occurrenceId: nextAppearance, frame: 41, category: 'composition', expectation: '应在画内', note: '可能被遮挡' };
+    expect(jumpToEditorialClue).toHaveBeenCalledWith(editorialSequenceId, clue, 4, firstTake);
+    expect(submit).toHaveBeenCalledTimes(1);
     await act(async () => submitClue.click());
     expect(submit).toHaveBeenCalledTimes(2);
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
       shotId, expectedRevision: 4, candidateIds: [setId, candidateId],
       continuous: { editorialSequenceId, startFrame: 40, endFrame: 42,
-        editorialReview: { occurrenceId: nextAppearance, frame: 41, category: 'composition', expectation: '应在画内', note: '可能被遮挡' } },
+        editorialReview: clue },
     }));
+    const receiptJump = () => [...host.querySelectorAll('button')].find(row => row.textContent === '在当前序列定位本次疑点');
+    await act(async () => editInput(frame!, '42'));
+    await act(async () => receiptJump()!.click());
+    expect(jumpToEditorialClue).toHaveBeenCalledTimes(2);
+    expect(jumpToEditorialClue).toHaveBeenLastCalledWith(editorialSequenceId, clue, 4);
+    await render(4, crypto.randomUUID());
+    expect(jump.disabled).toBe(true); // even if both sequences contain the same occurrence IDs
+    expect(receiptJump()).toBeUndefined();
+    await render(5, editorialSequenceId, newerTake);
+    expect(receiptJump()).toBeUndefined();
+    expect(jump.disabled).toBe(true);
+    expect(submitClue.disabled).toBe(true);
+    expect(host.textContent).toContain('作品版本已变，请重新选择实际出镜');
+    await act(async () => {
+      appearance.value = nextAppearance;
+      appearance.dispatchEvent(new Event('change', { bubbles: true }));
+      editInput(frame!, '41');
+    });
+    await act(async () => jump.click());
+    expect(jumpToEditorialClue).toHaveBeenLastCalledWith(editorialSequenceId, clue, 5, newerTake);
   } finally {
     await act(async () => root.unmount());
     host.remove();

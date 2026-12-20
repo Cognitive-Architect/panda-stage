@@ -7,7 +7,7 @@ import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeSe
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { editorialReviewPosition } from '../../src/shared/rehearsal-editorial-observation';
+import { editorialReviewPosition, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from './domain/testProject';
 
 it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', () => {
@@ -58,4 +58,44 @@ it('reports an authored airborne window only on the exact actor, event and occur
   } finally {
     editor.clear();
   }
+});
+
+it('previews the exact live repeated occurrence and refuses stale sequence, take and authored target', () => {
+  const base = buildProject(), sequenceId = randomUUID(), opening = randomUUID(), repeated = randomUUID();
+  const activeId = randomUUID(), takeId = randomUUID(), missingEvent = randomUUID();
+  const project = ProjectSchema.parse({
+    ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '原生预览',
+      occurrences: [
+        { id: opening, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+        { id: repeated, shotId: IDS.shot, takeId, sourceInMs: 500, sourceOutMs: 2000, rate: 2 },
+      ] }],
+    shotTakes: [{ shotId: IDS.shot, activeId, takes: [
+      { id: activeId, name: '原版', overrides: [] },
+      { id: takeId, name: '指定旧方案', overrides: [] },
+    ] }],
+  });
+  const clue = EditorialReviewClueSchema.parse({
+    occurrenceId: repeated, frame: 54, category: 'binding', expectation: '核对此次出镜', note: '只看已选版本', layerId: IDS.layerChar,
+  });
+  expect(locateLiveEditorialReview(project, sequenceId, IDS.shot, clue)).toMatchObject({
+    occurrenceId: repeated, shotId: IDS.shot, takeId, frame: 54, timeMs: 2250, sourceTimeMs: 1000,
+  });
+  expect(locateLiveEditorialReview(project, sequenceId, IDS.shot, { ...clue, occurrenceId: opening })).toBeUndefined();
+  expect(locateLiveEditorialReview(project, randomUUID(), IDS.shot, clue)).toBeUndefined();
+  expect(locateLiveEditorialReview(project, sequenceId, IDS.shot, clue, activeId)).toBeUndefined();
+  expect(locateLiveEditorialReview(project, sequenceId, IDS.shot, clue, null)).toBeUndefined();
+  expect(locateLiveEditorialReview({ ...project, shotTakes: [] }, sequenceId, IDS.shot, clue)).toBeUndefined();
+  expect(locateLiveEditorialReview(project, sequenceId, IDS.shot, { ...clue, source: { kind: 'timeline-event', id: missingEvent } })).toBeUndefined();
+});
+
+it('does not allow warmup handoff if the captured root, instance or revision changes', () => {
+  const project = buildProject();
+  const snapshot = { project, projectRoot: 'selected.pandastage', revision: 9 };
+  const source = { projectId: project.id, projectRoot: snapshot.projectRoot, revision: snapshot.revision, instanceId: 12 };
+  expect(matchesLiveEditorialPreview(source, snapshot, 12)).toBe(true);
+  expect(matchesLiveEditorialPreview(source, { ...snapshot, projectRoot: 'other.pandastage' }, 12)).toBe(false);
+  expect(matchesLiveEditorialPreview(source, { ...snapshot, revision: 10 }, 12)).toBe(false);
+  expect(matchesLiveEditorialPreview(source, snapshot, 13)).toBe(false);
+  expect(matchesLiveEditorialPreview(source, null, null)).toBe(false);
 });

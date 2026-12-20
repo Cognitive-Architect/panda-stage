@@ -27,7 +27,7 @@ export function editorialReviewOccurrences(audition: Project, shotId: string) {
     const endMs = Math.min(span.endMs, spans[index + 1]?.startMs ?? span.endMs);
     const first = exportFrameIndexAtOrAfter(span.startMs, audition.fps);
     const last = exportFrameIndexAtOrAfter(endMs, audition.fps) - 1;
-    return first <= last ? [{ id: span.occurrence.id, label: `出镜 ${index + 1} · ${span.startMs}–${endMs} ms`, first, last }] : [];
+    return first <= last ? [{ id: span.occurrence.id, label: `出镜 ${index + 1} · ${span.startMs}–${endMs} ms`, first, last, takeId: span.occurrence.takeId }] : [];
   });
 }
 
@@ -60,6 +60,28 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
   return { position: { occurrenceId: clue.occurrenceId, shotId, frame: clue.frame, timeMs, sourceTimeMs,
     ...(span?.occurrence?.takeId && { takeId: span.occurrence.takeId }) },
     ...(technique && { technique }), authored: clue.layerId || clue.source ? hasTarget ? 'matched' as const : 'unavailable' as const : 'not-requested' as const };
+}
+
+// The live Player is distinct from the frozen candidate comparison. Preserve
+// the active sequence and reject missing saved takes rather than playing the
+// editorial clock's ordinary fallback to the source shot.
+export function locateLiveEditorialReview(project: Project, sequenceId: string, shotId: string, clue: EditorialReviewClue, expectedTakeId?: string | null) {
+  if (project.activeEditorialSequenceId !== sequenceId) return;
+  const located = editorialReviewPosition(project, shotId, clue);
+  if (!located || located.authored === 'unavailable') return;
+  const { takeId } = located.position;
+  if (expectedTakeId !== undefined && (takeId ?? null) !== expectedTakeId) return;
+  if (takeId && !project.shotTakes?.some(set => set.shotId === shotId && set.takes.some(take => take.id === takeId))) return;
+  return located.position;
+}
+
+export type LiveEditorialPreviewSource = { projectRoot: string; projectId: string; instanceId: number; revision: number };
+
+export function matchesLiveEditorialPreview(source: LiveEditorialPreviewSource, current: {
+  projectRoot: string; project: { id: string }; revision: number;
+} | null, instanceId: number | null) {
+  return current !== null && source.projectRoot === current.projectRoot && source.projectId === current.project.id &&
+    source.instanceId === instanceId && source.revision === current.revision;
 }
 
 export function assertEditorialReviewRange(audition: Project, shotId: string, clue: EditorialReviewClue, startFrame: number, endFrame: number) {

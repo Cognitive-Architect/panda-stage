@@ -7,6 +7,7 @@ import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-auto
 import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
 import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from './domain/testProject';
 
 type DirectorCommand = z.infer<typeof DesktopDirectorCommandSchema>;
@@ -193,4 +194,62 @@ it.each(['pending', 'no-record', 'late-recorded'] as const)(
   await render(firstShot, newRevision + 1);
   await click('采纳历史');
   expect(button('补查本次回执')).toBeUndefined();
+});
+
+it('hands the exact repeated occurrence to the current Player without writing, then refuses the same Project UUID from another directory', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base = buildProject(), sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const shot = base.shots[0]!;
+  const project = { ...base, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '直播定位', occurrences: [first, second].map(id =>
+      ({ id, shotId: shot.id, sourceInMs: 0, sourceOutMs: 2000 })),
+  }] };
+  editorProjectStore.open('same-id-original.pandastage', project);
+  try {
+    const original = editorProjectStore.getSnapshot()!;
+    const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+    const onEditorialPreview = vi.fn(() => true);
+    const rehearsal = vi.fn(async (command: { name: string; action?: { kind: string } }) => {
+      if (command.name === 'query') return { ok: true, data: { session } };
+      if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
+      if (command.action?.kind === 'start') return { ok: true, data: { setId: crypto.randomUUID(),
+        candidates: [{ id: crypto.randomUUID(), version: 1, label: '更近', changed: 1 }] } };
+      throw new Error('Live preview must not send another command');
+    });
+    vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(RehearsalWorkbench, {
+      receiptChecks: createDirectorReceiptChecks(session.instanceId), projectId: project.id,
+      characters: project.characters, assets: project.assets, shots: project.shots, shot,
+      revision: original.revision, visible: true, onClose: vi.fn(), onEditorialPreview,
+    })));
+    const button = (text: string) => [...container!.querySelectorAll('button')].find(row => row.textContent === text)!;
+    await act(async () => button('试演新版本').click());
+    const section = [...container.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent === '指定出镜疑点')!;
+    const appear = section.querySelector('select')!;
+    const [, expectation, note] = section.querySelectorAll('input');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      appear.value = second;
+      appear.dispatchEvent(new Event('change', { bubbles: true }));
+      for (const input of [expectation, note]) {
+        setValue.call(input, '只核第二次出镜');
+        input!.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    const sent = rehearsal.mock.calls.length;
+    await act(async () => button('在当前序列定位疑点').click());
+    expect(onEditorialPreview).toHaveBeenCalledExactlyOnceWith(original.project, shot.id, 2000);
+    expect(rehearsal).toHaveBeenCalledTimes(sent);
+    expect(editorProjectStore.getSnapshot()).toBe(original);
+
+    editorProjectStore.open('same-id-copy.pandastage', project);
+    await act(async () => button('在当前序列定位疑点').click());
+    expect(onEditorialPreview).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('工程或镜头已变更，请重新定位');
+  } finally {
+    editorProjectStore.clear();
+  }
 });

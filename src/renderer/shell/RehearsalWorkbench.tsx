@@ -1,5 +1,5 @@
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, locateLiveEditorialReview } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -7,7 +7,7 @@ import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
-import type { RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
+import type { EditorialReviewClue, RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
 import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkControls';
 import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
@@ -72,9 +72,10 @@ type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
-export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview }: {
+export function RehearsalWorkbench({ projectId, shot, characters, assets, shots, revision, visible, onClose, receiptChecks, deliveryDraftId, impactEntry, onImpactPreview, onEditorialPreview }: {
   projectId: string; shot: Shot; characters: Project["characters"]; assets: Project["assets"]; shots: Project['shots']; revision: number; visible: boolean; onClose: () => void; receiptChecks: DirectorReceiptChecks; deliveryDraftId?: string;
   impactEntry?: ImpactReworkEntry; onImpactPreview?: (project: Project, shotId: string) => boolean;
+  onEditorialPreview?: (project: Project, shotId: string, timeMs: number) => boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const discardOpener = useRef<HTMLButtonElement | null>(null);
@@ -194,6 +195,23 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
     return () => { active = false; };
   }, [revision, session, offset]);
+
+  function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
+    const current = editorProjectStore.getSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId ||
+        current.revision !== observedRevision || current.revision !== revision ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
+      setError('工程或镜头已变更，请重新定位。'); return;
+    }
+    const position = locateLiveEditorialReview(current.project, sequenceId, shot.id, clue, expectedTakeId);
+    if (!position) {
+      setError('当前序列未找到该次出镜、指定版本或同一对象／事件；未跳到同源镜。'); return;
+    }
+    if (!onEditorialPreview?.(current.project, shot.id, position.timeMs)) {
+      setError('暂时不能打开当前序列播放器。'); return;
+    }
+    setError('');
+  }
 
   function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
     const current = editorProjectStore.getEditingSnapshot();
@@ -677,6 +695,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
         ]}
         jumpToAudit={jumpToAudit}
+        jumpToEditorialClue={onEditorialPreview ? jumpToEditorialClue : undefined}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {

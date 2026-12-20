@@ -1,3 +1,4 @@
+import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
@@ -1125,6 +1126,7 @@ export function EditorShell(): React.JSX.Element {
   }, [retainedRehearsalPreview]);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
+  const liveEditorialPreviewSource = useRef<LiveEditorialPreviewSource | undefined>(undefined);
   const draftPreviewTime = useRef(0);
   const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
   const draftPreviewPaused = useRef(false);
@@ -1164,21 +1166,26 @@ export function EditorShell(): React.JSX.Element {
   const adaptivePartsActionsRef = useRef<AdaptivePartsAssemblyActionsRef['current']>(null);
   const [productPreviewSurfaceActive, setProductPreviewSurfaceActive] =
     useState(false);
+  const liveEditorialPreview = liveEditorialPreviewSource.current;
+  const staleEditorialPreview = liveEditorialPreview &&
+    !matchesLiveEditorialPreview(liveEditorialPreview, projectSnapshot, openInstanceId);
   const commitProductPreviewSurface = useCallback((): void => {
+    const source = liveEditorialPreviewSource.current;
     if (
       !productPreviewOpenRef.current ||
-      productPreviewSessionRef.current !== productPreviewSessionId
+      productPreviewSessionRef.current !== productPreviewSessionId ||
+      (source && !matchesLiveEditorialPreview(source, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()))
     ) {
       return;
     }
     setProductPreviewSurfaceActive(true);
   }, [productPreviewSessionId]);
-  const cancelProductPreviewFocusRestore = (): void => {
+  const cancelProductPreviewFocusRestore = useCallback((): void => {
     if (productPreviewFocusRestoreFrameRef.current === null) return;
     window.cancelAnimationFrame(productPreviewFocusRestoreFrameRef.current);
     productPreviewFocusRestoreFrameRef.current = null;
-  };
-  const invalidateProductPreviewSession = (): void => {
+  }, []);
+  const invalidateProductPreviewSession = useCallback((): void => {
     productPreviewSessionRef.current += 1;
     productPreviewOpenRef.current = false;
     productPreviewOpenerRef.current = null;
@@ -1187,12 +1194,20 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
     setRetainedRehearsalPreview(undefined);
+    liveEditorialPreviewSource.current = undefined;
     genesisPreviewShotRef.current = null;
-  };
+  }, [cancelProductPreviewFocusRestore]);
+  useEffect(() => {
+    const source = liveEditorialPreviewSource.current;
+    if (source && !matchesLiveEditorialPreview(source, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId())) {
+      invalidateProductPreviewSession();
+    }
+  }, [invalidateProductPreviewSession, staleEditorialPreview]);
   useEffect(
     () => () => {
       productPreviewSessionRef.current += 1;
       productPreviewOpenRef.current = false;
+      liveEditorialPreviewSource.current = undefined;
       productPreviewOpenerRef.current = null;
       if (productPreviewFocusRestoreFrameRef.current !== null) {
         window.cancelAnimationFrame(productPreviewFocusRestoreFrameRef.current);
@@ -2663,6 +2678,7 @@ export function EditorShell(): React.JSX.Element {
   const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
   openGenesisPreview.current = (draft, shotId, range = 'shot', geometry) => {
     const switching = productPreviewOpenRef.current;
+    if (switching && liveEditorialPreviewSource.current) return false;
     if (switching && !genesisPreviewShotRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
     if (switching) {
       const sessionId = ++productPreviewSessionRef.current;
@@ -3542,6 +3558,7 @@ export function EditorShell(): React.JSX.Element {
     const sessionId = productPreviewSessionRef.current;
     const opener = productPreviewOpenerRef.current;
     productPreviewOpenRef.current = false;
+    liveEditorialPreviewSource.current = undefined;
     cancelProductPreviewFocusRestore();
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
@@ -4293,9 +4310,21 @@ export function EditorShell(): React.JSX.Element {
               deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
+              onEditorialPreview={(draft, shotId, startTimeMs) => {
+                const source = editorProjectStore.getSnapshot();
+                const instanceId = editorProjectStore.getProjectInstanceId();
+                if (!source || source.project !== draft || instanceId === null || productPreviewOpenRef.current ||
+                  !openGenesisPreview.current(draft, shotId, 'project',
+                    { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) return false;
+                liveEditorialPreviewSource.current = {
+                  projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
+                };
+                draftPreviewPaused.current = true;
+                return true;
+              }}
               onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
-          {productPreviewOpen ? (
+          {productPreviewOpen && !staleEditorialPreview ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
@@ -4323,7 +4352,7 @@ export function EditorShell(): React.JSX.Element {
                 layerEffectPreview?.projectInstanceId === openInstanceId &&
                 layerEffectPreview?.revision === projectSnapshot.revision
                 ? layerEffectPreview : undefined}
-              projectRoot={projectSnapshot.projectRoot}
+              projectRoot={liveEditorialPreview?.projectRoot ?? projectSnapshot.projectRoot}
               shotId={genesisPreviewShotRef.current ?? currentShotId}
               surfaceActive={productPreviewSurfaceActive}
             />
