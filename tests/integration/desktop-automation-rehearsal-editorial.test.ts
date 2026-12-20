@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { editorialView } from '../../src/domain/selectors/editorialClock';
+import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -28,6 +30,7 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
   const source = buildProject();
   const first = source.shots[0]!, secondId = randomUUID();
   const assetId = randomUUID(), sequenceId = randomUUID(), dissolveId = randomUUID(), videoSequenceId = randomUUID();
+  const shortId = randomUUID(), dissolveOutgoing = randomUUID(), tooShort = randomUUID();
   const videoId = randomUUID(), videoShotId = randomUUID(), appearances = [randomUUID(), randomUUID(), randomUUID()];
   const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
   const wave = Buffer.alloc(44 + 48_000 * 2);
@@ -42,8 +45,9 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     relativePath: 'assets/item.png', sha256: hash(png) };
   const layer = first.layers.find(item => item.id === IDS.layerAsset)!;
   const native = { ...first, backgroundLayerId: null, layers: [{ ...layer, x: 10 }], dialogues: [], audioClips: [], timelineEvents: [] };
+  const reviewMarker = randomUUID();
   const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: undefined,
-    shots: [native, { ...native, id: secondId, name: '听者', layers: [{ ...layer, x: 20 }] },
+    shots: [{ ...native, timelineEvents: [{ id: reviewMarker, type: 'visibility', layerId: layer.id, startMs: 75, endMs: 75, visible: true }] }, { ...native, id: secondId, name: '听者', timelineMarkers: [], layers: [{ ...layer, x: 20 }] },
       { ...native, id: videoShotId, name: '视频出镜', layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] }],
     assets: [image, { id: assetId, kind: 'audio', name: '跨切声音', relativePath: 'assets/cut.wav',
       mimeType: 'audio/wav', durationMs: 1000, sha256: hash(wave) }, {
@@ -59,9 +63,14 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     ], audioMix: { clips: [{ id: randomUUID(), assetId, name: '跨切声音', bus: 'effects',
       startMs: 110, endMs: 322, offsetMs: 0, gain: 1 }] } },
       { id: dissolveId, name: '溶接', occurrences: [
-        { id: randomUUID(), shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
+        { id: dissolveOutgoing, shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
         { id: randomUUID(), shotId: secondId, sourceInMs: 200, sourceOutMs: 325,
           transitionIn: { kind: 'dissolve', durationMs: 100 } },
+      ] },
+      { id: shortId, name: '无整帧出镜', occurrences: [
+        { id: randomUUID(), shotId: secondId, sourceInMs: 200, sourceOutMs: 225 },
+        { id: tooShort, shotId: first.id, sourceInMs: 100, sourceOutMs: 105 },
+        { id: randomUUID(), shotId: secondId, sourceInMs: 200, sourceOutMs: 325 },
       ] },
       { id: videoSequenceId, name: '视频待验', occurrences: [
         { id: randomUUID(), shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
@@ -69,6 +78,10 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       ] },
     ],
   });
+  expect(editorialReviewOccurrences(editorialView(project, dissolveId), first.id)).toMatchObject([
+    { id: dissolveOutgoing, first: 0, last: 0 },
+  ]);
+  expect(editorialReviewOccurrences(editorialView(project, shortId), first.id)).toEqual([]);
   await mkdir(path.join(root, 'assets'), { recursive: true });
   await writeFile(path.join(root, image.relativePath), png);
   const audioFile = path.join(root, 'assets/cut.wav');
@@ -185,6 +198,40 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     expect(fromWorkbench).toMatchObject({ status: 'completed', editorialSequenceId: sequenceId, playbackAvailable: true });
     expect(await picture(fromWorkbench.candidates[1].frames)).toEqual(await picture(edited.frames));
 
+    expect(observation.controls(request.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
+    const editorialReview = { occurrenceId: appearances[2], frame: 6, category: 'composition',
+      expectation: '第二次出镜对象仍在画内', note: '疑似挡住：人工记录', layerId: layer.id,
+      source: { kind: 'timeline-event', id: reviewMarker } };
+    const review = { ...request, shotId: first.id, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 5, endFrame: 7, editorialReview } };
+    const wrongAppearance = { ...review, jobId: randomUUID(),
+      continuous: { ...review.continuous, editorialReview: { ...editorialReview, occurrenceId: appearances[0] } } };
+    await expect(run('rehearsal', { session, action: wrongAppearance })).rejects.toThrow(/不是该镜头的指定出镜/);
+    expect(await gui({ sender, senderFrame }, { name: 'rehearsal', session, action: review })).toEqual({ ok: true, data: { admitted: true } });
+    await observation.whenSettled(review.jobId);
+    const clue = (await run('job.status', { jobId: review.jobId })).data;
+    expect(clue).toMatchObject({ editorialReview, frameIndexes: [5, 6, 7], status: 'completed', playbackAvailable: true });
+    for (const lane of clue.candidates) {
+      expect(lane.editorialEvidence).toEqual({ authored: 'matched', picture: 'retained', sound: 'retained-not-listened',
+        position: { occurrenceId: appearances[2], shotId: first.id, frame: 6, timeMs: 250, sourceTimeMs: 75 } });
+      expect(lane.frames[0].editorial.occurrenceId).toBe(appearances[1]);
+      expect(lane.frames[1].editorial.occurrenceId).toBe(appearances[2]);
+      expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(0.125, 2);
+    }
+    expect(await readFile(clue.playbackPath, 'utf8')).toContain('let index=1, playing=false');
+    await unlink(clue.candidates[1].frames[1].path);
+    const partial = (await run('job.status', { jobId: review.jobId })).data;
+    expect(partial.playbackAvailable).toBe(false);
+    expect(partial.candidates[1]).toMatchObject({ editorialEvidence: { authored: 'matched', picture: 'incomplete', sound: 'unavailable' },
+      missing: [{ startFrame: 6, endFrame: 6 }] });
+    expect(partial.candidates[1]).not.toHaveProperty('audioPath');
+    const recovered = { ...review, jobId: randomUUID() };
+    await run('rehearsal', { session, action: recovered });
+    await observation.whenSettled(recovered.jobId);
+    const fresh = (await run('job.status', { jobId: recovered.jobId })).data;
+    expect(fresh.candidates[1]).toMatchObject({ editorialEvidence: { picture: 'retained', sound: 'retained-not-listened' } });
+    expect(fresh.playbackAvailable).toBe(true);
+
     const dissolve = { ...request, jobId: randomUUID(), continuous: { editorialSequenceId: dissolveId,
       startFrame: 1, endFrame: 3 } };
     expect((await run('rehearsal', { session, action: dissolve })).ok).toBe(true);
@@ -214,18 +261,26 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     const replaced = Buffer.from(wave);
     replaced[44] = replaced[44]! ^ 1;
     await writeFile(audioFile, replaced);
-    const missingSound = { ...request, jobId: randomUUID() };
+    const missingSound = { ...review, jobId: randomUUID() };
     expect((await run('rehearsal', { session, action: missingSound })).ok).toBe(true);
     await observation.whenSettled(missingSound.jobId);
     const unavailable = (await run('job.status', { jobId: missingSound.jobId })).data;
     expect(unavailable).toMatchObject({ status: 'completed', playbackAvailable: true });
     for (const row of unavailable.candidates) {
       expect(row).not.toHaveProperty('audioPath');
-      expect(row.audioError).toContain('83–333 ms 不可试听');
-      expect(row.audioError).toContain('第 2 次出镜');
+      expect(row.audioError).toContain('208–333 ms 不可试听');
+      expect(row.audioError).toContain('第 3 次出镜');
+      expect(row.editorialEvidence).toMatchObject({ picture: 'retained', sound: 'unavailable' });
     }
-    expect(observation.controls(request.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
     expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const copy = path.join(directory, 'other-copy.pandastage');
+    await mkdir(copy);
+    const scope = { session, expectedRevision: revision, jobId: missingSound.jobId,
+      shotId: first.id, candidateId: clue.candidates[1].id, frameIndex: 6 };
+    expect((await run('rehearsal.frame.read', scope)).data.editorial.occurrenceId).toBe(appearances[2]);
+    editorProjectStore.open(copy, project);
+    await expect(run('rehearsal.frame.read', scope)).rejects.toThrow();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     observation.cancelActiveCapture();

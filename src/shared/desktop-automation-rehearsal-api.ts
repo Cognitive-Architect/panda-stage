@@ -1,4 +1,4 @@
-import { RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
+import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
 import { CastingAuditionInputSchema } from '../domain/models/castingAudition';
@@ -223,6 +223,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
     editorialSequenceId: z.uuid().optional(),
+    editorialReview: EditorialReviewClueSchema.optional(),
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
     reuseUnchangedShot: z.literal(true).optional(),
     flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
@@ -286,8 +287,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
     })()),
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory &&
-    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'startFrame', 'endFrame'].includes(key))),
+    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialReview', 'startFrame', 'endFrame'].includes(key))),
   'Editorial comparison uses a complete bounded sequence range, not individual Shot probes or partial retries.')
+  .refine(a => !a.continuous?.editorialReview || Boolean(a.continuous.editorialSequenceId &&
+    a.candidateIds.length >= 2 && a.candidateIds[0] === a.setId && a.delivery !== 'geometry'),
+  'Editorial review compares an exact appearance with the original and at least one candidate.')
   .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;

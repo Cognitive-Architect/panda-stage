@@ -1,4 +1,4 @@
-import { rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -1405,8 +1405,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
         }
         if (action.continuous?.editorialSequenceId) {
-          const { editorialSequenceId, startFrame, endFrame } = action.continuous;
-          const { range } = rehearsalEditorialObservation(set.base, editorialSequenceId, startFrame, endFrame);
+          const { editorialSequenceId, editorialReview, startFrame, endFrame } = action.continuous;
+          const { audition, range } = rehearsalEditorialObservation(set.base, editorialSequenceId, startFrame, endFrame);
+          if (editorialReview) {
+            if (!set.shotIds.includes(action.shotId)) return { ok: false, code: 'INVALID_REQUEST', message: '疑点须属于本次排练镜头。' };
+            assertEditorialReviewRange(audition, action.shotId, editorialReview, startFrame, endFrame);
+          }
           // A selected sequence range may show unedited neighboring Shots
           // as read-only context. The alternative only changes its native scope.
           if (!range.shots.some(shot => shot.id === action.shotId)) {

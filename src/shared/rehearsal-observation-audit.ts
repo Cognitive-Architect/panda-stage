@@ -16,6 +16,19 @@ export const AuthoredReviewSourceSchema = z.strictObject({
   kind: z.enum(['dialogue', 'timeline-event', 'audio-clip', 'marker']), id: z.uuid(),
 });
 export type AuthoredReviewSource = z.infer<typeof AuthoredReviewSourceSchema>;
+export const EditorialReviewClueSchema = z.strictObject({
+  occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
+  expectation: z.string().trim().min(1).max(180), note: z.string().trim().min(1).max(180),
+  layerId: z.uuid().optional(), source: AuthoredReviewSourceSchema.optional(),
+});
+export type EditorialReviewClue = z.infer<typeof EditorialReviewClueSchema>;
+export const EditorialReviewEvidenceSchema = z.strictObject({
+  position: z.strictObject({ occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().optional(),
+    frame: Frame, timeMs: Frame, sourceTimeMs: Frame }).optional(),
+  authored: z.enum(['matched', 'unavailable', 'not-requested']),
+  picture: z.enum(['retained', 'incomplete']),
+  sound: z.enum(['retained-not-listened', 'unavailable', 'not-captured']),
+});
 const Note = z.strictObject({ candidateId: z.uuid(), category: AuthoredReviewIssueSchema, frame: Frame,
   text: z.string().trim().min(1).max(180), layerId: z.uuid().optional(), region: ReviewPixelRegionSchema.optional(),
   source: AuthoredReviewSourceSchema.optional(), possibleCause: z.string().trim().min(1).max(180).optional() });

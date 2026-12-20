@@ -1,3 +1,4 @@
+import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -140,8 +141,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const currentProject = editorProjectStore.getSnapshot()?.project;
   const workingSequence = currentProject?.id === projectId ? editorialSequence(currentProject) : undefined;
   const workingClock = workingSequence && currentProject ? editorialClock(currentProject) : undefined;
-  const editorialObservation = workingSequence && workingClock?.spans.some(span => span.shot.id === shot.id)
-    ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs) }
+  const editorialObservation = workingSequence && currentProject && workingClock?.spans.some(span => span.shot.id === shot.id)
+    ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
+      reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id) }
     : undefined;
 
   const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));

@@ -710,7 +710,7 @@ it('submits the selected sequence frames independently of Shot-local playback', 
   document.body.append(host);
   const root = createRoot(host);
   const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
-  const editorialSequenceId = crypto.randomUUID();
+  const editorialSequenceId = crypto.randomUUID(), firstAppearance = crypto.randomUUID(), nextAppearance = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
     ok: true, data: { revision: 4, status: 'partial', playbackAvailable: true,
@@ -720,7 +720,10 @@ it('submits the selected sequence frames independently of Shot-local playback', 
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
       setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '后镜闪躲' }],
-      editorialObservation: { id: editorialSequenceId, label: '处于当前活动序列', frameCount: 120 },
+      editorialObservation: { id: editorialSequenceId, label: '处于当前活动序列', frameCount: 120, reviewOccurrences: [
+        { id: firstAppearance, label: '较早出镜', first: 20, last: 25 },
+        { id: nextAppearance, label: '第二次出镜', first: 40, last: 55 },
+      ] },
       currentFrame: 3, frameCount: 8, output: { width: 320, height: 240 }, submit,
     })));
     const details = [...host.querySelectorAll('details')].find(section => section.textContent?.includes('跨切对照'))!;
@@ -743,6 +746,30 @@ it('submits the selected sequence frames independently of Shot-local playback', 
     expect(host.textContent).toContain('完整同期声不可试听');
     expect(host.textContent).not.toContain('补取缺帧');
     expect(host.textContent).toContain('播放对照');
+    const options = [...details.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent === '指定出镜疑点')!;
+    const appearance = options.querySelector('select')!, [frame, expectation, note] = options.querySelectorAll('input');
+    const submitClue = options.querySelector('button')!;
+    const editInput = (control: HTMLInputElement, text: string) => {
+      setValue.call(control, text);
+      control.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      appearance.value = nextAppearance;
+      appearance.dispatchEvent(new Event('change', { bubbles: true }));
+      editInput(expectation!, '应在画内');
+      editInput(note!, '可能被遮挡');
+    });
+    expect(frame!.value).toBe('40');
+    await act(async () => editInput(frame!, '23'));
+    expect(submitClue.disabled).toBe(true);
+    await act(async () => editInput(frame!, '41'));
+    await act(async () => submitClue.click());
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      shotId, expectedRevision: 4, candidateIds: [setId, candidateId],
+      continuous: { editorialSequenceId, startFrame: 40, endFrame: 42,
+        editorialReview: { occurrenceId: nextAppearance, frame: 41, category: 'composition', expectation: '应在画内', note: '可能被遮挡' } },
+    }));
   } finally {
     await act(async () => root.unmount());
     host.remove();
