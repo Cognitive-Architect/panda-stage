@@ -793,3 +793,5 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 
 
 有些严格限定的成功前缀可以续用：`rehearsal / sequence-continue` 传原 `setId`、`expectedReceiptId`、新 `planId`、`expectedRevision`，可显式传 `replacement` 替换失败的那一步。只复用已留档的普通独立图片根位移键前缀；核对原工程目录、相关镜头、图片文件原内容与实际原生改动，再对当前工程三方合入前缀，仅试算剩余步骤。受影响源镜的手改或素材变化先停止，不覆盖或重跑。未触及镜头的手改保持；失败在第一项、旧记录无前缀证据和其他类型前缀只可查看，须重新排练。续排回执标记 `readOnly: true`，仅完整候选可比较、观察和试播。它不能派生、合版、提取、另存候选或采纳，即使接受部分媒体也不能放行；如需写入正式工程，应从当前工程显式重新排练。普通首次排练的采纳不变。
+
+不必逐条重建旧指令：`rehearsal / sequence-prepare-new` 传原 `setId`、`expectedReceiptId`、当前 `expectedRevision`、未使用的新 `planId`，以及同镜头失败项的显式 `replacement`。它只核对留存、当前镜头声明并返回完整待审 `command`；`started:false`，没有分配任务、执行步骤或启动候选。核对后另行原样发送这条含会话、当前修订和工程内容摘要的 `start-sequence` 命令。它从第一步完整试排，不复用旧前缀；工程或会话已变化就重新准备。只有这次普通新排练完整结束的独立候选可按原流程另行明确采纳；之前的续排候选仍只读。

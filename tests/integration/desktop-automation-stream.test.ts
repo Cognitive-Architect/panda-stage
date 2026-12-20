@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { buildProject, IDS } from '../unit/domain/testProject';
@@ -814,6 +815,52 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('接手人已经手修此镜');
+
+    const freshId = randomUUID();
+    const prepare = (overrides: object = {}) => send({ kind: 'sequence-prepare-new', planId: freshId, setId: lastId,
+      expectedReceiptId: recalled.data.sequence.receiptId, replacement, ...overrides });
+    const freshSteps = vi.spyOn(desktopLayerKeys, 'applyDesktopLayerKeyframe');
+    try {
+      expect(await prepare({ replacement: { ...replacement, shotId: sibling.id } }))
+        .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(await prepare({ expectedReceiptId: randomUUID() })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      await bind();
+      const prepared = await prepare();
+      if (!prepared.ok) throw new Error(JSON.stringify(prepared));
+      const command = prepared.data.command;
+      expect(prepared).toMatchObject({ data: { status: 'sequence-prepared-new', sourceReceiptId: recalled.data.sequence.receiptId,
+        replacedStep: 49, startsFromStep: 1, started: false, command: { name: 'rehearsal', session: { projectId: project.id },
+          action: { kind: 'start-sequence', planId: freshId, goal: '连续试排', shotIds: [IDS.shot],
+            expectedBaseline: expect.stringMatching(/^[0-9a-f]{64}$/u), variant: { operations: [...steps, replacement] } } } } });
+      expect(await send({ kind: 'sequence-status', setId: freshId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      expect(freshSteps).not.toHaveBeenCalled();
+      expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
+
+      const legacy = await prepare({ setId: firstId, planId: randomUUID(), expectedReceiptId: recoveredFirst.data.sequence.receiptId });
+      expect(legacy).toMatchObject({ ok: true, data: { replacedStep: 1, started: false,
+        command: { action: { variant: { operations: [replacement] } } } } });
+
+      expect((await client.send({ name: 'shot.rename', shotId: sibling.id, title: '等待重排时的新手修' }, true)).result)
+        .toMatchObject({ ok: true });
+      expect((await client.send(command)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      const revision = editorProjectStore.getSnapshot()!.revision;
+      expect((await client.send({ ...command, action: { ...command.action, expectedRevision: revision } })).result)
+        .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('工程基准已改变') });
+      expect(freshSteps).not.toHaveBeenCalled();
+      await bind();
+      const refreshed = await prepare();
+      if (!refreshed.ok) throw new Error(JSON.stringify(refreshed));
+      expect((await client.send(refreshed.data.command)).result).toMatchObject({ ok: true,
+        data: { status: 'running', completed: 0, total: 49 } });
+      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: freshId }))
+        .toMatchObject({ ok: true, data: { status: 'ready', completed: 49, candidate: { id: freshId } } }));
+      expect(freshSteps).toHaveBeenCalledTimes(49);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(await send({ kind: 'confirm', setId: freshId, candidateId: freshId }))
+        .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+      expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('等待重排时的新手修');
+    } finally { freshSteps.mockRestore(); }
     expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: randomUUID() }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     await bind();

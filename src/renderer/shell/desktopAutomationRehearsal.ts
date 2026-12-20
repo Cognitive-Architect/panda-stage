@@ -198,6 +198,16 @@ function scheduleRehearsalBatchTurn() {
   }, AUTO_BATCH_TURN_MS);
 }
 
+function sequenceDeclarationError(project: Project, { shotIds, variant }: RetainedRehearsalSequence['plan']): string | undefined {
+  if (new Set(shotIds).size !== shotIds.length ||
+      shotIds.some(id => !project.shots.some(shot => shot.id === id && !shot.sharedSceneLink))) {
+    return '请声明不重复、未附接共享布景的现有镜头。';
+  }
+  const unsupported = variant.operations.findIndex(operation =>
+    !SEQUENCE_OPERATIONS.has(operation.name) || !('shotId' in operation) || !shotIds.includes(operation.shotId));
+  if (unsupported !== -1) return `第 ${unsupported + 1} 项不属于整段排练可用的原生编辑或不在声明镜头中。`;
+}
+
 function isExplicitBatchArtwork(operation: Variant['operations'][number]) {
   return operation.name === 'shot.artwork-return' && operation.input.targets?.every(target => target.partId === undefined);
 }
@@ -825,6 +835,31 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
+    if (action.kind === 'sequence-prepare-new') {
+      const prior = editor.retainedSequence;
+      if (!prior || prior.projectId !== session.projectId || prior.plan.planId !== action.setId ||
+          prior.receiptId !== action.expectedReceiptId || action.planId === action.setId || sets.has(action.planId))
+        return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为重排指定未登记的新计划 ID。' };
+      if (editor.current.revision !== action.expectedRevision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请重新准备。' };
+      if (prior.checkpoint && sequenceCheckpointContentDigest(prior.plan, prior.completed, prior.checkpoint.changes.map(change =>
+        ({ ...change, before: change.before, after: change.after }))) !== prior.checkpoint.contentDigest)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原排练步骤内容已变；请手动准备新排练。' };
+      const failed = prior.plan.variant.operations[prior.completed];
+      if (!failed || prior.failure.step !== prior.completed + 1 || prior.failure.operation !== failed.name ||
+          !('shotId' in failed) || !('shotId' in action.replacement) || action.replacement.shotId !== failed.shotId)
+        return { ok: false, code: 'INVALID_REQUEST', message: '只可替换留存中失败的原生步骤，替换项必须仍在同一镜头。' };
+      const operations = [...prior.plan.variant.operations];
+      operations[prior.completed] = action.replacement;
+      const plan: RetainedRehearsalSequence['plan'] = { kind: 'start-sequence', planId: action.planId,
+        expectedRevision: action.expectedRevision, expectedBaseline: bytesToHex(sha256(JSON.stringify(editor.current.project))),
+        goal: prior.plan.goal, shotIds: prior.plan.shotIds, variant: { label: prior.plan.variant.label, operations } };
+      const invalid = sequenceDeclarationError(editor.current.project, plan);
+      if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
+      return result({ status: 'sequence-prepared-new', revision: action.expectedRevision, sourceReceiptId: prior.receiptId,
+        replacedStep: prior.failure.step, startsFromStep: 1, started: false, command: { name: 'rehearsal', session, action: plan } });
+    }
+
     if (action.kind === 'sequence-continue') {
       const before = editor.retainedSequence;
       if (!before || before.projectId !== session.projectId || before.plan.planId !== action.setId ||
@@ -849,14 +884,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
       if (!editor.readLive) return { ok: false, code: 'UNAVAILABLE', message: '无法核对后台排练的工程身份。' };
       const { shotIds, variant, goal, expectedRevision: revision, planId } = action;
-      if (new Set(shotIds).size !== shotIds.length ||
-          shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id && !shot.sharedSceneLink))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: '请声明不重复、未附接共享布景的现有镜头。' };
-      }
-      const unsupported = variant.operations.findIndex(operation =>
-        !SEQUENCE_OPERATIONS.has(operation.name) || !('shotId' in operation) || !shotIds.includes(operation.shotId));
-      if (unsupported !== -1) return { ok: false, code: 'INVALID_REQUEST',
-        message: `第 ${unsupported + 1} 项不属于整段排练可用的原生编辑或不在声明镜头中。` };
+      const invalid = sequenceDeclarationError(editor.current.project, action);
+      if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
       const base = editor.current.project;
       const baseline = bytesToHex(sha256(JSON.stringify(base)));
       if (action.expectedBaseline && action.expectedBaseline !== baseline)
