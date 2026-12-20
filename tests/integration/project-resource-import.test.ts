@@ -535,15 +535,19 @@ describe('ProjectResourceImportService integration', () => {
     expect((await review()).performanceHash).not.toBe(reviewed.performanceHash);
     expect(await recommendations()).toMatchObject({ recommendations: [] });
     expect(await approval('不应被旧凭证覆盖')).toMatchObject({ ok: false });
-    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
-      resources: [{ scopedApprovals: [{ note: '原认可', performanceHash: reviewed.performanceHash }] }],
+    const staleApproval = await call({ action: 'query', resourceRecordId: 'heel' });
+    expect(staleApproval).toMatchObject({
+      resources: [{ scopedApprovals: [{ performanceHash: reviewed.performanceHash }] }],
     });
+    expect(JSON.stringify(staleApproval)).not.toContain('原认可');
     await call({ action: 'save-resource', resource });
     expect(await approval('新演法', await review())).toMatchObject({ ok: true });
     expect(await recommendations()).toMatchObject({ recommendations: [{ approval: { note: '新演法' } }] });
-    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
-      resources: [{ approvalHistory: [{ note: '原认可', outcome: 'source-replaced' }] }],
+    const replacedApproval = await call({ action: 'query', resourceRecordId: 'heel' });
+    expect(replacedApproval).toMatchObject({
+      resources: [{ approvalHistory: [{ outcome: 'source-replaced', performanceHash: reviewed.performanceHash }] }],
     });
+    expect(JSON.stringify(replacedApproval)).not.toContain('原认可');
     if (kind === 'pivot') {
       const saved = (await projects.openReadOnly(work.sourceRoot)).project;
       const overlap = saved.shots[0]!.timelineEvents.find(item => item.type === 'character-action'
@@ -669,7 +673,16 @@ describe('ProjectResourceImportService integration', () => {
     await call({ action: 'save-resource', resource: { ...resource, selection } });
     const locate = () => call({ action: 'locate-resource', resourceRecordId: 'heel',
       target: { episodeId: 'episode-1', characterId: targetActor.id } });
-    expect(await locate()).toMatchObject({ target: { status: 'not-imported' } });
+    // Restoring the saved source does not restore an approval invalidated by an
+    // intervening edit. Reapprove the exact restored occurrence before borrowing.
+    expect(await locate()).toEqual({ evidenceStatus: 'not-approved' });
+    const restoredReview = await review();
+    expect(restoredReview.performanceHash).toBe(reviewed.performanceHash);
+    expect(await series({ name: 'series.continuity', seriesId: 'muse', action: 'approve-resource', resourceRecordId: 'heel',
+      expectedDefinitionHash: restoredReview.definitionHash as string, expectedPerformanceHash: restoredReview.performanceHash as string,
+      approval: { director: 'Director', scope: { kind: 'series' }, note: '重核原演法',
+        performance: { ...selection, usage: 'example', reasonAuthor: 'Director', conditions: '普通戏' } } })).toMatchObject({ ok: true });
+    expect(await locate()).toMatchObject({ evidenceStatus: 'verified', target: { status: 'not-imported' } });
     const projectRoot = target.sourceRoot;
     const { project } = await projects.openReadOnly(projectRoot);
     const scope = { projectRoot, project, baseRevision: 0, openInstanceId: 8 };
@@ -703,8 +716,8 @@ describe('ProjectResourceImportService integration', () => {
     });
     expect(recorded.use).not.toHaveProperty('sourceLocation');
     expect(await call({ action: 'record-resource-use', resourceRecordId: 'heel', use })).toMatchObject({ status: 'already-recorded' });
-    expect(await call({ action: 'query', resourceStatus: 'used' })).toMatchObject({
-      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'verified', playback }] }],
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ id: 'heel', status: 'director-approved', useStatus: 'recorded-from-native', actualUses: [{ actionId: targetId, evidenceStatus: 'verified', playback }] }],
     });
 
     const reloaded = (await projects.openReadOnly(projectRoot)).project;
@@ -731,8 +744,8 @@ describe('ProjectResourceImportService integration', () => {
       { 'transform.rotationDeg': 60 }));
     expect(await locate()).toMatchObject({ target: { status: 'placed', actions: [{ actionId: targetId,
       placements: [{ eventId: event.id, actionId: duplicate.actionId, adaptation: 'modified' }] }] } });
-    expect(await call({ action: 'query', resourceStatus: 'used' })).toMatchObject({
-      resources: [{ id: 'heel', actualUses: [{ actionId: targetId, evidenceStatus: 'stale' }] }],
+    expect(await call({ action: 'query', resourceRecordId: 'heel' })).toMatchObject({
+      resources: [{ id: 'heel', status: 'director-approved', useStatus: 'recorded-from-native', actualUses: [{ actionId: targetId, evidenceStatus: 'stale' }] }],
     });
 
     // Same ID and name, edited track: a new version is not an interrupted import.
