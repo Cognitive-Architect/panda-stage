@@ -51,6 +51,9 @@ const SeriesStoreSchema = z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
+    styleRejections: z.array(z.strictObject({
+      key: z.string().regex(/^[0-9a-f]{64}$/u), witnesses: z.array(z.string().regex(/^[0-9a-f]{64}$/u)),
+    })).optional(),
   })),
 });
 type Store = z.infer<typeof SeriesStoreSchema>;
@@ -546,8 +549,9 @@ export function createDesktopAutomationSeries(options: {
     if (workbench) {
       const activeEpisode = series?.episodes.find(episode => episode.episodeId === workbench.episodeId && belongs(episode, workbench));
       if (!activeEpisode) return reject('当前工程未绑定到所选分集。');
-      const forTarget = command.action === 'query' || command.action === 'exclude-resource';
-      const currentScope = (command.action === 'query' && command.episodeId === activeEpisode.episodeId) ||
+      const forTarget = command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion') &&
+        command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
       if (isVoiceOperation(command)) {
@@ -794,6 +798,19 @@ export function createDesktopAutomationSeries(options: {
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
     if (command.action === 'query') return query(series, command);
+    if (command.action === 'reject-style-suggestion') {
+      const candidates = new Map<string, { key: string; witnesses: string[] }>();
+      const checked = await query(series, { name: command.name, action: 'query', seriesId: series.id,
+        episodeId: command.episodeId, recommendResources: true, recommendationStyle: command.recommendationStyle, limit: 24 }, candidates);
+      const candidate = candidates.get(command.reviewToken);
+      if (!checked.ok || !candidate) return reject('建议或证据已变化，请刷新后再决定。');
+      const rejections = series.styleRejections ??= [];
+      const prior = rejections.find(({ key }) => key === candidate.key);
+      if (prior) prior.witnesses = [...new Set([...prior.witnesses, ...candidate.witnesses])];
+      else rejections.push(candidate);
+      await save(store, workbench);
+      return ok({ status: 'rejected', episodeId: command.episodeId, affectsSavedProjects: false });
+    }
     if (command.action === 'search-performances') {
       const result = await searchPerformances(series, command);
       return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
@@ -1308,7 +1325,8 @@ export function createDesktopAutomationSeries(options: {
     return ok({ rows, includesMedia: false, wroteProject: false });
   }
 
-  async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>) {
+  async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>,
+    rejectionCandidates?: Map<string, { key: string; witnesses: string[] }>) {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
     const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= (command.storyTime ?? current.story.start))
@@ -1432,45 +1450,80 @@ export function createDesktopAutomationSeries(options: {
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
     const excludedRecommendations: Recommendation[] = [];
-    // Collect only exact, presently verified style-scoped source evidence.
-    // Different resource labels can refer to the same saved occurrence.
+    // Style decisions must not depend on the fact/resource display page or whichever saved project was opened first.
     const style = command.recommendResources && current ? command.recommendationStyle : undefined;
     type StyleEvidence = SeriesStyleSuggestion['examples'][number];
-    type StyleEvidenceGroup = Map<string, StyleEvidence>;
-    const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints'>;
-      examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup }>();
-    const collectStyle = (resource: Resource, approval: Approval) => {
-      const performance = approval.performance;
-      const choice = performance?.styleChoice;
-      if (!style || approval.scope.kind !== 'style' || approval.scope.label !== style || !performance || !choice?.purpose || !approval.note) return;
-      const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
-      const key = JSON.stringify([comparable(choice.purpose), comparable(performance.conditions)]);
-      let group = styleGroups.get(key);
-      if (!group) {
-        if (styleGroups.size >= 24) return;
-        group = { head: { status: 'pending-review', style, purpose: choice.purpose, conditions: performance.conditions },
-          examples: new Map(), counterexamples: new Map(), constraints: new Map() };
-        styleGroups.set(key, group);
+    type StyleEvidenceGroup = Map<string, { display: StyleEvidence; version: string }>;
+    const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints' | 'reviewToken'>;
+      examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup; declared: Set<string> }>();
+    const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
+    const styleGroupKey = (purpose: string, conditions: string) => JSON.stringify([comparable(purpose), comparable(conditions)]);
+    const styleOccurrence = (episodeId: string, performance: NonNullable<Approval['performance']>) =>
+      JSON.stringify([episodeId, performance.shotId, performance.layerId, performance.eventId]);
+    const styleEvidence = style ? series.resources.flatMap(resource => !resource.sourcePin || !byEpisode.has(resource.episodeId) ? [] :
+      approvalsOf(resource).flatMap(approval => {
+        const performance = approval.performance;
+        const choice = performance?.styleChoice;
+        return approval.scope.kind === 'style' && approval.scope.label === style && performance && choice?.purpose && approval.note ?
+          [{ resource, approval, performance, choice, purpose: choice.purpose, reason: approval.note }] : [];
+      })).sort((a, b) => (byEpisode.get(a.resource.episodeId)!.productionOrder - byEpisode.get(b.resource.episodeId)!.productionOrder) ||
+        a.performance.startMs - b.performance.startMs || a.resource.id.localeCompare(b.resource.id)) : [];
+    const styleSources = new Set(styleEvidence.map(({ resource }) => resource.episodeId));
+    const styleSourceLimit = 24;
+    const styleOverflow = styleSources.size > styleSourceLimit;
+    // Never reject or rebuild from an arbitrary subset: an old occurrence from outside that subset could look new later.
+    const styleChecked = new Map<string, ReturnType<typeof verify>>();
+    if (style && !styleOverflow) {
+      for (const { resource, approval, performance, choice, purpose, reason } of styleEvidence) {
+        const key = styleGroupKey(purpose, performance.conditions);
+        let group = styleGroups.get(key);
+        if (!group) {
+          group = { head: { status: 'pending-review', style, purpose, conditions: performance.conditions },
+            examples: new Map(), counterexamples: new Map(), constraints: new Map(), declared: new Set() };
+          styleGroups.set(key, group);
+        }
+        const occurrence = styleOccurrence(resource.episodeId, performance);
+        // An old source coming back online or an excluded record being restored isn't a new choice.
+        group.declared.add(occurrence);
+        if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) continue;
+        let check = styleChecked.get(resource.episodeId);
+        if (!check) {
+          check = examined.get(resource.episodeId) ?? verify(byEpisode.get(resource.episodeId)!);
+          styleChecked.set(resource.episodeId, check);
+        }
+        const verified = await check;
+        if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified' ||
+            !approval.performanceHash || approval.performanceHash !== performanceEvidence(verified.project, resource, performance)) continue;
+        const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
+        if (group[bucket].has(occurrence)) continue;
+        const display = { resourceRecordId: resource.id, episodeId: resource.episodeId,
+          shotId: performance.shotId, reason, reasonAuthor: performance.reasonAuthor,
+          ...(choice.exception ? { exception: choice.exception } : {}) };
+        group[bucket].set(occurrence, { display, version: fingerprint([occurrence, display, approval.director,
+          approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]) });
       }
-      const occurrence = JSON.stringify([resource.episodeId, performance.shotId, performance.layerId, performance.eventId]);
-      const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
-      if (group[bucket].has(occurrence)) return;
-      group[bucket].set(occurrence, { resourceRecordId: resource.id, episodeId: resource.episodeId,
-        shotId: performance.shotId, reason: approval.note, reasonAuthor: performance.reasonAuthor,
-        ...(choice.exception ? { exception: choice.exception } : {}) });
-    };
+      // A withdrawn/superseded saved choice predates the rejection too. It is
+      // never shown as active evidence and cannot become new by re-approval.
+      for (const resource of series.resources) {
+        for (const archived of resource.approvalHistory ?? []) {
+          const performance = archived.performance;
+          const purpose = performance?.styleChoice?.purpose;
+          if (archived.scope.kind !== 'style' || archived.scope.label !== style || !performance || !purpose) continue;
+          styleGroups.get(styleGroupKey(purpose, performance.conditions))?.declared.add(styleOccurrence(resource.episodeId, performance));
+        }
+      }
+    }
     if (command.recommendResources && current) {
       const limit = command.limit ?? 12;
-      // Explicit style queries scan the same verified set, with bounded result groups.
       for (const resource of series.resources) {
-        if (!style && recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
+        if (recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
         const approvals = approvalsOf(resource).filter(approval => matchesRecommendationScope(approval.scope, command));
         if (!approvals.length || !resource.sourcePin) continue;
         const episode = byEpisode.get(resource.episodeId);
         if (!episode) continue;
         let check = examined.get(episode.episodeId);
         if (!check && examined.size >= 24) continue;
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = styleChecked.get(episode.episodeId) ?? verify(episode));
         const verified = await check;
         if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified') continue;
         const excludedInCurrentWork = resource.recommendationExclusions?.some(scope =>
@@ -1486,7 +1539,6 @@ export function createDesktopAutomationSeries(options: {
               performanceEvidence(verified.project, resource, approval.performance));
             if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) continue;
           }
-          if (!excluded) collectStyle(resource, approval);
           // A constrained choice is evidence of context, not a reusable style default.
           if (!excluded && approval.performance?.styleChoice?.motive === 'constraint') continue;
           const list = excluded ? excludedRecommendations :
@@ -1496,12 +1548,29 @@ export function createDesktopAutomationSeries(options: {
         }
       }
     }
-    const styleSuggestions = [...styleGroups.values()].flatMap(({ head, examples, counterexamples, constraints }) => {
-      const independent = [...examples].flatMap(([occurrence, evidence]) =>
-        counterexamples.has(occurrence) || constraints.has(occurrence) ? [] : [evidence]);
-      // Cap the display, never the evidence needed to disqualify an occurrence.
-      return independent.length < 2 ? [] : [{ ...head, examples: independent.slice(0, 12),
-        counterexamples: [...counterexamples.values()].slice(0, 12), constraints: [...constraints.values()].slice(0, 12) }];
+    const rejections = new Map(series.styleRejections?.map(({ key, witnesses }) => [key, new Set(witnesses)]));
+    const styleSuggestions = [...styleGroups.keys()].sort().flatMap(groupKey => {
+      const { head, examples, counterexamples, constraints, declared } = styleGroups.get(groupKey)!;
+      const independent = [...examples].filter(([occurrence]) =>
+        !counterexamples.has(occurrence) && !constraints.has(occurrence));
+      if (independent.length < 2 || !current) return [];
+      const key = fingerprint([current.episodeId, head.style, groupKey]);
+      const positives = independent.map(([occurrence]) => fingerprint(occurrence)).sort();
+      const denied = rejections.get(key);
+      if (denied && positives.every(witness => denied.has(witness))) return [];
+      // Bind the displayed order too: a changed source order can change which 12 rows were reviewed.
+      const positiveVersions = independent.map(([, evidence]) => evidence.version);
+      const negativeVersions = [...counterexamples.values()].map(evidence => evidence.version);
+      const restrictedVersions = [...constraints.values()].map(evidence => evidence.version);
+      const witnesses = [...declared].map(fingerprint).sort();
+      const reviewToken = fingerprint([series.id, key, head.purpose, head.conditions,
+        positiveVersions, negativeVersions, restrictedVersions, witnesses]);
+      // Retain every reviewed occurrence: removing a conflicting constraint or
+      // reclassifying an old example does not create a new independent choice.
+      rejectionCandidates?.set(reviewToken, { key, witnesses });
+      return [{ ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
+        counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
+        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
     }).slice(0, command.limit ?? 12);
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
@@ -1512,7 +1581,7 @@ export function createDesktopAutomationSeries(options: {
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
       facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations } : {}),
-      ...(style ? { styleSuggestions } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+      ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 

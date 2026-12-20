@@ -131,6 +131,7 @@ export interface SeriesStyleSuggestionEvidence {
 }
 export interface SeriesStyleSuggestion {
   status: 'pending-review';
+  reviewToken: string;
   style: string;
   purpose: string;
   conditions: string;
@@ -219,6 +220,9 @@ const assetReferences = z.strictObject({
   assetIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length, 'Use unique asset IDs.'),
   offset: clock.max(100_000).optional(), limit: z.number().int().min(1).max(20).optional(),
 });
+const rejectStyleSuggestion = z.strictObject({ ...base, action: z.literal('reject-style-suggestion'),
+  episodeId: id, recommendationStyle: label, reviewToken: reviewHash,
+});
 const query = z.strictObject({
   ...base, action: z.literal('query'), episodeId: id.optional(), openingShotId: id.optional(), identityIds: z.array(id).max(32).optional(),
   openingSession: z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: clock, expectedRevision: clock }).optional(),
@@ -227,7 +231,7 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, locateResource, assetReferences, query, prepareHandoff, previewHandoff, ...voiceActions]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, locateResource, assetReferences, query, rejectStyleSuggestion, prepareHandoff, previewHandoff, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -245,7 +249,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 export const WorkbenchPerformanceCommandSchema = z.union([
   SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate,
   projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
-  previewRemoval, clearPerformance, workbenchQuery, searchPerformances, observePerformance, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
+  previewRemoval, clearPerformance, workbenchQuery, rejectStyleSuggestion, searchPerformances, observePerformance, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({
   projectRoot: z.string().min(1).max(4096), projectId: z.uuid(), openInstanceId: clock, revision: clock, episodeId: id.optional(),

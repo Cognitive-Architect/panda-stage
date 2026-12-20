@@ -6,7 +6,7 @@ import { expect, it } from 'vitest';
 import { applyActionRecipe, ProjectSchema, saveActionRecipe } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema, type DesktopSeriesCommand, type SeriesPerformanceSearchRow } from '../../src/shared/desktop-automation-series-api';
+import { SeriesEpisodeSchema, SeriesResourceSchema, SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema, type DesktopSeriesCommand, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion } from '../../src/shared/desktop-automation-series-api';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from '../unit/domain/testProject';
 
@@ -301,22 +301,22 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const afterClear = (await data({ action: 'query', resourceRecordId: resource.id })).resources as object[];
     expect(afterClear[0]).not.toHaveProperty('approvalHistory');
     // The exact-workbench and Agent query agree, without installing a style.
-    const occasions = [500, 1000, 1500, 2000, 2500].map(startMs => ({ ...event, id: randomUUID(), startMs, endMs: startMs + 500 }));
+    const occasions = [500, 1000, 1500, 2000, 2500, 3000, 3500].map(startMs => ({ ...event, id: randomUUID(), startMs, endMs: startMs + 500 }));
     const rehearsal = ProjectSchema.parse({ ...staged, shots: staged.shots.map(shot => shot.id === IDS.shot ?
-      { ...shot, timelineEvents: [...shot.timelineEvents, ...occasions] } : shot) });
+      { ...shot, durationMs: Math.max(shot.durationMs, 4000), timelineEvents: [...shot.timelineEvents, ...occasions] } : shot) });
     await projects.save(moved, rehearsal);
     openEditor = { ...openEditor, project: rehearsal };
     series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor });
     const shotSelection = (index: number) => ({ ...selection, eventId: occasions[index]!.id,
       startMs: occasions[index]!.startMs + 100, endMs: occasions[index]!.startMs + 300 });
     const recordStyle = async (id: string, index: number, motive: 'intentional' | 'constraint',
-      usage: 'example' | 'counterexample' = 'example', purpose = '慢慢揭晓') => {
+      usage: 'example' | 'counterexample' = 'example', purpose = '慢慢揭晓', note = '理由 ' + id) => {
       const selected = shotSelection(index);
       await data({ action: 'save-resource', resource: { ...resource, id, selection: selected } });
       const proof = await data({ action: 'review-performance', resourceRecordId: id });
       await data({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: proof.definitionHash as string,
         expectedPerformanceHash: proof.performanceHash as string,
-        approval: { ...styledApproval, note: '理由 ' + id, performance: {
+        approval: { ...styledApproval, note, performance: {
           ...selected, conditions: '避免突然特写', reasonAuthor: motive === 'intentional' ? 'Director' : 'Assistant',
           usage, styleChoice: { ...(purpose ? { purpose } : {}), motive, ...(usage === 'counterexample' ? { exception: '对方已正面发现' } : {}) },
         } } });
@@ -332,6 +332,9 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await recordStyle('style-counter', 3, 'intentional', 'counterexample');
     await recordStyle('style-disputed-positive', 4, 'intentional');
     await recordStyle('style-disputed-constraint', 4, 'constraint');
+    await recordStyle('style-old-withdrawn', 6, 'intentional');
+    await data({ action: 'withdraw-approval', resourceRecordId: 'style-old-withdrawn',
+      approvalScope: { kind: 'style', label: '机器人戏' }, performanceUsage: 'example' });
     const grouped = await wish();
     expect(grouped).toMatchObject({ styleSuggestions: [{
       status: 'pending-review', style: '机器人戏', purpose: '慢慢揭晓', conditions: '避免突然特写',
@@ -346,6 +349,84 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(fromEditor).toMatchObject({ ok: true, data: { styleSuggestions: grouped.styleSuggestions } });
     expect(await data({ action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle: '别的风格' }))
       .toMatchObject({ styleSuggestions: [] });
+    const selectedQuery = WorkbenchPerformanceRequestSchema.parse({ editor: { ...uiScope, projectRoot: moved }, command: {
+      name: 'series.continuity', seriesId: 'series', action: 'query', episodeId: 'e1', resourceRecordId: 'style-forced',
+      recommendResources: true, recommendationStyle: '机器人戏',
+    } });
+    expect(await send({ action: 'query', episodeId: 'e1', resourceRecordId: 'style-forced',
+      recommendResources: true, recommendationStyle: '机器人戏', limit: 1 })).toMatchObject({
+      ok: true, data: { styleSuggestions: grouped.styleSuggestions },
+    });
+    const selectedPage = await series(selectedQuery.command, selectedQuery.editor);
+    expect(selectedPage).toMatchObject({ ok: true, data: { styleSuggestions: grouped.styleSuggestions } });
+    if (!selectedPage.ok) throw new Error(selectedPage.message);
+    const staleToken = (selectedPage.data.styleSuggestions as SeriesStyleSuggestion[])[0]!.reviewToken;
+    await recordStyle('style-counter', 3, 'intentional', 'counterexample', '慢慢揭晓', '复核后的反例说明');
+    const amended = await wish();
+    const originalToken = (amended.styleSuggestions as SeriesStyleSuggestion[])[0]!.reviewToken;
+    expect(originalToken).not.toBe(staleToken);
+    const rejectSuggestion = { name: 'series.continuity' as const, seriesId: 'series', action: 'reject-style-suggestion' as const,
+      episodeId: 'e1', recommendationStyle: '机器人戏', reviewToken: originalToken };
+    expect(await series({ ...rejectSuggestion, reviewToken: staleToken })).toMatchObject({ ok: false });
+    expect(await series({ ...rejectSuggestion, episodeId: 'e2' }, { ...uiScope, projectRoot: moved })).toMatchObject({ ok: false });
+    expect(await series({ ...rejectSuggestion, reviewToken: 'f'.repeat(64) })).toMatchObject({ ok: false });
+    // Import representative old store records beyond the supported verification window.
+    // Their source roots needn't open: returning a suggestion from a prefix would make a reordered old source look new.
+    const continuityFile = path.join(userData, 'creative-studio-continuity.json');
+    const originalStore = await readFile(continuityFile, 'utf8');
+    const enlarged = JSON.parse(originalStore) as { series: { id: string; resources: unknown[]; episodes: unknown[] }[] };
+    const recordSet = enlarged.series.find(row => row.id === 'series')!;
+    const firstResource = recordSet.resources.map(row => SeriesResourceSchema.parse(row)).find(row => row.id === 'style-1')!;
+    const firstEpisode = recordSet.episodes.map(row => SeriesEpisodeSchema.parse(row)).find(row => row.episodeId === 'e1')!;
+    for (let no = 1; no <= 24; no++) {
+      const episodeId = 'old-style-source-' + no;
+      const projectId = randomUUID();
+      recordSet.episodes.push({ ...firstEpisode, episodeId, projectId, projectRoot: path.join(folder, episodeId),
+        productionOrder: 20 + no });
+      recordSet.resources.push({ ...firstResource, id: 'old-style-choice-' + no, episodeId,
+        sourcePin: { ...firstResource.sourcePin, projectId } });
+    }
+    await writeFile(continuityFile, JSON.stringify(enlarged));
+    expect(await wish()).toMatchObject({ styleSuggestions: [], styleEvidenceStatus: 'source-limit' });
+    recordSet.resources.reverse();
+    await writeFile(continuityFile, JSON.stringify(enlarged));
+    expect(await series(selectedQuery.command, selectedQuery.editor)).toMatchObject({
+      ok: true, data: { styleSuggestions: [], styleEvidenceStatus: 'source-limit' },
+    });
+    expect(await series(rejectSuggestion)).toMatchObject({ ok: false });
+    // No style approvals on these sources: exhaust the separate ordinary resource page without affecting the style receipt.
+    recordSet.resources = recordSet.resources.map(row => SeriesResourceSchema.parse(row)).sort((left, right) =>
+      Number(right.id.startsWith('old-style-choice-')) - Number(left.id.startsWith('old-style-choice-'))).map(row =>
+      row.id.startsWith('old-style-choice-') ? { ...row, status: 'used', approval: undefined, scopedApprovals: undefined } : row);
+    await writeFile(continuityFile, JSON.stringify(enlarged));
+    expect(await data({ action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle: '机器人戏',
+      resourceStatus: 'used', limit: 24 })).toMatchObject({ styleSuggestions: amended.styleSuggestions });
+    await writeFile(continuityFile, originalStore);
+    const uiRejection = WorkbenchPerformanceRequestSchema.parse({ editor: { ...uiScope, projectRoot: moved }, command: rejectSuggestion });
+    expect(await series(uiRejection.command, uiRejection.editor)).toMatchObject({ ok: true, data: { status: 'rejected', affectsSavedProjects: false } });
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => openEditor });
+    expect(await wish()).toMatchObject({ styleSuggestions: [], recommendations: grouped.recommendations });
+    expect(await series(rejectSuggestion)).toMatchObject({ ok: false });
+    // Resaving an old record changes traversal order and a new label aliases the same occurrence.
+    await recordStyle('style-1', 0, 'intentional', 'example', '慢慢揭晓', '同一次表演补记理由');
+    await recordStyle('style-late-alias', 1, 'intentional');
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
+    await recordStyle('style-old-withdrawn', 6, 'intentional');
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'style-disputed-constraint',
+      approvalScope: { kind: 'style', label: '机器人戏' }, performanceUsage: 'example' });
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
+    expect(await data({ action: 'query', episodeId: 'e2', recommendResources: true, recommendationStyle: '机器人戏' }))
+      .toMatchObject({ styleSuggestions: [{ status: 'pending-review' }] });
+    await recordStyle('style-truly-new', 5, 'intentional');
+    const reappeared = (await wish()).styleSuggestions as SeriesStyleSuggestion[];
+    expect(reappeared).toHaveLength(1);
+    expect(reappeared[0]).toMatchObject({ status: 'pending-review', examples: expect.arrayContaining([
+      expect.objectContaining({ resourceRecordId: 'style-truly-new' }),
+    ]) });
+    expect(reappeared[0]!.reviewToken).not.toBe(originalToken);
+    expect(await series({ ...rejectSuggestion, reviewToken: reappeared[0]!.reviewToken })).toMatchObject({ ok: true });
+    expect(await wish()).toMatchObject({ styleSuggestions: [] });
     expect(await projects.openReadOnly(moved)).toMatchObject({ project: { shots: rehearsal.shots } });
     await projects.save(moved, { ...rehearsal, shots: rehearsal.shots.map(shot => shot.id === IDS.shot ? { ...shot,
       timelineEvents: shot.timelineEvents.filter(item => item.id !== occasions[1]!.id) } : shot) });

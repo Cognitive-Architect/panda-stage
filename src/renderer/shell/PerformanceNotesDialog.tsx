@@ -98,7 +98,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [styleException, setStyleException] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
   const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; selectionKey?: string }>();
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; styleSourceLimit?: boolean; selectionKey?: string }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
@@ -170,7 +170,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       setRecords({ current, selectionKey,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
         excludedRecommendations: data.excludedRecommendations as Recommendation[],
-        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[] });
+        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit' });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
   }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId]);
@@ -192,6 +192,17 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     try {
       await send(editorScope, { name: 'series.continuity', seriesId, action: 'exclude-resource',
         resourceRecordId: id, scope: { kind: 'work', episodeId }, excluded });
+      refreshRecords(value => value + 1);
+    } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function rejectStyleSuggestion(suggestion: SeriesStyleSuggestion) {
+    if (!seriesId || !episodeId || busy || suggestion.style !== receivingStyleTag) return;
+    setBusy(true); setIssue('');
+    try {
+      await send(editorScope, { name: 'series.continuity', seriesId, action: 'reject-style-suggestion',
+        episodeId, recommendationStyle: suggestion.style, reviewToken: suggestion.reviewToken });
       refreshRecords(value => value + 1);
     } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
@@ -356,6 +367,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         {removal && <p>将清理 {removal.approvalCount} 条历史认可，保留 {removal.actualUseCount} 条正式使用记录，不改旧工程。
           <Button variant="secondary" disabled={!ready || !removal.canClear} onClick={() => void operate('clear')}>清理历史</Button></p>}
       </>}
+      {receivingStyleTag && records?.styleSourceLimit && <p>此风格的表演来源超过 24 集，暂不生成归纳建议。</p>}
       {records && records.styleSuggestions.length > 0 && <section aria-label="待确认的风格建议">
         <h3>待确认的风格建议</h3>
         <p>来自重复的明确选择。不会更改本集或长期默认。</p>
@@ -366,6 +378,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               {evidence.map(row => <li key={row.resourceRecordId}>{row.reason}（{row.reasonAuthor}）{
                 row.exception ? ' · 例外：' + row.exception : ''}</li>)}
             </ul></div>)}
+          <Button variant="secondary" disabled={busy || suggestion.style !== receivingStyleTag}
+            onClick={() => void rejectStyleSuggestion(suggestion)}>本集否决这条建议</Button>
         </details>)}
       </section>}
       {records && <section aria-label="可借演法">
