@@ -231,14 +231,36 @@ it('checks without history or retention, and never accepts missing required live
     expect(editorProjectStore.getSnapshot()).toBe(dub.beforeDub);
     const replacementClipId = continuous.shots[0]!.dialogues[0]!.voiceSplice!.replacementClipId;
     await writeFile(replacementFile, tone(101));
-    expect(await dub.confirmDub('produce')).toMatchObject({ status: 'adoption-blocked',
+    const blockedDub = await dub.confirmDub('produce');
+    expect(blockedDub).toMatchObject({ status: 'adoption-blocked', retainedDraftId: expect.any(String),
       requirements: [{ required: required[0], missingClipIds: [replacementClipId], error: expect.stringContaining('当前版本') }] });
     expect(editorProjectStore.getSnapshot()).toBe(dub.beforeDub);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(await readFile(document)).toEqual(exactDisk);
 
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const beforeResume = editorProjectStore.getSnapshot();
+    const { session: reopenedSession, revision: reopenedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+    const resumed = (await run('rehearsal', { session: reopenedSession, action: {
+      kind: 'resume', draftId: blockedDub.retainedDraftId, expectedRevision: reopenedRevision,
+    } })).data;
+    expect(resumed).toMatchObject({ status: 'resumed', candidate: { id: expect.any(String) } });
+    const ordinary = { kind: 'confirm', setId: resumed.setId, candidateId: resumed.candidate.id,
+      expectedRevision: reopenedRevision, acceptPartialMedia: true };
+    const reopenConfirm = async (options: object = {}) => (await run('rehearsal', { session: reopenedSession,
+      action: { ...ordinary, ...options } })).data;
+    expect(await reopenConfirm()).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[0], missingClipIds: [replacementClipId], error: expect.stringContaining('当前版本') }] });
+    expect(await reopenConfirm({ adoption: { mode: 'produce', required: [required[1]] } }))
+      .toMatchObject({ status: 'adoption-blocked', message: expect.stringContaining('已固定') });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeResume);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(document)).toEqual(exactDisk);
+
     await writeFile(replacementFile, replacement);
-    expect(await dub.confirmDub('produce')).toMatchObject({ status: 'confirmed', changed: true });
+    const accepted = await gui({ sender, senderFrame }, { name: 'rehearsal', session: reopenedSession, action: ordinary });
+    expect(accepted).toMatchObject({ ok: true, data: { status: 'confirmed', changed: true, directorReviewStatus: 'recorded' } });
+    expect(await reopenConfirm({ expectedRevision: reopenedRevision + 1 })).toMatchObject({ status: 'confirmed', changed: false });
     expect(names()?.[0]).toBe('替录试演');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 

@@ -15,7 +15,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -53,9 +53,10 @@ type Grid = NonNullable<BatchStart['grid']>;
 type GridRow = { number: number; parameters: readonly { label: string; value: string | number }[] };
 type BatchVariant = Variant & { direction?: string; gridRow?: GridRow };
 type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
+type AdoptionGate = NonNullable<RehearsalDraft['adoptionGate']>;
 type RetimeBaseline = NonNullable<RehearsalDraft['retimeBaseline']>;
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
+  adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -446,8 +447,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const retimeBaseline = [...new Map([...set.retainedOrigin?.retimeBaseline ?? [],
       ...parents.flatMap(parent => parent.retimeBaseline ?? []), ...(explicitRetime ? [explicitRetime] : [])]
       .map(row => [row.shotId + ':' + row.digest, row])).values()];
+    const adoptionGates = parents.flatMap(parent => parent.adoptionGate ? [parent.adoptionGate] : []);
+    const adoptionGate = set.retainedOrigin?.adoptionGate ?? adoptionGates[0];
+    if (adoptionGate && adoptionGates.some(gate => stableReceiptJson(gate) !== stableReceiptJson(adoptionGate))) {
+      throw new Error('必要内容的核对要求不同，请重新试演。');
+    }
     const fields: Omit<Candidate, 'project'> = { id: compactId ?? crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
-      parentIds: parents.map(parent => parent.id), changes, followingPaths, cost,
+      parentIds: parents.map(parent => parent.id), changes, followingPaths, cost, adoptionGate,
       artworkVersions: [...new Map(selectedVersions.map(row => [JSON.stringify(row), row])).values()],
       ...(selectedArtwork.length && { batchArtworkBindings: selectedArtwork }),
       retained: scopedRetainedMedia(set, project), ...(retimeBaseline.length && { retimeBaseline }), ...(combined ? { combined: true } : {}) };
@@ -1443,6 +1449,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(candidate.followingPaths.length ? {
           followingPaths: changes.filter(change => classified.has(pathKey(change.path))).map(change => change.path),
         } : {}),
+        ...(candidate.adoptionGate ? { adoptionGate: candidate.adoptionGate } : {}),
         ...(candidate.retimeBaseline?.length ? { retimeBaseline: candidate.retimeBaseline } : {}),
         ...(keepBaseline ? { baselineShots } : {}),
         ...(framingBaseline?.length ? { framingBaseline } : {}),
@@ -2063,29 +2070,45 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
           });
         }
-        const requirements = action.adoption && rehearsalRequiredCues(rebased.project, set.shotIds, action.adoption.required);
+        const gate = candidate.adoptionGate;
+        const retainedRequired = gate?.proof.map(row => row.required);
+        const adoption = action.adoption ?? (gate && retainedRequired
+          ? { mode: 'produce' as const, required: retainedRequired, deferred: gate.deferred } : undefined);
+        if (gate && adoption && (stableReceiptJson(adoption.required) !== stableReceiptJson(retainedRequired) ||
+            stableReceiptJson(adoption.deferred ?? null) !== stableReceiptJson(gate.deferred ?? null))) {
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '留存候选的必要内容已固定；如需修改要求，请重新试演。' });
+        }
+        const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required);
         if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
           revision: editor.current.revision, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
-        const deferred = action.adoption?.deferred;
+        const proof = requirements && RehearsalAdoptionProofSchema.parse(requirements);
+        if (gate && proof && stableReceiptJson(proof) !== stableReceiptJson(gate.proof)) {
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
+        }
+        const deferred = adoption?.deferred;
         const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
         if (invalidNote) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
           invalidDeferredBeat: invalidNote, message: '待补的位置不属于此候选的有效镜头／出镜；正式工程未改动。' });
-        if (action.adoption?.mode === 'check' || action.adoption && editor.prepareConfirmation && rebased.project === current) {
+        if (adoption?.mode === 'check' || adoption && editor.prepareConfirmation && rebased.project === current) {
           return result({ status: 'adoption-check-ready', candidateId: candidate.id,
-            revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: requirements });
+            revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: proof,
+            ...(deferred && { deferredRehearsalBeats: deferred }) });
         }
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
             revision: editor.current.revision, changed: false });
+          if (!gate && adoption?.mode === 'produce' && proof) candidate.adoptionGate = { proof, deferred };
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
           preparedConfirmations.set(candidate, confirmationId);
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
-            ...(requirements && { adoptionProof: requirements }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
+            ...(proof && { adoptionProof: proof }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
         const title = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
-            action.adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
+            adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,

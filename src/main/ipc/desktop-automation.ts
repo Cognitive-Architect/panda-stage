@@ -12,7 +12,7 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalAdoptionProofSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RehearsalAdoptionProofSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import type { MainRepairBudget } from '../../shared/rehearsal-repair-api';
@@ -2851,15 +2851,13 @@ export async function startDesktopAutomation(options: {
                 return { ...data, observation: { status: 'unavailable', jobId: observeAfter.jobId } };
               }
             };
-            const checks = adoption && (prepared.data.status === 'adoption-check-ready' || prepared.data.status === 'confirmation-draft-ready')
+            const proofExpected = !!adoption || prepared.data.adoptionProof !== undefined;
+            const checks = proofExpected && (prepared.data.status === 'adoption-check-ready' || prepared.data.status === 'confirmation-draft-ready')
               ? RehearsalAdoptionProofSchema.safeParse(prepared.data.adoptionProof) : undefined;
-            if (adoption && checks && (!checks.success || prepared.data.candidateId !== candidateId || prepared.data.revision !== beforeRevision ||
-                checks.data.length !== adoption.required.length || checks.data.some(({ required }, index) => {
-                  const expected = adoption.required[index];
-                  return !expected || required.kind !== expected.kind || required.shotId !== expected.shotId || required.id !== expected.id ||
-                    required.location?.sequenceId !== expected.location?.sequenceId ||
-                    required.location?.occurrenceId !== expected.location?.occurrenceId;
-                }))) return failure('COMMAND_FAILED', '无法核对本段的必要内容。正式工程未改动。');
+            if (checks && (!checks.success || prepared.data.candidateId !== candidateId || prepared.data.revision !== beforeRevision ||
+                adoption && !isDeepStrictEqual(checks.data.map(row => row.required), adoption.required))) {
+              return failure('COMMAND_FAILED', '无法核对本段的必要内容。正式工程未改动。');
+            }
             const checkLiveRequiredAudio = async () => {
               if (!checks?.success) return [];
               const missing = new Set(await timeRehearsal('requiredAudioCheck', () => rehearsalDrafts.unavailableLiveAudio(
@@ -2873,7 +2871,11 @@ export async function startDesktopAutomation(options: {
                 };
               });
             };
-            if (adoption && prepared.data.status === 'adoption-check-ready') {
+            if (prepared.data.status === 'adoption-check-ready') {
+              if (!checks?.success) return failure('COMMAND_FAILED', '必要内容未得到验证。');
+              const deferred = RehearsalDeferredBeatsSchema.optional().safeParse(prepared.data.deferredRehearsalBeats);
+              if (!deferred.success || adoption && !isDeepStrictEqual(deferred.data, adoption.deferred))
+                return failure('COMMAND_FAILED', '待补说明未得到验证。');
               const requirements = await checkLiveRequiredAudio();
               const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
                 readObservationScope(readyWindow, command.session, beforeRevision, resolve));
@@ -2881,10 +2883,10 @@ export async function startDesktopAutomation(options: {
               if (current.root !== scope.root) return failure('STALE_SESSION', '排练工程已切换。');
               if (requirements.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked',
                 candidateId, revision: beforeRevision, requirements, message: '必要录音尚未就绪；正式工程未改动。' } };
-              const data = { status: adoption.mode === 'check' ? 'adoption-checked' : 'confirmed',
+              const data = { status: adoption?.mode === 'check' ? 'adoption-checked' : 'confirmed',
                 candidateId, revision: beforeRevision, requirements, changed: false, wouldChange: prepared.data.wouldChange === true,
-                ...(adoption.deferred && { deferredRehearsalBeats: adoption.deferred }) };
-              return { ok: true, data: adoption.mode === 'produce' ? addObservation(data) : data };
+                ...(deferred.data && { deferredRehearsalBeats: deferred.data }) };
+              return { ok: true, data: adoption?.mode === 'check' ? data : addObservation(data) };
             }
             if (adoption && prepared.data.status === 'confirmed') return failure('COMMAND_FAILED', '必要内容未得到验证。');
             if (adoption?.mode === 'check' && prepared.data.status === 'confirmation-draft-ready') {
@@ -2898,7 +2900,9 @@ export async function startDesktopAutomation(options: {
             const confirmation = z.uuid().safeParse(prepared.data.confirmationId);
             if (!confirmation.success || !draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
                 draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
-                prepared.data.revision !== beforeRevision) {
+                prepared.data.revision !== beforeRevision ||
+                !isDeepStrictEqual(draft.data.adoptionGate?.proof, checks?.data) ||
+                adoption && !isDeepStrictEqual(draft.data.adoptionGate?.deferred, adoption.deferred)) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
             try {
@@ -2923,7 +2927,7 @@ export async function startDesktopAutomation(options: {
               asset.id === after.id && asset.sha256 === after.sha256) || coverage.missingImageIds.includes(after.id))) {
               return failure('COMMAND_FAILED', '换源所用的新画稿缺失或内容已变；请重新导入后试演。');
             }
-            const requirements = adoption ? await checkLiveRequiredAudio() : undefined;
+            const requirements = checks?.success ? await checkLiveRequiredAudio() : undefined;
             if (requirements?.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked', candidateId,
               revision: beforeRevision, requirements, retainedDraftId: stored.id,
               message: '必要录音尚未就绪；不采纳半段表演。' } };
@@ -2959,14 +2963,14 @@ export async function startDesktopAutomation(options: {
               data.retainedDraftId = draft.data.id;
               Object.assign(data, coverage);
               if (requirements) data.requirements = requirements;
-              if (adoption?.deferred) data.deferredRehearsalBeats = adoption.deferred;
+              if (stored.adoptionGate?.deferred) data.deferredRehearsalBeats = stored.adoptionGate.deferred;
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&
                   JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions) &&
-                  JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(adoption?.deferred)) {
+                  JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(stored.adoptionGate?.deferred)) {
                 try {
                   const withCapture = DirectorReceiptSchema.parse({ ...verified.data, confirmedRehearsal: {
                     setId, candidateId, candidateVersion: stored.source.candidateVersion,

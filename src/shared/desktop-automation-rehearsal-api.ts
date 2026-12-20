@@ -145,6 +145,7 @@ export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
+  adoptionGate: z.strictObject({ proof: RehearsalAdoptionProofSchema, deferred: RehearsalDeferredBeatsSchema.optional() }).optional(),
   liveComicCue: z.literal(true).optional(),
   repairReadOnly: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
@@ -168,7 +169,10 @@ export const RehearsalDraftSchema = z.strictObject({
   omittedImageCount: z.int().nonnegative().optional(),
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
   unfrozenMediaCount: z.int().nonnegative().optional(),
-}).refine(draft => draft.changes.every(change => {
+}).refine(draft => !draft.adoptionGate || [
+  ...draft.adoptionGate.proof.map(row => row.required.shotId), ...draft.adoptionGate.deferred?.map(row => row.shotId) ?? [],
+].every(shotId => draft.shotIds.includes(shotId)), 'Adoption requirements must match the retained Shot scope.')
+.refine(draft => draft.changes.every(change => {
   const [root, target] = change.path;
   if (!root || !('field' in root)) return false;
   if (root.field !== 'shots') return draft.allowSharedDefinitions === true;
