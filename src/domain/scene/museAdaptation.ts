@@ -1,0 +1,150 @@
+import { stableReceiptJson } from './stable-receipt-json';
+import type { ScriptReworkScope } from '../models/scriptRework';
+import { MuseChannelSchema, type MuseAdaptation, type MuseAdaptationReportQuery } from '../models/museAdaptation';
+import type { Project } from '../models/project';
+import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
+
+export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: MuseAdaptation) {
+  const bindings = adaptation.links.flatMap((link, index) => {
+    const block = plan.blocks.find(row => row.scene.blockIndex === link.block);
+    if (!block) throw Error('Adaptation evidence refers to an unknown script block.');
+    const dialogue = link.dialogueOrdinal === undefined ? undefined
+      : block.dialogues.find(row => row.ordinal === link.dialogueOrdinal);
+    if (link.dialogueOrdinal !== undefined && !dialogue) throw Error('Adaptation evidence refers to an unknown Dialogue in this block.');
+    const shotId = block.scene.createdShotId;
+    if (!shotId || dialogue && !dialogue.dialogueId) return [];
+    return [{ index, shotId, ...(dialogue?.dialogueId ? { dialogueId: dialogue.dialogueId } : {}) }];
+  });
+  // Read-only preview; only created and scheduled targets get saved bindings.
+  return { adaptation, bindings };
+}
+
+type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
+
+function evidenceKeys(adaptation: MuseAdaptation, link: MuseAdaptation['links'][number]) {
+  const claims = new Set(adaptation.clues.filter(clue => link.clueKeys?.includes(clue.key)).flatMap(clue => clue.claimKeys));
+  return new Set([...link.sourceKeys, ...adaptation.claims.filter(claim => claims.has(claim.key)).flatMap(claim => claim.sourceKeys)]);
+}
+
+// Keep the original evidence immutable. Each accepted line carries just its own
+// cumulative changes, alongside the text baseline restored by rework withdrawal.
+function advanceEvidence(keys: Set<string>, previous: Revision | undefined, compare: Revision): Revision {
+  const replacements = new Map(previous?.replacements.map(item => [item.key, item]));
+  const removed = new Set(previous?.removedKeys);
+  for (const id of compare.removedKeys) if (keys.has(id)) {
+    replacements.delete(id);
+    removed.add(id);
+  }
+  for (const item of compare.replacements) if (keys.has(item.key)) {
+    replacements.set(item.key, item);
+    removed.delete(item.key);
+  }
+  return { workId: compare.workId, version: compare.version, replacements: [...replacements.values()], removedKeys: [...removed] };
+}
+
+export function readMuseAdaptation(project: Project, query: MuseAdaptationReportQuery) {
+  const source = project.genesisScriptSources?.find(row => row.id === query.sourceId);
+  if (!source?.adaptation) return null;
+  const { adaptation, adaptationBindings } = source;
+  const allBindings = (adaptationBindings ?? []).flatMap(binding => {
+    const link = adaptation.links[binding.index];
+    const shot = project.shots.find(row => row.id === binding.shotId);
+    if (!link) return [];
+    const revision = source.shots.find(row => row.shotId === binding.shotId)?.dialogues
+      .find(line => line.dialogueId === binding.dialogueId)?.sourceRevision;
+    return [{ ...link, shotId: binding.shotId, dialogueId: binding.dialogueId,
+      sourceVersion: revision?.version ?? adaptation.version, sourceRevision: revision,
+      status: !shot || binding.dialogueId && !shot.dialogues.some(row => row.id === binding.dialogueId)
+        ? 'missing-target' as const : 'live' as const }];
+  });
+  const bindings = allBindings.filter(binding => (!query.shotId || query.shotId === binding.shotId) &&
+    (!query.dialogueId || query.dialogueId === binding.dialogueId));
+  const matchedKeys = query.shotId ? new Set(bindings.flatMap(row => row.sourceKeys)) : undefined;
+  const search = query.text?.normalize('NFKC').toLowerCase();
+  const has = (s: string) => !search || s.normalize('NFKC').toLowerCase().includes(search);
+  const excerpts = adaptation.excerpts.filter(row => (!matchedKeys || matchedKeys.has(row.key)) &&
+    (has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
+      adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) &&
+        has([claim.text, claim.speaker, claim.subject].filter(Boolean).join(' ')))));
+  const visibleKeys = new Set(excerpts.map(row => row.key));
+  const claims = adaptation.claims.filter(row => row.sourceKeys.some(key => visibleKeys.has(key)));
+  const visibleClaims = new Set(claims.map(row => row.key));
+  const clues = adaptation.clues.filter(clue => clue.claimKeys.some(id => visibleClaims.has(id))).map(clue => ({
+    ...clue, basis: 'authored-evidence-only' as const,
+    channels: MuseChannelSchema.options.map(channel => {
+      const evidence = clue.cues.filter(cue => cue.channel === channel);
+      return { channel, coverage: evidence.length ? 'authored' as const : 'unknown' as const,
+        early: evidence.filter(cue => cue.atMs < clue.adaptationRevealMs && cue.disposition === 'check'),
+        intentional: evidence.filter(cue => cue.atMs < clue.adaptationRevealMs && cue.disposition === 'intentional-early') };
+    }),
+  }));
+  let impact;
+  if (query.compare) {
+    const { compare } = query;
+    if (compare.workId !== adaptation.workId) throw Error('The proposed revision belongs to a different work.');
+    const original = new Map(adaptation.excerpts.map(item => [item.key, item]));
+    if (compare.replacements.some(item => item.at.end > adaptation.readThrough.end))
+      throw Error('Excerpt falls beyond the declared reading boundary.');
+    const changed = new Set<string>();
+    const covered = new Set<string>();
+    const versions = new Set<string>();
+    const differs = (keys: Set<string>, revision?: Revision) => {
+      const version = revision?.version ?? adaptation.version;
+      let affected = false;
+      for (const id of keys) {
+        covered.add(id);
+        const prior = revision?.removedKeys.includes(id) ? undefined
+          : revision?.replacements.find(item => item.key === id) ?? original.get(id);
+        const replacement = compare.replacements.find(item => item.key === id);
+        if (replacement ? stableReceiptJson(prior) !== stableReceiptJson(replacement) : prior && compare.removedKeys.includes(id)) {
+          if (version === compare.version) throw Error('Changed source text needs a distinct source version.');
+          changed.add(id);
+          versions.add(version);
+          affected = true;
+        }
+      }
+      return affected;
+    };
+    const protectedBindings = allBindings.filter(row => row.action !== 'keep');
+    const rows = bindings.filter(row => differs(evidenceKeys(adaptation, row), row.sourceRevision)).map(row => {
+      const baseline = source.shots.find(shot => shot.shotId === row.shotId);
+      const live = project.shots.find(shot => shot.id === row.shotId);
+      const oldLine = baseline?.dialogues.find(line => line.dialogueId === row.dialogueId);
+      const liveLine = live?.dialogues.find(line => line.id === row.dialogueId);
+      const ownershipDiverged = row.dialogueId ? !oldLine || !liveLine || oldLine.text !== liveLine.text
+        : !baseline?.snapshot || baseline.snapshot !== stableReceiptJson(live);
+      return { ...row, disposition: row.status === 'missing-target' ? 'missing-target' as const
+        : protectedBindings.some(protectedRow => protectedRow.shotId === row.shotId &&
+            (!protectedRow.dialogueId || protectedRow.dialogueId === row.dialogueId)) ? 'keep-intentional' as const
+          : project.shotFinals?.some(final => final.shotId === row.shotId) ? 'keep-final' as const
+            : ownershipDiverged ? 'keep-manual' as const : 'review-existing' as const };
+    });
+    if (!query.shotId) differs(new Set([...original.keys()].filter(id => !covered.has(id))));
+    const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(id => changed.has(id))).map(row => row.key);
+    const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(id => impactedClaims.includes(id))).map(row => row.key);
+    if (!versions.size) for (const row of bindings) versions.add(row.sourceVersion);
+    impact = { fromVersion: versions.size > 1 ? null : [...versions][0] ?? adaptation.version, proposedVersion: compare.version, changedExcerptKeys: [...changed],
+      impactedClaims, impactedClues, rows, missingKeys: compare.removedKeys.filter(id => !original.has(id)),
+      additionalKeys: compare.replacements.filter(item => !original.has(item.key)).map(item => item.key),
+      suggestedShotIds: [...new Set(rows.filter(row => row.disposition === 'review-existing').map(row => row.shotId))],
+      applied: false };
+  }
+  return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
+    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: adaptation.mode, excerpts, claims, clues, bindings, impact };
+}
+
+/** Opt-in source updates may reach only previously linked native dialogue IDs.
+ * Shot-wide, intentional, finalized and manual rows remain advisory. */
+export function museSourceDialogueScope(project: Project, sourceId: string,
+  compare: Revision) {
+  const report = readMuseAdaptation(project, { kind: 'script-source', sourceId, compare });
+  const rows = report?.impact?.rows.filter(row => row.disposition === 'review-existing' && row.dialogueId) ?? [];
+  const adaptation = project.genesisScriptSources?.find(row => row.id === sourceId)?.adaptation;
+  const shotIds = [...new Set(rows.map(row => row.shotId))];
+  const dialogueIds = [...new Set(rows.flatMap(row => row.dialogueId ? [row.dialogueId] : []))];
+  if (shotIds.length > 32) throw Error('Review source changes in smaller batches.');
+  const scope: ScriptReworkScope = { shotIds, dialogueIds, properties: ['dialogue'] };
+  const targets = rows.map(row => ({ shotId: row.shotId, dialogueId: row.dialogueId,
+    revision: advanceEvidence(evidenceKeys(adaptation!, row), row.sourceRevision, compare) }));
+  return { scope, targets };
+}

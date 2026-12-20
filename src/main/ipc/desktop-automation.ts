@@ -1,3 +1,5 @@
+import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
+import { feedbackDraftPreview } from '../../shared/production-feedback-draft';
 import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
@@ -245,6 +247,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
   if (name === 'navigate' && context.navigationBlocked) return { status: 'blocked', reason: 'NAVIGATION_UNAVAILABLE' };
   if (name.startsWith('visual.') && !context.visualAvailable) return { status: 'blocked', reason: 'VISUAL_UNAVAILABLE' };
+  if (name === 'production.feedback-draft') return { status: 'conditional', reason: 'PRODUCTION_RECEIPT_OR_PRIVATE_DRAFT_REQUIRED' };
   if (name === 'recipe.preview' || name === 'recipe.ensemble.preview') return { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' };
   if (name === 'character.appearance.source') return { status: 'conditional', reason: 'SOURCE_SELECTION_REQUIRED' };
   return { status: 'available' };
@@ -258,7 +261,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
-    : name === 'navigate' ? 'interactive'
+    : name === 'navigate' || name === 'production.feedback-draft' ? 'interactive'
     : name === 'batch' || name === 'sequence' || name === 'edit.submit' ? 'group'
     : name === 'recipe.preview' || name === 'recipe.ensemble.preview' || name === 'character.appearance.source' ? 'interactive'
     : (name.endsWith('.plan') || name.endsWith('.prepare')) ? 'plan' : 'edit';
@@ -346,6 +349,7 @@ export async function startDesktopAutomation(options: {
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
+  const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
@@ -1930,6 +1934,34 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
         return;
       }
+      if (command.name === 'production.feedback-draft') {
+        const { action, operationId, generation, session: requested } = command;
+        const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+          readObservationScope(readyWindow, requested, undefined, resolve));
+        if (!scope.ok) { reply(scope); return; }
+        if (socket.destroyed) return;
+        const projectId = requested.projectId;
+        try {
+          const prior = production.get(productionKey(operationId, generation));
+          const source = prior?.result && sameProductionSession(prior.session, requested) ? {
+            appVersion: options.appVersion, submittedRevision: prior.revision,
+            unitCount: prior.steps?.length ?? 0,
+            succeededUnitCount: prior.steps?.filter(step => step.status === 'succeeded').length ?? 0,
+          } : undefined;
+          const draft = action.kind === 'open' ? await feedbackDrafts.get(scope.root, projectId, operationId, generation)
+            : await feedbackDrafts.save(scope.root, projectId, operationId, generation, action.expectedVersion, action.fields, source);
+          const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+            readObservationScope(readyWindow, requested, undefined, resolve));
+          if (!confirmed.ok) { reply(confirmed); return; }
+          if (confirmed.root !== scope.root) { reply(failure('STALE_SESSION', '工程路径已变化，请重新打开场记。')); return; }
+          if (draft === 'conflict') reply(failure('REVISION_CONFLICT', '私稿已更新，请重新打开后再保存。'));
+          else if (!draft) reply(failure('NOT_FOUND', '没有可回访的本机私稿或已结束的正式制作回执。'));
+          else reply({ ok: true, data: { draftOnly: true, draft, preview: feedbackDraftPreview(draft) } });
+        } catch {
+          reply(failure('COMMAND_FAILED', '无法安全读取或保存本机制作私稿。'));
+        }
+        return;
+      }
       if (command.name === 'effects.foot-contact.reference') {
         const service = options.referenceFootContacts;
         if (!service) reply(failure('UNAVAILABLE', '本地参考动作分析不可用。'));
@@ -2775,7 +2807,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
-    if (command.data.name === 'production.status') {
+    if (command.data.name === 'production.status' || command.data.name === 'production.feedback-draft') {
       const window = options.getWindow();
       if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
       const { session: requested } = command.data;

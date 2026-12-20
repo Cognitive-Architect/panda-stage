@@ -35,6 +35,7 @@ export function upsertExpressionEventAtTime(
   expressionId: string,
   requestedTimeMs: number,
   createId: () => string = () => crypto.randomUUID(),
+  switchClock?: ExpressionEvent['switchClock'],
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const character = project.characters.find((candidate) => candidate.id === characterId);
@@ -85,6 +86,7 @@ export function upsertExpressionEventAtTime(
   const event = TimelineEventSchema.parse({
     id: createId(),
     type: 'expression',
+    ...(switchClock ? { switchClock } : {}),
     layerId,
     startMs: timeMs,
     endMs: timeMs,

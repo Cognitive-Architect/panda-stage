@@ -1,3 +1,5 @@
+import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
+import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
 import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
@@ -557,6 +559,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
         switch (operation.name) {
+          case 'shot.comic-cue':
+            return rehearseComicPerfCue(project, operation.shotId, operation.input);
           case 'shot.artwork-return': {
             checkAsset(operation.input.originalAssetId);
             checkAsset(operation.input.replacementAssetId);
@@ -1031,6 +1035,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
       });
       if (action.kind === 'references') return outcome(current.revision, { references: sequencesReferencingShot(project, action.shotId) });
+      if (action.kind === 'transition.plan' || action.kind === 'transition.apply') {
+        const plan = action.kind === 'transition.plan' ? planEditorialTransitionChoice(project, action.input)
+          : { choice: action.choice, ...applyEditorialTransitionChoice(project, action.choice, action.reverse === true) };
+        if (action.kind === 'transition.apply' && !action.preview)
+          editorProjectStore.editProject(() => plan.project, action.reverse ? '撤回跨镜转场与声音' : '采用跨镜转场与声音');
+        const play = action.kind === 'transition.plan' && action.play;
+        const view = play && editorialView(plan.project, plan.choice.sequenceId);
+        const first = view && editorialClock(view).spans[0];
+        return outcome(current.revision, { choice: plan.choice, timing: plan.timing,
+          ...(view && first ? { previewed: previewDraft(view, first.shot.id, 'project',
+            { width: view.width, height: view.height, fit: 'contain', startTimeMs: Math.max(0, plan.timing.startMs - 600) }) } : {}) });
+      }
       if (action.kind === 'play' || action.kind === 'locate') {
         const view = editorialView(project, action.sequenceId);
         if (action.kind === 'locate') {
@@ -1364,6 +1380,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         name: plan.intent.name, kind: plan.intent.kind, startMs: plan.startMs, endMs: plan.endMs,
         shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
         ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
+    }
+    if ((command.name === 'script.plan' || command.name === 'script.apply') && (command.adaptation || command.update?.sourceRevision)) {
+      return fail('UNAVAILABLE', 'Adaptation evidence requires the formal desktop Genesis transaction.');
     }
     if ((command.name === 'script.plan' || command.name === 'script.apply') && command.sharedBackground) {
       return fail('UNAVAILABLE', 'Shared background production requires the formal desktop Genesis transaction.');
