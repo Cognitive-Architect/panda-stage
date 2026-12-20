@@ -143,6 +143,7 @@ import {
 } from './exportTaskState';
 import { CanvasWorkspace } from './CanvasWorkspace';
 import { WorkbenchCommandBar, type ProjectSaveState } from './WorkbenchCommandBar';
+import type { ApprovedArtworkShotPreview } from '../features/assets/approvedArtworkShotPreview';
 import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { ResourceActivityDock } from './ResourceActivityDock';
@@ -1107,6 +1108,7 @@ export function EditorShell(): React.JSX.Element {
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
   const [deliveryDraft, setDeliveryDraft] = useState<(DeliveryDraftLocator & { instanceId: number })>();
   const [impactEntry, setImpactEntry] = useState<(ImpactReworkEntry & { instanceId: number })>();
+  const [approvedArtworkPreviewMedia, setApprovedArtworkPreviewMedia] = useState<ProductPreviewMediaSource>();
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
@@ -1205,6 +1207,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
     setRetainedRehearsalPreview(undefined);
+    setApprovedArtworkPreviewMedia(undefined);
     liveEditorialPreviewSource.current = undefined;
     genesisPreviewShotRef.current = null;
   }, [cancelProductPreviewFocusRestore]);
@@ -2728,6 +2731,23 @@ export function EditorShell(): React.JSX.Element {
     return true;
   };
 
+  const openApprovedArtworkShotPreview = ({ source, instanceId, draft, shotId, image }: ApprovedArtworkShotPreview): boolean => {
+    const current = editorProjectStore.getSnapshot();
+    if (current !== source || instanceId !== editorProjectStore.getProjectInstanceId() ||
+        productPreviewOpenRef.current || draft.id !== source.project.id ||
+        draft.shots.length !== 1 || draft.shots[0]?.id !== shotId ||
+        !openGenesisPreview.current(draft, shotId, 'shot')) return false;
+    liveEditorialPreviewSource.current = {
+      projectRoot: source.projectRoot, projectId: source.project.id, revision: source.revision, instanceId,
+    };
+    draftPreviewPaused.current = true;
+    setApprovedArtworkPreviewMedia({
+      audio: { getAudioInfo: request => window.pandaStage.assets.getAudioInfo(request), readAudio: request => window.pandaStage.assets.readAudio(request) },
+      image, missingAudioOrVideo: false,
+    });
+    return true;
+  };
+
   const openSavedRoughCutAppearance = async (target: SavedSeriesScene) => {
     const original = editorProjectStore.getSnapshot();
     const originalInstance = editorProjectStore.getProjectInstanceId();
@@ -3631,6 +3651,7 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
     setRetainedRehearsalPreview(undefined);
+    setApprovedArtworkPreviewMedia(undefined);
     genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
@@ -4238,6 +4259,7 @@ export function EditorShell(): React.JSX.Element {
                             key={`resource:${projectSnapshot.projectRoot}`}
                             commandsRef={resourceCommands}
                             onPreviewDraft={openDraftPreview}
+                            onPreviewApprovedArtwork={openApprovedArtworkShotPreview}
                             panelVisible={panelVisibility.assets !== false}
                             playbackActive={editorPlaybackActive}
                             adaptivePartsActionsRef={adaptivePartsActionsRef}
@@ -4406,7 +4428,7 @@ export function EditorShell(): React.JSX.Element {
               onHandoffReady={commitProductPreviewSurface}
               project={projectSnapshot.project}
               draftProject={productPreviewDraft}
-              mediaSource={retainedPreviewMedia}
+              mediaSource={approvedArtworkPreviewMedia ?? retainedPreviewMedia}
               layerEffectPreview={!productPreviewDraft &&
                 layerEffectPreview?.projectInstanceId === openInstanceId &&
                 layerEffectPreview?.revision === projectSnapshot.revision

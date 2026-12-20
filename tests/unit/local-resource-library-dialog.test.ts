@@ -6,6 +6,7 @@ import { LocalResourceLibraryDialog } from '../../src/renderer/features/assets/L
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../src/shared/resource-library-api';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { buildProject, IDS } from './domain/testProject';
 
 const token = '10000000-0000-4000-8000-000000000050';
@@ -254,7 +255,10 @@ it('scopes an approved old-shot report to the current project instance and mount
 it('shows only both exact approved local bitmap reads for one selected old-shot part, and drops late bytes', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const approved = '10000000-0000-4000-8000-000000000055';
-  const sourcePartId = crypto.randomUUID(), localPartId = crypto.randomUUID();
+  const fixture = buildBoneFixture(2);
+  const sourcePartId = crypto.randomUUID(), localPartId = fixture.partIds[0]!;
+  let delayProof = false;
+  let finishProof: (() => void) | undefined;
   const original = { id: IDS.assetChar, sha256: 'a'.repeat(64) };
   const replacement = { id: IDS.assetChar2, sha256: 'b'.repeat(64) };
   const entry = { id: entryId, kind: 'character' as const, name: '邮差', category: '', tags: [], favorite: false,
@@ -264,15 +268,17 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
   const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
     if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library A', libraryToken: token, entries: [entry] };
     if (request.kind !== 'sync' || !request.impactScope) throw new Error('A comparison cannot apply or select a shared update.');
-    return { status: 'sync-plan', sync: {
-      characterId: IDS.character, entryId, installedVersionId: version, availableVersionId: approved,
+    const reply: ResourceLibraryNativeResponse = { status: 'sync-plan', sync: {
+      characterId: fixture.characterId, entryId, installedVersionId: version, availableVersionId: approved,
       mode: 'follow', structuralChange: false, changes: [],
-      occurrenceImpact: { scope: request.impactScope, rows: [{ shotId: IDS.shot, shotName: '待试旧镜', layerId: IDS.layerChar,
+      occurrenceImpact: { scope: request.impactScope, rows: [{ shotId: IDS.shot, shotName: '待试旧镜', layerId: fixture.layerId,
         layerName: '旧演员', motionEventCount: 1, parts: [{ sourcePartId, localPartId, name: '袖口', status: 'available',
           artwork: { originalAssetId: original.id, replacementAssetId: replacement.id } }] }] },
       ...(request.proposalPartId && { verifiedArtworkProposal: { status: 'verified-read-only', revision: request.scope.baseRevision,
-        shotId: IDS.shot, layerId: IDS.layerChar, sourcePartId, localPartId, original, replacement } }),
+        shotId: IDS.shot, layerId: fixture.layerId, sourcePartId, localPartId, original, replacement } }),
     } };
+    return request.proposalPartId && delayProof
+      ? new Promise(resolve => { finishProof = () => resolve(reply); }) : reply;
   });
   let delayReplacement = false, failReplacement = false;
   let finish: (() => void) | undefined;
@@ -287,18 +293,21 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit }, assets: { readCanvasImage: read } });
   const createUrl = vi.spyOn(URL, 'createObjectURL').mockImplementationOnce(() => 'blob:old').mockImplementationOnce(() => 'blob:new');
   const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-  const base = buildProject();
-  const project = { ...base, characters: base.characters.map(character => ({ ...character,
-    importProvenance: { sourceProjectId: IDS.project, sourceDefinitionId: IDS.character,
-      library: { entryId, versionId: version, mode: 'follow' as const } } })) };
+  const { project: base } = fixture;
+  const project = { ...base,
+    assets: base.assets.map(row => ({ ...row, sha256: [original, replacement].find(asset => asset.id === row.id)?.sha256 ?? row.sha256 })),
+    characters: base.characters.map(character => character.id !== fixture.characterId ? character : ({ ...character,
+      importProvenance: { sourceProjectId: IDS.project, sourceDefinitionId: IDS.character,
+        library: { entryId, versionId: version, mode: 'follow' as const } } })) };
   const projectRoot = 'D:/original.pandastage';
   editorProjectStore.open(projectRoot, project);
   const initial = editorProjectStore.getSnapshot()!;
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const onSelect = vi.fn();
+  const preview = vi.fn(() => true);
   const render = () => root.render(createElement(LocalResourceLibraryDialog, {
-    snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect,
+    snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect, onPreviewApprovedArtwork: preview,
   }));
   const click = async (label: string) => {
     await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === label)!.click());
@@ -309,14 +318,29 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
     await click('看认可版对旧镜的影响');
     await click('核对画稿');
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'sync', versionId: approved, libraryToken: token,
-      proposalPartId: sourcePartId, impactScope: { kind: 'instance', shotId: IDS.shot, layerId: IDS.layerChar } }));
+      proposalPartId: sourcePartId, impactScope: { kind: 'instance', shotId: IDS.shot, layerId: fixture.layerId } }));
     expect(read.mock.calls.flat()).toEqual([original, replacement].map(({ id: assetId, sha256 }) => ({ projectRoot, assetId, sha256 })));
     expect(pair()?.textContent).toContain('不代表镜头合成画面；未采纳');
     const images = [...pair()!.querySelectorAll('img')];
     expect(images.map(image => [image.alt, image.getAttribute('src')])).toEqual([['旧镜原画', 'blob:old'], ['认可版新画', 'blob:new']]);
     expect(editorProjectStore.getSnapshot()).toBe(initial);
     expect(onSelect).not.toHaveBeenCalled();
+    await click('试看旧镜换稿');
+    expect(preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      source: initial, shotId: IDS.shot, draft: expect.objectContaining({ shots: [{ ...initial.project.shots[0]!, layers:
+        initial.project.shots[0]!.layers.map(layer => layer.id !== fixture.layerId ? layer :
+          expect.objectContaining({ characterAppearance: { partImages: { [localPartId]: expect.objectContaining({ assetId: replacement.id }) } } })) }] }),
+    }));
+    expect(submit.mock.calls.filter(([request]) => request.kind === 'sync' && request.proposalPartId)).toHaveLength(2);
+    expect(read).toHaveBeenCalledTimes(2); // Player handoff uses the exact compared bytes.
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    delayProof = true;
+    await click('查看旧镜原版');
+    expect(finishProof).toBeDefined();
     await click('关闭画稿对照');
+    await act(async () => finishProof!());
+    delayProof = false;
+    expect(preview).toHaveBeenCalledTimes(1);
     expect(revokeUrl.mock.calls.flat()).toEqual(['blob:old', 'blob:new']);
 
     failReplacement = true;

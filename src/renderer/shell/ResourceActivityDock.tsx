@@ -10,6 +10,7 @@ import {
 } from 'react';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
+import type { ApprovedArtworkShotPreview } from '../features/assets/approvedArtworkShotPreview';
 import { AssetLibrary } from '../features/assets/AssetLibrary';
 import type { AssetWorkspaceView } from '../features/assets/AssetLibrary';
 import { CharacterManager } from '../features/characters/CharacterManager';
@@ -68,6 +69,7 @@ export interface ResourceCommands {
 
 export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
+  onPreviewApprovedArtwork?: (preview: ApprovedArtworkShotPreview) => boolean;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   snapshot: EditorProjectSnapshot;
   /** The workbench panel hosting this dock is visible (not closed/folded). */
@@ -114,6 +116,7 @@ const ACTIVITIES: readonly {
 export function ResourceActivityDock({
   commandsRef,
   onPreviewDraft,
+  onPreviewApprovedArtwork,
   snapshot,
   panelVisible = true,
   playbackActive = false,
@@ -463,6 +466,7 @@ export function ResourceActivityDock({
                 compactImport
                 mediaPreviewAvailable={activeActivity === 'assets' && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}
+                onPreviewApprovedArtwork={onPreviewApprovedArtwork}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
                 localResourceLibraryRequestToken={localResourceLibraryRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}

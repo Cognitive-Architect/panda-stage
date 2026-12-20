@@ -1,19 +1,19 @@
 import { useEffect, useState } from 'react';
-import type { ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import type { ApprovedArtworkBitmap, ApprovedArtworkProof } from './approvedArtworkShotPreview';
 import { Button } from '../../ui';
 
-type SyncPlan = Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync'];
 export type ApprovedArtworkComparisonScope = {
-  proof: NonNullable<SyncPlan['verifiedArtworkProposal']>;
+  proof: ApprovedArtworkProof;
   projectRoot: string;
   stillCurrent: () => boolean;
   title: string;
 };
 
-export function ApprovedArtworkComparison({ scope, onClose }: {
-  scope: ApprovedArtworkComparisonScope; onClose(): void;
+export function ApprovedArtworkComparison({ scope, onClose, onPreviewShot, busy }: {
+  scope: ApprovedArtworkComparisonScope; onClose(): void; busy?: boolean;
+  onPreviewShot?(candidate: boolean, bitmaps: readonly ApprovedArtworkBitmap[]): void;
 }) {
-  const [images, setImages] = useState<{ scope: ApprovedArtworkComparisonScope; urls: string[] }>();
+  const [images, setImages] = useState<{ scope: ApprovedArtworkComparisonScope; urls: string[]; bitmaps: ApprovedArtworkBitmap[] }>();
   const [error, setError] = useState<ApprovedArtworkComparisonScope>();
   useEffect(() => {
     let active = true;
@@ -25,11 +25,11 @@ export function ApprovedArtworkComparison({ scope, onClose }: {
         if (!current()) return;
         const reply = await window.pandaStage.assets.readCanvasImage({ projectRoot: scope.projectRoot, assetId: asset.id, sha256: asset.sha256 });
         if (!reply.ok || reply.assetId !== asset.id || reply.mimeType === 'image/svg+xml') throw new Error('无法核对两张原始位图。');
-        replies.push(reply);
+        replies.push({ sha256: asset.sha256, response: reply });
       }
       if (!current()) return;
-      for (const reply of replies) urls.push(URL.createObjectURL(new Blob([new Uint8Array(reply.bytes)], { type: reply.mimeType })));
-      setImages({ scope, urls });
+      for (const { response: reply } of replies) urls.push(URL.createObjectURL(new Blob([new Uint8Array(reply.bytes)], { type: reply.mimeType })));
+      setImages({ scope, urls, bitmaps: replies });
     })().catch(() => { if (current()) setError(scope); });
     return () => { active = false; urls.splice(0).forEach(url => URL.revokeObjectURL(url)); };
   }, [scope]);
@@ -44,6 +44,11 @@ export function ApprovedArtworkComparison({ scope, onClose }: {
           <img src={shown[index]} alt={label} onError={() => setError(scope)} />
         </div>)}
       </div> : <p role="status">正在核对两张原始位图…</p>}
+    {onPreviewShot && shown && error !== scope && <p>可在播放器从镜头开头暂停查看。两张画稿按已核对的内容显示，其他素材来自当前工程。</p>}
+    {onPreviewShot && shown && error !== scope && [false, true].map(candidate => <Button key={String(candidate)}
+      type="button" variant="secondary" disabled={busy} onClick={() => onPreviewShot(candidate, images!.bitmaps)}>
+      {candidate ? '试看旧镜换稿' : '查看旧镜原版'}
+    </Button>)}
     <Button type="button" variant="secondary" onClick={onClose}>关闭画稿对照</Button>
   </section>;
 }

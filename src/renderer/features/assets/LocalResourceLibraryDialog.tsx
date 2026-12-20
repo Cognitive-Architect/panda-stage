@@ -1,3 +1,4 @@
+import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
@@ -29,10 +30,11 @@ const resourceNames: Record<ResourceLibraryResourceKind, string> = {
 };
 type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
-export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
+export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork }: {
   snapshot: EditorProjectSnapshot;
   onClose(): void;
   onSelect(session: ProjectResourceImportSessionState): void;
+  onPreviewApprovedArtwork?(preview: ApprovedArtworkShotPreview): boolean;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const liveCatalog = useRef<Catalog | undefined>(undefined);
@@ -76,8 +78,9 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     revision: number; projectRoot: string; instanceId: number; catalog: Catalog;
     impact: OldShotImpact; characterId: string; entryId: string; versionId: string;
   }>();
-  const [artworkComparison, setArtworkComparison] = useState<ApprovedArtworkComparisonScope & { report: NonNullable<typeof occurrenceReport> }>();
+  const [artworkComparison, setArtworkComparison] = useState<ApprovedArtworkComparisonScope & { report: NonNullable<typeof occurrenceReport>; refreshProof: () => Promise<ApprovedArtworkComparisonScope['proof']> }>();
   const startingArtworkComparison = useRef(false);
+  const artworkPreviewRequest = useRef<object | undefined>(undefined);
   const [impactShot, setImpactShot] = useState('');
   const impact = occurrenceReport?.revision === snapshot.revision && occurrenceReport.projectRoot === snapshot.projectRoot &&
     occurrenceReport.instanceId === editorProjectStore.getProjectInstanceId() && occurrenceReport.catalog === catalog
@@ -283,9 +286,10 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
 
   async function compareOldShotArtwork(row: OldShotImpactRow, part: OldShotImpactRow['parts'][number]) {
     const report = impact && occurrenceReport;
+    const artwork = part.artwork;
     const api = window.pandaStage.projectResourceImport.library;
     if (!report || !api || busy || startingArtworkComparison.current || part.status !== 'available' ||
-        !part.artwork || !part.localPartId) return;
+        !artwork || !part.localPartId) return;
     const stillCurrent = () => isCurrent() && liveCatalog.current === report.catalog &&
       editorProjectStore.getSnapshot()?.revision === report.revision;
     if (!stillCurrent()) return;
@@ -293,25 +297,55 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     setBusy(true);
     setError('');
     setArtworkComparison(undefined);
-    try {
+    const refreshProof = async () => {
+      if (!stillCurrent()) throw new Error('工程或资源库已变化，请重新核对画稿。');
       const response = await api({ kind: 'sync', libraryToken: report.catalog.libraryToken, scope: scope(),
         characterId: report.characterId, versionId: report.versionId,
         impactScope: { kind: 'instance', shotId: row.shotId, layerId: row.layerId }, proposalPartId: part.sourcePartId });
-      if (!stillCurrent()) return;
+      if (!stillCurrent()) throw new Error('工程或资源库已变化，请重新核对画稿。');
       if (response.status === 'error') throw new Error(response.message);
       const proof = response.status === 'sync-plan' && !response.retired &&
         response.sync.characterId === report.characterId && response.sync.entryId === report.entryId &&
         response.sync.availableVersionId === report.versionId ? response.sync.verifiedArtworkProposal : undefined;
       if (!proof || proof.revision !== report.revision || proof.shotId !== row.shotId || proof.layerId !== row.layerId ||
           proof.sourcePartId !== part.sourcePartId || proof.localPartId !== part.localPartId ||
-          proof.original.id !== part.artwork.originalAssetId || proof.replacement.id !== part.artwork.replacementAssetId) {
+          proof.original.id !== artwork.originalAssetId || proof.replacement.id !== artwork.replacementAssetId) {
         throw new Error('画稿对应已变化，请重新核对旧镜。');
       }
-      setArtworkComparison({ report, proof, projectRoot: report.projectRoot, stillCurrent,
+      return proof;
+    };
+    try {
+      const proof = await refreshProof();
+      setArtworkComparison({ report, proof, projectRoot: report.projectRoot, stillCurrent, refreshProof,
         title: [row.shotName, row.layerName, part.name].join(' · ') });
     } catch (cause) {
       if (stillCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法核对画稿。');
     } finally {
+      startingArtworkComparison.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  }
+
+  async function previewOldShotArtwork(candidate: boolean, bitmaps: readonly ApprovedArtworkBitmap[]) {
+    const selected = currentComparison;
+    if (!selected || !onPreviewApprovedArtwork || busy || startingArtworkComparison.current || !selected.stillCurrent()) return;
+    startingArtworkComparison.current = true;
+    setBusy(true);
+    setError('');
+    const request = {};
+    artworkPreviewRequest.current = request;
+    const requestCurrent = () => artworkPreviewRequest.current === request && selected.stillCurrent();
+    try {
+      const fresh = await selected.refreshProof();
+      const current = editorProjectStore.getSnapshot();
+      if (!current || !requestCurrent()) return;
+      const preview = prepareApprovedArtworkShotPreview(current, selected.report.instanceId, selected.proof, fresh, bitmaps, candidate,
+        request => window.pandaStage.assets.readCanvasImage(request));
+      if (!onPreviewApprovedArtwork(preview)) throw new Error('暂时不能打开所选旧镜的播放器。');
+    } catch (cause) {
+      if (requestCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法在旧镜试看。');
+    } finally {
+      if (artworkPreviewRequest.current === request) artworkPreviewRequest.current = undefined;
       startingArtworkComparison.current = false;
       if (isCurrent()) setBusy(false);
     }
@@ -545,7 +579,9 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
                 variant="secondary" disabled={busy} onClick={() => void compareOldShotArtwork(row, part)}>核对画稿</Button>}
             </li>)}</ul>}
           </li>)}</ul>
-          {currentComparison && <ApprovedArtworkComparison scope={currentComparison} onClose={() => setArtworkComparison(undefined)} />}
+          {currentComparison && <ApprovedArtworkComparison scope={currentComparison} busy={busy}
+            onPreviewShot={onPreviewApprovedArtwork ? (candidate, bitmaps) => void previewOldShotArtwork(candidate, bitmaps) : undefined}
+            onClose={() => { artworkPreviewRequest.current = undefined; setArtworkComparison(undefined); }} />}
         </section>}
         {syncResult && <section aria-label="资源版本差异">
           <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')
