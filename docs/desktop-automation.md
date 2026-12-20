@@ -635,6 +635,7 @@ For a multi-person video reference, both extraction commands accept optional `re
 ### 局部导演排练与交接
 
 - `script.plan` 的 `direction.intent` 接收叙事重点 `focus`、`mood`、`rhythm`、可选镜头块和对白序号、角色规则 `roles` 以及 `preserve` / `simplify`。角色规则按正式名称或 ID 绑定；`accent` 加强反应，`lean` 限制探身幅度，`retain` 不改该演员。它是本地规则，不调用生成模型。
+- 六人同场可按句传 `direction.intent.exchanges`：每项用全剧对白 `ordinal`，选 `listener:{actor,delayMs?,amount?}`、可选 `observers:[{actor,delayMs?,amount?}]` 和 `still:[actor]`；角色必须唯一，优先使用实际图层 ID。只在已排轴句尾给显式听者或旁观者添加原生反应／归位事件；不为背景角色新增动作。`still` 保护该句对白的半开时段，连之前一句延迟到此的反应和归位也不会加入；不调整已排原声、站位和机位。角色锁定、已手修、保留规则或时段装不下时保留原表演并提示。在剧本预览中排除任一半的反应或归位会一起取消该演员的这次脉冲；原生图层与成稿事件仍可按人精修；不把计划当作原片口型、视线与遮挡验收。
 - 同时指定两种 `styleId` / `alternateStyleId` 并设 `keepTake: true`。`directorPreview: {variant:"alternate", sampleTimesMs:[300,1100]}` 在桌面的正式试播界面播放候选画面与绑定的录音，且返回求值姿态、关键帧、声音时间和缺项。只看备选不会改变确认指向；确定要用备选时再用 `choose:true` 取得明确指向它的新 token，然后用 `script.apply` 确认同一 token 和 revision。未保存候选不会交给正式出片。
 - 已生成的作品用 `update.scope` 圈定 `shotIds`、`layerIds`、`dialogueIds`、`properties` 和 `window:{startMs,endMs}`。重复请求使用同一 `operationId`，丢失回执可用 `script.rework.list` 核对。先用 `script.rework.withdraw.preview` 查可撤回项，再以当前 revision 确认 `script.rework.withdraw`。定稿、锁定及更新后的手工冲突保留。
 

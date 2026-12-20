@@ -20,6 +20,17 @@ export const DirectorBeatSchema = z.strictObject({
   pauseMs: z.number().int().min(0).max(3_000).optional(),
   importance: z.number().finite().min(0).max(2).optional(),
 });
+const DirectorExchangeActor = z.string().trim().min(1).max(120);
+const DirectorExchangeTarget = z.strictObject({
+  actor: DirectorExchangeActor,
+  delayMs: z.int().min(0).max(2_000).optional(),
+  amount: z.number().finite().min(0.1).max(1).optional(),
+});
+const DirectorExchangeSchema = z.strictObject({
+  ordinal: z.int().positive(), listener: DirectorExchangeTarget,
+  observers: z.array(DirectorExchangeTarget).max(4).optional(),
+  still: z.array(DirectorExchangeActor).max(5).optional(),
+});
 export const DirectorIntentSchema = z.strictObject({
   focus: z.string().trim().min(1).max(240),
   mood: z.enum(['comic', 'restrained', 'tense', 'neutral']).optional(),
@@ -33,6 +44,8 @@ export const DirectorIntentSchema = z.strictObject({
   })).max(16).optional(),
   preserve: z.array(z.enum(['camera', 'blocking', 'audio', 'dialogue'])).max(4).optional(),
   simplify: z.array(z.enum(['reaction-tail', 'extra-reactions'])).max(2).optional(),
+  exchanges: z.array(DirectorExchangeSchema).min(1).max(32)
+    .refine(rows => new Set(rows.map(row => row.ordinal)).size === rows.length, 'Each exchange needs a distinct line.').optional(),
 });
 export type DirectorIntent = z.infer<typeof DirectorIntentSchema>;
 export const ScriptDirectionSchema = z.strictObject({

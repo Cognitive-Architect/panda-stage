@@ -863,7 +863,8 @@ function planScriptPerformanceStyle(
     if (readyLinesForShot.length > 0) {
       // The schedule is sequential within a Shot; line-scoped intent must not
       // shift other lines. Full-Shot timing is only styled in targeted blocks.
-      const clockStyle = !preserveDialogueTiming && !intent?.ordinals &&
+      const exchangeClock = intent?.exchanges?.some(exchange => readyLinesForShot.some(({ line }) => line.ordinal === exchange.ordinal));
+      const clockStyle = !preserveDialogueTiming && !exchangeClock && !intent?.ordinals &&
         (!intent?.blocks || intent.blocks.includes(blockIndex)) ? directionStyle : undefined;
       const effectiveSpeechPace = clockStyle ? Math.max(0.5, Math.min(2, speechPace * clockStyle.pace)) : speechPace;
       const gapMs = clockStyle ? Math.round(clockStyle.reactionMs / 3) : undefined;
@@ -1879,8 +1880,14 @@ function planScriptPerformanceStyle(
       const dialogue = plannedDialogues.find(row => row.dialogueId === reaction.dialogueId);
       const shot = candidate.shots.find(row => row.id === reaction.shotId);
       const layer = shot?.layers.find(row => row.id === reaction.layerId);
-      const directiveId = `director:${reaction.ordinal}:${reaction.phase}`;
-      if ((overrides.excludedDirectiveIds ?? []).includes(directiveId)) {
+      const prefix = `director:${reaction.ordinal}:`;
+      const suffix = reaction.roleKey ? ':' + reaction.roleKey : '';
+      const directiveId = prefix + reaction.phase + suffix;
+      const excluded = overrides.excludedDirectiveIds ?? [];
+      // Explicit pulse pairs are one artistic choice. Dropping either half
+      // may leave settled scale wrong or make the reverse pulse jump.
+      if (excluded.includes(directiveId) || (reaction.roleKey &&
+          (excluded.includes(prefix + 'reaction' + suffix) || excluded.includes(prefix + 'recover' + suffix)))) {
         candidate = { ...candidate, shots: candidate.shots.map(scene => scene.id === reaction.shotId ? { ...scene,
           timelineEvents: scene.timelineEvents.filter(row => row.id !== reaction.eventId) } : scene) };
         continue;
