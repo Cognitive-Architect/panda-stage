@@ -23,7 +23,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
-  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
+  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
@@ -2497,6 +2497,52 @@ export async function startDesktopAutomation(options: {
               return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
             }
             return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+          });
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && (command.action.kind === 'sequence-retain' || command.action.kind === 'sequence-recall' ||
+          command.action.kind === 'sequence-list' || command.action.kind === 'sequence-discard')) {
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          const projectId = command.session.projectId;
+          if (action.kind === 'sequence-discard') {
+            void rehearsalDrafts.discardSequence(projectId, scope.root, action.setId, action.expectedReceiptId).then(
+              removed => reply(removed ? { ok: true, data: { status: 'sequence-discarded', setId: action.setId } } :
+                failure('REVISION_CONFLICT', 'The retained sequence receipt changed.')),
+              () => reply(failure('NOT_FOUND', 'No removable retained sequence belongs to this Project and root.')));
+            return;
+          }
+          if (action.kind === 'sequence-recall' || action.kind === 'sequence-list') {
+            const read = action.kind === 'sequence-recall'
+              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(sequence => ({ status: 'sequence-recalled', sequence }))
+              : rehearsalDrafts.listSequences(projectId, scope.root).then(list => ({ status: 'sequence-list', ...list }));
+            void read.then(data => {
+              if (socket.destroyed) return;
+              readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+                if (!live.ok) { reply(live); return; }
+                if (live.root !== scope.root) { reply(failure('STALE_SESSION', 'The Project root changed.')); return; }
+                reply({ ok: true, data: { ...data, revision: action.expectedRevision } });
+              });
+            }, () => reply(failure('NOT_FOUND', 'No retained sequence belongs to this Project and root.')));
+            return;
+          }
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+            if (!result.ok) return result;
+            const receipt = RetainedRehearsalSequenceSchema.safeParse(result.data.sequence);
+            if (!receipt.success || receipt.data.plan.planId !== action.setId || receipt.data.projectId !== projectId ||
+                result.data.revision !== action.expectedRevision)
+              return failure('COMMAND_FAILED', 'The Editor did not provide a verified failed sequence.');
+            try {
+              const retained = await rehearsalDrafts.retainSequence(projectId, scope.root, receipt.data);
+              if (retained === 'collision') return failure('REVISION_CONFLICT', 'This identifier belongs to another retained plan.');
+              return { ok: true, data: { status: 'sequence-retained', setId: action.setId,
+                revision: action.expectedRevision, reused: retained === 'existing' } };
+            } catch {
+              return failure('COMMAND_FAILED', 'Could not retain the sequence. No formal Project edit was made.');
+            }
           });
         });
         return;

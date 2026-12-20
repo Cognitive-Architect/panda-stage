@@ -293,6 +293,13 @@ export const RehearsalObservationSourceSchema = z.strictObject({
 });
 export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSourceSchema>['variants'][number];
 
+export function rehearseSequenceStart<T extends z.ZodType>(operation: T) {
+  return z.strictObject({ kind: z.literal('start-sequence'), planId: z.uuid(), expectedRevision: TimeMsSchema,
+    expectedBaseline: z.hash('sha256').optional(),
+    goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
+    variant: z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(192) }) });
+}
+
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
   const direction = z.string().trim().min(1).max(60);
@@ -301,10 +308,13 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
-    z.strictObject({ kind: z.literal('start-sequence'), planId: z.uuid(), expectedRevision: TimeMsSchema,
-      goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
-      variant: variant.extend({ operations: z.array(operation).min(1).max(192) }) }),
+    rehearseSequenceStart(operation),
     z.strictObject({ kind: z.literal('sequence-status'), setId: z.uuid() }),
+    z.strictObject({ kind: z.literal('sequence-retain'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('sequence-recall'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('sequence-list'), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('sequence-discard'), setId: z.uuid(), expectedRevision: TimeMsSchema,
+      expectedReceiptId: z.uuid() }),
     z.strictObject({ kind: z.literal('start-batch'), planId: z.uuid(), expectedRevision: TimeMsSchema,
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
       variants: z.array(variant.extend({ direction: direction.optional() })).min(1).optional(),

@@ -57,7 +57,7 @@ import { IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
-import { makeDesktopRehearsalSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
+import { makeDesktopRehearsalSchema, rehearseSequenceStart, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
 import { FlaShapeTweenEasingSchema, FlaShapeTweenHintLocationSchema, FlaShapeTweenTrajectorySchema } from '../domain/models/flaShapeTween';
 import { FlaGraphicTransformEasingSchema } from '../domain/models/flaGraphicTimelineSchema';
@@ -891,6 +891,13 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const RetainedRehearsalSequenceSchema = z.strictObject({
+  version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
+  plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
+  failure: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64), message: z.string().max(240) }),
+}).refine(value => value.completed <= value.plan.variant.operations.length &&
+  value.failure.step <= value.plan.variant.operations.length, 'Retained progress must belong to the original plan.');
+export type RetainedRehearsalSequence = z.infer<typeof RetainedRehearsalSequenceSchema>;
 export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,
   expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('source'), sourceToken: z.uuid().optional() }),

@@ -661,6 +661,112 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
   }
 });
 
+
+it('recalls retained failed sequences across editor reopen, only from the original root, without installing a candidate', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-sequence-recall-'));
+  const root = path.join(dir, 'original.pandastage');
+  const copyRoot = path.join(dir, 'copy.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '试排留存' });
+  const clone = await projects.create(copyRoot, { name: '试排留存' });
+  const fixture = buildProject();
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await Promise.all([root, copyRoot].map(scope => writeFile(path.join(scope, relativePath), plate)));
+    return { ...asset, relativePath, width: 16, height: 12, sha256: createHash('sha256').update(plate).digest('hex') };
+  }));
+  const project = { ...fixture, id: created.project.id, assets };
+  expect(clone.project.id).not.toBe(project.id);
+  await projects.save(root, project);
+  // Open the same valid Project bytes at a different real root. Its own
+  // marker need not be rewritten just for this rejection test.
+  const openOriginal = async () => editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  await openOriginal();
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  const client = startClient(wire.file);
+  const send = async (action: object) => (await client.send({ name: 'rehearsal', action }, true)).result;
+  const bind = async () => expect((await client.send({ name: 'bind', projectId: project.id,
+    instanceId: editorProjectStore.getProjectInstanceId()! })).result.ok).toBe(true);
+  try {
+    await bind();
+    const firstId = randomUUID(), lastId = randomUUID();
+    const short = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 1 } } };
+    const missing = { ...short, layerId: randomUUID() };
+    const steps = Array.from({ length: 48 }, (_, index) => ({ ...short, edit: { ...short.edit,
+      values: { 'transform.offsetX': index + 1 } } }));
+    const start = (planId: string, operations: unknown[], expectedBaseline?: string) => send({
+      kind: 'start-sequence', planId, goal: '连续试排', shotIds: [IDS.shot],
+      variant: { label: '位移', operations }, ...(expectedBaseline && { expectedBaseline }),
+    });
+    const retain = async (setId: string, completed: number) => {
+      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId }))
+        .toMatchObject({ ok: true, data: { status: 'failed', completed, failure: { step: completed + 1 } } }));
+      expect(await send({ kind: 'sequence-retain', setId }))
+        .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: false } });
+      expect(await send({ kind: 'sequence-retain', setId }))
+        .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: true } });
+    };
+    expect(await start(firstId, [missing])).toMatchObject({ ok: true });
+    await retain(firstId, 0);
+    expect(await start(lastId, [...steps, missing])).toMatchObject({ ok: true });
+    await retain(lastId, 48);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    editorProjectStore.clear();
+    editorProjectStore.open(copyRoot, project);
+    await bind();
+    expect(await send({ kind: 'sequence-recall', setId: firstId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    editorProjectStore.clear();
+    await openOriginal();
+    await bind();
+    const listed = await send({ kind: 'sequence-list' });
+    expect(listed).toMatchObject({ ok: true, data: { status: 'sequence-list', unreadable: 0, rows: expect.arrayContaining([
+      expect.objectContaining({ setId: firstId, completed: 0 }),
+      expect.objectContaining({ setId: lastId, completed: 48 }),
+    ]) } });
+    expect(await send({ kind: 'sequence-status', setId: lastId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const recoveredFirst = await send({ kind: 'sequence-recall', setId: firstId });
+    expect(recoveredFirst).toMatchObject({ ok: true,
+      data: { status: 'sequence-recalled', sequence: { completed: 0, failure: { step: 1 } } } });
+    const recalled = await send({ kind: 'sequence-recall', setId: lastId });
+    expect(recalled).toMatchObject({ ok: true, data: { status: 'sequence-recalled',
+      sequence: { completed: 48, failure: { step: 49 }, plan: { goal: '连续试排' } } } });
+    expect(recalled.data.candidate).toBeUndefined();
+    expect(recalled.data.sequence.plan.variant.operations).toHaveLength(49);
+    const { baseline } = recalled.data.sequence;
+    const corrected = randomUUID();
+    expect(await start(corrected, [...steps, short], baseline)).toMatchObject({ ok: true, data: { status: 'running' } });
+    await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: corrected }))
+      .toMatchObject({ ok: true, data: { status: 'ready', candidate: { id: corrected } } }));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected })).toMatchObject({ ok: true,
+      data: { status: 'confirmed', changed: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: randomUUID() }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await bind();
+    expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: recoveredFirst.data.sequence.receiptId }))
+      .toMatchObject({ ok: true, data: { status: 'sequence-discarded' } });
+    expect(await send({ kind: 'sequence-recall', setId: firstId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(await start(randomUUID(), [short], baseline)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  } finally {
+    client.stop();
+    wire.stop();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);
+
 it('recovers inside one stream after a desktop restart without replaying an uncertain edit or following another project', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-restart-'));
   const oldProjectId = randomUUID(), newProjectId = randomUUID(), shotId = randomUUID();

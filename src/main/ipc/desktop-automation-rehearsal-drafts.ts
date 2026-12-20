@@ -10,6 +10,11 @@ import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import type { Asset } from '../../domain/models/asset';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, type RehearsalDraft, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
+import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
+
+const MAX_SEQUENCE_BYTES = 256 * 1024;
+const MAX_RETAINED_SEQUENCES = 24;
+
 export function createRehearsalDraftStore(userData: string) {
   const projects = new ProjectService();
   const reader = new MainProjectAssetReader();
@@ -21,6 +26,11 @@ export function createRehearsalDraftStore(userData: string) {
     const realRoot = await realpath(root);
     const key = createHash('sha256').update(JSON.stringify([projectId, realRoot])).digest('hex');
     return path.join(userData, 'rehearsal-drafts', key, draftId + '.json');
+  }
+
+  async function sequenceFile(projectId: string, root: string, id: string) {
+    const file = await filename(projectId, root, id);
+    return path.join(path.dirname(file), 'sequence-' + path.basename(file));
   }
 
   async function frozenFile(projectId: string, root: string, sha256: string) {
@@ -90,6 +100,82 @@ export function createRehearsalDraftStore(userData: string) {
   }
 
   const store = {
+    async readSequence(projectId: string, root: string, id: string) {
+      const handle = await open(await sequenceFile(projectId, root, id), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const details = await handle.stat();
+        const { size } = details;
+        if (!details.isFile() || size <= 0 || size > MAX_SEQUENCE_BYTES) throw new Error('Retained sequence size is invalid.');
+        const buffer = Buffer.alloc(size + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset !== size) throw new Error('Retained sequence changed during read.');
+        const value = RetainedRehearsalSequenceSchema.parse(JSON.parse(buffer.subarray(0, size).toString('utf8')));
+        if (value.projectId !== projectId || value.plan.planId !== id) throw new Error('Retained sequence identity changed.');
+        return value;
+      } finally { await handle.close(); }
+    },
+    async listSequences(projectId: string, root: string) {
+      const directory = path.dirname(await sequenceFile(projectId, root, '00000000-0000-0000-0000-000000000000'));
+      const files = await readdir(directory).catch(error => {
+        if (error?.code === 'ENOENT') return [];
+        throw error;
+      });
+      const names = files.filter(name => /^sequence-[0-9a-f-]{36}\.json$/iu.test(name)).sort();
+      const rows = [];
+      for (const name of names.slice(0, MAX_RETAINED_SEQUENCES)) {
+        const id = name.slice('sequence-'.length, -5);
+        const sequence = await store.readSequence(projectId, root, id).catch(() => undefined);
+        if (sequence) rows.push({ setId: id, receiptId: sequence.receiptId, baseline: sequence.baseline, goal: sequence.plan.goal,
+          label: sequence.plan.variant.label, shotIds: sequence.plan.shotIds, completed: sequence.completed,
+          total: sequence.plan.variant.operations.length, failure: sequence.failure });
+      }
+      return { rows, unreadable: names.length - rows.length };
+    },
+    async discardSequence(projectId: string, root: string, id: string, expectedReceiptId: string) {
+      const file = await sequenceFile(projectId, root, id);
+      return writes.runExclusive(path.dirname(file), async () => {
+        const prior = await store.readSequence(projectId, root, id);
+        if (prior.receiptId !== expectedReceiptId) return false;
+        await unlink(file);
+        return true;
+      });
+    },
+    async retainSequence(projectId: string, root: string, input: RetainedRehearsalSequence) {
+      const value = RetainedRehearsalSequenceSchema.parse(input);
+      if (value.projectId !== projectId) throw new Error('Sequence does not belong to the authorized Project.');
+      const id = value.plan.planId;
+      const file = await sequenceFile(projectId, root, id);
+      const payload = JSON.stringify(value);
+      if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw new Error('The sequence exceeds its storage budget.');
+      return writes.runExclusive(path.dirname(file), async () => {
+        const existing = await store.readSequence(projectId, root, id).catch(error => {
+          if (error?.code === 'ENOENT') return undefined;
+          throw error;
+        });
+        if (existing) return isDeepStrictEqual(value, existing) ? 'existing' : 'collision';
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const siblings = await readdir(path.dirname(file));
+        if (siblings.filter(name => /^sequence-[0-9a-f-]{36}\.json$/iu.test(name)).length >= MAX_RETAINED_SEQUENCES)
+          throw new Error('The project sequence storage budget is full.');
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); }
+          finally { await handle.close(); }
+          try { await link(temp, file); }
+          catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+            return isDeepStrictEqual(value, await store.readSequence(projectId, root, id)) ? 'existing' : 'collision';
+          }
+          return 'stored';
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
     async assertLiveArtwork(projectId: string, root: string, versions: readonly ShotArtworkVersions['before'][] = []): Promise<void> {
       if (!versions.length) return;
       const { project } = await projects.openReadOnly(root);

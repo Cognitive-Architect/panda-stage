@@ -38,7 +38,7 @@ import {
   type RehearsalScopeOptions,
   type RehearsalSelector,
 } from '../../domain/services/RehearsalChanges';
-import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { DesktopAutomationRendererRequest, DesktopAutomationResult, RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Action = Command['action'];
@@ -62,6 +62,8 @@ type SequencePlan = {
   status: 'running' | 'ready' | 'failed' | 'stopped-revision' | 'stopped-session';
   runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
   failure?: { step: number; operation: string; message: string };
+  retained?: RetainedRehearsalSequence;
+  inputCost: number;
 };
 type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
@@ -136,7 +138,7 @@ function scheduleRehearsalBatchTurn() {
         sequence.status = 'failed';
       } finally {
         if (sequence.status !== 'running') {
-          sequence.cost = 256;
+          sequence.cost = sequence.retained ? sequence.inputCost : 256;
           delete sequence.runner;
         }
         scheduleRehearsalBatchTurn();
@@ -792,9 +794,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (unsupported !== -1) return { ok: false, code: 'INVALID_REQUEST',
         message: `第 ${unsupported + 1} 项不属于整段排练可用的原生编辑或不在声明镜头中。` };
       const base = editor.current.project;
+      const baseline = bytesToHex(sha256(JSON.stringify(base)));
+      if (action.expectedBaseline && action.expectedBaseline !== baseline)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '留存计划的工程基准已改变；对照后显式重新排练，不回放旧计划。' };
       let draft = base;
-      const inputCost = JSON.stringify(variant.operations).length * 2 + 256;
-      const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: 0, cost: inputCost };
+      const inputCost = JSON.stringify(action).length * 2 + 512;
+      const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: 0, cost: inputCost, inputCost };
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
@@ -824,6 +829,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
           sequence.failure = { step: sequence.completed + (failed ? 1 : 0),
             operation: failed?.name ?? phase, message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
+          sequence.retained = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline, plan: action,
+            completed: sequence.completed, failure: sequence.failure };
           sequence.status = 'failed';
         }
       } };
@@ -964,11 +971,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
+    if (action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
+      return { ok: false, code: 'UNAVAILABLE', message: '留存计划须经桌面草稿存储处理。' };
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
     if (action.kind === 'sequence-status') {
       return set.sequence ? result(sequenceProgress(set)) :
         { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+    }
+    if (action.kind === 'sequence-retain') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '重新核对当前工程。' };
+      if (!set.sequence?.retained)
+        return { ok: false, code: 'UNAVAILABLE', message: '这一组没有可留存的失败计划。' };
+      return result({ status: 'sequence-retention-ready', sequence: set.sequence.retained, revision: editor.current.revision });
     }
     if (set.sequence && set.sequence.status !== 'ready' && (action.kind !== 'release' || action.candidateId))
       return { ok: false, code: 'UNAVAILABLE', message: '整段排练尚无完整候选，不能回看或采纳局部结果。' };
