@@ -38,6 +38,13 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 
 `timings:true` 按毫秒报告本次 CLI 收发（`elapsedMs`）、是否复用连接（冷连接另报 `connectMs`）、Main 验证和分派前耗时（`mainAuthenticateMs / mainDispatchMs`）、可信编辑器回执往返（`rendererRoundTripMs`）和之后 Main 整理回执（`mainReceiptMs`）。未收到编辑器回执只报告 `rendererAwaitMs`，不当作编辑成功或 Renderer 的执行耗时。首条另报当前 CLI 进程启动到就绪与会话发现（`startupToReadyMs / discoveryMs`，不含外部 Windows 启动器前置耗时）；显式探查或重绑可报告 `selectionDiscoveryMs`。Renderer 往返包含其排队及处理，尚不能拆成独立领域执行、提交时间，也不测量退出。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。
 
+### 同起点的逐条写入与整段排练对照（#1909）
+
+1. 在同一获准 Windows 机器、同一安装版上，从原工程用 `project.save-as` 另存两份同起点副本。等待保存回执，再分别打开副本、核对工程身份和目标镜头；保留原工程、原声和参考片。用同一常驻 `stream`，连接就绪后开始计时；打开、另存和冷启动另记。
+2. 按原记录逐项登记：「序号｜场/出镜/对象｜帧或毫秒｜预期变化｜逐条操作与结果｜排练对应操作与结果｜缺项」。核对出脚、闪躲、收腿、五湖反应、机位和声音。只比较两侧都支持的子集；缺项和整场可否交付单记，不以重复空操作补足 38 项。
+3. 副本 A 逐条提交正式编辑并等每个依赖回执；副本 B 在 `rehearsal` 的 `start` 候选里使用相同顺序，先预览和观察，获准后才 `confirm`。另测取消并核对工程与历史不变。结果未知先查原操作，不重放。
+4. 分别记录首请求至编辑完成、首幅实际可看、首次原速有声可播、另存完成及人看片时间。用 `timings:true` 的 `elapsedMs` 记每次收发；`rehearsalPhasesMs` 分列候选往返、留存前的确认往返、画稿核对、留存与回读、正式采纳往返。往返含 IPC 与排队，不是纯求值或写盘；未发生的阶段不填零。观察回执的 `progress.firstReadableFrameMs` 与 `progress.firstPlayableMs` 自 Main 受理观察起算，不替代实际看到或播出的时刻。内部区间和外层墙钟不相加。两份副本另存重开，核对音画与继续精修。合成夹具和原片结果分别记录。
+
 ### 安装版常驻入口验收
 
 在 Windows 上先打开要核对的工程，从工具抽屉复制当前会话文件的路径。在仓库运行 `node scripts/verify-installed-automation-stream.cjs "<实际安装目录>" "<当前会话文件>"`。脚本只读取会话和工程，不修改工程；它调用安装目录中的 `panda-live.cmd`，收到第一条对应回执才发送第二条，两条都不靠关闭 stdin。成功时记录两个请求号、是否复用连接及退出码，不打印会话文件或项目内容。验证脚本本身用 Node.js；启动被测客户端时只给 Windows 系统目录的 PATH，并清掉继承的 Node/Electron 调试环境，不让本机 Node 替代随包入口。开发态测试和模拟打包入口的测试不能代替这一步。

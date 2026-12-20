@@ -2,6 +2,8 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'no
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
+import { createRequire } from 'node:module';
+import { Readable, Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -96,11 +98,29 @@ it('explicitly keeps a native Project draft across a server restart without expo
       const { session, revision } = await readState();
       return (await run('rehearsal', { session, action: { ...action, ...('kind' in action && (action.kind === 'derive' || action.kind === 'combine') ? {} : { expectedRevision: revision }) } })).data;
     };
-    const begin = await submit({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
+    const submitTimed = async (action: object) => {
+      const { session, revision } = await readState();
+      const file = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+      const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs') as {
+        runDesktopAutomationCli(args: string[], output: Writable, input: Readable): Promise<number>;
+      };
+      let lines = '';
+      const output = new Writable({ write(chunk, _encoding, done) { lines += String(chunk); done(); } });
+      const input = Readable.from([JSON.stringify({ id: 'timed', timings: true,
+        command: { name: 'rehearsal', session, action: { ...action, expectedRevision: revision } },
+      }) + '\n']);
+      expect(await runDesktopAutomationCli(['--session-file', file, 'stream'], output, input)).toBe(0);
+      return JSON.parse(lines);
+    };
+    const started = await submitTimed({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
       { label: '备选标题', operations: [{ name: 'shot.rename', shotId, title: '候选镜头' },
         { name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } }] },
       { label: '不兼容备选', operations: [{ name: 'shot.rename', shotId, title: '另一标题' }] },
     ] });
+    expect(started).toMatchObject({ result: { ok: true }, timing: {
+      rehearsalPhasesMs: { candidateRendererRoundTrip: expect.any(Number) },
+    } });
+    const begin = started.result.data;
     const browser = (channel: string, command: unknown) => {
       const matches = ipc.handle.mock.calls.filter(([name]) => name === channel);
       return matches.at(-1)![1]({ sender, senderFrame }, command);
@@ -192,7 +212,14 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('不同的人工精修');
     expect(editorProjectStore.undo()).toBe(true);
     const resumedAgain = await submit({ kind: 'resume', draftId: retained.draftId });
-    const confirmed = await submit({ kind: 'confirm', setId: resumedAgain.setId, candidateId: resumedAgain.candidate.id });
+    const timedConfirm = await submitTimed({ kind: 'confirm', setId: resumedAgain.setId, candidateId: resumedAgain.candidate.id });
+    expect(timedConfirm.result.ok).toBe(true);
+    const phaseNames = ['prepareRendererRoundTrip', 'liveArtworkCheck', 'retainAndVerify', 'commitRendererRoundTrip'];
+    const phases = timedConfirm.timing.rehearsalPhasesMs;
+    expect(Object.keys(phases)).toEqual(phaseNames);
+    for (const phase of phaseNames) expect(phases[phase]).toBeGreaterThanOrEqual(0);
+    expect(phaseNames.reduce((sum, phase) => sum + phases[phase], 0)).toBeLessThanOrEqual(timedConfirm.timing.mainMs);
+    const confirmed = timedConfirm.result.data;
     expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String) });
     expect(editorProjectStore.getSnapshot()!.project).toMatchObject({ name: later.name, shots: [{ name: '候选镜头', camera: { mode: 'manual' } }] });
     const changedImage = { ...asset, sha256: createHash('sha256').update(newPng).digest('hex') };

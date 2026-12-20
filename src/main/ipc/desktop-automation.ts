@@ -1261,6 +1261,15 @@ export async function startDesktopAutomation(options: {
       const authenticated = stream?.timings ? performance.now() : undefined;
       let dispatched: number | undefined;
       let rendererReceipt: number | undefined;
+      // A confirmation can visit the Renderer twice. Keep the non-overlapping
+      // rehearsal phases alongside (not added to) the existing request total.
+      const rehearsalPhasesMs: Record<string, number> = {};
+      const timeRehearsal = async <T>(phase: string, work: () => Promise<T>): Promise<T> => {
+        if (authenticated === undefined) return work();
+        const started = performance.now();
+        try { return await work(); }
+        finally { rehearsalPhasesMs[phase] = performance.now() - started; }
+      };
       const reply = (result: DesktopAutomationResult) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -1268,6 +1277,7 @@ export async function startDesktopAutomation(options: {
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
+          ...(Object.keys(rehearsalPhasesMs).length ? { rehearsalPhasesMs } : {}),
           ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, mainDispatchMs: dispatched - authenticated,
             ...(rendererReceipt === undefined ? { rendererAwaitMs: now - dispatched } :
               { rendererRoundTripMs: rendererReceipt - dispatched, mainReceiptMs: now - rendererReceipt }) }),
@@ -2599,16 +2609,19 @@ export async function startDesktopAutomation(options: {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
             try {
-              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
-                draft.data.artworkVersions?.flatMap(version => [version.before, version.after]));
+              await timeRehearsal('liveArtworkCheck', () => rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
+                draft.data.artworkVersions?.flatMap(version => [version.before, version.after])));
             } catch {
               return failure('COMMAND_FAILED', '新画稿缺失、旧画稿不可恢复或入库内容已变；请检查来源后重新试演。');
             }
             let stored: RehearsalDraft;
             try {
-              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
-              if (saved === 'collision') return failure('REVISION_CONFLICT', 'The retained candidate has a different revision. Retain it explicitly or derive a new candidate.');
-              stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
+              const retained = await timeRehearsal('retainAndVerify', async () => {
+                const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+                return saved === 'collision' ? undefined : rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
+              });
+              if (!retained) return failure('REVISION_CONFLICT', 'The retained candidate has a different revision. Retain it explicitly or derive a new candidate.');
+              stored = retained;
             } catch {
               return failure('COMMAND_FAILED', 'Could not retain this candidate. Nothing was applied; the rehearsal is still available.');
             }
@@ -2720,17 +2733,26 @@ export async function startDesktopAutomation(options: {
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
+        const sentAt = dispatched = performance.now();
+        rendererReceipt = undefined;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
           onComplete: (result, fromRenderer) => {
-            if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
+            if (fromRenderer && authenticated !== undefined) {
+              rendererReceipt = performance.now();
+              if (command.name === 'rehearsal') {
+                const phase = command.action.kind === 'start' ? 'candidateRendererRoundTrip' : command.action.kind === 'confirm'
+                  ? prepareRehearsalConfirmation ? 'prepareRendererRoundTrip' : 'commitRendererRoundTrip'
+                  : undefined;
+                if (phase) rehearsalPhasesMs[phase] = rendererReceipt - sentAt;
+              }
+            }
             if (!projectResult) { reply(result); return; }
             void Promise.resolve().then(() => projectResult(result)).then(value => { if (value) reply(value); },
               () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
-        dispatched = performance.now();
         bindLateDirector?.(requestId, target.webContents.id);
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
