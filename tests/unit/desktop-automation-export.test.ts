@@ -214,12 +214,15 @@ it('copies a native Project through Main with the full source media closure and 
     expectedRevision: 5, parentDirectory: dir, projectName: '成品 副本', jobId: randomUUID(),
   };
   expect(jobs.request(command, source)).toMatchObject({ ok: true, data: { status: 'running', phase: 'copying' } });
-  const status = (jobId: string) => jobs.inspect({ name: 'job.status', jobId });
+  const settledStatus = async (jobId: string) => {
+    await jobs.whenCopySettled(jobId);
+    return jobs.inspect({ name: 'job.status', jobId });
+  };
   const output = path.join(dir, '成品 副本.pandastage');
   const canonicalOutput = path.join(await realpath(dir), path.basename(output));
-  await vi.waitFor(() => expect(status(command.jobId)).toMatchObject({ ok: true, data: {
+  expect(await settledStatus(command.jobId)).toMatchObject({ ok: true, data: {
     status: 'completed', copy: { projectRoot: canonicalOutput, assetCount: fixture.assets.length },
-  } }));
+  } });
   const reopened = await projects.openReadOnly(output);
   expect(reopened.project.shots).toEqual(fixture.shots);
   expect(reopened.project.id).not.toBe(fixture.id);
@@ -230,12 +233,12 @@ it('copies a native Project through Main with the full source media closure and 
   expect(await readFile(path.join(source, 'project.json'))).toEqual(before);
   const conflict = { ...command, jobId: randomUUID() };
   jobs.request(conflict, source);
-  await vi.waitFor(() => expect(status(conflict.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } }));
+  expect(await settledStatus(conflict.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } });
   expect((await projects.openReadOnly(output)).project.id).toBe(reopened.project.id);
 
   await rm(path.join(source, fixture.assets[0]!.relativePath));
   const missing = { ...command, jobId: randomUUID(), projectName: '缺素材' };
   jobs.request(missing, source);
-  await vi.waitFor(() => expect(status(missing.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } }));
+  expect(await settledStatus(missing.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } });
   await expect(projects.openReadOnly(path.join(dir, '缺素材.pandastage'))).rejects.toMatchObject({ code: 'PROJECT_NOT_FOUND' });
 });
