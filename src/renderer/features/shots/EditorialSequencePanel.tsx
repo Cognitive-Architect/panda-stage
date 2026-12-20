@@ -3,6 +3,7 @@ import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
+import { EditorialVoiceTrimControl } from './EditorialVoiceTrimControl';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
 import { EditorialMixerPanel } from './EditorialMixerPanel';
 import { useContext, useState } from 'react';
@@ -119,6 +120,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
+        <EditorialVoiceTrimControl key={'voice-trim:' + active.id} snapshot={snapshot} sequence={active} clock={clock} disabled={disabled} />
         <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
