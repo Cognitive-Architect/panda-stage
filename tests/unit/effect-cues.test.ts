@@ -238,3 +238,154 @@ it('plans linked moves as one final native channel layout and refuses collision 
   expect(blocked.receipt).toMatchObject({ changed: false, conflicts: [expect.stringContaining('重叠')] });
   expect(blocked.project).toBe(project);
 });
+
+it('keeps the chosen reaction and per-clip policies together from planned preview through rehearsal adoption and reopen', () => {
+  const fixture = makeFixture();
+  const shot = fixture.project.shots[0]!;
+  const [follow, fixed, detached, foot] = Array.from({ length: 4 }, () => randomUUID());
+  const action = shot.timelineEvents.find(row => row.id === fixture.actorMotion)!;
+  const cueTime = frameTimeMs(100), nextTime = frameTimeMs(102), early = frameTimeMs(99), earlyNext = frameTimeMs(101);
+  const clip = shot.audioClips[0]!;
+  const root = ProjectSchema.parse({ ...fixture.project, shots: [{ ...shot, name: '五湖转身', durationMs: 8000,
+    timelineEvents: [{ ...action, startMs: cueTime, endMs: frameTimeMs(105) }],
+    audioClips: [follow, fixed, detached, foot].map(id =>
+      ({ ...clip, id, name: '同名声', startMs: early, endMs: early + 100, offsetMs: 19 })),
+  }] });
+  const step = setFootContactMarker(root, shot.id, { layerId: IDS.layerChar, side: 'right', occurrence: 1, phase: 'landing',
+    origin: 'manual', source: { version: '本地脚步测试', fps: 24, frame: 110 }, frame: 110, range: { first: 108, last: 115 } });
+  const landed = bindEffectCue(step.project, shot.id, { name: '落脚', driver: { kind: 'marker', id: step.marker.id },
+    layerIds: [], eventIds: [], audioClipIds: [foot!] });
+  const bound = bindEffectCue(landed.project, shot.id, { name: '五湖缩脖子', driver: { kind: 'event', id: action.id, edge: 'start' },
+    layerIds: [], eventIds: [], audioClipIds: [follow!, fixed!, detached!], lockedAudioClipIds: [follow!] });
+  // Another Shot may have identical titles but it is still a different native address.
+  const alternateShot = { ...bound.project.shots[0]!, id: randomUUID() };
+  const start = ProjectSchema.parse({ ...bound.project, shots: [...bound.project.shots, alternateShot] });
+  const audioPolicy = [{ clipId: follow!, mode: 'follow' as const }, { clipId: fixed!, mode: 'lock' as const },
+    { clipId: detached!, mode: 'detach' as const }];
+  editorProjectStore.open('cue-policies.pandastage', start);
+  try {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: start.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let shown: Project | undefined;
+    const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId: session.sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test', command: { session, ...command },
+    }), candidate => { shown = candidate; return true; });
+    const demand = { shotId: shot.id, cueId: bound.cue.id, targetTimeMs: nextTime, audioPolicy, expectedRevision: snapshot.revision };
+    expect(run({ name: 'effects.retime.plan', ...demand, previewInEditor: true })).toMatchObject({
+      ok: true, data: { wouldChange: true, previewed: true, audioDecisions: [
+        { clipId: follow, mode: 'follow', beforeMs: early, afterMs: earlyNext, beforeOffsetMs: early - cueTime, afterOffsetMs: early - cueTime },
+        { clipId: fixed, mode: 'lock', beforeMs: early, afterMs: early },
+        { clipId: detached, mode: 'detach', beforeMs: early, afterMs: early, afterOffsetMs: null },
+      ] },
+    });
+    const expected = shown!;
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    for (const change of [{ targetTimeMs: 7900 }, { audioPolicy: [{ clipId: foot!, mode: 'detach' }] }]) {
+      expect(run({ name: 'effects.retime.apply', ...demand, ...change })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    }
+    const rehearsal = (entry: object) => run({ name: 'rehearsal', action: entry });
+    const candidateSet = rehearsal({ kind: 'start', expectedRevision: snapshot.revision, goal: '只移选定缩脖子',
+      shotIds: [shot.id], variants: [{ label: '同一接点三种声音决定', operations: [
+        { name: 'effects.retime', shotId: shot.id, cueId: bound.cue.id, targetTimeMs: nextTime, audioPolicy },
+      ] }] });
+    if (!candidateSet.ok) throw new Error(candidateSet.message);
+    const { setId, candidates } = candidateSet.data;
+    const [{ id: candidateId, paths }] = candidates as { id: string; paths: { field?: string }[][] }[];
+    const address = { setId, candidateId };
+    expect(candidateSet.data).toMatchObject({ candidates: [{ linkedSoundChanges: [{ clipId: follow, beforeMs: early, afterMs: earlyNext }],
+      fixedSoundTimings: [{ clipId: fixed, atMs: early }] }] });
+    expect(rehearsal({ kind: 'combine', setId, label: '只摘动作会漏掉声音决定',
+      picks: [{ candidateId, paths: paths.filter(path => path[2]?.field === 'timelineEvents') }] }))
+      .toMatchObject({ ok: true, data: { status: 'conflict' } });
+    expect(rehearsal({ kind: 'preview', ...address, shotId: shot.id })).toMatchObject({ ok: true });
+    expect(shown!.shots).toEqual(expected.shots);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(rehearsal({ kind: 'confirm', ...address, expectedRevision: snapshot.revision }))
+      .toMatchObject({ ok: true, data: { changed: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const after = editorProjectStore.getSnapshot()!.project;
+    expect(after.shots[1]).toEqual(alternateShot);
+    expect(after.shots[0]!.timelineMarkers).toEqual(start.shots[0]!.timelineMarkers);
+    expect(after.shots[0]!.audioClips.map(row => [row.id, row.startMs, row.offsetMs]))
+      .toEqual([[follow, earlyNext, 19], [fixed, early, 19], [detached, early, 19], [foot, early, 19]]);
+    expect(after.shots[0]!.effectCues?.find(row => row.id === bound.cue.id)).toMatchObject({
+      lastDriverMs: nextTime, lockedAudioClipIds: [fixed], audioClipIds: [follow, fixed],
+    });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(start.shots);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(after)));
+    const again = planEffectCueRetime(reopened, shot.id, bound.cue.id, frameTimeMs(104));
+    expect(again.receipt.changed).toBe(true);
+    expect(again.project.shots[0]!.audioClips.map(row => row.startMs))
+      .toEqual([earlyNext + frameTimeMs(104) - nextTime, early, early, early]);
+  } finally { editorProjectStore.clear(); }
+});
+
+it('moves a cue and detaches its only sound without deleting the sound or leaving a phantom relationship', () => {
+  const fixture = makeFixture();
+  const { project, cue } = bindEffectCue(fixture.project, IDS.shot, { name: '只绑定一个音效',
+    driver: { kind: 'event', id: fixture.actorMotion, edge: 'start' }, layerIds: [], eventIds: [], audioClipIds: [fixture.sound] });
+  const plan = planEffectCueRetime(project, IDS.shot, cue.id, frameTimeMs(14), [{ clipId: fixture.sound, mode: 'detach' }]);
+  expect(plan.receipt).toMatchObject({ changed: true, cueRetained: false,
+    audioDecisions: [{ clipId: fixture.sound, mode: 'detach', afterMs: fixture.at, afterOffsetMs: null }] });
+  expect(plan.project.shots[0]!.timelineEvents.find(row => row.id === fixture.actorMotion)?.startMs).toBe(frameTimeMs(14));
+  expect(plan.project.shots[0]!.effectCues ?? []).toEqual([]);
+  expect(plan.project.shots[0]!.audioClips).toEqual(project.shots[0]!.audioClips);
+  const stale = { ...project, shots: project.shots.map(shot => ({ ...shot, effectCues: [{
+    ...cue, audioClipIds: [...cue.audioClipIds, randomUUID()],
+  }] })) };
+  const refused = planEffectCueRetime(stale, IDS.shot, cue.id, frameTimeMs(14), [{ clipId: fixture.sound, mode: 'lock' }]);
+  expect(refused.project).toBe(stale);
+  expect(refused.receipt).toMatchObject({ changed: false, conflicts: [expect.stringContaining('已有失效目标')] });
+});
+
+it('does not rebase an unchanged explicit lock over a later follow edit, even after derive, combine, or resume', () => {
+  const fixture = makeFixture();
+  const { project, cue } = bindEffectCue(fixture.project, IDS.shot, { name: '已锁定的手调声',
+    driver: { kind: 'event', id: fixture.actorMotion, edge: 'start' }, layerIds: [], eventIds: [],
+    audioClipIds: [fixture.sound], lockedAudioClipIds: [fixture.sound] });
+  editorProjectStore.open('cue-policy-rebase.pandastage', project);
+  try {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, rehearsalDraft?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId: session.sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test', rehearsalDraft,
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+    const data = (action: object, draft?: unknown) => {
+      const result = run(action, draft);
+      if (!result.ok) throw new Error(result.message);
+      return result.data;
+    };
+    const stage = data({ kind: 'start', expectedRevision: snapshot.revision, goal: '保持这段声音固定',
+      shotIds: [IDS.shot], variants: [{ label: '确认已有锁定', operations: [{
+        name: 'effects.retime', cueId: cue.id, shotId: IDS.shot, targetTimeMs: frameTimeMs(14),
+        audioPolicy: [{ clipId: fixture.sound, mode: 'lock' }],
+      }] }] });
+    const setId = stage.setId;
+    const [original] = stage.candidates as { id: string; paths: unknown[] }[];
+    const address = { setId, candidateId: original!.id };
+    expect(data({ ...address, kind: 'preview', shotId: IDS.shot }).status).toBe('previewed');
+    const derived = data({ ...address, kind: 'derive', variant: { label: '派生',
+      operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '派生标题' }] } }).candidate as { id: string };
+    const combined = data({ kind: 'combine', setId, label: '整组承接',
+      picks: [{ candidateId: original!.id, paths: original!.paths }] }).candidate as { id: string };
+    const draftId = randomUUID();
+    const retained = data({ ...address, kind: 'retain', draftId, expectedRevision: snapshot.revision });
+    expect(retained.retainedDraft).toMatchObject({ retimeBaseline: [{ shotId: IDS.shot, digest: expect.any(String) }] });
+
+    editorProjectStore.editProject(live => setEffectCueAudioTiming(live, IDS.shot, cue.id, fixture.sound, 'follow'));
+    const current = editorProjectStore.getSnapshot()!;
+    const resumed = data({ kind: 'resume', draftId, expectedRevision: current.revision }, retained.retainedDraft);
+    expect(resumed.status).toBe('resumed');
+    for (const target of [address, { setId, candidateId: derived.id }, { setId, candidateId: combined.id },
+      { setId: resumed.setId, candidateId: (resumed.candidate as { id: string }).id }]) {
+      expect(data({ ...target, kind: 'confirm', expectedRevision: current.revision }))
+        .toMatchObject({ status: 'conflict', message: expect.stringContaining('声音关系已变') });
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(current);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { editorProjectStore.clear(); }
+});

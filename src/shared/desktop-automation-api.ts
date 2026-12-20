@@ -41,7 +41,7 @@ import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
-import { EffectDriverSchema, FootContactEditSchema } from '../domain/models/effectCue';
+import { EffectDriverSchema, EffectRetimeAudioPolicySchema, FootContactEditSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
 import { CompositionPlaybackSchema } from '../domain/models/compositionPlayback';
 import { CompositionParameterTargetSchema, CompositionParameterValueSchema } from '../domain/models/compositionParameters';
@@ -856,6 +856,8 @@ const effectBindStep = z.strictObject({ name: z.literal('effects.bind'), shotId:
 });
 const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
   cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
+const effectRetimeStep = z.strictObject({ name: z.literal('effects.retime'), shotId: z.uuid(),
+  cueId: z.uuid(), targetTimeMs: TimeMsSchema, audioPolicy: EffectRetimeAudioPolicySchema.optional() });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
 const c02TimelineStep = z.strictObject({ name: z.literal('c02.timeline'), operation: DesktopC02TimelineOperationSchema });
 const c02ControllerStep = z.strictObject({ name: z.literal('c02.controller'), operation: DesktopC02ControllerOperationSchema });
@@ -876,7 +878,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   rehearsalControllerStep, layerEditStep, layerTemporalEditStep, layerVisualEditStep,
   characterPartKeyframeStep, characterFaceKeyframeStep, characterBoneKeyframeStep, characterPartInstanceEditStep,
   motionTemplateStep, motionPresetApplyStep, actionEditStep, mouthCueStep, characterSteps,
-  dialogueCreateStep, dialogueEditStep, footContactStep, effectMarkerStep.extend({ markerId: z.uuid() }), effectAudioTimingStep,
+  dialogueCreateStep, dialogueEditStep, footContactStep, effectMarkerStep.extend({ markerId: z.uuid() }), effectAudioTimingStep, effectRetimeStep,
   z.strictObject({ name: z.literal('shot.artwork-return'), shotId: z.uuid(),
     input: ShotArtworkReturnInputSchema.extend({
       targets: z.array(z.strictObject({ layerId: z.uuid(), partId: z.uuid().optional() })).min(1).max(128).optional(),
@@ -1018,8 +1020,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
-  z.strictObject({ name: z.literal('effects.retime.plan'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema }),
-  z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema }),
+  z.strictObject({ name: z.literal('effects.retime.plan'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
+    audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
+    audioPolicy: EffectRetimeAudioPolicySchema.optional() }),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,

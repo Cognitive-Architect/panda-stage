@@ -117,6 +117,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 已用 `effects.bind` 关联的接戏动作（或普通时间标记）可用 `effects.retime.plan` 传 `shotId,cueId,targetTimeMs,expectedRevision` 查看随动、锁定声音与冲突；`effects.retime.apply` 在同一修订重新校验后一次采用，保留其他合法内容。工作台「特效时间标记与关联」可在播放头查看影响、试播并采用。重排使用现有图层、动作、交接键和音轨，不复制表演或素材；有对白锚点或专门接触求解的范围沿用其原编辑入口。
 
+同一次移拍可选择同一接点已绑定的 `audioPolicy:[{clipId,mode}]`（最多 16 段，不能重复）。`follow` 从当前手调偏移开始跟随，`lock` 固定片段绝对时点且保留关联，`detach` 留下原片段，只解除这个链接。计划回执分别给出片段前后时刻与偏移；整次移动若有冲突，不提前保存声音决定。工作台关联行的「本次移动时怎样处理」只是草稿，直到采用；`effects.retime.plan` 传 `previewInEditor:true` 可试听草稿。改时也可作为 `rehearsal/start` 或 `derive` 变体的唯一 `name:"effects.retime"` 操作（传 `shotId/cueId/targetTimeMs/audioPolicy`），沿用排练的正式预览、确认和撤销。明确移拍的排练留存也核对原镜头基线；此镜头有后续修改时请从现版重新试演，不会把旧声音决定静默采纳。只以原生 ID 编辑来源镜头；作品若重复引用该来源，此入口不是只改某一次出演的独立 Take 工具。
+
 普通对白可设置逐字字幕：检查器「字幕时间」或 `dialogue.edit` 的 `edit:{kind:"subtitle",revealMs:350}`（1–10000 毫秒，`null` 关闭）。首个字符随字幕出现，按完整字形推进；较短字幕窗口会提前展开完，留至少约两成时长阅读。预览和烧录成片沿同一字幕时钟；不改对白或配音时间，也不改导入的 SRT 字幕轨。
 
 已有关联的喜剧节拍也可先留版：`rehearsal.start / derive` 的变体可用 `effects.marker.set`（必填既有 `markerId`）挪普通时间标记，并用 `effects.audio.timing`（`cueId / clipId / mode`）让某条声音跟随、固定或解除关联。先比较并试听实际联动，确认后一次采纳；不会把固定声音跟着挪。 回执的 `fixedSoundTimings` 和排练面板列出本次受影响关联中确实没有前后移时的固定音轨；单独手改过时点的声音不列在这里。落脚仍用专门的落脚入口；选用的事件标记和关联须先存在。

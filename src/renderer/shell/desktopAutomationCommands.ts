@@ -591,6 +591,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return setFootContactMarker(project, operation.shotId, operation.edit).project;
           case 'effects.marker.set':
             return setEffectMarker(project, operation.shotId, { id: operation.markerId, name: operation.title, timeMs: operation.timeMs }).project;
+          case 'effects.retime': {
+            const planned = planEffectCueRetime(project, operation.shotId, operation.cueId, operation.targetTimeMs, operation.audioPolicy);
+            if (planned.receipt.conflicts.length) throw new Error(planned.receipt.conflicts[0]);
+            return planned.project;
+          }
           case 'effects.audio.timing':
             return setEffectCueAudioTiming(project, operation.shotId, operation.cueId, operation.clipId, operation.mode);
           case 'audio.place':
@@ -1621,13 +1626,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, cue: result.value });
     }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
-      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs);
+      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
       if (command.name === 'effects.retime.apply') {
         if (plan.receipt.conflicts.length) return fail('COMMAND_FAILED', plan.receipt.conflicts[0]!);
         if (plan.receipt.changed) editorProjectStore.editProject(() => plan.project, '移动接点与关联内容');
       }
       const { changed: wouldChange, ...receipt } = plan.receipt;
-      return outcome(current.revision, { command: command.name, ...receipt, wouldChange });
+      const previewed = command.name === 'effects.retime.plan' && command.previewInEditor
+        ? wouldChange && previewDraft(plan.project, command.shotId, 'shot', {
+          width: plan.project.width, height: plan.project.height, fit: 'contain', startTimeMs: Math.max(0, receipt.toMs - 600),
+        }) : undefined;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
+        ...(previewed !== undefined && { previewed }) });
     }
     if (command.name === 'effects.audio.timing') {
       editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');

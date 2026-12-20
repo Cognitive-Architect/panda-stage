@@ -1,3 +1,4 @@
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
@@ -49,8 +50,9 @@ type Grid = NonNullable<BatchStart['grid']>;
 type GridRow = { number: number; parameters: readonly { label: string; value: string | number }[] };
 type BatchVariant = Variant & { direction?: string; gridRow?: GridRow };
 type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
+type RetimeBaseline = NonNullable<RehearsalDraft['retimeBaseline']>;
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; combined?: true };
+  followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -265,6 +267,10 @@ function restoreRetainedImageBindings(base: Project, projection: Project, source
 }
 
 const result = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
+const retimeShotDigest = (project: Project, shotId: string) => {
+  const shot = project.shots.find(row => row.id === shotId);
+  return shot && bytesToHex(sha256(stableReceiptJson(shot)));
+};
 const pathKey = (path: RehearsalSelector[]) => JSON.stringify(path);
 const pathKeys = (paths: RehearsalSelector[][]) => new Set(paths.map(pathKey));
 const changeKeys = (changes: RehearsalChange[]) => pathKeys(changes.map(change => change.path));
@@ -353,7 +359,7 @@ type AttributedChange = { path: RehearsalSelector[]; before?: unknown; after?: u
 /** A retime/linked operation can own an entire member while the final native
  * diff names its individual fields. Attribute only values the pick supplied. */
 function withSources<T extends AttributedChange>(changes: readonly T[], origin: readonly AttributedChange[]): T[] {
-  const byPath = new Map(origin.filter(change => change.sources?.length)
+  const byPath = new Map(origin.filter(change => change.sources?.length || change.retimeBundle)
     .map(change => [JSON.stringify(change.path), change]));
   return changes.map(change => {
     for (let length = change.path.length; length > 0; length--) {
@@ -397,7 +403,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     boundProject = session;
   }
 
-  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = []) {
+  function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
     if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
       throw new Error('候选改动了导演锁定的内容。');
     }
@@ -420,11 +426,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const selectedVersions = explicitArtwork ? selectedArtwork.map(binding => binding.version)
       : [...parents.flatMap(parent => parent.artworkVersions), ...artworkVersions]
         .filter(({ shotId }) => changes.some(({ path: [, owner] }) => owner && 'id' in owner && shotId === owner.id));
+    const retimeBaseline = [...new Map([...set.retainedOrigin?.retimeBaseline ?? [],
+      ...parents.flatMap(parent => parent.retimeBaseline ?? []), ...(explicitRetime ? [explicitRetime] : [])]
+      .map(row => [row.shotId + ':' + row.digest, row])).values()];
     const fields: Omit<Candidate, 'project'> = { id: compactId ?? crypto.randomUUID(), label, version: Math.max(0, ...parents.map(parent => parent.version)) + 1,
       parentIds: parents.map(parent => parent.id), changes, followingPaths, cost,
       artworkVersions: [...new Map(selectedVersions.map(row => [JSON.stringify(row), row])).values()],
       ...(selectedArtwork.length && { batchArtworkBindings: selectedArtwork }),
-      retained: scopedRetainedMedia(set, project), ...(combined ? { combined: true } : {}) };
+      retained: scopedRetainedMedia(set, project), ...(retimeBaseline.length && { retimeBaseline }), ...(combined ? { combined: true } : {}) };
     const candidate = compactId ? compactCandidate(set.base, set.scopeOptions, fields) : { ...fields, project };
     if (compactId && rehearsalChanges(candidate.project, project, set.shotIds, set.scopeOptions).length) {
       throw new Error('此候选的正式变化不能按原样轻量恢复。');
@@ -493,6 +502,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
       throw new Error('轻量批次换源只支持明确指定的普通图片图层。');
     }
+    const explicitRetime = variant.operations.find(operation => operation.name === 'effects.retime');
+    if (explicitRetime && variant.operations.length !== 1) {
+      throw new Error('一次排练变体只接受一项带声音决定的移拍。可从已有候选继续派生，再单独调整其他细节。');
+    }
     const base = parent?.project ?? set.base;
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
@@ -519,6 +532,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       return [artwork];
     });
+    if (explicitRetime) {
+      const retimeBundle = crypto.randomUUID();
+      const changes = rehearsalChanges(base, project, set.shotIds, set.scopeOptions);
+      const origin = [...parent?.changes ?? [], ...changes.map(change => ({ ...change, retimeBundle }))];
+      const followed = pathKeys(parent?.followingPaths ?? []);
+      for (const { path } of changes) {
+        const collection = path[2];
+        if (collection && 'field' in collection && collection.field === 'audioClips') followed.add(pathKey(path));
+        else followed.delete(pathKey(path));
+      }
+      const digest = retimeShotDigest(set.base, explicitRetime.shotId);
+      if (!digest || !set.shotIds.includes(explicitRetime.shotId)) throw new Error('移拍须对应本组原生镜头。');
+      return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, followed,
+        artworkVersions, compactId, batchArtwork, { shotId: explicitRetime.shotId, digest });
+    }
     if (project === direct && !parent?.followingPaths.length) {
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], parent?.changes, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }
@@ -1299,6 +1327,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(candidate.followingPaths.length ? {
           followingPaths: changes.filter(change => classified.has(pathKey(change.path))).map(change => change.path),
         } : {}),
+        ...(candidate.retimeBaseline?.length ? { retimeBaseline: candidate.retimeBaseline } : {}),
         ...(keepBaseline ? { baselineShots } : {}),
         ...(images.length ? { images } : {}),
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
@@ -1840,6 +1869,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'REVISION_CONFLICT', message: 'The prepared rehearsal changed. Review the current candidate before confirming.' };
         }
         const current = editor.current.project;
+        // A policy that matches the old state may not produce a native diff;
+        // never let later changes to that unchanged dependency slip through.
+        if (candidate.retimeBaseline?.some(({ shotId, digest }) =>
+          retimeShotDigest(current, shotId) !== digest || current.shotFinals?.some(row => row.shotId === shotId))) {
+          return result({ status: 'conflict', revision: editor.current.revision,
+            message: '移拍所依据的镜头或声音关系已变，请从当前镜头重新试演。' });
+        }
         if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
             repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||

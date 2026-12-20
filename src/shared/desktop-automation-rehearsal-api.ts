@@ -118,6 +118,7 @@ export const RehearsalDraftSchema = z.strictObject({
   allowSharedScenes: z.boolean().optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   followingPaths: z.array(z.array(RehearsalSelectorSchema).min(1).max(32)).max(512).optional(),
+  retimeBaseline: z.array(z.strictObject({ shotId: z.uuid(), digest: z.string().regex(/^[a-f0-9]{64}$/u) })).min(1).max(32).optional(),
   baselineShots: z.array(ShotSchema).min(1).max(32).optional(),
   images: z.array(ImageAssetSchema).max(128).optional(),
   audio: z.array(AudioAssetSchema.extend({ mimeType: PreviewAudioMimeTypeSchema })).max(128).optional(),
@@ -135,7 +136,9 @@ export const RehearsalDraftSchema = z.strictObject({
   if (!root || !('field' in root)) return false;
   if (root.field !== 'shots') return draft.allowSharedDefinitions === true;
   return Boolean(target && 'id' in target && draft.shotIds.includes(target.id));
-}), 'Draft changes must match the declared Shot scope.').refine(draft => !draft.followingPaths?.some(path =>
+}), 'Draft changes must match the declared Shot scope.').refine(
+  draft => !draft.retimeBaseline?.some(row => !draft.shotIds.includes(row.shotId)), 'Retime baselines must match the declared Shot scope.'
+).refine(draft => !draft.followingPaths?.some(path =>
   !draft.changes.some(change => JSON.stringify(change.path) === JSON.stringify(path))), 'Followed paths must be actual draft changes.'
 ).refine(draft => !draft.baselineShots ||
   (new Set(draft.baselineShots.map(shot => shot.id)).size === draft.shotIds.length &&
