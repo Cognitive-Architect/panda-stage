@@ -1,3 +1,5 @@
+import { editorialSourceTime } from '../selectors/editorialTiming';
+import { mapProjectTime } from '../selectors/projectTime';
 import type { Project } from '../models/project';
 import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
@@ -70,4 +72,34 @@ export function invalidRehearsalDeferredBeat(project: Project, shotIds: readonly
     return !span || span.occurrence?.exchange?.gap || span.shot.id !== shotId ||
       startMs < span.sourceInMs || endMs > span.sourceOutMs;
   });
+}
+
+/** Navigate today's exact source / occurrence, not the historical picture or take. */
+export function locateRehearsalDeferredBeat(project: Project, beat: RehearsalDeferredBeat) {
+  if (invalidRehearsalDeferredBeat(project, [beat.shotId], [beat])) return;
+  const { location, startMs, endMs, shotId } = beat;
+  if (!location) return { kind: 'source' as const, timeMs: startMs };
+  if (project.activeEditorialSequenceId !== location.sequenceId) return;
+  const { spans } = editorialClock(project);
+  const span = spans.find(row => row.occurrence?.id === location.occurrenceId && row.shot.id === shotId);
+  if (!span?.occurrence) return;
+  const { takeId } = span.occurrence;
+  if (takeId && !project.shotTakes?.find(set => set.shotId === shotId)?.takes.some(take => take.id === takeId)) return;
+  // Avoid transfer/blend frames: this action locates one specific current appearance.
+  let lower = span.startMs + span.transitionMs;
+  const limit = Math.min(span.endMs, spans[span.index + 1]?.startMs ?? span.endMs);
+  let upper = limit;
+  // Native source time is monotone (including reverse and rounded rates).
+  // Search for the first owned sample inside the recorded half-open interval.
+  while (lower < upper) {
+    const mid = lower + Math.floor((upper - lower) / 2);
+    const sourceTime = editorialSourceTime(span, mid);
+    if (span.reverse ? sourceTime >= endMs : sourceTime < startMs) lower = mid + 1;
+    else upper = mid;
+  }
+  if (lower >= limit) return;
+  const position = mapProjectTime(project, lower);
+  if (position.occurrenceId !== location.occurrenceId || position.shot?.id !== shotId ||
+      position.shotLocalTimeMs < startMs || position.shotLocalTimeMs >= endMs) return;
+  return { kind: 'occurrence' as const, timeMs: position.projectTimeMs };
 }

@@ -1790,7 +1790,8 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopProductionComparisonWorkbenchSchema,
   DesktopProductionFeedbackDraftSchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
-    action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore'),
+    action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
+      (action.kind === 'detail' && action.receiptMode === 'brief')),
   z.strictObject({ name: z.literal('query'), target: z.strictObject({ kind: z.literal('project') }) }),
 ]);
 export type DesktopRehearsalWorkbenchCommand = z.infer<typeof DesktopRehearsalWorkbenchCommandSchema>;

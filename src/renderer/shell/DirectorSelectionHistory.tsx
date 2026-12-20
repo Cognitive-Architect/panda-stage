@@ -1,3 +1,5 @@
+import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
+import { DirectorDeferredBeats } from './DirectorDeferredBeats';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import { MOTION_PROPERTY_LABELS } from '../../domain/user-motion-presets';
@@ -10,18 +12,18 @@ const rootKeyLocation = z.object({ shotId: z.uuid(), layerId: z.uuid(), timeMs: 
 const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(z.unknown()),
   current: z.number().nullable(), previouslyAdopted: z.number(), proposed: z.number() });
 type Selection = DirectorSelection & { label?: string; rootKeys?: z.infer<typeof rootKeyLocation>[] };
-type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
+type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[]; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
-type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks };
+type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean; receiptChecks: DirectorReceiptChecks; locateDeferredBeat?: (beat: RehearsalDeferredBeat, revision: number) => void };
 type ReviewedPreview = { review: Review; scope: string; result: Preview; action: Edit };
 
 export function DirectorSelectionHistory(props: Props) {
   return <ShotSelectionHistory key={directorReceiptScope(props.session, props.shotId)} {...props} />;
 }
 
-function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks }: Props) {
+function ShotSelectionHistory({ session, revision, shotId, blocked, receiptChecks, locateDeferredBeat }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const running = useRef(false);
@@ -172,6 +174,9 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     {open && <>
       {reviews.map(review => <div className="rehearsal-workbench-row" key={review.reviewId}>
         <span>{review.title}</span>
+        {!review.revisionOf && review.deferredShotIds?.includes(shotId) && <DirectorDeferredBeats
+          key={scope} session={session} shotId={shotId} reviewId={review.reviewId} revision={revision}
+          blocked={blocked || pending || !!unsettled} locate={locateDeferredBeat} />}
         {review.revisionOf?.kind !== 'restore' && <Button variant="secondary" disabled={blocked || pending || !!unsettled}
           onClick={() => run(review, { kind: review.revisionOf?.kind === 'reverse' ? 'restore' : 'reverse',
             reviewId: review.reviewId, preview: true })}>{review.revisionOf?.kind === 'reverse' ? '预览恢复' : '预览撤回'}</Button>}

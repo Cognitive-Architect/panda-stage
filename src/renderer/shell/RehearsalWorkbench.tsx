@@ -1,3 +1,5 @@
+import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
+import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialReviewOccurrences, locateLiveEditorialReview } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
@@ -195,6 +197,29 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }).catch(reason => { if (active) setError(String(reason.message ?? reason)); });
     return () => { active = false; };
   }, [revision, session, offset]);
+
+  function jumpToDeferredBeat(beat: RehearsalDeferredBeat, observedRevision: number) {
+    const current = editorProjectStore.getSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId ||
+        current.revision !== observedRevision || observedRevision !== revision ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== beat.shotId ||
+        shot.id !== beat.shotId) {
+      setError('工程或镜头已变化，请重新打开这条待补记录。'); return;
+    }
+    const target = locateRehearsalDeferredBeat(current.project, beat);
+    if (!target) {
+      setError('当前剪法已无确切时段或演法；未跳到同源镜的另一次出镜。'); return;
+    }
+    if (target.kind === 'occurrence') {
+      if (!onEditorialPreview?.(current.project, beat.shotId, target.timeMs)) {
+        setError('暂时不能打开当前序列播放器。'); return;
+      }
+      setError('');
+    } else {
+      timelineUiStore.seek(target.timeMs, shot.durationMs);
+      onClose();
+    }
+  }
 
   function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
     const current = editorProjectStore.getSnapshot();
@@ -732,7 +757,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
-    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} />}
+    {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
 }

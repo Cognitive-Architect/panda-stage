@@ -171,3 +171,49 @@ it('compares only the selected root value in this Shot and keeping it does not d
       (command.action.kind === 'reverse' && command.action.preview))).toBe(true);
   } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
 });
+
+it('fetches historical optional omissions only for the exact reviewed Shot and drops a late detail after revision changes', async () => {
+  const shotId = crypto.randomUUID(), sibling = crypto.randomUUID(), ordinary = crypto.randomUUID(), reviewId = crypto.randomUUID();
+  const session = { projectId: crypto.randomUUID(), sessionId: crypto.randomUUID(), instanceId: 5 };
+  const note = { kind: 'secondary-sound', shotId, startMs: 1200, endMs: 1300, label: '笑声', reason: '当时先保留必要原声',
+    location: { sequenceId: crypto.randomUUID(), occurrenceId: crypto.randomUUID() } };
+  let pending: ((result: DesktopAutomationResult) => void) | undefined;
+  const send = vi.fn(async ({ action }: Command): Promise<DesktopAutomationResult> => {
+    if (action.kind === 'list') return { ok: true, data: { reviews: [
+      { status: 'recorded', reviewId, shotIds: [shotId, sibling], deferredShotIds: [shotId, sibling] },
+      { status: 'recorded', reviewId: ordinary, shotIds: [shotId] },
+    ] } };
+    if (action.kind !== 'detail' || action.reviewId !== reviewId || action.receiptMode !== 'brief') throw new Error('Unexpected write');
+    return new Promise(resolve => { pending = resolve; });
+  });
+  const reply: DesktopAutomationResult = { ok: true, data: { receiptMode: 'brief', summary: {
+    reviewId, shotIds: [shotId, sibling], deferredRehearsalBeats: [note, { ...note, shotId: sibling, label: '邻镜记录' }],
+  } } };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const receiptChecks = createDirectorReceiptChecks(session.instanceId);
+  const host = document.createElement('div'), root = createRoot(host), locateDeferredBeat = vi.fn();
+  const render = (revision: number) => act(async () => root.render(createElement(DirectorSelectionHistory, {
+    session, receiptChecks, revision, shotId, blocked: false, locateDeferredBeat,
+  })));
+  const buttons = (label: string) => [...host.querySelectorAll('button')].filter(button => button.textContent === label);
+  const click = (label: string) => act(async () => buttons(label)[0]!.click());
+  try {
+    await render(10);
+    await click('采纳历史');
+    expect(buttons('查看当时待补项')).toHaveLength(1);
+    await click('查看当时待补项');
+    await act(async () => pending!(reply));
+    expect(host.textContent).toContain('当时先保留必要原声');
+    expect(host.textContent).not.toContain('邻镜记录');
+    await click('定位当前剪法的这次出镜');
+    expect(locateDeferredBeat).toHaveBeenCalledExactlyOnceWith(note, 10);
+
+    await click('查看当时待补项');
+    await click('查看当时待补项');
+    await render(11);
+    await act(async () => pending!(reply));
+    expect(buttons('定位当前剪法的这次出镜')).toHaveLength(0);
+    expect(send.mock.calls.every(([command]) => ['list', 'detail'].includes(command.action.kind))).toBe(true);
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});

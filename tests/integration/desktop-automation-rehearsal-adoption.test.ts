@@ -164,6 +164,20 @@ it('checks without history or retention, and never accepts missing required live
     const detail = (await run('director.review', { session, expectedRevision: revision + 1,
       action: { kind: 'detail', reviewId: adopted.data.directorReviewId } })).data;
     expect(detail.receipt.deferredRehearsalBeats).toEqual(deferred);
+    const reviewId = adopted.data.directorReviewId;
+    const list = (await run('director.review', { session, expectedRevision: revision + 1,
+      action: { kind: 'list' } })).data;
+    expect(list.reviews.find((row: { reviewId: string }) => row.reviewId === reviewId)).toMatchObject({
+      deferredShotIds: [...new Set(deferred.map(note => note.shotId))],
+    });
+    const receivedBrief = await gui({ sender, senderFrame }, { name: 'director.review', session, expectedRevision: revision + 1,
+      action: { kind: 'detail', reviewId, receiptMode: 'brief' } });
+    expect(receivedBrief).toMatchObject({ ok: true, data: { receiptMode: 'brief',
+      summary: { reviewId, deferredRehearsalBeats: deferred } } });
+    expect(receivedBrief.data).not.toHaveProperty('receipt');
+    expect(await gui({ sender, senderFrame }, { name: 'director.review', session, expectedRevision: revision + 1,
+      action: { kind: 'detail', reviewId, includeRetainedStill: true } }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     const names = () => editorProjectStore.getSnapshot()?.project.shots.map(shot => shot.name);
     expect(names()).toEqual(['前镜修订', '后镜修订']);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);

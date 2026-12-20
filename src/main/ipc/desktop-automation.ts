@@ -2440,9 +2440,13 @@ export async function startDesktopAutomation(options: {
               return;
             }
             if (action.kind === 'detail' && action.receiptMode === 'brief') {
-              reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
-                nextAction: { kind: 'detail', reviewId: receipt.id },
-              } });
+              readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
+                if (!current.ok) { reply(current); return; }
+                if (current.root !== scope.root) { reply(failure('STALE_SESSION', 'The active Project root changed.')); return; }
+                reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
+                  nextAction: { kind: 'detail', reviewId: receipt.id },
+                } });
+              });
               return;
             }
             const comparisonJobId = action.comparisonJobId;
