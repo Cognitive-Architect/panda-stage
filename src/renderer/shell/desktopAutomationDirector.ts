@@ -8,7 +8,7 @@ import {
   analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue, rehearsalChanges, rehearsalTrackIdentity,
   rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
 } from '../../domain/services/RehearsalChanges';
-import { DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
+import { directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
 export function prepareDirectorReview(
   before: Project,
@@ -238,11 +238,12 @@ export function recordDirectorSourceSelections(receipt: DirectorReceipt, before:
   return DirectorReceiptSchema.parse({ ...receipt, changes, sourceSelectionIds });
 }
 
-export type DirectorSelectionOption = DirectorSelection & { label?: string };
+type RootKeyLocation = NonNullable<ReturnType<typeof directorRootKeyLocator>>;
+export type DirectorSelectionOption = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[] };
 export function directorSelections(receipt: DirectorReceipt, project?: Project): DirectorSelectionOption[] {
   const options = new Map<string, {
     selection: DirectorSelection; label?: string;
-    voices: Map<string, string | undefined>; dialogues: Set<string>;
+    voices: Map<string, string | undefined>; dialogues: Set<string>; rootKeys: Map<string, RootKeyLocation>;
   }>();
   for (const [index, change] of receipt.changes.entries()) for (const source of change.sources ?? []) {
     const selectionId = receipt.sourceSelectionIds?.[index];
@@ -250,7 +251,9 @@ export function directorSelections(receipt: DirectorReceipt, project?: Project):
       ...(selectionId && { selectionId }) };
     const key = directorSelectionKey(selection);
     const option = options.get(key) ?? { selection, label: source.label,
-      voices: new Map<string, string | undefined>(), dialogues: new Set<string>() };
+      voices: new Map<string, string | undefined>(), dialogues: new Set<string>(), rootKeys: new Map<string, RootKeyLocation>() };
+    const locator = directorRootKeyLocator(change.path);
+    if (selectionId && locator) option.rootKeys.set(JSON.stringify(locator), locator);
     options.set(key, option);
 
     const [, shotPart, collection, member] = change.path;
@@ -265,13 +268,31 @@ export function directorSelections(receipt: DirectorReceipt, project?: Project):
     const name = isClip ? shot?.audioClips.find(item => item.id === id)?.name : line?.text;
     if (!option.voices.has(voiceId) || isClip && name) option.voices.set(voiceId, name);
   }
-  return [...options.values()].map(({ selection, label, voices, dialogues }) => {
+  return [...options.values()].map(({ selection, label, voices, dialogues, rootKeys }) => {
     const count = Math.max(voices.size, dialogues.size);
     const display = count > 1 ? `合并范围（${count} 项声音/对白）` : voices.values().next().value?.slice(0, 36);
     // Preserve archived IDs and their exact undo scope. Older receipts can
     // contain multiple picks under one ID; never advertise the last as solo.
-    const name = [label, display].filter(Boolean).join(' · ');
-    return { ...selection, ...(name && { label: name }) };
+    const rootLocations = [...rootKeys.values()];
+    const first = rootLocations[0];
+    const shot = first && project?.shots.find(row => row.id === first.shotId);
+    const ownLayer = shot?.layers.find(row => row.id === first?.layerId);
+    const location = first && rootLocations.every(row => row.shotId === first.shotId && row.layerId === first.layerId && row.timeMs === first.timeMs)
+      ? [shot?.name, ownLayer?.name, first.timeMs + ' ms'].filter(Boolean).join(' / ') : undefined;
+    const name = [label, display, location].filter(Boolean).join(' · ');
+    return { ...selection, ...(name && { label: name }), ...(rootLocations.length && { rootKeys: rootLocations }) };
+  });
+}
+
+export function directorKeyConflictValues(project: Project, receipt: DirectorReceipt, conflicts: readonly ChangePath[]) {
+  const blocked = new Set(conflicts.map(conflict => JSON.stringify(conflict)));
+  return receipt.changes.flatMap(change => {
+    if (!blocked.has(JSON.stringify(change.path))) return [];
+    const location = directorRootKeyLocator(change.path);
+    if (!location) return [];
+    const live = readRehearsalValue(project, change.path);
+    return [{ path: change.path, location, current: live.value ?? null, previouslyAdopted: change.after ?? null,
+      proposed: change.before ?? null }];
   });
 }
 

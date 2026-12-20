@@ -60,7 +60,7 @@ import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceL
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -521,11 +521,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         });
         return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
           ...(selection && { selection }), selections: directorSelections(saved, current.project),
+          ...(action.kind === 'reverse' && reversed.conflicts.length && {
+            keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts),
+          }),
           ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
           wouldChange: reversed.project !== current.project });
       }
       if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
-        conflicts: reversed.conflicts, revision: current.revision } };
+        conflicts: reversed.conflicts, revision: current.revision,
+        ...(action.kind === 'reverse' && { keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts) }) } };
       const title = action.kind === 'restore' ? '恢复指定返工' : '撤回指定返工';
       let directorRevisionReceipt: ReturnType<typeof prepareDirectorReview> | undefined;
       const operationId = action.operationId;

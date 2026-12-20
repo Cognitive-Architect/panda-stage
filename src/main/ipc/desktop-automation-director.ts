@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 
 // Explicitly keep one small, formally rendered before/after still per review,
 // not a second Project or an unbounded capture history.
@@ -52,7 +52,7 @@ export function countDirectorChanges(receipt: DirectorReceipt) {
 
 export function directorReviewLocators(receipt: DirectorReceipt) {
   const keys = new Set<string>();
-  return receipt.changes.flatMap(change => {
+  return receipt.changes.flatMap((change, index) => {
     const [, shot, ...target] = change.path;
     if (!shot || !('id' in shot)) return [];
     const objects = target.flatMap((segment, index) => {
@@ -72,7 +72,12 @@ export function directorReviewLocators(receipt: DirectorReceipt) {
     }
     const exact = receipt.exactFrame;
     if (timeMs === undefined && exact?.shotId === shot.id && exact.layerId === layerId) timeMs = exact.timeMs;
+    const selectionId = receipt.sourceSelectionIds?.[index];
+    const selections = selectionId && directorRootKeyLocator(change.path) ? change.sources?.map(source => ({
+      candidateId: source.candidateId, candidateVersion: source.candidateVersion, selectionId,
+    })) : undefined;
     const locator = { shotId: shot.id, objects,
+      ...(selections?.length && { selections }),
       ...(layerId ? { layerId } : {}), ...(timeMs !== undefined ? { timeMs } : {}),
       tracks: target.flatMap(segment => 'track' in segment ? [segment.track] : []),
     };

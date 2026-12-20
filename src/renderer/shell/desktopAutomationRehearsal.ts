@@ -16,7 +16,7 @@ import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
-import { MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
+import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -1906,7 +1906,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
           ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
-          changes: withSources(preparedReceipt.changes, candidate.changes) }, current, rebased.project, candidate.followingPaths);
+          changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
+            // A direct adoption has a known source too, but only promote actual,
+            // exact authored keys. Do not advertise unpicked or inseparable paths.
+            const key = directorRootKeyLocator(change.path);
+            const field = change.path.at(-1);
+            if (candidate.combined || change.sources?.length || !key || !field || !('field' in field) ||
+                field.field !== 'value' || typeof change.before !== 'number' || typeof change.after !== 'number' ||
+                candidate.changes.some(source => {
+                  if (source.before !== undefined && source.after !== undefined) return false;
+                  const sibling = directorRootKeyLocator(source.path);
+                  return sibling?.shotId === key.shotId && sibling.layerId === key.layerId && sibling.track === key.track;
+                }) ||
+                !candidate.changes.some(source => pathKey(source.path) === pathKey(change.path) &&
+                  JSON.stringify(source.after) === JSON.stringify(change.after))) return change;
+            return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
+              label: candidate.label, path: change.path }] };
+          }) }, current, rebased.project, candidate.followingPaths);
         if (directorReceipt && new TextEncoder().encode(JSON.stringify(directorReceipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
           throw new Error('Split the combined review into smaller selections before confirming.');
         }

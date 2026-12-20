@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { animationTargetIdentity } from '../domain/models/animationCore';
+import type { RehearsalSelector } from '../domain/models/shotTake';
 import { RehearsalChangeSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
@@ -7,6 +9,17 @@ const ConfirmedRehearsalSchema = z.strictObject({ setId: z.uuid(), candidateId: 
 export type DirectorSelection = z.infer<typeof DirectorSelectionSchema>;
 export const directorSelectionKey = ({ candidateId, candidateVersion, selectionId }: DirectorSelection) =>
   `${candidateId}:${candidateVersion}${selectionId ? `:${selectionId}` : ''}`;
+/** Read only exact authored root-motion keys, never infer a location from a
+ * whole layer/track replacement or a similarly named cue. */
+export function directorRootKeyLocator(path: readonly RehearsalSelector[]) {
+  const [root, shot, collection, layer, motion, tracks, track, keys, time] = path;
+  const field = (part?: RehearsalSelector) => part && 'field' in part ? part.field : undefined;
+  if (field(root) !== 'shots' || !shot || !('id' in shot) || field(collection) !== 'layers' ||
+      !layer || !('id' in layer) || field(motion) !== 'shotMotion' || field(tracks) !== 'tracks' ||
+      !track || !('track' in track) || field(keys) !== 'keys' || !time || !('timeMs' in time) ||
+      !track.track.startsWith(animationTargetIdentity({ kind: 'layer', layerId: layer.id }) + '/')) return;
+  return { shotId: shot.id, layerId: layer.id, timeMs: time.timeMs, track: track.track };
+}
 const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 const DirectorReverseGroupsSchema = z.array(DirectorReverseGroupSchema).min(1).max(64)
