@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { planSeriesEpisode, seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
+import { seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema,
   type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview } from '../../shared/series-production-api';
@@ -590,13 +590,10 @@ export class SeriesProductionService {
       } else {
         if (needsProof || row.projectRoot || row.projectId)
           throw new Error('找不到记录中的原分集工程，请恢复原目录再核对；没有重新创建或写入。');
-        const template = await this.projects.readSeriesTemplate(journal.templateRoot);
-        if (digest(template) !== journal.templateSignature) throw new Error('模板内容已变化，不能自动替换冻结的模板输入。');
         const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
         const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
-        const preview = planSeriesEpisode(template, pinned, episodePlanning);
-        if (!preview.project) throw new Error([...preview.issues, ...preview.missing.map(item => `缺少“${item.label}”`)].join('；'));
-        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned, episodePlanning)).project;
+        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot,
+          pinned, episodePlanning, template => digest(template) === journal.templateSignature)).project;
       }
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);

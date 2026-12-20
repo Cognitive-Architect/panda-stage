@@ -674,3 +674,83 @@ it('reports a missing line in the first frozen take even when the repeated sourc
     } } }] });
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
+
+it('keeps an uncreated episode on its selected template version and refuses a stale same-version disk replacement', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-pinned-source-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '原样例', { name: '原样例' });
+    const backgrounds = ['navy', 'red'].map((color, index) => {
+      const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      return { bytes, asset: { id: randomUUID(), kind: 'image' as const, name: '候选布景 ' + index, relativePath: 'assets/backdrop-' + index + '.svg',
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
+        sha256: createHash('sha256').update(bytes).digest('hex') } };
+    });
+    for (const { asset, bytes } of backgrounds) await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
+    const pilotProject = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: backgrounds.map(row => row.asset) })).project;
+    const slotId = randomUUID();
+    const slot = { id: slotId, label: '制作布景', kind: 'background' as const, defaultId: backgrounds[0]!.asset.id, required: true };
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [slot],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const saveTemplate = (name: string, spec = series) => projects.saveAsTemplate({ projectRoot: pilot.projectRoot,
+      project: pilotProject, revision: 0, parentDirectory: root, templateName: name, series: spec });
+    const original = await saveTemplate('认可的原版');
+    const originalPath = path.join(original.projectRoot, 'project.json');
+    const originalBytes = await readFile(originalPath);
+    const journal = path.join(root, 'journal');
+    const batchId = randomUUID();
+    const episodes = Array.from({ length: 3 }, (_, index) => ({
+      name: '固定原版 ' + (index + 1), episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+        productionOrder: index + 1, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：镜头 ' + (index + 1) + '\n时长：2s\n背景：制作布景', allowPartial: true },
+    }));
+    const value = { batchId, parentDirectory: root, templateRoot: original.projectRoot, episodes };
+    const service = new SeriesProductionService(journal, projects);
+    const priorCreate = projects.createAt.bind(projects);
+    let newer: Awaited<ReturnType<ProjectService['saveAsTemplate']>> | undefined;
+    const latest = { ...series, versionId: randomUUID(), version: 2, slots: [{ ...slot, defaultId: backgrounds[1]!.asset.id }] };
+    const switchDuringCreate = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) {
+        newer = await saveTemplate('另存认可新版', latest);
+        expect((await readdir(root)).includes(episodes[2]!.name + '.pandastage')).toBe(false);
+        // Simulate another writer replacing the original directory contents
+        // after acceptance while retaining its version ID.
+        const stale = ProjectSchema.parse({ ...JSON.parse(originalBytes.toString()), name: '被替换的同版本内容' });
+        await writeFile(originalPath, JSON.stringify(stale));
+      }
+      if (args[1] === episodes[2]!.name) await writeFile(originalPath, originalBytes);
+      return priorCreate(...args);
+    });
+    try {
+      await service.command({ kind: 'submit', value });
+      await service.settled(batchId);
+    } finally { switchDuringCreate.mockRestore(); }
+
+    const resumed = new SeriesProductionService(journal, projects);
+    const receipt = await resumed.command({ kind: 'status', batchId });
+    expect(receipt).toMatchObject({ templateVersionId: series.versionId, episodes: [
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining('冻结')] }, { state: 'completed' },
+    ] });
+    expect((await readdir(root)).includes(episodes[1]!.name + '.pandastage')).toBe(false);
+    for (const index of [0, 2]) {
+      const row = receipt.episodes[index]!;
+      const saved = await projects.openReadOnly(row.projectRoot!);
+      expect(saved.project.seriesTemplate?.spec.versionId).toBe(series.versionId);
+      const scene = saved.project.shots.find(shot => shot.name === '镜头 ' + (index + 1));
+      expect(scene?.layers.find(layer => layer.id === scene.backgroundLayerId)?.source)
+        .toMatchObject({ kind: 'asset', assetId: backgrounds[0]!.asset.id });
+      expect(await readFile(path.join(saved.projectRoot, backgrounds[0]!.asset.relativePath))).toEqual(backgrounds[0]!.bytes);
+    }
+    const next = { ...episodes[1]!, name: '新开单集明确选新版', episode: { ...episodes[1]!.episode,
+      episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: latest.versionId } };
+    const nextBatchId = randomUUID();
+    expect(newer).toBeDefined();
+    await resumed.command({ kind: 'submit', value: { ...value, batchId: nextBatchId, templateRoot: newer!.projectRoot, episodes: [next] } });
+    await resumed.settled(nextBatchId);
+    const fresh = await resumed.command({ kind: 'status', batchId: nextBatchId });
+    expect(fresh).toMatchObject({ templateVersionId: latest.versionId, episodes: [{ state: 'completed' }] });
+    const freshProject = (await projects.openReadOnly(fresh.episodes[0]!.projectRoot!)).project;
+    expect(freshProject.seriesTemplate).toMatchObject({ spec: { versionId: latest.versionId }, resolved: { [slotId]: backgrounds[1]!.asset.id } });
+    expect(await resumed.command({ kind: 'status', batchId })).toEqual(receipt);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

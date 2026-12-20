@@ -205,6 +205,7 @@ export class ProjectService {
     templateRoot?: string,
     seriesEpisode?: SeriesEpisodeOptions,
     episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
+    isTemplateSnapshotCurrent?: (template: Project) => boolean,
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
     if (!templateRoot) {
@@ -223,6 +224,10 @@ export class ProjectService {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
       try {
+        // Compare on the actual source snapshot used below while the template
+        // coordinator is held; a separate earlier preview is not a write guard.
+        if (isTemplateSnapshotCurrent && !isTemplateSnapshotCurrent(template))
+          throw new ProjectServiceError('INVALID_TEMPLATE', source, '模板内容已变化，不能自动替换冻结的模板输入。');
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
         const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
         if (planned && !planned.project) throw new ProjectServiceError('INVALID_TEMPLATE', source,
