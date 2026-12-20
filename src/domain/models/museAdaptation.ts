@@ -73,5 +73,9 @@ export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
   compare: MuseSourceRevisionSchema.optional(),
-}).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.');
+  ruleUpgrade: z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
+    .refine(unique, 'Specify each Shot once.') }).optional(),
+}).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.')
+  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && !row.text),
+    'Compare proposed rules separately from excerpt revisions and text queries.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;

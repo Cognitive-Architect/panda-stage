@@ -1,4 +1,4 @@
-import { readMuseAdaptation } from '../../domain/scene/museAdaptation';
+import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
@@ -243,6 +243,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   switch (target.kind) {
     case 'script-source': {
       try {
+        if (target.ruleUpgrade) {
+          const preview = previewMuseRuleUpgrade(project, target.sourceId, target.ruleUpgrade);
+          return preview ? ok({ ruleUpgrade: preview }) : { ok: false, code: 'NOT_FOUND', message: 'No retained Script source.' };
+        }
         const source = readMuseAdaptation(project, target);
         return source ? ok(source) : { ok: false, code: 'NOT_FOUND', message: 'No retained adaptation evidence for that Script.' };
       } catch (error) {

@@ -1,0 +1,79 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, expect, it } from 'vitest';
+import { ProjectSchema, type Project } from '../../src/domain';
+import { MuseAdaptationReportQuerySchema } from '../../src/domain/models/museAdaptation';
+import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject, IDS } from './domain/testProject';
+
+afterEach(() => { editorProjectStore.clear(); });
+
+function sourceFixture() {
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const sourceId = randomUUID();
+  const source = { id: sourceId, name: '旧任务', shots: [{
+    shotId: shot.id, scriptName: '旧剧本', name: shot.name, durationMs: shot.durationMs, stagingIntent: '旧走位',
+    layerIds: shot.layers.map(layer => layer.id), dialogues: [], performances: [], snapshot: stableReceiptJson(shot),
+  }] };
+  return { project, source, shot };
+}
+
+function preview(project: Project, sourceId: string, shotIds: string[]) {
+  editorProjectStore.open('C:/test/preview.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const sessionId = randomUUID();
+  const target = MuseAdaptationReportQuerySchema.parse({
+    kind: 'script-source', sourceId, ruleUpgrade: { mode: 'compressed', shotIds },
+  });
+  const guard = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision };
+  expect(queryDesktopProject(sessionId, target)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(queryDesktopProject(sessionId, target, { ...guard, revision: guard.revision + 1 }))
+    .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  const answer = queryDesktopProject(sessionId, target, guard);
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  return answer;
+}
+
+it('leaves legacy source intent unknown after reopen and never upgrades on preview or cancel', () => {
+  const { project, source, shot } = sourceFixture();
+  const reloaded = ProjectSchema.parse(JSON.parse(JSON.stringify({ ...project, genesisScriptSources: [source] })));
+  expect(preview(reloaded, source.id, [shot.id, randomUUID()])).toMatchObject({ ok: true, data: { dirty: false, ruleUpgrade: {
+    applied: false, currentMode: null, currentProtection: null, proposedMode: 'compressed',
+    proposedProtection: { originalDialogue: false, declaredResults: true, explicitlyRequired: true },
+    rows: [{ shotId: shot.id, status: 'needs-evidence', outcomes: [] }, { status: 'not-in-source', outcomes: [] }],
+  } } });
+  expect(reloaded.genesisScriptSources![0]!.adaptation).toBeUndefined();
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(reloaded);
+  expect(MuseAdaptationReportQuerySchema.safeParse({ kind: 'script-source', sourceId: source.id,
+    ruleUpgrade: { mode: 'compressed', shotIds: [shot.id, shot.id] } }).success).toBe(false);
+});
+
+it('compares only retained declared source results and protects final and independently edited shots', () => {
+  const { project, source, shot } = sourceFixture();
+  const at = { chapter: '第六场', start: 1, end: 1 };
+  const annotated = ProjectSchema.parse({ ...project, genesisScriptSources: [{
+    ...source, adaptation: { workId: randomUUID(), version: 'old-v1', title: '旧任务', mode: 'free', readThrough: at,
+      excerpts: [{ key: 'kick', at, text: '她本来踢空。' }], links: [{ block: 1, sourceKeys: ['kick'], action: 'adapt',
+        reason: '原版导演选择', actionOutcome: { label: '踢击', original: 'miss', candidate: 'hit' } }] },
+    adaptationBindings: [{ index: 0, shotId: shot.id }],
+  }] });
+  const result = preview(annotated, source.id, [shot.id]);
+  expect(result).toMatchObject({ ok: true, data: { ruleUpgrade: { applied: false, currentMode: 'free', sourceVersion: 'old-v1',
+    rows: [{ shotId: shot.id, status: 'needs-choice', outcomes: [{
+      original: 'miss', retainedCandidate: 'hit', beforeProtected: false, afterProtected: true, requiresChoice: true,
+    }] }],
+  } } });
+  const final = editShotApproval(annotated, shot.id, 'finalize');
+  expect(preview(final, source.id, [shot.id])).toMatchObject({ ok: true, data: {
+    ruleUpgrade: { rows: [{ status: 'keep-final' }] },
+  } });
+  const manual = ProjectSchema.parse({ ...annotated, shots: [{ ...shot, name: '后来手修' }] });
+  expect(preview(manual, source.id, [IDS.shot])).toMatchObject({ ok: true, data: {
+    ruleUpgrade: { rows: [{ status: 'keep-manual' }] },
+  } });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('后来手修');
+});

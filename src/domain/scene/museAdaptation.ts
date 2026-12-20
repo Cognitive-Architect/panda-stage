@@ -32,6 +32,51 @@ export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: M
   return { adaptation, bindings, outcomeChecks };
 }
 
+const modeProtection = (mode: MuseAdaptation['mode']) => ({
+  originalDialogue: mode === 'faithful', declaredResults: mode !== 'free', explicitlyRequired: true,
+});
+
+/** A policy comparison is not a source amendment or candidate Project.
+ * Never infer an old request's authorization or rewrite its evidence. */
+export function previewMuseRuleUpgrade(project: Project, sourceId: string,
+  request: NonNullable<MuseAdaptationReportQuery['ruleUpgrade']>) {
+  const source = project.genesisScriptSources?.find(row => row.id === sourceId);
+  if (!source) return null;
+  const currentMode = source.adaptation?.mode ?? null;
+  const rows = request.shotIds.map(shotId => {
+    const baseline = source.shots.find(row => row.shotId === shotId);
+    const shot = baseline ? project.shots.find(row => row.id === shotId) : undefined;
+    const bindings = shot ? (source.adaptationBindings ?? []).flatMap(binding => {
+      const link = binding.shotId === shot.id && source.adaptation?.links[binding.index];
+      return link && (!binding.dialogueId || shot.dialogues.some(line => line.id === binding.dialogueId))
+        ? [{ ...binding, link }] : [];
+    }) : [];
+    const outcomes = bindings.flatMap(({ link }) => {
+      const outcome = link.actionOutcome;
+      if (!outcome) return [];
+      const beforeProtected = currentMode === null ? null : currentMode !== 'free' || outcome.mustKeep === true;
+      const afterProtected = request.mode !== 'free' || outcome.mustKeep === true;
+      return [{ label: outcome.label, original: outcome.original, retainedCandidate: outcome.candidate ?? null,
+        sourceKeys: link.sourceKeys, beforeProtected, afterProtected,
+        requiresChoice: afterProtected && (link.action === 'omit' || outcome.candidate !== outcome.original) }];
+    });
+    const status = !baseline ? 'not-in-source' : !shot ? 'missing-shot' :
+      project.shotFinals?.some(final => final.shotId === shotId) ? 'keep-final' :
+      !baseline.snapshot ? 'unknown-baseline' :
+      stableReceiptJson(shot) !== baseline.snapshot ? 'keep-manual' :
+      !bindings.length ? 'needs-evidence' : outcomes.some(outcome => outcome.requiresChoice) ? 'needs-choice' : 'review';
+    return { shotId, status, outcomes,
+      sourceLinks: bindings.map(({ link, dialogueId }) => ({
+        action: link.action, sourceKeys: link.sourceKeys, ...(dialogueId && { dialogueId }),
+      })),
+    };
+  });
+  return { sourceId, sourceVersion: source.adaptation?.version ?? null,
+    currentMode, currentProtection: currentMode === null ? null : modeProtection(currentMode),
+    proposedMode: request.mode, proposedProtection: modeProtection(request.mode),
+    applied: false, rows };
+}
+
 type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
 
 function evidenceKeys(adaptation: MuseAdaptation, link: MuseAdaptation['links'][number]) {
