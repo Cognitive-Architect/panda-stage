@@ -205,7 +205,10 @@ export class ProjectService {
     templateRoot?: string,
     seriesEpisode?: SeriesEpisodeOptions,
     episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
-    isTemplateSnapshotCurrent?: (template: Project) => boolean,
+    templateEvidence?: {
+      isCurrent: (template: Project) => boolean;
+      verifyCopiedAssets: (root: string, planned: ReturnType<typeof planSeriesEpisode>) => Promise<void>;
+    },
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
     if (!templateRoot) {
@@ -226,7 +229,7 @@ export class ProjectService {
       try {
         // Compare on the actual source snapshot used below while the template
         // coordinator is held; a separate earlier preview is not a write guard.
-        if (isTemplateSnapshotCurrent && !isTemplateSnapshotCurrent(template))
+        if (templateEvidence && !templateEvidence.isCurrent(template))
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '模板内容已变化，不能自动替换冻结的模板输入。');
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
         const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
@@ -235,7 +238,9 @@ export class ProjectService {
         if (template.seriesTemplate?.kind === 'template' && !planned)
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择分集编号与剧情时段后再创建系列工程。');
         return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
-          source, planned ? { requireAllAssets: true, commitGuard: () => undefined } : undefined);
+          source, planned ? { requireAllAssets: true, commitGuard: () => undefined,
+            ...(templateEvidence ? { verifyCopy: () => templateEvidence.verifyCopiedAssets(projectRoot, planned) } : {}),
+          } : undefined);
       } catch (error) {
         throw this.mapError('create', projectRoot, error);
       }
@@ -383,13 +388,14 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void }): Promise<ProjectDocument> {
+    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: () => Promise<void> }): Promise<ProjectDocument> {
     await this.fileSystem.createProjectTree(projectRoot);
     try {
       const project = snapshot();
       if (copyFrom) {
         await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath), options?.requireAllAssets);
       }
+      await options?.verifyCopy?.();
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
       return this.document(projectRoot, project);
     } catch (error) {

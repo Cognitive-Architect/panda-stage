@@ -686,7 +686,7 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 ### 批量分集生产
 
-`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 只重查没有结算的分集。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
+`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 只重查没有结算的分集。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。 新建排队分集核对实际使用的版本化模板，并校验本集显式绑定素材及其依赖中已登记 SHA-256 的复制结果；不匹配只阻止相关集。没有登记摘要的选中素材不会冒充已核验，回执 `pinnedMediaUnverified` 提供数量和最多 16 个相对路径。未显式绑定的按名匹配和模板素材库其他条目不在这项字节校验之内；回执没有该字段不等于全部验证通过（例如由中断后恢复的旧工作）。
 
 `series.delivery` 的 `list-source` 读取已保存工程的精确修订、序列和包装规格；`preview` 展开目录、文件名、先后顺序、画幅、帧率、编码、时长和同名风险；`submit` 把多个工程各自冻结并提交同一个队列。不覆写既有文件，准备时工程变化则停下这一项。规则支持 `{order}`、`{episode}`、`{sequence}`、`{preset}`，同 UUID 和同输入不会重复入队。状态保留原工程版本、序列、资源版本、目标位置和已冻结媒体指纹；调序、暂停、恢复和取消沿用已有出片队列。
 

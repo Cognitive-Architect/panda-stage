@@ -119,10 +119,14 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
 ]);
 export type SeriesBatchAction = z.infer<typeof SeriesBatchActionSchema>;
 
+export const SeriesPinnedMediaUnverifiedSchema = z.strictObject({
+  count: z.number().int().positive(), paths: z.array(z.string().max(500)).max(16),
+});
 const EpisodeResult = z.strictObject({
   name: z.string(), episodeId: z.uuid(), productionOrder: z.number().int(), storyStart: z.number().int(), storyEnd: z.number().int(),
   operationId: z.uuid(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),
+  pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: z.string().optional(),
   sourceId: z.uuid().optional(), resultingShotIds: z.array(z.uuid()).optional(), notices: z.array(z.string()).optional(),
 });

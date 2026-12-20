@@ -684,7 +684,7 @@ it('keeps an uncreated episode on its selected template version and refuses a st
       const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
       return { bytes, asset: { id: randomUUID(), kind: 'image' as const, name: '候选布景 ' + index, relativePath: 'assets/backdrop-' + index + '.svg',
         mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
-        sha256: createHash('sha256').update(bytes).digest('hex') } };
+        sha256: index === 0 ? createHash('sha256').update(bytes).digest('hex') : undefined } };
     });
     for (const { asset, bytes } of backgrounds) await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
     const pilotProject = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: backgrounds.map(row => row.asset) })).project;
@@ -748,9 +748,74 @@ it('keeps an uncreated episode on its selected template version and refuses a st
     await resumed.command({ kind: 'submit', value: { ...value, batchId: nextBatchId, templateRoot: newer!.projectRoot, episodes: [next] } });
     await resumed.settled(nextBatchId);
     const fresh = await resumed.command({ kind: 'status', batchId: nextBatchId });
-    expect(fresh).toMatchObject({ templateVersionId: latest.versionId, episodes: [{ state: 'completed' }] });
+    expect(fresh).toMatchObject({ templateVersionId: latest.versionId, episodes: [{ state: 'completed',
+      pinnedMediaUnverified: { count: 1, paths: [backgrounds[1]!.asset.relativePath] },
+    }] });
     const freshProject = (await projects.openReadOnly(fresh.episodes[0]!.projectRoot!)).project;
     expect(freshProject.seriesTemplate).toMatchObject({ spec: { versionId: latest.versionId }, resolved: { [slotId]: backgrounds[1]!.asset.id } });
     expect(await resumed.command({ kind: 'status', batchId })).toEqual(receipt);
+    // Replacing raw bytes alone does not change project.json or version IDs.
+    await writeFile(path.join(original.projectRoot, backgrounds[0]!.asset.relativePath), backgrounds[1]!.bytes);
+    expect(await readFile(originalPath)).toEqual(originalBytes);
+    const differentBinding = { ...episodes[1]!, name: '仍可用的另一背景', episode: { ...episodes[1]!.episode,
+      episodeId: randomUUID(), operationId: randomUUID(), bindings: { [slotId]: backgrounds[1]!.asset.id } } };
+    const rawChangeBatch = randomUUID();
+    await resumed.command({ kind: 'submit', value: { ...value, batchId: rawChangeBatch, episodes: [
+      { ...episodes[0]!, name: '不能读取被替换的原素材', episode: { ...episodes[0]!.episode, episodeId: randomUUID(), operationId: randomUUID() } },
+      differentBinding,
+    ] } });
+    await resumed.settled(rawChangeBatch);
+    const afterRawChange = await new SeriesProductionService(journal, projects).command({ kind: 'status', batchId: rawChangeBatch });
+    expect(afterRawChange.episodes).toMatchObject([
+      { state: 'failed', notices: [expect.stringContaining(backgrounds[0]!.asset.relativePath)] },
+      { state: 'completed', pinnedMediaUnverified: { count: 1, paths: [backgrounds[1]!.asset.relativePath] } },
+    ]);
+    expect((await readdir(root)).includes('不能读取被替换的原素材.pandastage')).toBe(false);
+    expect(await resumed.command({ kind: 'status', batchId })).toEqual(receipt);
+
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('verifies the effective named recipe, not an overridden default dependency', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-recipe-override-pin-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '配方样例', { name: '配方样例' });
+    const relativePath = 'assets/default-effect.svg';
+    const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+    const asset = { id: randomUUID(), name: '配方原料', kind: 'image' as const, relativePath,
+      mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'uncategorized' as const, keywords: [],
+      sha256: createHash('sha256').update(bytes).digest('hex') };
+    await writeFile(path.join(pilot.projectRoot, relativePath), bytes);
+    let project = saveActionRecipe({ ...pilot.project, assets: [asset] }, { name: '带旧素材的原配方', steps: [], ensemble: {
+      roles: [{ id: 'a', label: '甲', kind: 'actor' }, { id: 'b', label: '乙', kind: 'actor' }], markers: [],
+      steps: [{ id: randomUUID(), kind: 'effect', slot: 'a', offsetMs: 0, durationMs: 200,
+        style: 'burst', radius: 30, templateAssetId: asset.id }],
+    } });
+    project = saveActionRecipe(project, { name: '仅用正式预设', steps: [
+      { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 200 },
+    ] });
+    const [legacy, alternative] = project.actionRecipes!;
+    const saved = await projects.save(pilot.projectRoot, project);
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '可选择配方', series: { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(),
+        version: 1, retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+        slots: [{ id: randomUUID(), label: 'IntroCue', kind: 'recipe', defaultId: legacy!.id, required: true }] },
+    });
+    await writeFile(path.join(template.projectRoot, relativePath), '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>');
+    const batchId = randomUUID();
+    const service = new SeriesProductionService(path.join(root, 'journal'), projects);
+    await service.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot,
+      episodes: ['仅覆盖同名', '不覆盖异名'].map((name, index) => ({
+        name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1, storyStart: index,
+          storyEnd: index + 1, resourceMode: 'frozen' },
+        input: { script: '镜头：开始\n时长：2s', allowPartial: true,
+          recipeByName: { [index === 0 ? ' introCUE ' : 'otherCue']: alternative!.id } },
+      })) } });
+    await service.settled(batchId);
+    expect((await service.command({ kind: 'status', batchId })).episodes).toMatchObject([
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(relativePath)] },
+    ]);
+    expect((await readdir(root)).includes('不覆盖异名.pandastage')).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

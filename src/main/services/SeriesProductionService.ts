@@ -15,9 +15,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
+import { seriesEpisodeScriptDefaults, type planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
+import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
+import { HashService } from './HashService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
-import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema,
+import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema,
   type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
@@ -40,6 +42,7 @@ const Receipt = z.strictObject({
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
+  pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
   voicePickups: z.array(z.strictObject({ ordinal: z.number().int().min(1).max(4000), label: z.string().max(300),
@@ -63,8 +66,65 @@ const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }
   name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
   storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
   ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
+  ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
   projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
+
+function mergeEpisodeRecipeBindings(defaults: Readonly<Record<string, string>>, explicit?: Readonly<Record<string, string>>) {
+  const merged = new Map<string, string>();
+  for (const bindings of [defaults, explicit ?? {}])
+    for (const [name, id] of Object.entries(bindings)) merged.set(name.trim().toLocaleLowerCase(), id);
+  return merged;
+}
+
+async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: ReturnType<typeof planSeriesEpisode>,
+  input: Receipt['input']) {
+  if (!project?.seriesTemplate) throw new Error('无法核对本集固定素材。');
+  const selections: ProjectResourceImportSelection[] = [];
+  for (const slot of project.seriesTemplate.spec.slots) {
+    const id = resolved[slot.id];
+    if (!id || slot.kind === 'director' || slot.kind === 'recipe' || slot.kind === 'voice') continue;
+    selections.push({ kind: slot.kind === 'actor' ? 'character' : 'image', id });
+  }
+  for (const scene of Object.values(input.scene ?? {})) {
+    if (scene.included === false) continue;
+    if (scene.templateId) selections.push({ kind: 'shot-template', id: scene.templateId });
+    for (const actor of Object.values(scene.cast ?? {}))
+      if (actor !== 'skip') selections.push({ kind: 'character', id: actor.characterId });
+    for (const entry of [scene.background, ...Object.values(scene.props ?? {})]) {
+      if (!entry || entry === 'skip' || entry.kind === 'empty') continue;
+      selections.push(entry.kind === 'image' ? { kind: 'image', id: entry.assetId } : { kind: 'animation', id: entry.animationId });
+    }
+  }
+  const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
+  const voiceBindings = new Map<string, string | null>(Object.entries(slotInputs.audioByOrdinal).map(([ordinal, voice]) => [ordinal, voice.audioAssetId]));
+  for (const [ordinal, voice] of Object.entries(input.audioByOrdinal ?? {}))
+    if (voice.audioAssetId !== undefined) voiceBindings.set(ordinal, voice.audioAssetId);
+  for (const id of voiceBindings.values()) if (id) selections.push({ kind: 'audio', id });
+  for (const id of mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName).values())
+    selections.push({ kind: 'action-recipe', id });
+  // Check only the explicitly bound media and its native dependency closure.
+  // Other catalog entries copied for editing do not certify or block this row.
+  const assets = collectProjectResourceClosure(project, selections).assets;
+  const unsupported: string[] = [];
+  const hashed = new Map<string, string>();
+  const hash = new HashService();
+  for (const asset of assets) {
+    if (!asset.sha256) {
+      unsupported.push(asset.relativePath);
+      continue;
+    }
+    let actual = hashed.get(asset.relativePath);
+    if (!actual) {
+      const copied = await resolveProjectAssetPath(root, asset.relativePath);
+      if (!copied) throw new Error(`找不到固定素材：${asset.relativePath}`);
+      actual = (await hash.hashFile(copied)).hex;
+      hashed.set(asset.relativePath, actual);
+    }
+    if (actual !== asset.sha256) throw new Error(`固定素材与登记内容不一致：${asset.relativePath}`);
+  }
+  return unsupported.length ? { count: unsupported.length, paths: unsupported.slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
+}
 
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>) {
   const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
@@ -109,8 +169,7 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   const direction = baseDirection && input.episodeCamera ? {
     ...baseDirection, cameraChoices: { ...baseDirection.cameraChoices, episode: input.episodeCamera },
   } : baseDirection;
-  const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
-  for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
+  const defaultRecipes = mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName);
   const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };
   const episode = project.seriesTemplate;
   const unboundSlots = episode?.spec.slots.flatMap(slot =>
@@ -593,7 +652,11 @@ export class SeriesProductionService {
         const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
         const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
         project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot,
-          pinned, episodePlanning, template => digest(template) === journal.templateSignature)).project;
+          pinned, episodePlanning, { isCurrent: template => digest(template) === journal.templateSignature,
+            verifyCopiedAssets: async (copiedRoot, planned) => {
+              row.pinnedMediaUnverified = await verifyPinnedEpisodeAssets(copiedRoot, planned, row.attempt.input);
+            },
+          })).project;
       }
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
