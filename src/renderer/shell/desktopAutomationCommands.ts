@@ -1,3 +1,4 @@
+import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { planEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
@@ -867,6 +868,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'dialogue.voice.splice.plan') {
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
+    }
+    if (command.name === 'dialogue.recording-review') {
+      editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
+      return { ok: true, data: { revision: current.revision, ...reviewDialogueRecording(current.project, command) } };
     }
     if (command.name === 'dialogue.alignment.inspect') {
       editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);

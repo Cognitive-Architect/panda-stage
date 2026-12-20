@@ -9,7 +9,9 @@ const key = (text: string) => text.normalize('NFKC').toLocaleLowerCase().replace
 const overlaps = (a: { startMs: number; endMs: number }, b: { startMs: number; endMs: number }) =>
   a.startMs < b.endMs && a.endMs > b.startMs;
 
-export function inspectDialogueAlignment(project: Project, { shotId, recordingAssetId, recordingEpisodeStartMs, lines, timing }: Alignment) {
+
+export function locateDialogueRecording(project: Project, { shotId, recordingAssetId, recordingEpisodeStartMs }:
+  Pick<Alignment, 'shotId' | 'recordingAssetId' | 'recordingEpisodeStartMs'>) {
   const asset = project.assets.find(row => row.id === recordingAssetId);
   if (asset?.kind !== 'audio' || !isAudioAssetReady(asset) || !asset.durationMs)
     throw new Error('请选择本工程中已就绪、时长明确的录音。');
@@ -19,14 +21,20 @@ export function inspectDialogueAlignment(project: Project, { shotId, recordingAs
   const startMs = Math.max(0, span.startMs - recordingEpisodeStartMs);
   const endMs = Math.min(asset.durationMs, span.endMs - recordingEpisodeStartMs);
   if (endMs <= startMs) throw new Error('录音不覆盖该镜头，请核对整集起点。');
+  return { asset, durationMs: asset.durationMs, span, startMs, endMs };
+}
+
+export function inspectDialogueAlignment(project: Project, command: Alignment) {
+  const { recordingAssetId, recordingEpisodeStartMs, lines, timing } = command;
+  const { asset, durationMs, startMs, endMs } = locateDialogueRecording(project, command);
   if (new Set(lines.map(line => line.ordinal)).size !== lines.length) throw new Error('剧本行序号重复。');
 
-  const srt = timing.kind === 'srt' ? inspectSrt(timing.text, asset.durationMs) : undefined;
+  const srt = timing.kind === 'srt' ? inspectSrt(timing.text, durationMs) : undefined;
   const raw = timing.kind === 'time-table' ? timing.cues : srt?.cues ?? [];
   if (raw.length > 300) throw new Error('当前检查最多处理 300 条时间标记。');
   const issues = [...srt?.issues ?? []];
   const cues = raw.flatMap((cue, index) => {
-    if (cue.endMs <= cue.startMs || cue.endMs > asset.durationMs!) {
+    if (cue.endMs <= cue.startMs || cue.endMs > durationMs) {
       issues.push({ block: index + 1, message: '时间标记超出录音，请手工校正。' });
       return [];
     }

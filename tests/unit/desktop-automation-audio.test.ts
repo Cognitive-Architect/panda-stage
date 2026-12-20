@@ -28,7 +28,7 @@ function fixture() {
 
 function open(project: Project, shotId: string) {
   editorProjectStore.open('C:/tmp/cli-audio.pandastage', project);
-  shotStore.select(IDS.shot);
+  shotStore.select(project.shots.some(shot => shot.id === IDS.shot) ? IDS.shot : shotId);
   const current = run({ name: 'state' });
   if (!current.ok) throw new Error(current.message);
   return (command: Record<string, unknown>) => run({
@@ -706,4 +706,92 @@ it('reviews supplied transcript bounds without guessing or overwriting confirmed
   expect(read({ ...request, recordingEpisodeStartMs: 0, timing: { kind: 'manual' } })).toMatchObject({ ok: false });
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('compares a sourced take by exact dialogue identity without changing protected, repeated or omitted lines', async () => {
+  const { planScriptPerformance } = await import('../../src/domain');
+  const { captureGenesisScriptSource, applyGenesisScriptUpdate, planGenesisScriptUpdate } = await import('../../src/domain/scene/genesisScriptUpdate');
+  const { resolveMuseAdaptation } = await import('../../src/domain/scene/museAdaptation');
+  const raw = { ...fixture(), shots: [] };
+  const scriptText = '镜头：第一个镜头\n时长：12s\n出场：熊猫\n对白：\n熊猫：好\n熊猫：好\n熊猫：别开门\n熊猫：马上\n熊猫：继续';
+  const plan = planScriptPerformance(raw, scriptText, { bindSpeakerInstances: true });
+  const adaptationPreview = resolveMuseAdaptation(plan, { workId: crypto.randomUUID(), version: 'A', title: '本机原稿', mode: 'compressed',
+      readThrough: { chapter: '第一章', start: 1, end: 3 },
+      excerpts: [{ key: 'keep-one', at: { chapter: '第一章', start: 1, end: 2 }, text: '有一处必留对白。' }],
+      links: [{ block: 1, dialogueOrdinal: 4, sourceKeys: ['keep-one'], action: 'keep', reason: '必须原样保留。' }],
+      claims: [], clues: [],
+  });
+  const project = ProjectSchema.parse(captureGenesisScriptSource({ ...plan, adaptationPreview }));
+  const shot = project.shots[0]!;
+  const scriptSourceId = project.genesisScriptSources![0]!.id;
+  const [same, wrong, meaning, protectedLine, missing] = shot.dialogues;
+  const sourceSpeaker = { kind: 'character', characterId: IDS.character };
+  const utterance = (text: string, sourceStartMs: number, judgment: string = 'unchanged') => ({
+    text, speaker: sourceSpeaker, sourceStartMs, sourceEndMs: sourceStartMs + 100, judgment: { meaning: judgment, basis: '编辑逐句校对录音' },
+  });
+  const rows = [
+    { rowId: 'same', dialogueId: same!.id, heard: utterance('好啊', 100) },
+    { rowId: 'wrong', dialogueId: wrong!.id, heard: { ...utterance('好', 300), speaker: { kind: 'narrator' } } },
+    { rowId: 'meaning', dialogueId: meaning!.id, heard: utterance('开门', 500, 'changed') },
+    { rowId: 'protected', dialogueId: protectedLine!.id, heard: utterance('稍等', 600) },
+    { rowId: 'missing', dialogueId: missing!.id },
+    { rowId: 'extra', heard: utterance('不用了', 800) },
+    { rowId: 'unknown', dialogueId: crypto.randomUUID(), heard: utterance('好', 1000) },
+  ];
+  const args = { name: 'dialogue.recording-review', scriptSourceId, recordingAssetId: assetId, recordingEpisodeStartMs: 0, rows };
+  const review = open(project, shot.id);
+  const before = editorProjectStore.getSnapshot()!;
+  expect(review(args)).toMatchObject({ ok: true, data: { adaptationMode: 'compressed', scriptBasis: 'saved-authored-baseline', recognized: false, changesProject: false,
+    rows: [
+      { rowId: 'same', status: 'may-review-for-adoption', script: { text: '好' }, currentText: '好', textDifference: 'changed',
+        speaker: 'same', recordingRange: { startMs: 100, endMs: 200 } },
+      { rowId: 'wrong', status: 'different-speaker', script: { text: '好' }, textDifference: 'exact' },
+      { rowId: 'meaning', status: 'meaning-changed', heard: { judgment: { meaning: 'changed' } } },
+      { rowId: 'protected', status: 'keep-script', protected: true, script: { sourceKeys: ['keep-one'] } },
+      { rowId: 'missing', status: 'missing', textDifference: 'no-recorded-line' },
+      { rowId: 'extra', status: 'extra', textDifference: 'no-script-line' },
+      { rowId: 'unknown', status: 'unknown-target' },
+    ],
+  } });
+  expect(review({ ...args, rows: [rows[0], { ...rows[0], rowId: 'duplicate' }] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+  const faithful = ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources!.map(row => ({
+    ...row, adaptation: { ...row.adaptation!, mode: 'faithful' },
+  })) });
+  expect(open(faithful, shot.id)({ ...args, rows: rows.slice(0, 1) })).toMatchObject({ ok: true, data: {
+    rows: [{ status: 'keep-script', protected: true }],
+  } });
+  const manual = new DialogueService().update(project, { shotId: shot.id, dialogueId: same!.id, text: '手修已确认' });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(manual)));
+  expect(open(reopened, shot.id)({ ...args, rows: rows.slice(0, 1) })).toMatchObject({ ok: true, data: {
+    rows: [{ status: 'keep-script', protected: true, currentText: '手修已确认', script: { text: '好' } }],
+  } });
+
+  // A formal accepted rewrite updates the saved baseline, not the immutable
+  // original source text. An explicitly inserted line carries creation proof.
+  const desired = planScriptPerformance({ ...project, shots: [] },
+    scriptText.replace('熊猫：好', '熊猫：新版本对白') + '\n熊猫：正式追加台词', { bindSpeakerInstances: true });
+  const updated = applyGenesisScriptUpdate(project, planGenesisScriptUpdate(project, desired, { sourceId: scriptSourceId,
+    blocks: { 1: shot.id }, dialogues: { ...Object.fromEntries(shot.dialogues.map((line, index) => [index + 1, line.id])), 6: null },
+    revisionKey: 'known-script-revision',
+  }));
+  const migrated = ProjectSchema.parse(JSON.parse(JSON.stringify(updated)));
+  const revisedSource = migrated.genesisScriptSources![0]!.shots[0]!;
+  const revised = revisedSource.dialogues.find(line => line.dialogueId === same!.id);
+  const added = revisedSource.dialogues.find(line => line.text === '正式追加台词')!;
+  expect(revised).toMatchObject({ text: '新版本对白', confirmationReceipt: expect.any(String) });
+  expect(added).toMatchObject({ creationReceipt: expect.any(String) });
+  const after = open(migrated, shot.id);
+  expect(after({ ...args, rows: [
+    { ...rows[0], heard: utterance('再改一点', 100) },
+    { rowId: 'added', dialogueId: added.dialogueId, heard: utterance('替换追加句', 300) },
+  ] })).toMatchObject({ ok: true, data: {
+    scriptBasis: 'saved-authored-baseline',
+    rows: [
+      { protected: true, status: 'keep-script', script: { text: '新版本对白' } },
+      { protected: true, status: 'keep-script', script: { text: '正式追加台词' } },
+    ],
+  } });
 });

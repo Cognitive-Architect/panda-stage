@@ -126,6 +126,11 @@ function dialogueSnapshot(shot: Shot, dialogue: Dialogue): string {
   });
 }
 
+/** Read-only ownership proof shared with recording review. */
+export function matchesGenesisDialogueBaseline(shot: Shot, dialogue: Dialogue, baseline: GenesisScriptDialogueBaseline) {
+  return dialogue.id === baseline.dialogueId && dialogueSnapshot(shot, dialogue) === baseline.snapshot;
+}
+
 function speaker(dialogue: Dialogue): Pick<GenesisScriptDialogueBaseline, 'characterId' | 'speakerType' | 'speakerLayerId'> {
   return { characterId: dialogue.characterId ?? null, speakerType: dialogue.speakerType, speakerLayerId: dialogue.speakerLayerId };
 }
@@ -775,7 +780,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       }
       claimedDialogues.add(lineId);
       mappedDialogues.set(desired.id, lineId);
-      const guard = baseline.snapshot === dialogueSnapshot(currentShot, actual);
+      const guard = matchesGenesisDialogueBaseline(currentShot, actual, baseline);
       const explicitSpans = fresh.overrides.dialogueDurationByDraftRowId ?? {};
       const explicitSpan = explicitSpans[draft.draftRowId];
       const estimate = request.reestimateDialogueTiming && actual.audioDurationMode !== 'manual' &&
