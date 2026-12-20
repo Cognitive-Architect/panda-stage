@@ -397,7 +397,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         <h3>待确认的风格建议</h3>
         <p>来自重复的明确选择。不会更改本集或长期默认。</p>
         {currentRecommendations.styleSuggestions.map(suggestion => <details key={JSON.stringify([suggestion.style, suggestion.purpose, suggestion.conditions])}>
-          <summary>{suggestion.purpose} · {suggestion.conditions}</summary>
+          <summary>{[...new Set([suggestion.purpose.trim(), suggestion.conditions.trim()].filter(Boolean))].join(' · ')}</summary>
           {([['正例', suggestion.examples], ['反例', suggestion.counterexamples], ['受限选择', suggestion.constraints]] as const)
             .map(([title, evidence]) => evidence.length > 0 && <div key={title}><strong>{title}</strong><ul>
               {evidence.map(row => <li key={row.resourceRecordId}>{row.reason}（{row.reasonAuthor}）{

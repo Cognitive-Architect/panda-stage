@@ -41,6 +41,12 @@ it('keeps search text while invalidating displayed and unfinished observations o
     invoke.mockResolvedValueOnce(found);
     await submit();
     expect(container.textContent).toContain('音轨 脚步');
+    expect(container.textContent).toContain('理由 · 适用条件：室内');
+    invoke.mockResolvedValueOnce({ ...found, data: { ...found.data, rows: found.data.rows.map(row => ({
+      ...row, purpose: '', reason: '同一事实', conditions: ' 同一事实 ',
+    })) } });
+    await submit();
+    expect(container.textContent?.match(/同一事实/gu)).toHaveLength(1);
     const still = deferred<{ ok: true; data: { png: string } }>();
     invoke.mockReturnValueOnce(still.promise);
     const readFrame = [...container.querySelectorAll('button')].find(row => row.textContent === '回看这次出镜首帧')!;
