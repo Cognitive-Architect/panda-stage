@@ -1,6 +1,6 @@
 import type { SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { freezeDeliveryProvenance, locateDeliveryProvenance } from './delivery-provenance';
+import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
 import type { SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -384,7 +384,7 @@ export class ExportQueue {
     }
   }
 
-  async provenance({ jobId, timeMs }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+  async provenance({ jobId, timeMs, reviewPoints }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item) throw new QueueCommandError('UNKNOWN_JOB');
@@ -401,6 +401,8 @@ export class ExportQueue {
       ...(rehearsalDraftId && await this.store.locateDeliveryRehearsal?.(archive, source.shotId, rehearsalDraftId)
         ? { rehearsalDraftId } : {}),
     })));
+    if (result.status === 'frozen' && reviewPoints)
+      result.reviewCoverage = locateDeclaredDeliveryReview(archive, reviewPoints, item.media);
     // Verify the current published file last; a slow local draft lookup must
     // not let the UI present old evidence for a replacement written meanwhile.
     const current = await readDeliveryIdentity(item.outputPath).catch(() => null);

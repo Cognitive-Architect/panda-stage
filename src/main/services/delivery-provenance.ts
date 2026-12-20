@@ -8,7 +8,8 @@ import { gainEnvelopeAt, selectEditorialAudioBus, selectExportAudioGroups } from
 import { editorialSourceTime } from '../../domain/selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
-import type { DeliveryProvenanceArchive, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
+import type { DeliveryProvenanceAction, DeliveryProvenanceArchive, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
+import type { DeliveryMedia } from '../../shared/export-review';
 import type { ExportPreparationCandidate } from '../../shared/export-preparation-types';
 import { resolveExportScope } from '../../shared/export-types';
 
@@ -116,4 +117,36 @@ export function locateDeliveryProvenance(archive: DeliveryProvenanceArchive, tim
   return { status: 'frozen', jobId, projectId, revision, capturedAt, sequenceId, sequenceName, frameIndex, outputFrameMs,
     sequenceTimeMs, outputTimeMs: timeMs, audioEvidence, picture, ...(transition ? { transition } : {}),
     sound: audible.slice(0, 128), omittedSounds: Math.max(0, audible.length - 128) };
+}
+
+type Coverage = NonNullable<Extract<DeliveryProvenanceResult, { status: 'frozen' }>['reviewCoverage']>;
+function declaredReviewSound(media: DeliveryMedia, evidence: DeliveryProvenanceArchive['audioEvidence'],
+  point: NonNullable<DeliveryProvenanceAction['reviewPoints']>[number]): Coverage['points'][number]['sound'] {
+  if (evidence === 'stream-absent') return 'stream-absent';
+  const start = media.audioOffsetMs;
+  const length = media.audioLengthDeltaMs === undefined ? undefined : media.durationMs + media.audioLengthDeltaMs;
+  if (evidence !== 'stream-present' || start === undefined) return 'audio-extent-unverified';
+  if (point.timeMs < start) return 'before-stream';
+  if (length === undefined || length <= 0) return 'audio-extent-unverified';
+  if (point.timeMs >= start + length) return 'after-stream';
+  return point.soundListened ? 'declared-listened' : 'unverified';
+}
+
+export function locateDeclaredDeliveryReview(archive: DeliveryProvenanceArchive,
+  points: NonNullable<DeliveryProvenanceAction['reviewPoints']>, media?: DeliveryMedia): Coverage {
+  return { mode: 'director-declared', wholeFilm: 'not-certified', points: points.map(point => {
+    const unresolved = (status: Exclude<Coverage['points'][number]['status'], 'bound'>): Coverage['points'][number] =>
+      ({ ...point, status, picture: 'unverified', sound: 'unverified' });
+    const located = locateDeliveryProvenance(archive, point.timeMs);
+    if (located.status !== 'frozen') return unresolved(located.reason === 'TIME_OUTSIDE' ? 'outside-frozen-range' : 'no-frozen-frame');
+    const span = located.picture.find(row => row.occurrenceId === point.occurrenceId);
+    if (!span) return unresolved('wrong-occurrence');
+    if (!media || media.frames === null || Math.abs(media.fps - archive.fps) > .01) return unresolved('media-unverified');
+    if (point.timeMs >= media.durationMs || located.frameIndex >= media.frames) return unresolved('outside-recorded-media');
+    const { occurrenceId, shotId, takeId, sourceTimeMs, role } = span;
+    const { frameIndex, outputFrameMs, sequenceTimeMs } = located;
+    return { ...point, status: 'bound', position: { occurrenceId, shotId, takeId, sourceTimeMs, role, frameIndex, outputFrameMs, sequenceTimeMs },
+      picture: point.pictureViewed ? 'declared-viewed' : 'unverified',
+      sound: declaredReviewSound(media, archive.audioEvidence, point) };
+  }) };
 }

@@ -32,7 +32,26 @@ export const DeliveryProvenanceArchiveSchema = z.strictObject({
   audioEvidence: AudioEvidence, picture: z.array(Span).min(1).max(2048), sound: z.array(Sound).max(32_768),
 });
 export type DeliveryProvenanceArchive = z.infer<typeof DeliveryProvenanceArchiveSchema>;
-export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('provenance'), jobId: z.uuid(), timeMs: Time });
+const ReviewPoint = z.strictObject({
+  timeMs: Time, occurrenceId: z.uuid(), note: z.string().trim().min(1).max(180),
+  disposition: z.enum(['unresolved', 'intentional', 'transition-added']),
+  pictureViewed: z.boolean(), soundListened: z.boolean(),
+});
+const ReviewCoverage = z.strictObject({
+  mode: z.literal('director-declared'), wholeFilm: z.literal('not-certified'),
+  points: z.array(z.strictObject({
+    ...ReviewPoint.shape,
+    status: z.enum(['bound', 'wrong-occurrence', 'outside-frozen-range', 'outside-recorded-media', 'media-unverified', 'no-frozen-frame']),
+    position: z.strictObject({ ...Identity, frameIndex: Time, outputFrameMs: Time, sequenceTimeMs: Time,
+      sourceTimeMs: Time, role: z.enum(['incoming', 'outgoing', 'single']) }).optional(),
+    picture: z.enum(['declared-viewed', 'unverified']),
+    sound: z.enum(['declared-listened', 'stream-absent', 'before-stream', 'after-stream', 'audio-extent-unverified', 'unverified']),
+  })).min(1).max(12),
+});
+export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('provenance'), jobId: z.uuid(), timeMs: Time,
+  reviewPoints: z.array(ReviewPoint).min(1).max(12).optional(),
+});
+
 export type DeliveryProvenanceAction = z.infer<typeof DeliveryProvenanceActionSchema>;
 const Source = Span.omit({ transition: true, transitionMs: true }).extend({
   sourceTimeMs: Time, role: z.enum(['incoming', 'outgoing', 'single']),
@@ -45,7 +64,7 @@ export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
     picture: z.array(Source).min(1).max(2),
     transition: EditorialTransitionSchema.extend({ progress: z.number().min(0).max(1) }).optional(),
     sound: z.array(Sound.omit({ gainEnvelope: true }).extend({ sourceTimeMs: Scalar, gain: Scalar })).max(128),
-    omittedSounds: Time,
+    omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(),
   }),
 ]);
 export type DeliveryProvenanceResult = z.infer<typeof DeliveryProvenanceResultSchema>;
