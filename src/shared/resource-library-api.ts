@@ -62,13 +62,19 @@ const LibraryCharacterShotImpactSchema = z.strictObject({
     })),
   })),
 });
-const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), impactScope: LibraryCharacterShotScopeSchema.optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
+const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), impactScope: LibraryCharacterShotScopeSchema.optional(), proposalPartId: z.uuid().optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
   resetSlots: z.array(z.strictObject({ sourcePartId: z.uuid(), skinId: z.uuid().optional() })).max(200).optional(),
 });
 export const ResourceLibrarySyncPreviewSchema = z.strictObject({
   characterId: z.uuid(), entryId: z.uuid(), installedVersionId: z.uuid(), availableVersionId: z.uuid(),
   mode: z.enum(['follow', 'frozen', 'independent']),
   occurrenceImpact: LibraryCharacterShotImpactSchema.optional(),
+  verifiedArtworkProposal: z.strictObject({
+    status: z.literal('verified-read-only'), revision: z.int().nonnegative(),
+    shotId: z.uuid(), layerId: z.uuid(), sourcePartId: z.uuid(), localPartId: z.uuid(),
+    original: z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }),
+    replacement: z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }),
+  }).optional(),
   structuralChange: z.boolean(), bonesBaselineId: z.uuid().optional(), changes: z.array(z.strictObject({
     sourcePartId: z.uuid(), localPartId: z.uuid().nullable(), skinId: z.uuid().optional(), name: z.string(), baselineVersionId: z.uuid(),
     status: z.enum(['unchanged', 'update', 'local-override', 'conflict']), reason: z.string().optional(),

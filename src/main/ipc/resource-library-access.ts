@@ -1,4 +1,7 @@
 import { OLD_SHOT_IMPACT_SCOPE_LIMIT, previewLibraryCharacterShotImpact } from '../../domain/services/LibraryCharacterShotImpact';
+import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { sealReviewedLibraryMedia } from '../services/resource-library-review-seal';
 import { lstat } from 'node:fs/promises';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { verifyMuseLibraryUse, type createMuseResourceSearch } from './muse-resource-search';
@@ -138,6 +141,9 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     return { entry: published.entry };
   }
   if (operation.kind === 'sync') {
+    if (operation.proposalPartId && (operation.impactScope?.kind !== 'instance' || !operation.versionId)) {
+      throw new Error('请选择确切的认可版本、一个旧镜实例和一个来源部件。');
+    }
     if (operation.impactScope && (operation.partMap || operation.resetSlots)) {
       throw new Error('旧镜影响只比较可验证的原对应；不接受全局同步的对应或重置。');
     }
@@ -167,11 +173,14 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     if (operation.impactScope) {
       if (latest.version.review !== 'approved' || !latest.reviewedProject || latest.entry.retired ||
         latest.version.id === prior.version.id) throw new Error('请选择更新且已认可的角色版本查看旧镜影响。');
+      const occurrenceImpact = previewLibraryCharacterShotImpact(snapshot.project, previous, next,
+        character.id, operation.impactScope, sync.changes);
+      const proposal = operation.proposalPartId && operation.impactScope.kind === 'instance' &&
+        await verifyOldShotArtworkProposal(snapshot, occurrenceImpact, operation.impactScope, operation.proposalPartId);
       const current = access.readSnapshot(scope.projectRoot);
       if (current?.project.id !== snapshot.project.id || current.projectRoot !== snapshot.projectRoot || current.revision !== snapshot.revision ||
         current.openInstanceId !== snapshot.openInstanceId) throw new Error('工程已变化，请重新检查旧镜。');
-      const report = { ...sync, changes: [], occurrenceImpact: previewLibraryCharacterShotImpact(snapshot.project, previous, next,
-        character.id, operation.impactScope, sync.changes) };
+      const report = { ...sync, changes: [], occurrenceImpact, ...(proposal && { verifiedArtworkProposal: proposal }) };
       // Allow headroom for the CLI envelope and never return a truncated report.
       if (Buffer.byteLength(JSON.stringify(report)) > 480 * 1024) throw new Error(OLD_SHOT_IMPACT_SCOPE_LIMIT);
       return { sync: report };
@@ -194,4 +203,44 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     projectRoot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
       characterId, mode: operation.mode, reviewedDigest: version.reviewedDigest, resource: { kind: entry.kind, id: entry.definitionId } });
   return { selection };
+}
+
+
+async function verifyOldShotArtworkProposal(
+  snapshot: AssetImportRevisionSnapshot & { projectRoot: string },
+  impact: ReturnType<typeof previewLibraryCharacterShotImpact>,
+  { shotId, layerId }: { shotId: string; layerId: string },
+  sourcePartId: string,
+) {
+  const candidate = impact.rows.find(row => row.shotId === shotId && row.layerId === layerId)?.parts.find(part =>
+    part.sourcePartId === sourcePartId && !part.skinId && part.status === 'available');
+  if (!candidate?.artwork || !candidate.localPartId) throw new Error('此部件没有经过认可版本核对的本地画稿；保留原样。');
+  const { project } = snapshot;
+  const { originalAssetId, replacementAssetId } = candidate.artwork;
+  const selected = new Set([originalAssetId, replacementAssetId]);
+  const images = project.assets.filter(asset => selected.has(asset.id) && asset.kind === 'image' && asset.sha256);
+  const verified = images.length === 2
+    ? await sealReviewedLibraryMedia(snapshot.projectRoot, { ...project, assets: images }).catch(() => undefined) : undefined;
+  const original = verified?.assets.find(asset => asset.id === originalAssetId);
+  const replacement = verified?.assets.find(asset => asset.id === replacementAssetId);
+  if (!original?.sha256 || !replacement?.sha256) throw new Error('本地原画或认可版画稿已变化；保留旧镜。');
+
+  const target = { layerId, partId: candidate.localPartId };
+  const result = planShotArtworkReturn(project, { ...candidate.artwork, targets: [target] }, shotId).project;
+  const layer = project.shots.find(shot => shot.id === shotId)?.layers.find(row => row.id === layerId);
+  const after = result.shots.find(shot => shot.id === shotId)?.layers.find(row => row.id === layerId);
+  const edit = after?.characterAppearance?.partImages?.[target.partId];
+  if (!layer || !after || edit?.kind !== 'image' || edit.assetId !== replacementAssetId) {
+    throw new Error('没有可独立试演的认可版画稿。');
+  }
+  const appearance = { ...layer.characterAppearance,
+    partImages: { ...layer.characterAppearance?.partImages, [target.partId]: edit } };
+  const expected = { ...project, updatedAt: result.updatedAt, shots: project.shots.map(shot => shot.id !== shotId ? shot :
+    { ...shot, layers: shot.layers.map(row => row.id !== layerId ? row : { ...row, characterAppearance: appearance }) }) };
+  if (stableReceiptJson(expected) !== stableReceiptJson(result)) {
+    throw new Error('该画稿会牵连动作或其他部件，不能单独试演。原镜保留。');
+  }
+  return { status: 'verified-read-only' as const, revision: snapshot.revision, shotId, layerId, sourcePartId,
+    localPartId: target.partId, original: { id: original.id, sha256: original.sha256 },
+    replacement: { id: replacement.id, sha256: replacement.sha256 } };
 }

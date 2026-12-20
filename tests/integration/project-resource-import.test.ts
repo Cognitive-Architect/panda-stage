@@ -3604,18 +3604,22 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   edited = editShotApproval(untouched.project, second.id, 'finalize');
   await projects.save(host.projectRoot, edited);
   snapshot = { ...snapshot, project: edited };
-  const inspect = async (impactScope: unknown) => {
+  const inspectReport = async (impactScope: unknown, proposalPartId?: string) => {
     const operation = ResourceLibraryOperationSchema.parse({ kind: 'sync', characterId: character.id,
-      versionId: incoming.version.id, impactScope });
+      versionId: incoming.version.id, impactScope, proposalPartId });
     const result = await runLibraryOperation(access, folder, operation, snapshot);
     expect(result).not.toHaveProperty('selection');
     const reply = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: result.sync });
     if (reply.status !== 'sync-plan') throw new Error('incomplete reply');
-    return reply.sync.occurrenceImpact;
+    return reply.sync;
   };
+  const inspect = async (impactScope: unknown) => (await inspectReport(impactScope)).occurrenceImpact;
+  const exactInstance = { kind: 'instance', shotId: first.id, layerId: active.layer.id };
+  await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('尚未认可');
   await expect(inspect({ kind: 'episode' })).rejects.toThrow('尚未认可');
   await library.decideVersion(folder, old.entry.id, incoming.version.id, 'approved');
   expect((await inspect({ kind: 'episode' }))?.rows[0]?.parts[0]).toMatchObject({ status: 'missing-local-image', reason: '需先将认可版画稿导入当前工程' });
+  await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('没有经过认可版本核对的本地画稿');
   const local = await resourcesTestImage(projects, host.projectRoot, edited);
   snapshot = { ...snapshot, project: local.project };
   const originals = await readFile(path.join(host.projectRoot, 'project.json'));
@@ -3633,6 +3637,22 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
   const candidate = current?.rows[0]?.parts[0];
   if (!candidate?.artwork || !candidate.localPartId) throw new Error('missing exact old-mirror candidate');
+  await expect(inspectReport({ kind: 'episode' }, one.partId)).rejects.toThrow('一个旧镜实例');
+  await expect(inspectReport(exactInstance, conflictId)).rejects.toThrow('没有经过认可版本核对');
+  const proof = await inspectReport(exactInstance, one.partId);
+  expect(proof.verifiedArtworkProposal).toMatchObject({
+    status: 'verified-read-only', revision: snapshot.revision, shotId: first.id, layerId: active.layer.id,
+    sourcePartId: one.partId, localPartId: candidate.localPartId,
+    original: { id: candidate.artwork.originalAssetId, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+    replacement: { id: local.assetId, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+  });
+  const localReplacement = local.project.assets.find(asset => asset.id === local.assetId)!;
+  const localReplacementFile = path.join(host.projectRoot, localReplacement.relativePath);
+  const replacementBytes = await readFile(localReplacementFile);
+  await writeFile(localReplacementFile, Buffer.from('not the sealed artwork'));
+  await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('本地原画或认可版画稿已变化');
+  await writeFile(localReplacementFile, replacementBytes);
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
   const proposed = planShotArtworkReturn(local.project, { ...candidate.artwork,
     targets: [{ layerId: active.layer.id, partId: candidate.localPartId }] }, first.id).project;
   expect(proposed.shots.find(shot => shot.id === first.id)?.layers.find(layer => layer.id === active.layer.id)?.characterAppearance?.partImages?.[candidate.localPartId])
@@ -3657,7 +3677,8 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   const late = vi.fn().mockReturnValueOnce(structuredClone(snapshot))
     .mockReturnValueOnce({ ...snapshot, revision: 2 });
   await expect(runLibraryOperation({ ...access, readSnapshot: late }, folder, {
-    kind: 'sync', characterId: character.id, versionId: incoming.version.id, impactScope: { kind: 'shot', shotId: first.id },
+    kind: 'sync', characterId: character.id, versionId: incoming.version.id,
+    impactScope: { kind: 'instance', shotId: first.id, layerId: active.layer.id }, proposalPartId: one.partId,
   }, snapshot)).rejects.toThrow('工程已变化');
   expect((await projects.openReadOnly(host.projectRoot)).project).toEqual(local.project);
 });
