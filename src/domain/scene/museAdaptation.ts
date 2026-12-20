@@ -1,6 +1,6 @@
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
-import { MuseChannelSchema, type MuseAdaptation, type MuseAdaptationReportQuery } from '../models/museAdaptation';
+import { MuseChannelSchema, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation } from '../models/museAdaptation';
 import type { Project } from '../models/project';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
 
@@ -79,7 +79,7 @@ export function previewMuseRuleUpgrade(project: Project, sourceId: string,
 
 type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
 
-function evidenceKeys(adaptation: MuseAdaptation, link: MuseAdaptation['links'][number]) {
+function evidenceKeys(adaptation: MuseRecordedAdaptation, link: MuseRecordedAdaptation['links'][number]) {
   const claims = new Set(adaptation.clues.filter(clue => link.clueKeys?.includes(clue.key)).flatMap(clue => clue.claimKeys));
   return new Set([...link.sourceKeys, ...adaptation.claims.filter(claim => claims.has(claim.key)).flatMap(claim => claim.sourceKeys)]);
 }

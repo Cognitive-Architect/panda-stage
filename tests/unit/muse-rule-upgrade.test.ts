@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
-import { MuseAdaptationReportQuerySchema } from '../../src/domain/models/museAdaptation';
+import { MuseAdaptationReportQuerySchema, MuseAdaptationSchema } from '../../src/domain/models/museAdaptation';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
@@ -50,6 +50,28 @@ it('leaves legacy source intent unknown after reopen and never upgrades on previ
   expect(editorProjectStore.getSnapshot()!.project).toEqual(reloaded);
   expect(MuseAdaptationReportQuerySchema.safeParse({ kind: 'script-source', sourceId: source.id,
     ruleUpgrade: { mode: 'compressed', shotIds: [shot.id, shot.id] } }).success).toBe(false);
+});
+
+it('preserves evidence without inventing an old intent while new requests still default', () => {
+  const { project, source, shot } = sourceFixture();
+  const at = { chapter: '第六场', start: 1, end: 1 };
+  const adaptation = { workId: randomUUID(), version: 'legacy-evidence', title: '旧任务', readThrough: at,
+    excerpts: [{ key: 'kick', at, text: '她本来踢空。' }], links: [{ block: 1, sourceKeys: ['kick'], action: 'adapt',
+      reason: '旧档未记录改编模式', actionOutcome: { label: '踢击', original: 'miss', candidate: 'hit' } }] };
+  const loaded = ProjectSchema.parse({ ...project, genesisScriptSources: [{
+    ...source, adaptation, adaptationBindings: [{ index: 0, shotId: shot.id }],
+  }] });
+  const reloaded = ProjectSchema.parse(JSON.parse(JSON.stringify(loaded)));
+  expect(preview(reloaded, source.id, [shot.id])).toMatchObject({ ok: true, data: { dirty: false, ruleUpgrade: {
+    applied: false, sourceVersion: 'legacy-evidence', currentMode: null, currentProtection: null,
+    proposedMode: 'compressed', rows: [{ status: 'needs-choice', outcomes: [{
+      original: 'miss', retainedCandidate: 'hit', beforeProtected: null, afterProtected: true, requiresChoice: true,
+    }] }],
+  } } });
+  expect(reloaded.genesisScriptSources![0]!.adaptation).not.toHaveProperty('mode');
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(reloaded);
+  expect(MuseAdaptationSchema.parse(adaptation).mode).toBe('compressed');
+  expect(MuseAdaptationSchema.parse({ ...adaptation, mode: 'free' }).mode).toBe('free');
 });
 
 it('compares only retained declared source results and protects final and independently edited shots', () => {

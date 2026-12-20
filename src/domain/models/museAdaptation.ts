@@ -35,8 +35,8 @@ const link = z.strictObject({
   actionOutcome: outcome.optional(),
 });
 
-export const MuseAdaptationSchema = z.strictObject({
-  workId: z.uuid(), version: key, title: key, readThrough: located, mode: intent.default('compressed'),
+export const MuseRecordedAdaptationSchema = z.strictObject({
+  workId: z.uuid(), version: key, title: key, readThrough: located, mode: intent.optional(),
   excerpts: z.array(excerpt).min(1).max(24), claims: z.array(claim).max(32).default([]),
   clues: z.array(clue).max(16).default([]), links: z.array(link).max(40).default([]),
 }).superRefine((row, ctx) => {
@@ -60,7 +60,10 @@ export const MuseAdaptationSchema = z.strictObject({
     invalid('Adaptation links must use known evidence; describe omitted action at Shot level.');
   if (new TextEncoder().encode(JSON.stringify(row)).byteLength > 75_000) invalid('Selected adaptation evidence exceeds the payload limit.');
 });
+// Defaults belong to new production requests, not to historical evidence.
+export const MuseAdaptationSchema = MuseRecordedAdaptationSchema.safeExtend({ mode: intent.default('compressed') });
 export type MuseAdaptation = z.infer<typeof MuseAdaptationSchema>;
+export type MuseRecordedAdaptation = z.infer<typeof MuseRecordedAdaptationSchema>;
 export const MuseSavedBindingsSchema = z.array(z.strictObject({
   index: z.number().int().nonnegative().max(39), shotId: z.uuid(), dialogueId: z.uuid().optional(),
 })).max(40);
