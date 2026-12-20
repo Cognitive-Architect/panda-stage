@@ -3456,6 +3456,65 @@ async function resourcesTestImage(projects: ProjectService, projectRoot: string,
   return { project: next, assetId };
 }
 
+it.each(['direct part', 'nested Graphic'] as const)('keeps restricted %s artwork out of a portable library version', async (kind) => {
+  const directory = await makeTempDir('panda-library-artwork-permission-');
+  const source = await createSourceFixture(directory);
+  const libraryDirectory = path.join(directory, 'library');
+  await mkdir(libraryDirectory);
+  const projects = new ProjectService();
+  const library = new LocalResourceLibraryService(projects);
+  const originalActor = source.sourceProject.characters.find(actor => actor.id === source.characterId);
+  if (originalActor?.mode !== 'adaptive-parts') throw new Error('missing adaptive actor');
+  const image = kind === 'direct part'
+    ? source.sourceProject.assets.find(asset => asset.id === source.propAssetId)
+    : source.sourceProject.assets.find(asset => asset.relativePath === 'assets/body.png');
+  if (!image?.sha256) throw new Error('missing artwork fixture');
+  const actor = kind === 'direct part' ? {
+    ...originalActor, expressions: [], defaultExpressionId: undefined,
+    parts: originalActor.parts.map(part => ({ ...part, visualSource: { kind: 'image' as const, assetId: image.id,
+      imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } } })),
+  } : originalActor;
+  let project = ProjectSchema.parse({ ...source.sourceProject, characters: [actor] });
+  const unused = project.assets.find(asset => asset.id === source.bgAssetId)!;
+  project = recordPartSourceEvidence(project, unused.id, unused.sha256!, {
+    use: 'external-distribution', decision: 'restricted', basis: '此闲置原图仅供原工程。',
+  });
+  project = recordPartSourceEvidence(project, image.id, image.sha256, {
+    use: 'adaptation', decision: 'restricted', basis: '禁止重绘，不代表禁止原图转交。',
+  });
+  await projects.save(source.sourceRoot, project);
+  const input = { libraryDirectory, sourceProjectRoot: source.sourceRoot, characterId: source.characterId };
+  // Unknown for distribution (including old projects without a declaration)
+  // does not block the existing path or inherit another use's decision.
+  const previous = await library.publishCharacter(input);
+  const packages = path.join(libraryDirectory, '.panda-resources', 'versions');
+  const priorPackages = await readdir(packages);
+  expect(priorPackages).toEqual([`${previous.version.id}.pandastage`]);
+
+  const restricted = recordPartSourceEvidence(project, image.id, image.sha256, {
+    use: 'external-distribution', decision: 'restricted', basis: '拟议角色版本不得转交这张原图。',
+    conditions: '仅限原工程。',
+  });
+  await projects.save(source.sourceRoot, restricted);
+  await expect(library.publishCharacter({ ...input, pendingReview: true })).rejects.toThrow('当前版本已注明限制转交');
+  await expect(library.publishCharacter(input)).rejects.toThrow('当前版本已注明限制转交');
+  expect(await readdir(packages)).toEqual(priorPackages);
+  expect((await library.list(libraryDirectory))[0]?.versions).toEqual([previous.version]);
+
+  const allowed = recordPartSourceEvidence(restricted, image.id, image.sha256, {
+    use: 'external-distribution', decision: 'allowed', basis: '原图许可已明确允许在本地角色资源库复用。',
+  });
+  await projects.save(source.sourceRoot, allowed);
+  const pending = await library.publishCharacter({ ...input, pendingReview: true });
+  const released = await library.resolveVersion(libraryDirectory, pending.entry.id, pending.version.id);
+  const snapshot = (await projects.openReadOnly(released.projectRoot)).project;
+  expect(pending.version).toMatchObject({ review: 'pending', previousVersionId: previous.version.id });
+  expect(snapshot.assets.some(asset => asset.id === image.id)).toBe(true);
+  expect(snapshot.assets.some(asset => asset.id === unused.id)).toBe(false);
+  expect(snapshot.partSourceEvidence).toBeUndefined();
+  expect((await projects.openReadOnly(source.sourceRoot)).project.partSourceEvidence).toEqual(allowed.partSourceEvidence);
+});
+
 it('keeps a pending native character version out of default production until explicit review, without updating old installations', async () => {
   const { automaticLibraryVersion } = await import('../../src/shared/resource-library-api');
   const directory = await makeTempDir('panda-character-review-');

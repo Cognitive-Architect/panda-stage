@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
 import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
 import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
+import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
@@ -171,6 +172,8 @@ export class LocalResourceLibraryService {
           review: 'pending', ...(previous && { previousVersionId: previous.id }),
         }) });
       const snapshot = packLibraryResource(project, input.resource, version.id, version.publishedAt);
+      // Check the actual portable dependencies, including nested Graphic art, before any bytes are copied.
+      assertLibraryImageTransfer(project, snapshot.assets);
       let entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,
         name: requested?.name ?? snapshot.name, category: input.category ?? requested?.category ?? (input.resource.kind === 'character' ? '角色' : ''),
         tags: input.tags ?? requested?.tags ?? [], favorite: requested?.favorite ?? false,
