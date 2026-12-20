@@ -7,6 +7,8 @@ import {
 } from '../models';
 import { DialogueService } from './DialogueService';
 import { ShotService } from './ShotService';
+import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
+import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
 import { integerFrameSpanMs, snapToFrame } from '../timeline/frame-grid';
 
 /**
@@ -159,6 +161,8 @@ export interface DialogueAudioMatchRequest {
   readonly sourceStartMs?: number;
   /** Optional explicit source end in ms (defaults to asset.durationMs). */
   readonly sourceEndMs?: number;
+  /** An authoritative episode time table may round the recording tail up by one millisecond. */
+  readonly allowOneMsSourceTailTrim?: boolean;
 }
 
 export interface DialogueAudioMatchRow {
@@ -176,6 +180,7 @@ export interface DialogueAudioMatchRow {
   readonly sourceStartMs: number | null;
   readonly sourceEndMs: number | null;
   readonly durationMs: number | null;
+  readonly sourceTailTrimmedMs?: 1;
   readonly matchSource: DialogueAudioMatchSource;
   readonly issue: DialogueAudioMatchIssueCode | null;
   readonly issueMessage: string | null;
@@ -204,6 +209,8 @@ export interface DialogueAudioScheduleRowInput {
   readonly speakerLayerId?: string | null;
   readonly existingDialogueId?: string;
   readonly audioAssetId?: string | null;
+  /** Authoritative shot-local start; legacy callers omit this and pack rows. */
+  readonly atMs?: number;
   /** Explicit subtitle duration; the recording retains its own source range. */
   readonly durationMs?: number;
   /** Explicit source start offset in ms (defaults to 0). */
@@ -244,6 +251,7 @@ export type DialogueAudioScheduleBlockerCode =
   | 'INVALID_START_TIME'
   | 'EMPTY_BATCH'
   | 'CHARACTER_NOT_FOUND'
+  | 'SPEAKER_INSTANCE_UNRESOLVED'
   | 'DIALOGUE_NOT_FOUND'
   | 'INVALID_TEXT'
   | 'INVALID_DURATION'
@@ -819,6 +827,7 @@ export function matchDialogueAudioRows(
     let sourceStartMs: number | null = null;
     let sourceEndMs: number | null = null;
     let durationMs: number | null = null;
+    let sourceTailTrimmedMs: 1 | undefined;
 
     if (audioAsset && !issue) {
       const readiness = validateAudioAssetReadiness(audioAsset);
@@ -828,8 +837,9 @@ export function matchDialogueAudioRows(
       } else {
         const assetDurationMs = audioAsset.durationMs!;
         const start = request.sourceStartMs ?? defaultSourceStartMs;
-        const end =
-          request.sourceEndMs ?? defaultSourceEndMs ?? assetDurationMs;
+        const requestedEnd = request.sourceEndMs ?? defaultSourceEndMs ?? assetDurationMs;
+        const trimTail = request.allowOneMsSourceTailTrim === true && request.sourceEndMs === assetDurationMs + 1;
+        const end = trimTail ? assetDurationMs : requestedEnd;
         if (
           !Number.isSafeInteger(start) ||
           !Number.isSafeInteger(end) ||
@@ -843,6 +853,7 @@ export function matchDialogueAudioRows(
           sourceStartMs = start;
           sourceEndMs = end;
           durationMs = end - start;
+          if (trimTail) sourceTailTrimmedMs = 1;
         }
       }
     }
@@ -864,6 +875,7 @@ export function matchDialogueAudioRows(
       sourceStartMs,
       sourceEndMs,
       durationMs,
+      ...(sourceTailTrimmedMs ? { sourceTailTrimmedMs } : {}),
       matchSource,
       issue,
       issueMessage,
@@ -983,6 +995,20 @@ export class AutoSubtitleAudioService {
         !updatedExistingIds.has(dialogue.id),
     );
 
+    // Absolute placement cannot move past an existing voice simply because
+    // its subtitle finishes first. Resolve the live clip(s), not the splice's
+    // archival source range. Legacy packed scheduling keeps its prior rules.
+    const explicitRanges = input.rows.some(row => row.atMs !== undefined) ? (() => {
+      const assets = new Map(project.assets.map(asset => [asset.id, asset]));
+      return shot.dialogues.flatMap(dialogue => {
+        if (updatedExistingIds.has(dialogue.id)) return [];
+        const spans = resolveDialogueVoiceParts(shot, dialogue, id => assets.get(id)).map(
+          ({ startMs, endMs }) => ({ id: dialogue.id, startMs, endMs }),
+        );
+        if (dialogue.endMs > dialogue.startMs) spans.push(dialogue);
+        return spans;
+      });
+    })() : [];
     const plannedRows: PlannedDialogueAudioRow[] = [];
     let cursor =
       Number.isSafeInteger(input.startMs) && input.startMs >= 0
@@ -991,6 +1017,14 @@ export class AutoSubtitleAudioService {
 
     for (const row of input.rows) {
       let valid = true;
+      if (row.atMs !== undefined) {
+        if (!Number.isSafeInteger(row.atMs) || row.atMs < input.startMs || row.atMs >= shot.durationMs) {
+          blockers.push({ code: 'INVALID_START_TIME', message: `第 ${row.sourceLineNumber} 行的绝对排轴位置不在指定镜头内。`,
+            draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber });
+          continue;
+        }
+        cursor = row.atMs;
+      }
       const trimmedText = row.text.trim();
       if (trimmedText.length === 0) {
         blockers.push({
@@ -1037,6 +1071,23 @@ export class AutoSubtitleAudioService {
       const existing = row.existingDialogueId === undefined ? undefined :
         shot.dialogues.find(({ id }) => id === row.existingDialogueId);
       if (!valid) continue;
+      if (row.atMs !== undefined) {
+        const candidates = dialogueSpeakerCandidates(shot, row.speakerType === DIALOGUE_SPEAKER_NARRATOR ? undefined : row.characterId);
+        const target = row.speakerLayerId === undefined && existing?.characterId === row.characterId ? existing?.speakerLayerId : row.speakerLayerId;
+        if ((typeof target === 'string' && !candidates.some(({ id }) => id === target)) ||
+            (target === undefined && candidates.length > 1)) {
+          blockers.push({ code: 'SPEAKER_INSTANCE_UNRESOLVED',
+            message: `第 ${row.sourceLineNumber} 行未定位到唯一说话实例；请选择实例或明确设为画外。`,
+            draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber });
+          continue;
+        }
+      }
+      if (row.atMs !== undefined && existing?.voiceSplice) {
+        blockers.push({ code: 'SOURCE_RANGE_INVALID',
+          message: `第 ${row.sourceLineNumber} 行已有局部换声，请保留现有分段或先在专用换声入口处理。`,
+          draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber, conflictDialogueId: existing.id });
+        continue;
+      }
       let sourceStartMs: number | null = null;
       let sourceEndMs: number | null = null;
       const existingDuration = existing ? existing.endMs - existing.startMs : 0;
@@ -1102,9 +1153,18 @@ export class AutoSubtitleAudioService {
         continue;
       }
 
-      const conflict = existingTimedDialogues.find(
-        (dialogue) => cursor < dialogue.endMs && endMs > dialogue.startMs,
+      const conflict = row.atMs === undefined
+        ? existingTimedDialogues.find(dialogue => cursor < dialogue.endMs && endMs > dialogue.startMs)
+        : explicitRanges.find(range => cursor < range.endMs && occupiedEndMs > range.startMs);
+      const explicitConflict = row.atMs !== undefined && !input.overlap && plannedRows.find(
+        (previous) => cursor < Math.max(previous.audioEndMs ?? 0, previous.endMs) && occupiedEndMs > previous.startMs,
       );
+      if (explicitConflict) {
+        blockers.push({ code: 'DIALOGUE_OVERLAP',
+          message: `第 ${row.sourceLineNumber} 行与第 ${explicitConflict.sourceLineNumber} 行的绝对配音区间重叠，请明确允许抢话或校对时间。`,
+          draftRowId: row.draftRowId, sourceLineNumber: row.sourceLineNumber });
+        continue;
+      }
       if (conflict && !input.overlap) {
         blockers.push({
           code: 'DIALOGUE_OVERLAP',

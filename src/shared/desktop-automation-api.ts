@@ -345,6 +345,7 @@ const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: T
     speakerLayerId: z.uuid().nullable().optional(), existingDialogueId: z.uuid().optional(),
     manualAudioAssetId: z.uuid().nullable().optional(), durationMs: TimeMsSchema.min(1).optional(),
     sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+    episodeRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
   })).min(1).max(100) };
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };

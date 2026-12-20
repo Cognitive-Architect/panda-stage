@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { DialogueService, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -370,4 +371,104 @@ it('schedules numbered recordings and silent drafts in the requested shot with a
   } });
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('places episode voice by exact milliseconds, preserves repeat identity and reports a one-ms source tail', () => {
+  const service = new ShotService();
+  const first = service.setDuration(fixture(), IDS.shot, 9125);
+  const project = service.create(first, { name: 'Second scene', durationMs: 3000 });
+  const target = project.shots.at(-1)!;
+  const command = open(project, target.id);
+  const before = editorProjectStore.getSnapshot()!;
+  const rows = [
+    { ordinal: 3, speakerType: 'narrator', speakerName: 'Narrator', text: 'Same line',
+      episodeRange: { startMs: 9125, endMs: 9625 }, manualAudioAssetId: assetId, sourceStartMs: 0, sourceEndMs: 500 },
+    { ordinal: 8, speakerType: 'narrator', speakerName: 'Narrator', text: 'Same line',
+      episodeRange: { startMs: 10500, endMs: 11001 }, manualAudioAssetId: assetId, sourceStartMs: 1500, sourceEndMs: 2001 },
+  ];
+  const args = { startMs: 9125, rows };
+  expect(command({ name: 'dialogue.schedule.plan', ...args, startMs: 9128 })).toMatchObject({ ok: false });
+  expect(command({ name: 'dialogue.schedule.plan', ...args })).toMatchObject({ ok: true, data: {
+    canApply: true,
+    matches: [{ ordinal: 3, episodeRange: rows[0]!.episodeRange }, { ordinal: 8, sourceStartMs: 1500, sourceEndMs: 2000, sourceTailTrimmedMs: 1 }],
+    plan: { rows: [{ startMs: 0, endMs: 500, audioEndMs: 500 }, { startMs: 1375, endMs: 1876, audioEndMs: 1875 }] },
+  } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(command({ name: 'dialogue.schedule.apply', ...args })).toMatchObject({ ok: true, data: { changed: true } });
+  const after = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  expect(after.shots[0]).toEqual(project.shots[0]);
+  const reloaded = after.shots[1]!;
+  expect(new Set(reloaded.dialogues.map(row => row.id)).size).toBe(2);
+  expect(reloaded.dialogues.map(row => [row.text, row.startMs, row.endMs])).toEqual([
+    ['Same line', 0, 500], ['Same line', 1375, 1876],
+  ]);
+  expect(reloaded.audioClips.map(row => [row.assetId, row.startMs, row.endMs, row.offsetMs])).toEqual([
+    [assetId, 0, 500, 0], [assetId, 1375, 1875, 1500],
+  ]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+
+  expect(command({ name: 'dialogue.schedule.apply', ...args, rows: [rows[0],
+    { ...rows[1], episodeRange: { startMs: 9500, endMs: 10001 } }] })).toMatchObject({ ok: false });
+  expect(command({ name: 'dialogue.schedule.apply', ...args, rows: [
+    { ...rows[0], episodeRange: { startMs: 9124, endMs: 9625 } }] })).toMatchObject({ ok: false });
+  expect(command({ name: 'dialogue.schedule.plan', ...args, rows: [
+    { ...rows[1], episodeRange: { startMs: 10500, endMs: 10990 } }] })).toMatchObject({ ok: true, data: {
+      canApply: false, matches: [{ issue: 'SOURCE_RANGE_CONFLICT' }],
+    } });
+  expect(command({ name: 'dialogue.schedule.plan', ...args, rows: [
+    { ...rows[1], sourceEndMs: 2002 }] })).toMatchObject({ ok: true, data: {
+      canApply: false, matches: [{ issue: 'SOURCE_RANGE_INVALID' }],
+    } });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+
+  const tailProject = new DialogueService().createManyTimed(project, { shotId: target.id, lines: [{
+    speakerType: 'narrator', text: '字幕先结束，配音仍在播', startMs: 0, endMs: 100,
+    durationMode: 'manual', audioAssetId: assetId, offsetMs: 0, audioEndMs: 400,
+  }] }).project;
+  const tailCommand = open(tailProject, target.id);
+  const tailRow = { ...rows[0], episodeRange: { startMs: 9325, endMs: 9525 }, sourceEndMs: 200 };
+  const guarded = { name: 'dialogue.schedule.plan', startMs: 9125, rows: [tailRow] };
+  expect(tailCommand(guarded)).toMatchObject({ ok: true, data: {
+    canApply: false, plan: { blockers: [{ code: 'DIALOGUE_OVERLAP', conflictRangeMs: { startMs: 0, endMs: 400 } }] },
+  } });
+  expect(tailCommand({ ...guarded, overlap: true })).toMatchObject({ ok: true, data: { canApply: true } });
+  const legacyRow = { ordinal: 3, speakerType: 'narrator', speakerName: 'Narrator', text: 'Legacy',
+    manualAudioAssetId: assetId, sourceStartMs: 0, sourceEndMs: 200 };
+  expect(tailCommand({ name: 'dialogue.schedule.plan', startMs: 200, rows: [legacyRow] }))
+    .toMatchObject({ ok: true, data: { canApply: true } });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(tailProject);
+});
+
+it('keeps existing splice parts and identifies their audio tail on the episode clock', () => {
+  const service = new ShotService();
+  const first = service.setDuration(fixture(), IDS.shot, 9125);
+  const project = service.create(first, { name: 'Second scene', durationMs: 3000 });
+  const target = project.shots.at(-1)!;
+  const asset = project.assets.find(item => item.id === assetId)!;
+  Object.assign(asset, { sha256: 'a'.repeat(64) });
+  const created = new DialogueService().createManyTimed(project, { shotId: target.id, lines: [{
+    speakerType: 'narrator', text: 'Manual caption', startMs: 0, endMs: 100, durationMode: 'manual',
+    audioAssetId: assetId, offsetMs: 0, audioEndMs: 500,
+  }] });
+  const dialogueId = created.dialogueIds[0]!;
+  const spliced = applyDialogueVoiceSplice(created.project, {
+    shotId: target.id, dialogueId, label: '补录', selected: { startMs: 150, endMs: 200 },
+    replacement: { assetId, startMs: 1000, endMs: 1050 },
+  }, 'fixed');
+  const command = open(spliced, target.id);
+  const row = { ordinal: 1, speakerType: 'narrator', speakerName: 'Narrator', text: 'New',
+    manualAudioAssetId: assetId, sourceStartMs: 0, sourceEndMs: 50,
+    episodeRange: { startMs: 9425, endMs: 9475 } };
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 9125, rows: [row] })).toMatchObject({ ok: true, data: {
+    canApply: false, plan: { blockers: [{ code: 'DIALOGUE_OVERLAP', conflictDialogueId: dialogueId,
+      conflictRangeMs: { startMs: 200, endMs: 500 } }] },
+  } });
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 9125, rows: [{ ...row, existingDialogueId: dialogueId }] }))
+    .toMatchObject({ ok: true, data: { canApply: false, plan: { blockers: [{ code: 'SOURCE_RANGE_INVALID' }] } } });
+  expect(command({ name: 'dialogue.schedule.apply', startMs: 9125, rows: [{ ...row, existingDialogueId: dialogueId }] }))
+    .toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(spliced);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });
