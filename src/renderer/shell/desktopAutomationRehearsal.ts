@@ -70,6 +70,7 @@ type SequencePlan = {
   runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
   failure?: { step: number; operation: string; message: string };
   retained?: RetainedRehearsalSequence;
+  failureRetention?: 'pending' | 'retained' | 'unavailable';
   reusedPrefix?: number;
   candidateId?: string;
   inputCost: number;
@@ -97,6 +98,7 @@ type Editor = {
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
   retainedSequence?: RetainedRehearsalSequence;
+  retainFailedSequence?: (setId: string, revision: number) => Promise<boolean>;
   stagedPrefix?: { proof: NonNullable<RetainedRehearsalSequence['checkpoint']>; completed: number; receiptId: string; priorPlan: RetainedRehearsalSequence['plan'] };
   prepareConfirmation?: true;
   confirmationId?: string;
@@ -502,9 +504,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   function sequenceProgress(set: Set) {
     const sequence = set.sequence!;
     const candidate = sequence.status === 'ready' && sequence.candidateId && set.candidates.get(sequence.candidateId);
-    return { status: sequence.status, setId: set.id, revision: set.revision,
+    const retaining = sequence.failureRetention === 'pending';
+    // Do not announce a terminal failure that can still disappear on closing.
+    return { status: retaining ? 'running' : sequence.status, setId: set.id, revision: set.revision,
       completed: sequence.completed, remaining: sequence.total - sequence.completed, total: sequence.total,
-      ...(sequence.failure && { failure: sequence.failure }),
+      ...(retaining ? { retainingFailure: true } : sequence.failure && {
+        failure: sequence.failure, ...(sequence.failureRetention && { failureRetention: sequence.failureRetention }),
+      }),
       ...(sequence.reusedPrefix && { reusedPrefix: sequence.reusedPrefix, readOnly: true }),
       ...(candidate && { candidate: summary(candidate, set.base) }) };
   }
@@ -976,6 +982,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           sequence.retained = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline, plan: action,
             completed: sequence.completed, failure: sequence.failure, ...(proof && { checkpoint: proof }) };
           sequence.status = 'failed';
+          const retain = editor.retainFailedSequence;
+          if (retain) {
+            sequence.failureRetention = 'pending';
+            // The same Main route validates scope and persists the existing
+            // receipt; an explicit retry deduplicates against these bytes.
+            void Promise.resolve().then(() => retain(set.id, revision)).then(
+              stored => { sequence.failureRetention = stored ? 'retained' : 'unavailable'; },
+              () => { sequence.failureRetention = 'unavailable'; });
+          }
         }
       } };
       sets.set(set.id, set);

@@ -152,7 +152,8 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
     userData: dir, appVersion: 'stream-test', exportJobs,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
-  return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
+  const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
+  return { stop, file: path.join(dir, filename), rehearsal, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
@@ -694,7 +695,9 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     };
     return result;
   });
-  const client = startClient(wire.file);
+  let client = startClient(wire.file);
+  vi.stubGlobal('window', { pandaStage: { desktopAutomation: { rehearsal: wire.rehearsal } } });
+  const approvedProject = await readFile(path.join(root, 'project.json'));
   const send = async (action: object) => (await client.send({ name: 'rehearsal', action }, true)).result;
   const bind = async () => expect((await client.send({ name: 'bind', projectId: project.id,
     instanceId: editorProjectStore.getProjectInstanceId()! })).result.ok).toBe(true);
@@ -710,20 +713,23 @@ it('recalls retained failed sequences across editor reopen, only from the origin
       kind: 'start-sequence', planId, goal: '连续试排', shotIds: [IDS.shot],
       variant: { label: '位移', operations }, ...(expectedBaseline && { expectedBaseline }),
     });
-    const retain = async (setId: string, completed: number) => {
-      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId }))
-        .toMatchObject({ ok: true, data: { status: 'failed', completed, failure: { step: completed + 1 } } }));
-      expect(await send({ kind: 'sequence-retain', setId }))
-        .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: false } });
-      expect(await send({ kind: 'sequence-retain', setId }))
-        .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: true } });
-    };
+    const failedAndRetained = (setId: string, completed: number) =>
+      vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId }))
+        .toMatchObject({ ok: true, data: { status: 'failed', completed, failure: { step: completed + 1 },
+          failureRetention: 'retained' } }));
     expect(await start(firstId, [missing])).toMatchObject({ ok: true });
-    await retain(firstId, 0);
+    await failedAndRetained(firstId, 0);
     expect(await start(lastId, [...steps, missing])).toMatchObject({ ok: true });
-    await retain(lastId, 48);
+    await failedAndRetained(lastId, 48);
+    // The user did not have to call retain. A later explicit retry must
+    // acknowledge exactly the already-retained receipt, not make a new one.
+    expect(await send({ kind: 'sequence-retain', setId: lastId }))
+      .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: true } });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(approvedProject);
 
+    client.stop();
+    client = startClient(wire.file);
     editorProjectStore.clear();
     editorProjectStore.open(copyRoot, project);
     await bind();
@@ -883,6 +889,7 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     expect(await send({ kind: 'sequence-recall', setId: firstId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
     expect(await start(randomUUID(), [short], baseline)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
   } finally {
+    vi.unstubAllGlobals();
     client.stop();
     wire.stop();
     editorProjectStore.clear();

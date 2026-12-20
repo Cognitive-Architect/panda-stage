@@ -565,6 +565,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const instanceId = editorProjectStore.getProjectInstanceId();
         return snapshot && instanceId !== null ? { ...snapshot, instanceId } : undefined;
       },
+      retainFailedSequence: typeof window !== 'undefined' && window.pandaStage?.desktopAutomation?.rehearsal
+        ? async (setId, expectedRevision) => {
+          const retained = await window.pandaStage.desktopAutomation.rehearsal({
+            name: 'rehearsal', session: command.session, action: { kind: 'sequence-retain', setId, expectedRevision },
+          });
+          return retained.ok && retained.data.status === 'sequence-retained' && retained.data.setId === setId &&
+            retained.data.revision === expectedRevision;
+        } : undefined,
       verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, prepareConfirmation: request.prepareRehearsalConfirmation,
       confirmationId: request.rehearsalConfirmationId, voiceLevelVerified, mainRepairBudget: request.mainRepairBudget,
       edit: (project, operation) => {
