@@ -1651,10 +1651,11 @@ export class ExportService {
       let visualReuse = createVisualReuse();
       let checkpointPath = this.renderer.visualCacheIdentity;
       let checkpointStatus = 'inactive';
-      // A short explicitly scoped idle shot is cheaper to resume from the
-      // existing bounded frame journal than from unfinished GOP staging.
-      // Leave longer, project-wide and formal encoder routes unchanged.
-      const idleFrameResume = idle && exportScope?.kind === 'shot' && record.totalFrames <= settings.fps * 2;
+      // Keep the existing short-shot policy. For longer explicit shots, let
+      // the independent encoder try first; only its compatible fallback may
+      // journal the same bounded two-second prefix.
+      const idleShotPrefix = idle && exportScope?.kind === 'shot' ? settings.fps * 2 : 0;
+      let idleFrameResume = record.totalFrames <= idleShotPrefix ? record.totalFrames : 0;
       const openCheckpoint = () => {
         checkpointPath = this.renderer.visualCacheIdentity;
         if (input.candidate.stageSize || !this.visualIntermediate?.active || videoSupply || this.renderer.directTargetOutput ||
@@ -1667,7 +1668,7 @@ export class ExportService {
         return openExportFrameCheckpoint(this.visualIntermediate.checkpointDirectory,
           JSON.stringify([this.visualIntermediate.rendererIdentity, checkpointPath]),
           input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear,
-          reason => { checkpointStatus = reason; }, this.visualIntermediate.subtitleEnvironment, idleFrameResume);
+          reason => { checkpointStatus = reason; }, this.visualIntermediate.subtitleEnvironment, idleFrameResume > 0);
       };
       let checkpoint = await openCheckpoint();
       let renderPathStable = true;
@@ -1905,6 +1906,10 @@ export class ExportService {
             record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '独立片段输出不可用，已用同一冻结工程按原方式导出。'];
           }
         }
+      }
+      if (!restoredVideo && !segmented && !idleFrameResume && idleShotPrefix && checkpoint?.trackOnly && !h264Encoder) {
+        idleFrameResume = idleShotPrefix;
+        checkpoint = await openCheckpoint();
       }
       if (!restoredVideo && !segmented && (useRawVideo || (exportScope && !gif && adapter.encodePngStream))) {
         const inlet = new PassThrough({ highWaterMark: 64 * 1024 });
@@ -2457,7 +2462,7 @@ export class ExportService {
       visualReuse?: ReturnType<typeof prepareFrozenVisualReuse>;
       checkpoint?: () => ExportFrameCheckpoint | undefined;
       trace?: boolean;
-      idleFrameResume?: boolean;
+      idleFrameResume?: number;
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -2479,10 +2484,11 @@ export class ExportService {
     let totalBytes = 0;
     let reusedVisualFrames = 0;
     let resumedFrames = 0;
-    const retained = schedule?.idleFrameResume ? new Set<number>() : undefined;
+    const idleJournalFrames = schedule?.idleFrameResume ?? 0;
+    const retained = idleJournalFrames ? new Set<number>() : undefined;
     active.idleRetainedFrames = retained ? 0 : undefined;
     const prior = retained && schedule?.checkpoint?.();
-    active.idleResume = prior ? { identity: prior.attemptIdentity, limit: prior.storedPrefix(totalFrames) } : undefined;
+    active.idleResume = prior ? { identity: prior.attemptIdentity, limit: prior.storedPrefix(idleJournalFrames) } : undefined;
     let previousStill: { key: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
@@ -2609,7 +2615,8 @@ export class ExportService {
           this.throwIfCancelled(active);
           if (heldKey !== schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) heldBytes = undefined;
         }
-        const frameCheckpoint = !heldBytes || retained ? schedule?.checkpoint?.() : undefined;
+        const canJournal = !retained || frame.frameIndex < idleJournalFrames;
+        const frameCheckpoint = canJournal && (!heldBytes || retained) ? schedule?.checkpoint?.() : undefined;
         let checkpointBytes = frameCheckpoint ? await frameCheckpoint.read(frame.frameIndex) : undefined;
         if (checkpointBytes && frameCheckpoint !== schedule?.checkpoint?.()) checkpointBytes = undefined;
         if (checkpointBytes && !schedule?.rgbaAttemptId && config.width !== undefined && config.height !== undefined) {
