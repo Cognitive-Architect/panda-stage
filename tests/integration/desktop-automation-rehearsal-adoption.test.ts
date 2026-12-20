@@ -36,6 +36,10 @@ it('checks without history or retention, and never accepts missing required live
   const first = source.shots[0]!, secondId = randomUUID();
   const [voiceId, sfxId, voiceClipId, sfxClipId, lineId] = Array.from({ length: 5 }, () => randomUUID());
   const voice = tone(4000), sfx = tone(-3000);
+  const sequenceId = randomUUID(), voiceOccurrenceId = randomUUID(), otherOccurrenceId = randomUUID();
+  const deferred = [{ kind: 'decoration', shotId: first.id, startMs: 100, endMs: 140,
+    location: { sequenceId, occurrenceId: voiceOccurrenceId },
+    label: '留待补拍的速度线', reason: '不改必要闪躲及同期声，先交粗剪' }];
   const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
   const native = { ...first, backgroundLayerId: null, layers: [], dialogues: [], audioClips: [] };
   const sound = (id: string, name: string, bytes: Uint8Array) => ({
@@ -44,6 +48,11 @@ it('checks without history or retention, and never accepts missing required live
   });
   const project = ProjectSchema.parse({ ...source, id: created.project.id, characters: [], voiceProfiles: [],
     assets: [sound(voiceId!, 'voice', voice), sound(sfxId!, 'crow', sfx)],
+    editorialSequences: [{ id: sequenceId, name: '正式剪法', occurrences: [
+      { id: voiceOccurrenceId, shotId: first.id, sourceInMs: 0, sourceOutMs: 300 },
+      { id: otherOccurrenceId, shotId: secondId, sourceInMs: 0, sourceOutMs: 300 },
+    ] }],
+    activeEditorialSequenceId: sequenceId,
     shots: [
       { ...native, name: '出脚', dialogues: [{ id: lineId, speakerType: 'narrator', text: '看招', startMs: 100, endMs: 200,
         audioClipId: voiceClipId, subtitleStyleId: first.defaultSubtitleStyleId }],
@@ -94,14 +103,18 @@ it('checks without history or retention, and never accepts missing required live
     const candidateId = staged.candidates[0].id;
     const required = [{ kind: 'dialogue', shotId: first.id, id: lineId }, { kind: 'sound', shotId: secondId, id: sfxClipId }];
     const confirm = { kind: 'confirm', setId: staged.setId, candidateId, expectedRevision: revision };
-    const dry = await rehearsal({ ...confirm, adoption: { mode: 'check', required } });
+    const dry = await rehearsal({ ...confirm, adoption: { mode: 'check', required, deferred } });
     expect(dry).toMatchObject({ status: 'adoption-checked', changed: false, wouldChange: true,
-      requirements: [{ required: required[0], startMs: 100, endMs: 200 }, { required: required[1], startMs: 200, endMs: 300 }] });
+      requirements: [{ required: required[0], startMs: 100, endMs: 200 }, { required: required[1], startMs: 200, endMs: 300 }],
+      deferredRehearsalBeats: deferred });
+    const wrongNote = { ...deferred[0]!, location: { sequenceId, occurrenceId: otherOccurrenceId } };
+    expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required, deferred: [wrongNote] } }))
+      .toMatchObject({ status: 'adoption-blocked', invalidDeferredBeat: wrongNote });
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(await readFile(document)).toEqual(original);
     await expect(readdir(path.join(directory, 'rehearsal-drafts'))).rejects.toMatchObject({ code: 'ENOENT' });
     const missingAct = { kind: 'action', shotId: secondId, id: randomUUID() };
-    expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required: [...required, missingAct] } }))
+    expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required: [...required, missingAct], deferred } }))
       .toMatchObject({ status: 'adoption-blocked', requirements: expect.arrayContaining([expect.objectContaining({
         required: missingAct, error: expect.stringContaining('必要动作'),
       })]) });
@@ -109,7 +122,7 @@ it('checks without history or retention, and never accepts missing required live
     const retained = await rehearsal({ kind: 'retain', setId: staged.setId, candidateId, expectedRevision: revision });
     expect(retained).toMatchObject({ status: 'retained', pinnedAudioCount: 2 });
     await writeFile(sfxFile, tone(777));
-    const produced = { ...confirm, acceptPartialMedia: true, adoption: { mode: 'produce', required } };
+    const produced = { ...confirm, acceptPartialMedia: true, adoption: { mode: 'produce', required, deferred } };
     expect(await rehearsal(produced)).toMatchObject({ status: 'adoption-blocked',
       requirements: [{ required: required[0] }, { required: required[1], error: expect.stringContaining('当前版本') }] });
     expect(editorProjectStore.getSnapshot()).toBe(before);
@@ -147,7 +160,10 @@ it('checks without history or retention, and never accepts missing required live
     const gui = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
     const adopted = await gui({ sender, senderFrame }, { name: 'rehearsal', session, action: produced });
     expect(adopted).toMatchObject({ ok: true, data: { status: 'confirmed', changed: true, revision: revision + 1,
-      directorReviewStatus: 'recorded' } });
+      directorReviewStatus: 'recorded', deferredRehearsalBeats: deferred } });
+    const detail = (await run('director.review', { session, expectedRevision: revision + 1,
+      action: { kind: 'detail', reviewId: adopted.data.directorReviewId } })).data;
+    expect(detail.receipt.deferredRehearsalBeats).toEqual(deferred);
     const names = () => editorProjectStore.getSnapshot()?.project.shots.map(shot => shot.name);
     expect(names()).toEqual(['前镜修订', '后镜修订']);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);

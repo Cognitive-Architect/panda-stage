@@ -52,8 +52,22 @@ export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
   }
   return cursor >= row.endMs;
 })).min(1).max(8);
+// Explicit editorial notes only: none can satisfy or override a required cue.
+export const RehearsalDeferredBeatSchema = z.strictObject({
+  kind: z.enum(['decoration', 'secondary-sound']),
+  shotId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema,
+  location: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional(),
+  label: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(240),
+}).refine(beat => beat.endMs > beat.startMs);
+export const RehearsalDeferredBeatsSchema = z.array(RehearsalDeferredBeatSchema).min(1).max(8).refine(rows =>
+  new Set(rows.map(({ kind, shotId, startMs, endMs, location, label }) =>
+    JSON.stringify([kind, shotId, startMs, endMs, location?.sequenceId, location?.occurrenceId, label]))).size === rows.length,
+  'Deferred beats must identify distinct positions.');
+export type RehearsalDeferredBeat = z.infer<typeof RehearsalDeferredBeatSchema>;
 const RehearsalAdoptionSchema = z.strictObject({
   mode: z.enum(['check', 'produce']),
+  deferred: RehearsalDeferredBeatsSchema.optional(),
   required: z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
     new Set(rows.map(row => [row.kind, row.shotId, row.id].join('/'))).size === rows.length),
 });

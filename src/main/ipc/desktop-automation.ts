@@ -2876,7 +2876,8 @@ export async function startDesktopAutomation(options: {
               if (requirements.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked',
                 candidateId, revision: beforeRevision, requirements, message: '必要录音尚未就绪；正式工程未改动。' } };
               const data = { status: adoption.mode === 'check' ? 'adoption-checked' : 'confirmed',
-                candidateId, revision: beforeRevision, requirements, changed: false, wouldChange: prepared.data.wouldChange === true };
+                candidateId, revision: beforeRevision, requirements, changed: false, wouldChange: prepared.data.wouldChange === true,
+                ...(adoption.deferred && { deferredRehearsalBeats: adoption.deferred }) };
               return { ok: true, data: adoption.mode === 'produce' ? addObservation(data) : data };
             }
             if (adoption && prepared.data.status === 'confirmed') return failure('COMMAND_FAILED', '必要内容未得到验证。');
@@ -2952,12 +2953,14 @@ export async function startDesktopAutomation(options: {
               data.retainedDraftId = draft.data.id;
               Object.assign(data, coverage);
               if (requirements) data.requirements = requirements;
+              if (adoption?.deferred) data.deferredRehearsalBeats = adoption.deferred;
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&
-                  JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
+                  JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions) &&
+                  JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(adoption?.deferred)) {
                 try {
                   const withCapture = DirectorReceiptSchema.parse({ ...verified.data, confirmedRehearsal: {
                     setId, candidateId, candidateVersion: stored.source.candidateVersion,

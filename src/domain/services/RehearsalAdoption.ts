@@ -1,6 +1,7 @@
 import type { Project } from '../models/project';
 import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
-import type { RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
+import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import type { RehearsalDeferredBeat, RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
 
 /** Check explicit creative requirements, not inferred script intent or a visual quality judgement. */
 export function rehearsalRequiredCues(project: Project, shotIds: readonly string[], required: readonly RehearsalRequiredCue[]) {
@@ -53,5 +54,20 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
       return { required: item, error: '必要录音没有覆盖所选表演时段。' } as const;
     }
     return { required: item, startMs, endMs, audio: { id: asset.id, sha256: asset.sha256 } };
+  });
+}
+
+
+/** Confirm the authored note addresses the current rehearsal scope. It supplies no media proof. */
+export function invalidRehearsalDeferredBeat(project: Project, shotIds: readonly string[], beats: readonly RehearsalDeferredBeat[]) {
+  return beats.find(({ shotId, startMs, endMs, location }) => {
+    const shot = shotIds.includes(shotId) && project.shots.find(row => row.id === shotId);
+    if (!shot || endMs > shot.durationMs) return true;
+    if (!location) return false;
+    if (!editorialSequence(project, location.sequenceId)) return true;
+    const view = editorialView(project, location.sequenceId);
+    const span = editorialClock(view).spans.find(row => row.occurrence?.id === location.occurrenceId);
+    return !span || span.occurrence?.exchange?.gap || span.shot.id !== shotId ||
+      startMs < span.sourceInMs || endMs > span.sourceOutMs;
   });
 }

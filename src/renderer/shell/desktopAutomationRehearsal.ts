@@ -1,7 +1,7 @@
 import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
-import { rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
+import { invalidRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
@@ -2054,6 +2054,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const requirements = action.adoption && rehearsalRequiredCues(rebased.project, set.shotIds, action.adoption.required);
         if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
           revision: editor.current.revision, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
+        const deferred = action.adoption?.deferred;
+        const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
+        if (invalidNote) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+          invalidDeferredBeat: invalidNote, message: '待补的位置不属于此候选的有效镜头／出镜；正式工程未改动。' });
         if (action.adoption?.mode === 'check' || action.adoption && editor.prepareConfirmation && rebased.project === current) {
           return result({ status: 'adoption-check-ready', candidateId: candidate.id,
             revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: requirements });
@@ -2073,6 +2077,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const preparedReceipt = title && rebased.project !== current
           ? prepareDirectorReview(current, rebased.project, set.shotIds, title, set.scopeOptions) : undefined;
         const directorReceipt = preparedReceipt && recordDirectorSourceSelections({ ...preparedReceipt,
+          ...(deferred && { deferredRehearsalBeats: deferred }),
           ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
           changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
             // A direct adoption has a known source too, but only promote actual,

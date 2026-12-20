@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { animationTargetIdentity } from '../domain/models/animationCore';
 import type { RehearsalSelector } from '../domain/models/shotTake';
-import { RehearsalChangeSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
+import { RehearsalChangeSchema, RehearsalDeferredBeatsSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
 
 export const MAX_DIRECTOR_RECEIPT_BYTES = 256 * 1024;
 const DirectorSelectionSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive(), selectionId: z.uuid().optional() });
@@ -38,6 +38,7 @@ export const DirectorReceiptSchema = z.strictObject({
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
   confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
+  deferredRehearsalBeats: RehearsalDeferredBeatsSchema.optional(),
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   sourceSelectionIds: z.array(z.uuid().nullable()).min(1).max(512).optional(),
@@ -49,7 +50,9 @@ export const DirectorReceiptSchema = z.strictObject({
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
 }).refine(receipt => !receipt.confirmedRehearsal || (receipt.capture && !receipt.revisionOf),
-  'The original confirmation needs its editor commit proof.').refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
+  'The original confirmation needs its editor commit proof.').refine(receipt => !receipt.deferredRehearsalBeats ||
+    (!receipt.revisionOf && receipt.deferredRehearsalBeats.every(beat => receipt.shotIds.includes(beat.shotId))),
+  'Deferred notes only describe the original rehearsal scope.').refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
   'Source selection IDs must match the recorded changes.').refine(receipt => receipt.artworkVersions?.every(version =>
     receipt.shotIds.includes(version.shotId) && receipt.changes.some(({ path: [, owner] }) =>
       owner && 'id' in owner && owner.id === version.shotId)) ?? true,
