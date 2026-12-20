@@ -562,6 +562,44 @@ it('explicitly keeps a native Project draft across a server restart without expo
       expect.objectContaining({ label: '片段 A', selectionId: expect.any(String) }),
       expect.objectContaining({ label: '片段 B', selectionId: expect.any(String) }),
     ]));
+
+    // No pre-retention: the Director's saved change conflicts first. The
+    // original comparison still survives a desktop and Project reopen.
+    const oldShot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    const unretained = await submit({ kind: 'start', goal: '保存冲突前的候选', shotIds: [shotId], variants: [
+      { label: '冲突候选', operations: [{ name: 'shot.rename', shotId, title: '冲突前原候选' }] },
+    ] });
+    const original = { setId: unretained.setId, candidateId: unretained.candidates[0].id };
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => shot.id === shotId
+      ? { ...shot, name: '后来手修' } : shot) }), '手修镜头');
+    const manuallyEdited = editorProjectStore.getSnapshot()!;
+    await projects.save(root, manuallyEdited.project);
+    const protectedBytes = await readFile(documentFile);
+    const undo = editorProjectStore.history.getSnapshot().undoCount;
+    expect(await submit({ kind: 'confirm', ...original })).toMatchObject({ status: 'conflict' });
+    const conflictDraftId = randomUUID();
+    expect(await byWorkbench({ kind: 'retain', ...original, draftId: conflictDraftId })).toMatchObject({
+      ok: true, data: { status: 'retained', draftId: conflictDraftId, historicalConflict: true, fullScopedBaseline: true },
+    });
+    expect(await submit({ kind: 'retain', ...original, draftId: conflictDraftId }))
+      .toMatchObject({ status: 'retained', reused: true });
+    expect(editorProjectStore.getSnapshot()).toBe(manuallyEdited);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undo);
+    const archive = JSON.parse(await readFile(path.join(draftsDirectory, draftScope!, conflictDraftId + '.json'), 'utf8'));
+    expect(archive.baselineShots[0]).toEqual(oldShot);
+    close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const conflict = await submit({ kind: 'resume', draftId: conflictDraftId });
+    expect(conflict).toMatchObject({ status: 'resumed', historicalConflict: true, candidate: { historicalOnly: true, changed: 1 } });
+    const resumedConflict = { setId: conflict.setId, candidateId: conflict.candidate.id };
+    expect(await byWorkbench({ kind: 'preview', ...resumedConflict, shotId })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots.find(shot => shot.id === shotId)).toEqual({ ...oldShot, name: '冲突前原候选' });
+    await expect(submit({ kind: 'confirm', ...resumedConflict })).rejects.toMatchObject({ stdout: expect.stringContaining('只用于比较') });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('后来手修');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(documentFile)).toEqual(protectedBytes);
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });

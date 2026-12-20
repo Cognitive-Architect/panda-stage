@@ -145,6 +145,7 @@ export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
+  historicalConflict: z.literal(true).optional(),
   adoptionGate: z.strictObject({ proof: RehearsalAdoptionProofSchema, deferred: RehearsalDeferredBeatsSchema.optional() }).optional(),
   liveComicCue: z.literal(true).optional(),
   repairReadOnly: z.literal(true).optional(),
@@ -188,6 +189,7 @@ export const RehearsalDraftSchema = z.strictObject({
 ).refine(draft => !draft.baselineShots ||
   (new Set(draft.baselineShots.map(shot => shot.id)).size === draft.shotIds.length &&
     draft.baselineShots.every(shot => draft.shotIds.includes(shot.id))), 'Retained baseline Shots must match the declared scope.'
+).refine(draft => !draft.historicalConflict || Boolean(draft.baselineShots), 'A read-only conflict draft must retain its original Shots.'
 ).refine(draft => !draft.imageLayerSources?.some(source =>
   !draft.shotIds.includes(source.shotId) || !draft.images?.some(image => image.id === source.assetId)),
 'Retained layer sources must reference the scoped image manifest.');
@@ -203,6 +205,7 @@ export function retainedRehearsalCoverage(draft: RehearsalDraft) {
     unfrozenMedia: draft.unfrozenMedia ?? [],
     unfrozenMediaCount: draft.unfrozenMediaCount ?? 0,
     fullScopedBaseline: Boolean(draft.baselineShots),
+    ...(draft.historicalConflict ? { historicalConflict: true } : {}),
   };
 }
 

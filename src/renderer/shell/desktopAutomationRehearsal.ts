@@ -1142,7 +1142,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (projection.conflicts.length) return result({ status: 'conflict', conflicts: projection.conflicts,
           reason: 'historical-context-unavailable', revision: editor.current.revision });
         presentation = projection.project;
-        base = !rebased.conflicts.length && rebased.project === editor.current.project ? presentation : historical;
+        base = !draft.historicalConflict && !rebased.conflicts.length && rebased.project === editor.current.project
+          ? presentation : historical;
       } else {
         if (rebased.conflicts.length) {
           return result({ status: 'conflict', conflicts: rebased.conflicts, revision: editor.current.revision });
@@ -1186,7 +1187,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       candidate.version = draft.source.candidateVersion + 1;
       if (draft.repairReadOnly) set.repairReadOnly = true;
       sets.set(set.id, set);
-      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision, candidate: summary(candidate, set.base),
+      return result({ status: 'resumed', draftId: draft.id, setId: set.id, revision: set.revision,
+        candidate: { ...summary(candidate, set.base), ...(draft.historicalConflict ? { historicalOnly: true } : {}) },
         ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
@@ -1417,6 +1419,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     } else if (action.kind === 'intent-note' || action.kind === 'intent-reveal') {
       return { ok: false, code: 'INVALID_REQUEST', message: '这不是导演意图排练组。' };
     }
+    if (set.retainedOrigin?.historicalConflict && !['compare', 'preview', 'retain', 'release'].includes(action.kind))
+      return { ok: false, code: 'INVALID_REQUEST', message: '这份冲突留存只用于比较。请从当前工程重新试演后再采纳。' };
     if (set.castingOnly && action.kind !== 'compare' && action.kind !== 'observe' && action.kind !== 'preview' && action.kind !== 'release')
       return { ok: false, code: 'INVALID_REQUEST', message: '试镜只读；通过正式换角工作流再采用。' };
     if (set.castingOnly && set.revision !== editor.current.revision && action.kind !== 'release')
@@ -1487,7 +1491,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       return { historicalAudioIds, liveAudioIds, historicalAudioUnavailable };
     }
-    const retainedDraft = (candidate: Candidate, changes: RehearsalChange[], draftId: string, beforeConfirmation = false, baseline = editor.current.project) => {
+    const retainedDraft = (candidate: Candidate, changes: RehearsalChange[], draftId: string, beforeConfirmation = false, baseline = editor.current.project,
+      historicalConflict = set.retainedOrigin?.historicalConflict === true) => {
       // Scope the capture to assets actually used in the candidate's Shots,
       // not every library item in the Project.
       const view = projectWithRetainedImages(candidate);
@@ -1526,7 +1531,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         } : {}),
         ...(candidate.adoptionGate ? { adoptionGate: candidate.adoptionGate } : {}),
         ...(candidate.retimeBaseline?.length ? { retimeBaseline: candidate.retimeBaseline } : {}),
-        ...(keepBaseline ? { baselineShots } : {}),
+        ...(keepBaseline ? { baselineShots, ...(historicalConflict ? { historicalConflict: true } : {}) } : {}),
         ...(framingBaseline?.length ? { framingBaseline } : {}),
         ...(images.length ? { images } : {}),
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
@@ -2071,11 +2076,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         const anchored = historical ? { project: candidate.project, conflicts: [] } :
           applyRehearsalChanges(baseline, candidate.changes, { requireSemanticBaseline: true, ...set.scopeOptions });
-        if (anchored.conflicts.length) return result({ status: 'conflict', conflicts: anchored.conflicts, revision: editor.current.revision });
-        const framingReview = set.retainedOrigin ? [] : rehearsalFramingContextConflicts(set.base, current, anchored.project, set.shotIds);
-        if (framingReview.length) return result({ status: 'conflict', reason: 'framing-context-changed',
-          shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
-          message: '同一镜头的表情和机位已有并行变更。保留旧候选用于比较，从当前版本重新试演后再决定是否采纳。' });
+        const framingReview = anchored.conflicts.length || set.retainedOrigin ? []
+          : rehearsalFramingContextConflicts(set.base, current, anchored.project, set.shotIds);
+        if (anchored.conflicts.length || framingReview.length) {
+          // A conflict never rebases into the saved draft. Capture the actual
+          // authored candidate and before-state, not the partially edited live
+          // Project. An archive must not regain confirmation authority.
+          const canArchive = !set.scopeOptions.allowSharedDefinitions && !set.scopeOptions.allowSharedScenes;
+          if (canArchive && candidate.changes.length) {
+            const archived = retainedDraft(candidate, candidate.changes, action.draftId ?? crypto.randomUUID(), false, set.base, true);
+            if (archived.historicalConflict) {
+              return result({ status: 'draft-ready', retainedDraft: archived, revision: editor.current.revision });
+            }
+          }
+          return result({ status: 'conflict', conflicts: anchored.conflicts,
+            reason: framingReview.length ? 'framing-context-changed' : 'historical-context-unavailable',
+            shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
+            message: '当前工程有并行修改，且无法保留完整原镜。正式工程未改动。' });
+        }
         const changes = withSources(rehearsalChanges(baseline, anchored.project, set.shotIds, set.scopeOptions), candidate.changes);
         if (!changes.length) return result({ status: 'nothing-to-retain', revision: editor.current.revision });
         const draft = retainedDraft(candidate, changes, action.draftId ?? crypto.randomUUID(), false, baseline);

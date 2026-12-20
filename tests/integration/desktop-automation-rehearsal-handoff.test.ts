@@ -77,9 +77,10 @@ it.each([false, true])('rechecks stale same-shot framing in either order (camera
     const protectedLive = live();
     const count = editor.history.getSnapshot().undoCount;
     expect(confirm(old)).toMatchObject({ status: 'conflict', reason: 'framing-context-changed', shotIds: [IDS.shot] });
-    expect(rehearsal({ kind: 'retain', ...old, expectedRevision: live().revision })).toMatchObject({
-      status: 'conflict', reason: 'framing-context-changed',
-    });
+    const retainedConflict = rehearsal({ kind: 'retain', ...old, expectedRevision: live().revision });
+    expect(retainedConflict).toMatchObject({ status: 'draft-ready',
+      retainedDraft: { historicalConflict: true, source: { candidateId: old.candidateId }, baselineShots: [{ id: IDS.shot }] } });
+    expect((retainedConflict.retainedDraft as { baselineShots: Project['shots'] }).baselineShots[0]?.camera?.mode).not.toBe('manual');
     expect(live()).toBe(protectedLive);
     expect(editor.history.getSnapshot().undoCount).toBe(count);
     expect(rehearsal({ kind: 'preview', ...old, shotId: IDS.shot })).toMatchObject({ status: 'previewed' });

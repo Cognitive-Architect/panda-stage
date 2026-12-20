@@ -421,7 +421,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     if (data.status !== 'resumed') { setNotice('该版本已在当前工程。'); return; }
     showCandidates(String(data.setId), [data.candidate as Candidate]);
     setRepairReadOnly(data.repairReadOnly === true);
-    if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
+    if (data.historicalConflict === true) setNotice('已打开冲突前的候选，只能比较；请从当前工程重新试演。');
+    else if (Array.isArray(data.rebaseConflicts) && data.rebaseConflicts.length) setNotice('旧版可继续试演；当前工程有后来改动，采纳前须处理冲突。');
     reportCoverage(data);
   });
 
@@ -738,9 +739,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             setRepair({ ...repair, previewed: new Map(repair.previewed).set(candidate.id, { version: candidate.version, revision }) });
           }
         })}>预览</Button>
-        {!candidate.castingOnly && <><Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
+        {!candidate.castingOnly && <><Button variant="secondary" disabled={pending || !validInput || !!repair || repairReadOnly || candidate.historicalOnly} onClick={() => handle(run => derive(run, candidate))}>继续试演</Button>
         <Button variant="secondary" disabled={pending || !candidate.changed} onClick={() => handle(async run => {
-          reportCoverage(await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision }));
+          const retained = await run({ kind: 'retain', setId: setId!, candidateId: candidate.id, expectedRevision: revision });
+          if (retained.historicalConflict === true) setNotice('冲突前的候选已只读留存。正式工程未改动。');
+          reportCoverage(retained);
           await refresh(run);
         })}>留存</Button>
         {candidate.sharedImpact && <span>角色动作库会变化，需确认 {candidate.sharedImpact.affectedShotIds.length} 个镜头的引用范围。</span>}
