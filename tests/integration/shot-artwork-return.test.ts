@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { evaluateShotAtTime, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -16,6 +16,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { appearanceTurnFixture } from '../helpers/appearanceTurnFixture';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { withBones } from '../helpers/boneTreeFixtures';
 import { IDS } from '../unit/domain/testProject';
 
 it('shares one impact and grouped adoption on the workbench/Agent wire, replaying old motion and reopening one Shot withdrawal', async () => {
@@ -257,3 +258,150 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('fits a sleeve and three named hand variants on one existing rig and reverses the chosen fit after reopening', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-try-fit-'));
+  const root = path.join(directory, 'trial.pandastage');
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 2 };
+  let preview: Project | undefined;
+  const sender = { id: 24, mainFrame: senderFrame, isLoadingMainFrame: () => false,
+    send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, (project, _shotId, range) => {
+        if (range !== 'shot') return false;
+        preview = project;
+        return true;
+      });
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    } };
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory,
+    cliFile: 'panda-live.cjs', appVersion: 'test',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const projects = new ProjectService();
+    const native = await projects.create(root, { name: '补件试装夹具' });
+    const { project, shotId, input } = appearanceTurnFixture();
+    const layerId = input.layerId, propId = input.grip.propLayerId, handBoneId = input.grip.handBoneId;
+    const layer = project.shots[0]!.layers.find(row => row.id === layerId)!;
+    if (layer.source.kind !== 'character') throw new Error('Expected a character instance.');
+    const { characterId } = layer.source;
+    const rig = project.characters.find(row => row.id === characterId);
+    if (rig?.mode !== 'adaptive-parts') throw new Error('Expected an adaptive rig.');
+    const hand = rig.bones!.find(row => row.id === handBoneId)!;
+    const sleeveId = rig.parts[1]!.partId, wristPartId = hand.partId!, shoulderId = hand.parentBoneId!;
+    // The test starts with an existing sleeve slot on the original shoulder.
+    // It does not manufacture a replacement rig or add missing topology.
+    const rigged = withBones({ ...project, id: native.project.id }, characterId,
+      rig.bones!.map(bone => bone.id === shoulderId ? { ...bone, partId: sleeveId } : bone));
+    const sibling = new LayerService().createFromAdaptiveCharacter(rigged, shotId, characterId, { x: 360, y: 450 });
+    const siblingId = sibling.layer.id;
+    const source = sibling.project.assets.find(asset => asset.id === IDS.assetChar)!;
+    const variants = ['握持', '摊手', '指人'].map(label => ({ label, id: randomUUID() }));
+    const sleeve = { id: randomUUID() };
+    const partsArt = [...variants, sleeve].map(item => ({ ...source, id: item.id, relativePath: 'assets/' + item.id + '.png' }));
+    const assets = await Promise.all([...sibling.project.assets, ...partsArt].map(async (asset, index) => {
+      if (asset.kind !== 'image') return asset;
+      const bytes = encodeRgbaPng({ width: asset.width, height: asset.height,
+        data: Uint8Array.from({ length: asset.width * asset.height * 4 },
+          (_, i) => i % 4 === 3 ? 255 : (index * 25 + 40) % 255) });
+      const relativePath = 'assets/' + path.basename(asset.relativePath);
+      const target = path.join(root, relativePath);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, bytes);
+      return { ...asset, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    const authored = ProjectSchema.parse({ ...sibling.project, name: '补件试装夹具', assets });
+    await projects.save(root, authored);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const before = editor.getSnapshot()!;
+    const getShot = (current: Project) => current.shots.find(row => row.id === shotId)!;
+    const getLayer = (current: Project, id: string) => getShot(current).layers.find(row => row.id === id)!;
+    const evaluate = (current: Project, id: string, timeMs: number) =>
+      evaluateShotAtTime(getShot(current), timeMs, current).layers.find(row => row.id === id)!;
+    const part = (current: Project, id: string, partId: string, timeMs: number) =>
+      resolveLayerVisualParts(current, getShot(current), evaluate(current, id, timeMs)).parts.find(row =>
+        row.source?.kind === 'adaptive-part' &&
+        row.source.characterPartId === partId);
+    const connection = path.join(directory, (await readdir(directory)).find(file => file.startsWith('desktop-automation-'))!);
+    const run = await desktopAutomationSocket(connection);
+    const send = async (name: string, payload: object) => {
+      const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      return run(name, { session, expectedRevision, ...payload });
+    };
+    const rehearsal = async (action: { kind: string; [key: string]: unknown }, inWorkbench = false) => {
+      const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const body = { session, action: { ...action, ...(action.kind === 'preview' ? {} : { expectedRevision }) } };
+      return inWorkbench
+        ? ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame },
+          { name: 'rehearsal', ...body })
+        : run('rehearsal', body);
+    };
+    const replace = (partId: string, replacementAssetId: string) => ({ name: 'shot.artwork-return', shotId,
+      input: { originalAssetId: IDS.assetChar, replacementAssetId, targets: [{ layerId, partId }] } });
+    const moveShoulder = { name: 'character.bone.keyframe', shotId, layerId, boneId: shoulderId,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 18 } } };
+    await expect(rehearsal({ kind: 'start', shotIds: [shotId], goal: '校验失效的部件映射',
+      variants: [{ label: '错误映射', operations: [replace(randomUUID(), sleeve.id)] }] })).rejects.toThrow();
+    expect(editor.getSnapshot()).toBe(before);
+    const trial = await rehearsal({ kind: 'start', shotIds: [shotId], goal: '同一个实例试装袖口和三种手势',
+      variants: variants.map(({ label, id }) => ({ label, operations: [replace(sleeveId, sleeve.id), replace(wristPartId, id), moveShoulder] })),
+    }, true);
+    expect(trial).toMatchObject({ ok: true, data: { candidates: [{ changed: 0 }, ...variants.map(({ label }) =>
+      ({ label, changed: expect.any(Number) }))] } });
+    const { setId, candidates } = trial.data;
+    for (const [index, item] of variants.entries()) {
+      expect(await rehearsal({ kind: 'preview', setId, candidateId: candidates[index + 1].id, shotId }))
+        .toMatchObject({ ok: true, data: { status: 'previewed' } });
+      if (!preview) throw new Error('Expected a native variant projection.');
+      expect(part(preview, layerId, wristPartId, 0)?.assetId).toBe(item.id);
+      expect(part(preview, layerId, wristPartId, 500)?.assetId).toBe(item.id);
+      expect(part(preview, layerId, sleeveId, 500)?.assetId).toBe(sleeve.id);
+      expect(part(preview, siblingId, wristPartId, 500)).toEqual(part(before.project, siblingId, wristPartId, 500));
+      expect(part(preview, layerId, wristPartId, 500)?.imageTransform).not.toEqual(part(preview, layerId, wristPartId, 0)?.imageTransform);
+      const propBefore = evaluate(preview, propId, 0), propAfter = evaluate(preview, propId, 500);
+      expect(propBefore.parentSpace).toBeDefined();
+      expect(propAfter.parentSpace).toBeDefined();
+      // The attachment moves inherited stage space, not the prop's local x/y.
+      expect(propAfter.parentSpace).not.toEqual(propBefore.parentSpace);
+      expect(preview.characters).toEqual(before.project.characters);
+      expect(editor.getSnapshot()).toBe(before);
+    }
+
+    const selected = assets.find(asset => asset.id === variants[0]!.id)!;
+    const selectedPath = path.join(root, selected.relativePath);
+    const originalBytes = await readFile(selectedPath);
+    const confirm = { kind: 'confirm', setId, candidateId: candidates[1].id };
+    await writeFile(selectedPath, 'stale hand bytes');
+    await expect(rehearsal(confirm)).rejects.toThrow('新画稿缺失');
+    expect(editor.getSnapshot()).toBe(before);
+    await writeFile(selectedPath, originalBytes);
+    const adopted = await rehearsal(confirm);
+    expect(adopted).toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
+    const after = editor.getSnapshot()!.project;
+    expect(getLayer(after, layerId).characterAppearance?.partImages).toMatchObject({
+      [wristPartId]: { assetId: variants[0]!.id }, [sleeveId]: { assetId: sleeve.id },
+    });
+    expect(getLayer(after, siblingId)).toEqual(getLayer(before.project, siblingId));
+    expect(after.characters).toEqual(before.project.characters);
+    await projects.save(root, after);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    expect(await send('layer.edit', { shotId, layerId: siblingId, edit: { kind: 'transform', scope: 'base', mode: 'absolute',
+      transform: { x: 710 } } })).toMatchObject({ ok: true, data: { changed: true } });
+    const undoFit = { kind: 'reverse', reviewId: adopted.data.directorReviewId,
+      groups: [{ shotId, kind: 'content' }], operationId: randomUUID() };
+    expect(await send('director.review', { action: undoFit })).toMatchObject({ ok: true, data: { status: 'reversed', changed: true } });
+    const restored = editor.getSnapshot()!.project;
+    expect(getLayer(restored, siblingId).x).toBe(710);
+    expect(getLayer(restored, layerId)).toEqual(getLayer(before.project, layerId));
+    expect(getLayer(restored, propId)).toEqual(getLayer(before.project, propId));
+    expect(restored.characters).toEqual(before.project.characters);
+  } finally {
+    editor.clear(); stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 45_000);
