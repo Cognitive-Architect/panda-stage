@@ -102,6 +102,7 @@ export class ExportQueue {
         changed = true;
       }
       if (item.state === 'running') {
+        item.hasStarted = true;
         item.state = 'queued';
         item.reason = 'INTERRUPTED';
         changed = true;
@@ -180,7 +181,7 @@ export class ExportQueue {
       const source = master(sourceJobId);
       const previous = target.kind === 'compare' ? master(target.previousJobId) : undefined;
       const { projectId, projectName, revision, dirty } = find(index, sourceJobId)!;
-      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0,
+      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0, hasStarted: false,
         capturedAt: new Date().toISOString(), state: 'queued', format: target.kind,
         work: { master: source, previous, target }, outputPath: outputPath ?? source.identity.canonicalPath };
       index.items.push(entry);
@@ -223,7 +224,7 @@ export class ExportQueue {
         if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
         const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
-          outputPath: outputIntent.targetPath, attempts: 0, state: 'queued' };
+          outputPath: outputIntent.targetPath, attempts: 0, hasStarted: false, state: 'queued' };
         index.items.push(entry);
         return entry;
       });
@@ -275,7 +276,7 @@ export class ExportQueue {
       if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
         item.series.requestFingerprint !== request.series!.requestFingerprint))
         throw new QueueCommandError('JOB_ID_CONFLICT');
-      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0,
+      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}) };
@@ -543,6 +544,7 @@ export class ExportQueue {
         const entry = find(index, id);
         if (!entry || nextQueueItem(index)?.jobId !== id || index.paused) return false;
         entry.state = 'running';
+        entry.hasStarted = true;
         delete entry.reason;
         return true;
       });

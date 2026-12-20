@@ -43,6 +43,7 @@ export const QueueItemSchema = z.strictObject({
     sourceUpdatedAt: z.string().optional(), message: z.string().optional(),
   })).max(32).optional(),
   released: z.boolean().optional(), attempts: z.number().int().nonnegative(), reason: z.string().max(500).optional(),
+  hasStarted: z.boolean().optional(),
   work: ReviewWorkSchema.optional(), sourceJobId: z.uuid().optional(), review: ReviewResultSchema.optional(),
   sourceIdentity: ExportOutputTargetIdentitySchema.optional(), stemMedia: SeriesAudioFileSchema.optional(), media: DeliveryMediaSchema.optional(),
   completedAt: z.string().datetime().optional(), totalFrames: z.number().int().nonnegative().optional(),

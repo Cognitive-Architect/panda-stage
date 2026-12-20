@@ -513,6 +513,19 @@ it('creates five real projects, durably retains an incomplete third, and resumes
         .toMatchObject([{ ...pausedInput, state: 'partial', next: 'inspect-existing', reason: 'progress-reported',
           frames: { completed: 13, total: 72 }, originalFileVerified: false }]);
       expect(unexpectedProbe).not.toHaveBeenCalled();
+      for (const prior of [
+        { state: 'paused' as const, hasStarted: true },
+        { state: 'queued' as const, hasStarted: undefined, reason: 'INTERRUPTED' },
+      ]) {
+        const resumed = new SeriesDeliveryService(projects, { command: async () => ({
+          ...pausedDelivery, ...prior, attempts: 0,
+        }), submitMany: queue.submitMany.bind(queue), retarget: queue.retarget.bind(queue), inspectSeriesArtifact: unexpectedProbe });
+        const priorReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => resumed);
+        expect((await priorReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+          .toMatchObject([{ ...pausedInput, state: 'unknown', next: 'verify-first',
+            reason: 'no-terminal-proof', originalFileVerified: false }]);
+      }
+      expect(unexpectedProbe).not.toHaveBeenCalled();
 
       for (const row of page.items) {
         const candidate = await preparedQueue.candidate(row.snapshotId!, row.jobId);

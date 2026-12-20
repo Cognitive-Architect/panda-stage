@@ -121,6 +121,7 @@ it('deduplicates an exact submission, guards the ticket and gives one worker the
   await tick(500);
   expect(q.started).toEqual([b.jobId]);
   await q.action({ kind: 'pause', jobId: b.jobId });
+  expect(await q.action({ kind: 'status', jobId: b.jobId })).toMatchObject({ state: 'paused', hasStarted: true, attempts: 0 });
   await tick();
   expect(q.started).toEqual([b.jobId, a.jobId]);
   await q.action({ kind: 'resume', jobId: b.jobId });
@@ -147,6 +148,10 @@ it('restores interrupted work only with consent and never revives a cancelled jo
   await q.reopen();
   await tick();
   expect(await q.page()).toMatchObject({ paused: true, counts: { queued: 1, paused: 1 } });
+  expect(await q.action({ kind: 'status', jobId: a.jobId }))
+    .toMatchObject({ state: 'queued', hasStarted: true, reason: 'INTERRUPTED', attempts: 0 });
+  expect(await q.action({ kind: 'status', jobId: b.jobId }))
+    .toMatchObject({ state: 'paused', hasStarted: false, attempts: 0 });
   expect(q.started).toEqual([a.jobId]);
   await q.action({ kind: 'resume' });
   await tick();

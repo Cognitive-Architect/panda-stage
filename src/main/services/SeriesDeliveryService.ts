@@ -213,7 +213,10 @@ export class SeriesDeliveryService {
     const retargeted = (value: typeof row) => value.retargets?.some(item => item.state === 'applying' || item.state === 'applied');
     if (retargeted(row)) return unavailable('target-revised');
     if (row.state !== 'completed') {
-      if (row.attempts === 0 && (row.state === 'preparing' || row.state === 'queued' || row.state === 'paused'))
+      // Legacy waiting receipts without durable launch evidence are unknown,
+      // not necessarily never started; attempts count settlements, not starts.
+      if (row.hasStarted === false && row.attempts === 0 &&
+          (row.state === 'preparing' || row.state === 'queued' || row.state === 'paused'))
         return updated('pending', 'not-started', 'inspect-existing');
       if (row.state === 'running' && row.completedFrames && row.totalFrames && row.completedFrames <= row.totalFrames)
         return { ...updated('progress-reported', 'partial', 'inspect-existing'),
