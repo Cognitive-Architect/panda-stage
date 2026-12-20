@@ -703,3 +703,49 @@ it('sends only the marked candidate and obscured frame through the borrowed foll
     vi.unstubAllGlobals();
   }
 });
+
+it('submits the selected sequence frames independently of Shot-local playback', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const editorialSequenceId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'partial', playbackAvailable: true,
+      candidates: [{ id: candidateId, label: '后镜闪躲', completedFrames: 2, totalFrames: 3,
+        missing: [{ startFrame: 22, endFrame: 22 }], audioError: '本版画格不齐，完整同期声不可试听。' }] },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '后镜闪躲' }],
+      editorialObservation: { id: editorialSequenceId, label: '处于当前活动序列', frameCount: 120 },
+      currentFrame: 3, frameCount: 8, output: { width: 320, height: 240 }, submit,
+    })));
+    const details = [...host.querySelectorAll('details')].find(section => section.textContent?.includes('跨切对照'))!;
+    const [start, end] = details.querySelectorAll('input');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(start, '20');
+      start!.dispatchEvent(new Event('input', { bubbles: true }));
+      setValue.call(end, '22');
+      end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => details.querySelector('button')!.click());
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      candidateIds: [setId, candidateId], shotId, expectedRevision: 4,
+      continuous: { editorialSequenceId, startFrame: 20, endFrame: 22 },
+    }));
+    const command = { name: 'rehearsal', session, action: submit.mock.calls[0]![0] };
+    expect(DesktopAutomationCommandSchema.parse(command)).toEqual(command);
+    expect(host.textContent).toContain('完整同期声不可试听');
+    expect(host.textContent).not.toContain('补取缺帧');
+    expect(host.textContent).toContain('播放对照');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

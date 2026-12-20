@@ -1,3 +1,4 @@
+import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { DirectorIntentControls } from './DirectorIntentControls';
@@ -136,6 +137,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     .map(({ layerId, boneId }) => ({ layerId, boneId }));
   const frameCount = exportFrameIndexAtOrAfter(shot.durationMs);
   const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
+  const currentProject = editorProjectStore.getSnapshot()?.project;
+  const workingSequence = currentProject?.id === projectId ? editorialSequence(currentProject) : undefined;
+  const workingClock = workingSequence && currentProject ? editorialClock(currentProject) : undefined;
+  const editorialObservation = workingSequence && workingClock?.spans.some(span => span.shot.id === shot.id)
+    ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs) }
+    : undefined;
+
   const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
   const shotIndex = shots.findIndex(item => item.id === shot.id);
   const adjacentShot = (neighbor: Shot | undefined) => neighbor && ({
@@ -643,7 +651,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </details>}
       <RehearsalObservationControls key={setId} setId={setId} shotId={shot.id} revision={revision}
         session={session} candidates={candidates} currentFrame={currentFrame} frameCount={frameCount}
-        output={{ width: 960, height: 540 }} followTargets={followTargets}
+        output={{ width: 960, height: 540 }} followTargets={followTargets} editorialObservation={editorialObservation}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
         soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {

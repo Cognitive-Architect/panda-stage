@@ -81,6 +81,8 @@ export interface ExportPreparationMediaReader {
 }
 
 export interface ExportPreparationServiceOptions {
+  /** Internal preview-only selection keeps the same clock as the formal audio mix. */
+  preserveEditorialRangeForObservation?: true;
   estimateReuse?: (candidate: ExportPreparationCandidate, signal: AbortSignal) => Promise<ExportReuseEstimate>;
   getCurrentProjectSnapshot: (
     projectRoot: string,
@@ -689,9 +691,10 @@ export class ExportPreparationService {
         ? projectEditorialPresentation(sourceProject, wanted.sequenceId, wanted.profileId) : undefined;
       const requestedScope = wanted?.kind === 'sequence' && presentation
         ? { ...wanted, profileId: undefined } : wanted;
+      const editorialRange = requestedScope?.kind === 'range' && this.options.preserveEditorialRangeForObservation;
       const project = presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
         ? editorialView(sourceProject, requestedScope.sequenceId)
-        : requestedScope?.kind === 'shot' || selection.pngSequence ? editorialView(sourceProject) : sourceProject);
+        : requestedScope?.kind === 'shot' || (selection.pngSequence && !editorialRange) ? editorialView(sourceProject) : sourceProject);
       if (selection.pngSequence && requestedScope?.kind === 'sequence') throw new Error('请先选择视频格式以导出作品序列。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
@@ -727,6 +730,11 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
+      if (editorialRange && selection.pngSequence && media.some(({ asset }) => asset.kind === 'video')) {
+        return this.block(request.attemptId, [{ code: 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE', location: '作品跨切对照',
+          problem: '当前选段包含嵌入视频；跨切对照尚不能按独立出镜核验视频供帧。',
+          nextStep: '缩小到无嵌入视频的范围，或在单镜入口查看视频。' }], 'embedded video in editorial observation');
+      }
       const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0 && (scope?.startMs ?? Infinity) < span.startMs + span.transitionMs && (scope?.endMs ?? 0) > span.startMs
         ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
       if (!audioOnly && overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video'))

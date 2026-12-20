@@ -1,3 +1,4 @@
+import { mapProjectTime } from '../../domain/selectors/projectTime';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -696,18 +697,31 @@ export class ExportService {
     if (observationTimesMs) {
       const { scope, project } = input.candidate;
       const times = [...observationTimesMs];
-      if (scope?.kind !== 'shot' || scope.shotId !== settings.shotId || settings.spriteSheet || settings.layerId ||
-        times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES || times.some(time => !Number.isSafeInteger(time) || time < 0 || time >= normal.shot.durationMs)) {
-        throw new Error('Frame observation requires one Shot and at most twelve valid samples.');
+      const singleShot = scope?.kind === 'shot' && scope.shotId === settings.shotId;
+      const editorial = scope?.kind === 'range' && project.activeEditorialSequenceId;
+      if ((!singleShot && !editorial) || !scope || settings.spriteSheet || settings.layerId ||
+          times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES) {
+        throw new Error('Frame observation requires a valid scope and at most twelve samples.');
       }
-      const { startMs } = resolveExportScope(project, scope);
-      const shotIndex = project.shots.findIndex(shot => shot.id === scope.shotId);
+      const { startMs, endMs } = resolveExportScope(project, scope);
+      if (times.some(time => !Number.isSafeInteger(time) ||
+          (editorial ? time < startMs || time >= endMs : time < 0 || time >= endMs - startMs))) {
+        throw new Error('Frame observation samples fall outside the frozen scope.');
+      }
+      const shotIndex = project.shots.findIndex(shot => shot.id === settings.shotId);
       schedule = {
         ...normal, totalFrames: times.length,
         *frames(): Generator<ProjectFrameScheduleEntry> {
           for (const [frameIndex, timeMs] of times.entries()) {
-            yield { frameIndex, timeMs, sourceTimeMs: startMs + timeMs, shotId: scope.shotId,
-              shotIndex, shotStartMs: startMs, shotLocalTimeMs: timeMs, fileName: formatFrameFileName(frameIndex) };
+            if (editorial) {
+              const { shot, shotIndex, shotStartMs, shotLocalTimeMs } = mapProjectTime(project, timeMs);
+              if (!shot || shotIndex === null) throw new Error('Editorial frame has no owning occurrence.');
+              yield { frameIndex, timeMs: timeMs - startMs, sourceTimeMs: timeMs, shotId: shot.id,
+                shotIndex, shotStartMs, shotLocalTimeMs, fileName: formatFrameFileName(frameIndex) };
+            } else {
+              yield { frameIndex, timeMs, sourceTimeMs: startMs + timeMs, shotId: settings.shotId,
+                shotIndex, shotStartMs: startMs, shotLocalTimeMs: timeMs, fileName: formatFrameFileName(frameIndex) };
+            }
           }
         },
       };
@@ -849,7 +863,10 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = !input.candidate.stageSize && !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
+    // Editorial dissolves and repeated takes depend on both appearances and
+    // sequence time. A Shot/local-frame key cannot certify the output pixels.
+    const visualReuse = !input.candidate.project.activeEditorialSequenceId && !input.candidate.stageSize &&
+      !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
     await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,

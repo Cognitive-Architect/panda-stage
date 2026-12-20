@@ -1,3 +1,6 @@
+import { rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
@@ -245,7 +248,10 @@ function geometryFromSamples(project: Project, samples: ReturnType<typeof evalua
 }
 
 type OwnedFrames = { directory: string; identity: BigIntStats; files: Map<string, BigIntStats> };
-type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number };
+type ObservedFrame = ReturnType<typeof evaluateSample> & { path: string; width: number; height: number;
+  editorial?: { timeMs: number; shotId: string; occurrenceId?: string } };
+type EditorialObservation = ReturnType<typeof rehearsalEditorialObservation>;
+class EditorialSoundtrackUnavailable extends Error {}
 type PairedFrame = {
   shotTimeMs: number; beforePath: string | null; afterPath: string;
   stateChanges: { camera: boolean; sampledLayerIds: string[]; truncated: boolean };
@@ -311,6 +317,7 @@ type Batch = {
   methodTrial?: true;
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
+  editorialSequenceId?: string;
   playback?: { owner: Job; path: string; audible: ReadonlyMap<string, Soundtrack> };
   frozenRequest?: string;
   sharedKey?: string;
@@ -608,8 +615,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   function makePreparation(residentBudget: number, reader?: ExportPreparationMediaReader,
-    soundtrackScope?: { root: string; baseline: Snapshot; project: Project }) {
+    soundtrackScope?: { root: string; baseline: Snapshot; project: Project }, preserveEditorialRangeForObservation?: true) {
     return new ExportPreparationService({
+      preserveEditorialRangeForObservation,
       fileStore: new NodeExportPreparationFileStore(undefined, residentBudget),
       mediaReader: reader ?? mediaReader,
       getCurrentProjectSnapshot: root => {
@@ -824,6 +832,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ...(batch.motionReuse && { flatMotionReuse: batch.motionReuse }),
     mode: batch.mode, ...(progress && { progress }),
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
+      ...(batch.editorialSequenceId && { editorialSequenceId: batch.editorialSequenceId }),
       playbackAvailable: Boolean(playback),
       ...(!gui && playback && { playbackPath: playback }),
       ...(prefix?.file && { prefixPlaybackFrames: prefix.frames, ...(!gui && { prefixPlaybackPath: prefix.file }) }),
@@ -846,9 +855,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (prior?.endFrame === frameIndex - 1) prior.endFrame = frameIndex;
             else missing.push({ startFrame: frameIndex, endFrame: frameIndex });
           }
-          return { frameIndex, shotTimeMs: frameTimeMs(frameIndex, batch.fps!), path: null,
+          return { frameIndex, shotTimeMs: batch.editorialSequenceId ? null : frameTimeMs(frameIndex, batch.fps!), path: null,
             ...(frame && { path: frame.frame.path, shotTimeMs: frame.frame.shotTimeMs,
-              width: frame.frame.width, height: frame.frame.height }), region: continuous.regions[offset] ?? null };
+              width: frame.frame.width, height: frame.frame.height, ...(frame.frame.editorial && { editorial: frame.frame.editorial }) }),
+            region: continuous.regions[offset] ?? null };
         });
         const audioPath = !missing.length && continuous.soundtrack &&
           verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
@@ -1022,7 +1032,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   };
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
-    prior?: Job, workspace = preparation) {
+    prior?: Job, workspace = preparation, editorial?: EditorialObservation) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     try {
@@ -1044,11 +1054,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const prepared = await workspace.prepare({
         selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
         revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
-        scope: { kind: 'shot', shotId: cmd.shotId }, output: job.renderSettings,
+        scope: editorial?.scope ?? { kind: 'shot', shotId: cmd.shotId }, output: job.renderSettings,
       });
       if (prepared.status !== 'PREPARATION_READY') {
-        if (prepared.status === 'BLOCK') job.issues = prepared.issues;
-        else job.cancelling = true;
+        if (prepared.status === 'BLOCK') {
+          job.issues = prepared.issues;
+          if (editorial) job.error = prepared.issues[0]?.problem;
+        } else job.cancelling = true;
         return;
       }
       job.snapshotId = prepared.candidate.snapshotId;
@@ -1110,7 +1122,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!captures.length) throw new Error('No completed observation frames are available.');
       if (captures.length < times.length) job.error = 'Some observation frames are missing.';
       if (job.cancelling) return;
-      {
+      if (editorial) {
+        job.frames = captures.map(({ shotTimeMs: timeMs, ...frame }) => {
+          const position = mapProjectTime(frozen.candidate.project, timeMs), shot = position.shot;
+          if (!shot) throw new Error('该画格没有可核实的出镜。');
+          const camera = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
+          const frameIndex = Math.round(timeMs * frozen.candidate.project.fps / 1000);
+          return { ...frame, ...evaluateSample(frozen.candidate.project, shot, position.shotLocalTimeMs, camera, undefined),
+            frameIndex, editorial: { timeMs, shotId: shot.id, occurrenceId: position.occurrenceId } };
+        });
+      } else {
         const shot = frozen.candidate.project.shots.find(shot => shot.id === cmd.shotId)!;
         const layerIds = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
         const cameraAt = prepareShotCamera(frozen.candidate.project, shot, frozen.candidate.cameraMode);
@@ -1294,7 +1315,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         (action.continuous && variant.id === action.setId && variant.changes.length !== 0))) {
       return fail('COMMAND_FAILED', 'The Editor did not return the selected rehearsal candidates.');
     }
-    const renderSettings = renderSettingsFor(action.output);
+    const editorialSequenceId = action.continuous?.editorialSequenceId;
+    if (editorialSequenceId) {
+      try {
+        const { range } = rehearsalEditorialObservation(baseline.project, editorialSequenceId,
+          action.continuous!.startFrame, action.continuous!.endFrame);
+        if (!range.shots.some(row => row.id === action.shotId)) throw new Error('起始镜头不在选定的出镜范围。');
+      } catch (error) { return fail('INVALID_REQUEST', error instanceof Error ? error.message : '作品选段不可用。'); }
+    }
+    const renderSettings = editorialSequenceId ? { ...renderSettingsFor(action.output), fps: baseline.project.fps }
+      : renderSettingsFor(action.output);
     const methodTrial = action.continuous?.methodTrial;
     if (methodTrial && action.continuous) {
       const { method, target, tracks } = methodTrial;
@@ -1338,11 +1368,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const frameIndexes = action.continuous && Array.from({
       length: action.continuous.endFrame - action.continuous.startFrame + 1,
     }, (_, i) => action.continuous!.startFrame + i);
-    if (frameIndexes && (frameIndexes.length > 2 * MAX_OBSERVATION_SAMPLES || frameIndexes.some(frame => {
+    if (!editorialSequenceId && frameIndexes && (frameIndexes.length > 2 * MAX_OBSERVATION_SAMPLES || frameIndexes.some(frame => {
       const time = frameTimeMs(frame, baseline.project.fps);
       return !Number.isSafeInteger(time) || time >= shot.durationMs;
     }))) return fail('INVALID_REQUEST', 'Continuous frames must lie inside the baseline Shot.');
-    if (frameIndexes) common = frameIndexes.map(frame => frameTimeMs(frame, baseline.project.fps));
+    if (frameIndexes) common = frameIndexes.map(frame => (editorialSequenceId ? exportFrameTimeMs : frameTimeMs)(frame, baseline.project.fps));
     const delivery = action.region ?? renderSettings;
     let remainingPixels = 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES;
     if (!geometryOnly && common && delivery.width * delivery.height * common.length * variants.length > remainingPixels) {
@@ -1365,7 +1395,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       consumers.set(action.jobId, { batch: inFlight, signature });
       return ok(describeConsumer(inFlight, action.jobId));
     }
-    const batch: Batch = { mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
+    const batch: Batch = { editorialSequenceId, mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
     };
@@ -1496,12 +1526,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
         preview = ProjectSchema.parse(candidate.project);
       }
+      const editorial: EditorialObservation | undefined = editorialSequenceId
+        ? rehearsalEditorialObservation(preview, editorialSequenceId, action.continuous!.startFrame, action.continuous!.endFrame)
+        : undefined;
+      if (editorial) preview = editorial.audition;
       const target = preview.shots.find(shot => shot.id === action.shotId);
       if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
       const plan = per.get(variant.id);
       const times = common ?? (plan && resolveTimes(plan.samples, target));
       if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
-      return { preview, target, plan, times };
+      return { preview, target, plan, times, editorial };
     }
     const replaceQueuedId = action.continuous?.replaceQueuedJobId;
     const replaced = replaceQueuedId ? accessibleBatch(replaceQueuedId) : undefined;
@@ -1628,7 +1662,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (bytes <= projectionBudget) {
               projectionBudget -= bytes;
               const stable = { preview: frozenTarget === original ? frozenBaseline.project : { ...frozenBaseline.project,
-                shots: baseShots.map(row => row.id === target.id ? frozenTarget : row) }, target: frozenTarget, plan, times };
+                shots: baseShots.map(row => row.id === target.id ? frozenTarget : row) }, target: frozenTarget, plan, times, editorial: prepared.editorial };
               projected.set(variant.id, stable);
               return stable;
             }
@@ -1733,7 +1767,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
-        const workspace = makePreparation(budget, batch.frozenMedia);
+        const workspace = makePreparation(budget, batch.frozenMedia, undefined, editorialSequenceId ? true : undefined);
         batch.cancelPreparation = id => { workspace.cancel(id); };
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
@@ -1769,7 +1803,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               continue;
             }
             if (!priorityOnly && priority.size && !admitted.has(variant.id)) continue;
-            const { preview, target, plan, times } = prepareVariant(variant);
+            const { preview, target, plan, times, editorial } = prepareVariant(variant);
             if (batch.continuousRows) {
               const continuous = batch.continuousRows.get(variant.id)!;
               if (stage === 'prefix' && intermediateCount) {
@@ -1797,7 +1831,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 continuous.characterId = source?.kind === 'character' ? source.characterId : undefined;
                 continuous.contacts = footContactObservation(preview, target, layerId, times[0]!, times.at(-1)!);
               }
-              const healthy = new Set([...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.shotTimeMs));
+              const healthy = new Set([...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.editorial?.timeMs ?? frame.shotTimeMs));
               // Preserve the caller's priority order without changing returned order.
               // A failed priority sample remains missing for explicit retry.
               // Do not silently spend the capture budget twice on the same sample.
@@ -1811,7 +1845,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   row.error = 'The Project revision changed before all frames could freeze.';
                   break;
                 }
-                const segment = missing.slice(index, index + MAX_OBSERVATION_SAMPLES).filter(time => time < target.durationMs);
+                const segment = missing.slice(index, index + MAX_OBSERVATION_SAMPLES).filter(time => editorial || time < target.durationMs);
                 if (!segment.length) continue;
                 const id = randomUUID();
                 const cmd: ObservationCommand = { name: 'observe.frames', session, expectedRevision: action.expectedRevision,
@@ -1824,7 +1858,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   fixedSupport: batch.audit?.rules.fixedSupport, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
-                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace);
+                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial);
                 await job.completion;
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
@@ -1846,7 +1880,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 try {
                   // Bound audio on disk, not just with the player's RAF. A
                   // backgrounded window must not play into unrendered frames.
-                  const mix = continuousSoundtrack(preview, target, times[0]!, audibleFrames.at(-1)!);
+                  const mix = editorial
+                    ? selectExportAudioGroups(editorial.audition, editorial.range).some(group => group.clips.length) ? editorial : undefined
+                    : continuousSoundtrack(preview, target, times[0]!, audibleFrames.at(-1)!);
                   if (!mix) continue;
                   const retained = retainedContinuousFrames(batch, variant.id);
                   if (audibleFrames.some(frame => !retained.has(frame))) {
@@ -1860,9 +1896,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
                     else continuous.soundtrack = { owner, path: soundtrack };
                   }
-                } catch {
+                } catch (error) {
                   if (!batch.cancelling) {
-                    const message = '这个候选的同期声暂不可用。画格仍可对照。';
+                    const message = error instanceof EditorialSoundtrackUnavailable
+                      ? error.message : '这个候选的同期声暂不可用。画格仍可对照。';
                     if (initial) continuous.prefixAudioError = message;
                     else continuous.audioError = message;
                   }
@@ -2091,8 +2128,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         controller.signal.throwIfAborted();
         const ready = await store.prepare({ selectionId, attemptId, projectRoot, projectId: session.projectId, openInstanceId: session.instanceId,
           revision: baseline.revision, dirty: baseline.dirty, project: audition, cameraMode: action.cameraMode ?? 'static',
-          scope, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
-        if (ready.status !== 'PREPARATION_READY') throw new Error('Candidate audio could not be frozen.');
+          scope, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: project.fps } });
+        if (ready.status !== 'PREPARATION_READY') {
+          if (currentBatch.editorialSequenceId && ready.status === 'BLOCK' &&
+              ready.issues.some(issue => issue.code === 'REQUIRED_MEDIA_UNAVAILABLE')) {
+            const range = resolveExportScope(audition, scope);
+            const appearances = range.spans.filter(span => span.occurrence);
+            const labels = appearances.slice(0, 4).map(span =>
+              '第 ' + (span.index + 1) + ' 次出镜（' + span.shot.name + '）').join('、');
+            throw new EditorialSoundtrackUnavailable('同期声来源未能核验；作品 ' + range.startMs + '–' + range.endMs +
+              ' ms 不可试听。选段：' + labels + (appearances.length > 4 ? ' 等' : '') + '。画格仍可对照。');
+          }
+          throw new Error('Candidate audio could not be frozen.');
+        }
         snapshotId = ready.candidate.snapshotId;
         controller.signal.throwIfAborted();
         const input = await store.acquireCandidateForExport(snapshotId);
@@ -2239,7 +2287,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
       const batch = accessibleBatch(jobId);
-      if (!batch?.continuousFrames?.length || !matchesObservationScope(batch, root, session, expectedRevision) ||
+      if (!batch?.continuousFrames?.length || batch.editorialSequenceId || !matchesObservationScope(batch, root, session, expectedRevision) ||
           batch.scope.shotId !== shotId) {
         return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
       }
@@ -2349,6 +2397,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       const totalBytes = Number(file.size), next = byteOffset + bytes.length;
       return ok({ jobId, candidateId, shotId, revision: batch.revision, frameIndex, shotTimeMs: captured.frame.shotTimeMs,
+        ...(captured.frame.editorial && { editorial: captured.frame.editorial }),
         width: captured.frame.width, height: captured.frame.height, mimeType: 'image/png',
         byteOffset, byteCount: bytes.length, totalBytes, nextOffset: next < totalBytes ? next : null,
         chunkBase64: bytes.toString('base64') });

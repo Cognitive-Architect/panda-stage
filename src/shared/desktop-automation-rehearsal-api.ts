@@ -207,6 +207,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
   samples: ObservationSamplesSchema.optional(),
   continuous: z.strictObject({
+    editorialSequenceId: z.uuid().optional(),
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
     reuseUnchangedShot: z.literal(true).optional(),
     flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
@@ -269,6 +270,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
           track.frames.every(frame => inRange(frame.frameIndex)));
     })()),
   'Continuous observation needs full composed frames and unique calibrated tracks within its frame range.')
+  .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory &&
+    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'startFrame', 'endFrame'].includes(key))),
+  'Editorial comparison uses a complete bounded sequence range, not individual Shot probes or partial retries.')
   .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;

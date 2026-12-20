@@ -1,0 +1,236 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { BrowserWindow, IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial soundtrack', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-edit-'));
+  const root = path.join(directory, 'story.pandastage');
+  const source = buildProject();
+  const first = source.shots[0]!, secondId = randomUUID();
+  const assetId = randomUUID(), sequenceId = randomUUID(), dissolveId = randomUUID(), videoSequenceId = randomUUID();
+  const videoId = randomUUID(), videoShotId = randomUUID(), appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
+  const wave = Buffer.alloc(44 + 48_000 * 2);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(48_000, 24); wave.writeUInt32LE(96_000, 28);
+  wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
+  wave.writeUInt32LE(wave.length - 44, 40);
+  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(6000 * Math.sin((i - 44) * Math.PI * 440 / 48_000), i);
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const image = { ...source.assets.find(asset => asset.id === IDS.assetBg)!, width: 2, height: 2,
+    relativePath: 'assets/item.png', sha256: hash(png) };
+  const layer = first.layers.find(item => item.id === IDS.layerAsset)!;
+  const native = { ...first, backgroundLayerId: null, layers: [{ ...layer, x: 10 }], dialogues: [], audioClips: [], timelineEvents: [] };
+  const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: undefined,
+    shots: [native, { ...native, id: secondId, name: '听者', layers: [{ ...layer, x: 20 }] },
+      { ...native, id: videoShotId, name: '视频出镜', layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] }],
+    assets: [image, { id: assetId, kind: 'audio', name: '跨切声音', relativePath: 'assets/cut.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: hash(wave) }, {
+      id: videoId, kind: 'video', name: '测试视频', relativePath: 'assets/video.mp4',
+      mimeType: 'video/mp4', width: 2, height: 2, sha256: 'a'.repeat(64),
+      videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24,
+        presentationTicks: Array.from({ length: 24 }, (_, i) => i), hasAudio: false },
+    }],
+    editorialSequences: [{ id: sequenceId, name: '试演顺序', occurrences: [
+      { id: appearances[0], shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
+      { id: appearances[1], shotId: secondId, sourceInMs: 200, sourceOutMs: 450, rate: 2 },
+      { id: appearances[2], shotId: first.id, sourceInMs: 75, sourceOutMs: 200 },
+    ], audioMix: { clips: [{ id: randomUUID(), assetId, name: '跨切声音', bus: 'effects',
+      startMs: 110, endMs: 322, offsetMs: 0, gain: 1 }] } },
+      { id: dissolveId, name: '溶接', occurrences: [
+        { id: randomUUID(), shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
+        { id: randomUUID(), shotId: secondId, sourceInMs: 200, sourceOutMs: 325,
+          transitionIn: { kind: 'dissolve', durationMs: 100 } },
+      ] },
+      { id: videoSequenceId, name: '视频待验', occurrences: [
+        { id: randomUUID(), shotId: first.id, sourceInMs: 500, sourceOutMs: 625 },
+        { id: randomUUID(), shotId: videoShotId, sourceInMs: 200, sourceOutMs: 550 },
+      ] },
+    ],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, image.relativePath), png);
+  const audioFile = path.join(root, 'assets/cut.wav');
+  await writeFile(audioFile, wave);
+
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  let frozen: ExportLoadFormalRequest;
+  const dissolved: number[] = [];
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('Expected a formal capture'); },
+    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      const mapped = mapProjectTime(frozen.project, request.timeMs);
+      expect([sequenceId, dissolveId]).toContain(frozen.project.activeEditorialSequenceId);
+      expect([request.shotId, request.shotLocalTimeMs]).toEqual([mapped.shot?.id, mapped.shotLocalTimeMs]);
+      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+      const blend = Math.round((mapped.transition?.progress ?? 1) * 100);
+      if (frozen.project.activeEditorialSequenceId === dissolveId) dissolved.push(blend);
+      const data = new Uint8Array([evaluated.layers[0]!.x, mapped.shotLocalTimeMs % 255, blend, 255,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+    },
+    cancelJob: () => true,
+  };
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const service = new ExportService(renderer, new FileSystemService(directory), ff);
+  editorProjectStore.open(root, project);
+  const before = editorProjectStore.getSnapshot()!;
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const start = { kind: 'start', goal: '跨切对照', expectedRevision: revision,
+      variants: [{ label: '后镜闪躲', operations: [{ name: 'layer.keyframe', shotId: secondId, layerId: layer.id,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 40 } } }] }] };
+    const incomplete = (await run('rehearsal', { session, action: { ...start, shotIds: [secondId] } })).data;
+    const full = (await run('rehearsal', { session, action: { ...start, shotIds: [first.id, secondId] } })).data;
+    const request = { kind: 'observe', setId: full.setId, shotId: secondId, jobId: randomUUID(), expectedRevision: revision,
+      candidateIds: [full.setId, full.candidates[0].id], continuous: { editorialSequenceId: sequenceId, startFrame: 2, endFrame: 7 },
+      output: { width: 2, height: 2 } };
+    await expect(run('rehearsal', { session, action: { ...request, jobId: randomUUID(), shotId: first.id,
+      setId: incomplete.setId, candidateIds: [incomplete.candidates[0].id] } })).rejects.toThrow(/not in this rehearsal/);
+    expect((await run('rehearsal', { session, action: request })).ok).toBe(true);
+    await observation.whenSettled(request.jobId);
+    const result = (await run('job.status', { jobId: request.jobId })).data;
+    expect(result).toMatchObject({ status: 'completed', editorialSequenceId: sequenceId, frameIndexes: [2, 3, 4, 5, 6, 7],
+      playbackAvailable: true, progress: { firstReadableFrameMs: expect.any(Number), firstPlayableMs: expect.any(Number) } });
+    const [original, edited] = result.candidates;
+    for (const row of [original, edited]) {
+      expect(row.frames.map((frame: { shotTimeMs: number; editorial: { occurrenceId: string; timeMs: number } }) =>
+        [frame.editorial.timeMs, frame.shotTimeMs, frame.editorial.occurrenceId])).toEqual([
+        [83, 583, appearances[0]], [125, 200, appearances[1]], [166, 282, appearances[1]],
+        [208, 366, appearances[1]], [250, 75, appearances[2]], [291, 116, appearances[2]],
+      ]);
+      expect((await ff.probeAudioFile(row.audioPath)).durationSeconds).toBeCloseTo(0.25, 2);
+    }
+    const picture = async (files: { path: string }[]) => Promise.all(files.map(async frame => decodeRgbaPng(await readFile(frame.path)).data[0]));
+    expect(await picture(original.frames)).toEqual([10, 20, 20, 20, 10, 10]);
+    expect(await picture(edited.frames)).toEqual([10, 60, 60, 60, 10, 10]);
+    const retained = (await run('rehearsal.frame.read', { session, expectedRevision: revision, jobId: request.jobId,
+      shotId: secondId, candidateId: edited.id, frameIndex: 6 })).data;
+    expect(retained.editorial).toEqual({ timeMs: 250, shotId: first.id, occurrenceId: appearances[2] });
+
+    const renderedWave = await readFile(original.audioPath);
+    expect(renderedWave).toEqual(await readFile(edited.audioPath));
+    let payload = 12;
+    while (payload + 8 < renderedWave.length && renderedWave.toString('ascii', payload, payload + 4) !== 'data') {
+      const bytes = renderedWave.readUInt32LE(payload + 4);
+      payload += 8 + bytes + bytes % 2;
+    }
+    expect(renderedWave.toString('ascii', payload, payload + 4)).toBe('data');
+    const channels = renderedWave.readUInt16LE(22), sampleRate = renderedWave.readUInt32LE(24);
+    const peak = (from: number, to: number) => {
+      let result = 0;
+      for (let i = Math.ceil(sampleRate * from / 1000); i < Math.floor(sampleRate * to / 1000); i++) {
+        result = Math.max(result, Math.abs(renderedWave.readInt16LE(payload + 8 + i * channels * 2)));
+      }
+      return result;
+    };
+    // The clip begins 27 ms inside the segment; the first cut is at 42 ms.
+    expect(peak(0, 15)).toBe(0);
+    expect(peak(29, 39)).toBeGreaterThan(1000);
+    expect(peak(48, 64)).toBeGreaterThan(1000);
+
+    const gui = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+    const guiRequest = { ...request, jobId: randomUUID(), setId: incomplete.setId,
+      candidateIds: [incomplete.setId, incomplete.candidates[0].id] };
+    expect(await gui({ sender, senderFrame }, { name: 'rehearsal', session, action: guiRequest }))
+      .toEqual({ ok: true, data: { admitted: true } });
+    await observation.whenSettled(guiRequest.jobId);
+    const fromWorkbench = (await run('job.status', { jobId: guiRequest.jobId })).data;
+    expect(fromWorkbench).toMatchObject({ status: 'completed', editorialSequenceId: sequenceId, playbackAvailable: true });
+    expect(await picture(fromWorkbench.candidates[1].frames)).toEqual(await picture(edited.frames));
+
+    const dissolve = { ...request, jobId: randomUUID(), continuous: { editorialSequenceId: dissolveId,
+      startFrame: 1, endFrame: 3 } };
+    expect((await run('rehearsal', { session, action: dissolve })).ok).toBe(true);
+    await observation.whenSettled(dissolve.jobId);
+    const faded = (await run('job.status', { jobId: dissolve.jobId })).data;
+    expect(faded.status).toBe('completed');
+    expect(dissolved).toEqual([16, 58, 100, 16, 58, 100]);
+    for (const row of faded.candidates) {
+      const pixels = await Promise.all(row.frames.map(async (frame: { path: string }) =>
+        decodeRgbaPng(await readFile(frame.path)).data[2]));
+      expect(pixels).toEqual([16, 58, 100]);
+    }
+
+    // This video is intentionally not provisioned. Before any renderer or media
+    // playback can claim it, reject the unsupported per-appearance supply.
+    const video = { ...request, shotId: first.id, jobId: randomUUID(), continuous: {
+      editorialSequenceId: videoSequenceId, startFrame: 2, endFrame: 7 } };
+    expect((await run('rehearsal', { session, action: video })).ok).toBe(true);
+    await observation.whenSettled(video.jobId);
+    const blocked = (await run('job.status', { jobId: video.jobId })).data;
+    expect(blocked).toMatchObject({ status: 'failed', playbackAvailable: false,
+      candidates: expect.arrayContaining([expect.objectContaining({ completedFrames: 0, error: expect.stringContaining('嵌入视频') })]) });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    // A new job must not audition a same-name replacement. Frozen results
+    // already materialized by the previous job remain valid and separate.
+    const replaced = Buffer.from(wave);
+    replaced[44] = replaced[44]! ^ 1;
+    await writeFile(audioFile, replaced);
+    const missingSound = { ...request, jobId: randomUUID() };
+    expect((await run('rehearsal', { session, action: missingSound })).ok).toBe(true);
+    await observation.whenSettled(missingSound.jobId);
+    const unavailable = (await run('job.status', { jobId: missingSound.jobId })).data;
+    expect(unavailable).toMatchObject({ status: 'completed', playbackAvailable: true });
+    for (const row of unavailable.candidates) {
+      expect(row).not.toHaveProperty('audioPath');
+      expect(row.audioError).toContain('83–333 ms 不可试听');
+      expect(row.audioError).toContain('第 2 次出镜');
+    }
+    expect(observation.controls(request.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 20_000);

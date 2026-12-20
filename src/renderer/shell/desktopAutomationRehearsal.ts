@@ -1,3 +1,4 @@
+import { rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
@@ -1380,6 +1381,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           index >= 0 && [set.base.shots[index - 1]?.id, set.base.shots[index + 1]?.id].some(id => id && set.shotIds.includes(id));
         if (!set.shotIds.includes(action.shotId) && !adjacentOriginal) {
           return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
+        }
+        if (action.continuous?.editorialSequenceId) {
+          const { editorialSequenceId, startFrame, endFrame } = action.continuous;
+          const { range } = rehearsalEditorialObservation(set.base, editorialSequenceId, startFrame, endFrame);
+          // A selected sequence range may show unedited neighboring Shots
+          // as read-only context. The alternative only changes its native scope.
+          if (!range.shots.some(shot => shot.id === action.shotId)) {
+            return { ok: false, code: 'INVALID_REQUEST', message: '作品选段须包含本次排练的镜头。' };
+          }
         }
         if (action.candidateIds.some(id => {
           if (action.continuous && id === set.id) return false;

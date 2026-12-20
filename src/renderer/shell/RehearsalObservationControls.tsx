@@ -37,7 +37,7 @@ const ObservationReceipt = z.object({
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
     verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
-    error: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
+    error: z.string().optional(), audioError: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
     followFallbackFrames: z.array(z.int().nonnegative()).optional(),
     version: z.int().positive().optional(), audit: RehearsalAuditReportSchema.optional(),
@@ -126,6 +126,7 @@ export interface RehearsalObservationControlsProps {
   output: { width: number; height: number };
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
+  editorialObservation?: { id: string; label: string; frameCount: number };
   contactLayers?: readonly { id: string; label: string }[];
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
@@ -136,10 +137,18 @@ export interface RehearsalObservationControlsProps {
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
+  const [editorialDraft, setEditorialDraft] = useState<{ sequenceId: string; first: string; last: string }>();
+  const editorial = editorialObservation;
+  const sequenceRange = editorialDraft?.sequenceId === editorial?.id && editorialDraft
+    ? editorialDraft : { first: '0', last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, 23))) };
+  const firstInSequence = Number(sequenceRange.first), lastInSequence = Number(sequenceRange.last);
+  const editorialInvalid = !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
+    !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
+    firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= 24;
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [format, setFormat] = useState<'default' | '720p'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
@@ -339,7 +348,7 @@ export function RehearsalObservationControls({
   const overlapStart = priorRange ? Math.max(first, priorRange.startFrame) : first;
   const overlapEnd = priorRange ? Math.min(last, priorRange.endFrame) : last;
   const canReuseGroup = Boolean(receipt && !running && !invalid && !followInvalid && chosen.length && acceptedAction?.shotId === shotId &&
-    priorRange && !priorRange.audit && !priorRange.flatMotionReuse && overlapStart <= overlapEnd &&
+    priorRange && !priorRange.editorialSequenceId && !priorRange.audit && !priorRange.flatMotionReuse && overlapStart <= overlapEnd &&
     acceptedAction.output?.width === output.width && acceptedAction.output?.height === output.height &&
     priorRange.alignFootContactLayerId === alignFootContactLayerId && JSON.stringify(priorRange.follow) === JSON.stringify(follow) &&
     receipt.candidates.some(row => row.completedFrames > 0 && selectedCandidates.includes(row.id) &&
@@ -450,7 +459,7 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.flatMotionReuse ||
+    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.editorialSequenceId || acceptedAction.continuous.flatMotionReuse ||
         acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
@@ -520,7 +529,7 @@ export function RehearsalObservationControls({
       {entries.length > 1 && <label>观察任务 <select value={jobId} disabled={busy}
         onChange={event => setJobId(event.target.value)}>
         {entries.map(({ action, expired }, index) => <option key={action.jobId} value={action.jobId}>
-          第 {index + 1} 组 · F{action.continuous?.startFrame}–{action.continuous?.endFrame}{expired && ' · 已过期'}
+          第 {index + 1} 组 · {action.continuous?.editorialSequenceId ? '作品序列 · ' : ''}F{action.continuous?.startFrame}–{action.continuous?.endFrame}{expired && ' · 已过期'}
         </option>)}
       </select></label>}
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
@@ -534,9 +543,20 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && !priorRange?.flatMotionReuse &&
+      {receipt && !running && !priorRange?.editorialSequenceId && !priorRange?.flatMotionReuse &&
         (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
+      {editorial && <details><summary>跨切对照 · {editorial.label}</summary>
+        <p>作品序列帧从 0 开始。一次最多 24 帧，请选中包含本镜头的切口两侧。</p>
+        <label>序列起始帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.first}
+          onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, first: event.target.value })} disabled={busy} /></label>
+        <label>序列结束帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.last}
+          onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
+        <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
+          kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
+          continuous: { editorialSequenceId: editorial.id, startFrame: firstInSequence, endFrame: lastInSequence },
+        })}>跨切连续对照</Button>
+      </details>}
       {adjacentShots?.previous && <Button disabled={busy}
         onClick={() => void start({ shot: adjacentShots.previous!, edge: 'previous' })}>查看前镜原版</Button>}
       {adjacentShots?.next && <Button disabled={busy}
@@ -689,7 +709,7 @@ export function RehearsalObservationControls({
           ? ' · 可核验画格依据 ' + row.verifiedMotionFrames + ' 帧' : ''}
         {!running && motionEvidence?.candidateId === row.id && receipt.flatMotionReuse?.status === 'verified' &&
           row.reusedFrames !== undefined && ' · 已沿用 ' + row.reusedFrames + ' 帧'}
-        {row.error ? ' · ' + row.error : ''}
+        {row.error ? ' · ' + row.error : ''}{row.audioError ? ' · ' + row.audioError : ''}
         {!!row.followFallbackFrames?.length && ' · 未定位或跳过：' +
           row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
