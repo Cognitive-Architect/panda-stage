@@ -152,12 +152,14 @@ export function RehearsalObservationControls({
   const [clueExpectation, setClueExpectation] = useState('');
   const [clueLayer, setClueLayer] = useState('');
   const [clueSource, setClueSource] = useState('');
+  const [clueAirborne, setClueAirborne] = useState(false);
   const clueAppearance = editorial?.reviewOccurrences?.find(row => row.id === clueOccurrence);
   const clueNative = auditSources?.find(row => row.kind + ':' + row.id === clueSource);
   const clue = EditorialReviewClueSchema.safeParse({
     occurrenceId: clueOccurrence, frame: clueFrame.trim() ? Number(clueFrame) : NaN, category: clueCategory,
     expectation: clueExpectation, note: clueNote, layerId: clueLayer || undefined,
     source: clueNative && { kind: clueNative.kind, id: clueNative.id },
+    technique: clueAirborne && clueLayer && clueNative?.kind === 'timeline-event' ? { kind: 'intentional-airborne' } : undefined,
   });
   const clueValid = clue.success && clueAppearance && clue.data.frame >= clueAppearance.first && clue.data.frame <= clueAppearance.last &&
     (!clueSource || clueNative) && (!clueLayer || auditLayers?.some(row => row.id === clueLayer));
@@ -579,7 +581,7 @@ export function RehearsalObservationControls({
           <p>选择实际出镜与疑点帧。取前后邻帧、原版及所选候选，按正式混音试听，不更改工程。</p>
           <label>疑点出镜 <select value={clueOccurrence} onChange={event => {
             const appearance = editorial.reviewOccurrences?.find(row => row.id === event.target.value);
-            setClueOccurrence(event.target.value);
+            setClueOccurrence(event.target.value); setClueAirborne(false);
             setClueFrame(appearance ? String(appearance.first) : '');
           }} disabled={busy}><option value="">选择实际出镜</option>
             {editorial.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
@@ -590,11 +592,13 @@ export function RehearsalObservationControls({
             if (category === 'binding' || category === 'timing' || category === 'composition') setClueCategory(category);
           }} disabled={busy}><option value="binding">编辑目标与绑定</option><option value="timing">段落接触与时序</option>
             <option value="composition">实播构图与遮挡</option></select></label>
-          {!!auditLayers?.length && <label>疑点对象 <select value={clueLayer} onChange={event => setClueLayer(event.target.value)} disabled={busy}>
+          {!!auditLayers?.length && <label>疑点对象 <select value={clueLayer} onChange={event => { setClueLayer(event.target.value); setClueAirborne(false); }} disabled={busy}>
             <option value="">不指定图层</option>{auditLayers.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>}
-          {!!auditSources?.length && <label>疑点原生事件 <select value={clueSource} onChange={event => setClueSource(event.target.value)} disabled={busy}>
+          {!!auditSources?.length && <label>疑点原生事件 <select value={clueSource} onChange={event => { setClueSource(event.target.value); setClueAirborne(false); }} disabled={busy}>
             <option value="">只核定位</option>{auditSources.map(row => <option key={row.kind + ':' + row.id} value={row.kind + ':' + row.id}>
               {row.label}</option>)}</select></label>}
+          {clueLayer && clueNative?.kind === 'timeline-event' && <label><input type="checkbox" checked={clueAirborne}
+            onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>
           <label>疑点记录 <input value={clueNote} maxLength={180} onChange={event => setClueNote(event.target.value)} disabled={busy}/></label>
           <Button disabled={busy || !chosen.length || !clueValid} onClick={() => {
@@ -769,6 +773,11 @@ export function RehearsalObservationControls({
           {row.editorialEvidence.position ? '核对位置：作品 ' + row.editorialEvidence.position.timeMs + ' ms / 源镜 ' +
             row.editorialEvidence.position.sourceTimeMs + ' ms' : '未定位到同一实际出镜'}
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
+          {row.editorialEvidence.technique && (' · ' + ({
+            'declared-in-window': '故意腾空（导演声明），其他疑点仍需核对',
+            'outside-window': '不在故意腾空时段',
+            unavailable: '无同一演员的明确腾空事件依据',
+          })[row.editorialEvidence.technique.status])}
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}

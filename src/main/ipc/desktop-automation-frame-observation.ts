@@ -878,6 +878,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         })();
         const editorialEvidence = batch.editorialReview && {
           ...continuous.editorialPosition,
+          ...(batch.editorialReview.technique && !continuous.editorialPosition?.technique && {
+            technique: { kind: batch.editorialReview.technique.kind, status: 'unavailable' as const },
+          }),
           authored: continuous.editorialPosition?.authored ?? 'unavailable',
           picture: continuous.editorialPosition && !missing.length ? 'retained' : 'incomplete',
           sound: audioPath ? 'retained-not-listened' : audioError ? 'unavailable' : 'not-captured',

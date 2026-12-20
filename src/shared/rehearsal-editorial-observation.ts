@@ -43,9 +43,23 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
   const sourceTimeMs = mapped.shotLocalTimeMs;
   const hasTarget = (!clue.layerId || shot.layers.some(layer => layer.id === clue.layerId)) &&
     (!clue.source || matchesAuditNoteSource(shot, sourceTimeMs, clue.source, clue.layerId));
+  const declaration = clue.technique;
+  const technique = declaration && (() => {
+    const kind = declaration.kind;
+    const unavailable = { kind, status: 'unavailable' as const };
+    const actor = shot.layers.find(row => row.id === clue.layerId && row.source.kind === 'character');
+    const event = clue.source?.kind === 'timeline-event' && shot.timelineEvents.find(row =>
+      row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
+    if (!event || mapped.transition) return unavailable;
+    const sourceStartMs = event.startMs + (declaration.startOffsetMs ?? 0);
+    const sourceEndMs = declaration.endOffsetMs === undefined ? event.endMs : event.startMs + declaration.endOffsetMs;
+    if (sourceEndMs <= sourceStartMs || sourceEndMs > event.endMs) return unavailable;
+    return { kind, sourceStartMs, sourceEndMs,
+      status: sourceTimeMs >= sourceStartMs && sourceTimeMs < sourceEndMs ? 'declared-in-window' as const : 'outside-window' as const };
+  })();
   return { position: { occurrenceId: clue.occurrenceId, shotId, frame: clue.frame, timeMs, sourceTimeMs,
     ...(span?.occurrence?.takeId && { takeId: span.occurrence.takeId }) },
-    authored: clue.layerId || clue.source ? hasTarget ? 'matched' as const : 'unavailable' as const : 'not-requested' as const };
+    ...(technique && { technique }), authored: clue.layerId || clue.source ? hasTarget ? 'matched' as const : 'unavailable' as const : 'not-requested' as const };
 }
 
 export function assertEditorialReviewRange(audition: Project, shotId: string, clue: EditorialReviewClue, startFrame: number, endFrame: number) {
