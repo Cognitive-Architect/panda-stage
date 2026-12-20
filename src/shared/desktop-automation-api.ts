@@ -300,6 +300,8 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('vector-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema, ...QueryPage }),
   z.strictObject({ kind: z.literal('subtitle-styles'), ...QueryPage }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
+  z.strictObject({ kind: z.literal('actor-performance'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema,
+    grip: z.strictObject({ propLayerId: z.uuid(), handBoneId: z.uuid(), markId: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('parent-keys'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
