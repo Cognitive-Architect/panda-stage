@@ -2856,7 +2856,9 @@ export async function startDesktopAutomation(options: {
             if (adoption && checks && (!checks.success || prepared.data.candidateId !== candidateId || prepared.data.revision !== beforeRevision ||
                 checks.data.length !== adoption.required.length || checks.data.some(({ required }, index) => {
                   const expected = adoption.required[index];
-                  return !expected || required.kind !== expected.kind || required.shotId !== expected.shotId || required.id !== expected.id;
+                  return !expected || required.kind !== expected.kind || required.shotId !== expected.shotId || required.id !== expected.id ||
+                    required.location?.sequenceId !== expected.location?.sequenceId ||
+                    required.location?.occurrenceId !== expected.location?.occurrenceId;
                 }))) return failure('COMMAND_FAILED', '无法核对本段的必要内容。正式工程未改动。');
             const checkLiveRequiredAudio = async () => {
               if (!checks?.success) return [];

@@ -3,6 +3,13 @@ import { resolveCompositionAudioClips } from '../composition-playback';
 import type { Project } from '../models/project';
 import type { EditorialSpan } from './editorialClock';
 
+export function editorialAudioInterval(span: EditorialSpan, start: number, end: number) {
+  const localStart = Math.round((span.reverse ? span.sourceOutMs - end : start - span.sourceInMs) / span.rate);
+  const localEnd = Math.min(span.endMs - span.startMs,
+    Math.round((span.reverse ? span.sourceOutMs - start : end - span.sourceInMs) / span.rate));
+  return { localStart, localEnd };
+}
+
 /** Return exact source slices on the local editorial occurrence clock, not the source Shot clock. */
 export function editorialAudioForSpan(project: Project, span: EditorialSpan) {
   const all = resolveCompositionAudioClips(project, span.shot);
@@ -12,9 +19,7 @@ export function editorialAudioForSpan(project: Project, span: EditorialSpan) {
     const start = Math.max(source.startMs, span.sourceInMs), end = Math.min(source.endMs, span.sourceOutMs);
     if (end <= start) return [];
     const clip = trimCompositionAudioOccurrence(source, start, end);
-    const localStart = Math.round((span.reverse ? span.sourceOutMs - end : start - span.sourceInMs) / span.rate);
-    const localEnd = Math.min(span.endMs - span.startMs,
-      Math.round((span.reverse ? span.sourceOutMs - start : end - span.sourceInMs) / span.rate));
+    const { localStart, localEnd } = editorialAudioInterval(span, start, end);
     if (localEnd <= localStart) return [];
     const rate = (clip.playbackRate ?? 1) * span.rate;
     const reverse = !!clip.reverse !== span.reverse;

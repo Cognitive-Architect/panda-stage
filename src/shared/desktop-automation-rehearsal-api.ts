@@ -24,9 +24,11 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+const EditorialCueLocation = z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() });
 export const RehearsalRequiredCueSchema = z.strictObject({
   kind: z.enum(['dialogue', 'sound', 'action']), shotId: z.uuid(), id: z.uuid(),
-});
+  location: EditorialCueLocation.optional(),
+}).refine(row => row.kind !== 'action' || !row.location);
 export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
 const RequiredAudioSource = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 const RequiredAudioPart = RequiredAudioSource.extend({
@@ -56,7 +58,7 @@ export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
 export const RehearsalDeferredBeatSchema = z.strictObject({
   kind: z.enum(['decoration', 'secondary-sound']),
   shotId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema,
-  location: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional(),
+  location: EditorialCueLocation.optional(),
   label: z.string().trim().min(1).max(120),
   reason: z.string().trim().min(1).max(240),
 }).refine(beat => beat.endMs > beat.startMs);
@@ -69,7 +71,7 @@ const RehearsalAdoptionSchema = z.strictObject({
   mode: z.enum(['check', 'produce']),
   deferred: RehearsalDeferredBeatsSchema.optional(),
   required: z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
-    new Set(rows.map(row => [row.kind, row.shotId, row.id].join('/'))).size === rows.length),
+    new Set(rows.map(row => [row.kind, row.shotId, row.id, row.location?.sequenceId, row.location?.occurrenceId].join('/'))).size === rows.length),
 });
 
 const BatchRankWeight = z.number().min(0.01).max(100);

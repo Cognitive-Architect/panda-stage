@@ -6,6 +6,8 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { occurrenceId as audioOccurrenceId } from '../../src/domain/composition-audio-occurrences';
+import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -238,6 +240,57 @@ it('checks without history or retention, and never accepts missing required live
     await writeFile(replacementFile, replacement);
     expect(await dub.confirmDub('produce')).toMatchObject({ status: 'confirmed', changed: true });
     expect(names()?.[0]).toBe('替录试演');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    // Both occurrences reference the same Shot. The full repeat is audible; it
+    // cannot stand in for the separately trimmed or muted earlier appearance.
+    const repeatedId = randomUUID();
+    const sequence = project.editorialSequences![0]!;
+    const [firstAppearance, secondAppearance] = sequence.occurrences;
+    const namedCue = { ...required[1], location: { sequenceId, occurrenceId: otherOccurrenceId } };
+    const repeatCue = { ...required[1], location: { sequenceId, occurrenceId: repeatedId } };
+    const testCut = async (sourceOutMs: number, mute = false, repeated = true) => {
+      const appearances = ProjectSchema.parse({ ...project, editorialSequences: [{ ...sequence, occurrences: [
+        firstAppearance, { ...secondAppearance, sourceOutMs }, ...(repeated ? [{ ...secondAppearance, id: repeatedId }] : []),
+      ], ...(mute && { audioMix: { mutedNativeClipIds: [audioOccurrenceId(otherOccurrenceId, [], sfxClipId!)] } }) }] });
+      editorProjectStore.open(root, appearances);
+      const beforeCut = editorProjectStore.getSnapshot();
+      const { session: localSession, revision: localRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const cutCommand = async (action: object) => (await run('rehearsal', { session: localSession, action })).data;
+      const cutCandidate = await cutCommand({ kind: 'start', goal: '核对确切出镜的乌鸦叫', expectedRevision: localRevision,
+        shotIds: [secondId], variants: [{ label: '正式试演', operations: [{ name: 'shot.rename', shotId: secondId, title: '动作试演' }] }] });
+      const check = (required: object[], mode: 'check' | 'produce' = 'check', deferred?: object[]) => cutCommand({
+        kind: 'confirm', setId: cutCandidate.setId, candidateId: cutCandidate.candidates[0].id, expectedRevision: localRevision,
+        adoption: { mode, required, deferred }, ...(mode === 'produce' && { acceptPartialMedia: true }),
+      });
+      return { appearances, beforeCut, check };
+    };
+    const loneCut = await testCut(150, false, false);
+    expect(await loneCut.check([required[1]!])).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
+    expect(editorProjectStore.getSnapshot()).toBe(loneCut.beforeCut);
+    for (const [cutAt, mute] of [[150, false], [250, false], [300, true]] as const) {
+      const cut = await testCut(cutAt, mute);
+      expect(editorialMixClips(cut.appearances)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: audioOccurrenceId(repeatedId, [], sfxClipId!) }),
+      ]));
+      expect(await cut.check([namedCue])).toMatchObject({ status: 'adoption-blocked',
+        requirements: [{ required: namedCue, error: expect.stringContaining('可听区间') }] });
+      expect(await cut.check([namedCue], 'produce')).toMatchObject({ status: 'adoption-blocked' });
+      expect(await cut.check([required[1]!])).toMatchObject({ status: 'adoption-blocked',
+        requirements: [{ error: expect.stringContaining('确切出镜') }] });
+      expect(await cut.check([repeatCue])).toMatchObject({ status: 'adoption-checked', changed: false });
+      expect(editorProjectStore.getSnapshot()).toBe(cut.beforeCut);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    }
+    const completeCut = await testCut(300);
+    expect(await completeCut.check([namedCue, repeatCue])).toMatchObject({ status: 'adoption-checked', changed: false });
+    // Declaring a sound as optional remains a note; production checks only the required cues.
+    const optionalCut = await testCut(150);
+    const laterCue = [{ kind: 'secondary-sound', shotId: secondId, startMs: 10, endMs: 100,
+      label: '原镜次要音效', reason: '先留剪法，次要声音稍后再补', location: namedCue.location }];
+    expect(await optionalCut.check([repeatCue], 'produce', laterCue)).toMatchObject({ status: 'confirmed', changed: true,
+      deferredRehearsalBeats: laterCue });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     close();
