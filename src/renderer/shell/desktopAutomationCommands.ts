@@ -1,3 +1,4 @@
+import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
@@ -769,7 +770,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const plan = planPropRebound(current.project, { shotId: command.shotId, ...command.input });
       if (plan.status === 'constraint') return { ok: true, data: { ...plan, revision: current.revision } };
       const { project, ...receipt } = plan;
-      if (command.name === 'prop.rebound.plan') return { ok: true, data: { ...receipt, revision: current.revision } };
+      if (command.name === 'prop.rebound.plan') {
+        const previewed = command.previewInEditor && previewDraft(project, command.shotId, 'shot',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.startFrame) });
+        return { ok: true, data: { ...receipt, ...(command.previewInEditor && { previewed }), revision: current.revision } };
+      }
       editorProjectStore.updateProject(project, '编排道具单次接触');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }

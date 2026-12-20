@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import type { Layer, Shot } from '../../../domain';
+import type { Layer, Project, Shot } from '../../../domain';
 import type { PropReboundInput } from '../../../domain/models/propRebound';
 import { planPropRebound } from '../../../domain/services/PropReboundService';
-import { frameIndexForTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
+import { contactHandBones } from '../../../domain/character-semantic-slots';
+import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
@@ -20,10 +22,10 @@ function NumberControl({ label, value, max, step = 1, change }: {
     onCommit={value => change(step === 1 ? Math.round(value) : value)} />;
 }
 
-type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean };
+type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
 type Preview = ReturnType<typeof planPropRebound>;
 
-export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) {
+export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
   const { currentTimeMs } = useTimelineUi();
   const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs));
   const playhead = Math.min(maxFrame, frameIndexForTimeMs(currentTimeMs));
@@ -34,6 +36,9 @@ export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) 
   });
   const [tableKey, setTable] = useState('');
   const [plateKey, setPlate] = useState('');
+  const [miss, setMiss] = useState({
+    enabled: false, hand: '', mark: '', giver: '', frame: Math.min(maxFrame, playhead + 12), distance: 8, approach: 64, lift: undefined as number | undefined,
+  });
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; plan: Preview }>();
   const [error, setError] = useState('');
   if (layer.id === shot.backgroundLayerId || layer.maskTargets || maxFrame < 1 ||
@@ -43,6 +48,17 @@ export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) 
     key: row.id + ':' + mark.id, layerId: row.id, markId: mark.id, title: row.name + ' · ' + mark.name, line: !!mark.end,
   })));
   if (!choices.length) return null;
+  const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
+  const handChoices = miss.enabled ? shot.layers.flatMap(actor => {
+    const id = actor.source.kind === 'character' && actor.source.characterId;
+    const character = snapshot.project.characters.find(row => row.id === id);
+    if (actor.locked || character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) return [];
+    return contactHandBones(resolveEffectiveRig(character, actor)).map(bone => ({
+      actorId: actor.id, boneId: bone.id, key: actor.id + ':' + bone.id, title: actor.name + ' · ' + (bone.name ?? '手'),
+    }));
+  }) : [];
+  const hand = handChoices.find(row => row.key === miss.hand);
+  const mark = marks.find(row => row.id === miss.mark);
   const table = choices.find(item => item.key === tableKey && item.line);
   const plate = choices.find(item => item.key === plateKey);
   const current = editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id;
@@ -50,14 +66,18 @@ export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) 
   const plan = prepared?.snapshot === snapshot ? prepared.plan : undefined;
   const reset = () => { setPrepared(undefined); setError(''); };
   const change = (patch: Partial<typeof options>) => { setOptions(old => ({ ...old, ...patch })); reset(); };
+  const changeMiss = (patch: Partial<typeof miss>) => { setMiss(value => ({ ...value, ...patch })); reset(); };
   const losslessRef = (row: typeof choices[number]) => ({ layerId: row.layerId, markId: row.markId });
   const inspect = () => {
-    if (disabled || !plate) return;
+    if (disabled || !plate || miss.enabled && (!hand || !mark)) return;
     try {
       setError('');
       setPrepared({ snapshot, plan: planPropRebound(snapshot.project, { shotId: shot.id, layerId: layer.id, ...options,
         ...(!table || options.reaction === 'pass-through' ? { lockedContactFrame: undefined } : {}),
-        ...(table && { table: losslessRef(table) }), plate: losslessRef(plate) }) });
+        ...(table && { table: losslessRef(table) }), plate: losslessRef(plate),
+        ...(miss.enabled && hand && mark && { intentionalMiss: { receiverLayerId: hand.actorId, handId: hand.boneId,
+          gripMarkId: mark.id, passFrame: miss.frame, clearancePx: miss.distance, maxApproachPx: miss.approach,
+          releaseFromActorId: miss.giver || undefined, liftPx: miss.lift } }) }) });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '不能排出所选区段。');
     }
@@ -75,6 +95,25 @@ export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) 
   return <details>
     <summary>道具飞行与回弹</summary>
     <fieldset disabled={disabled} className="animation-curve-fields">
+      {!!marks.length && <label><input type="checkbox" checked={miss.enabled} onChange={event => changeMiss({ enabled: event.target.checked })} />安排故意接空</label>}
+      {miss.enabled && <>
+        <p>只核对手骨与握点擦过，不添加接手锁，也不推断整件道具不会穿过画面。</p>
+        <label>脱手来源 <select value={miss.giver} onChange={event => changeMiss({ giver: event.target.value })}>
+          <option value="">脱手帧原本无人持有</option>{shot.layers.filter(row => row.source.kind === 'character').map(row =>
+            <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+        <label>漏接的手 <select value={miss.hand} onChange={event => changeMiss({ hand: event.target.value })}>
+          <option value="">选择真实手骨</option>{handChoices.map(row => <option key={row.key} value={row.key}>{row.title}</option>)}</select></label>
+        <label>要擦过手的握点 <select value={miss.mark} onChange={event => changeMiss({ mark: event.target.value })}>
+          <option value="">选择握点</option>{marks.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+        <NumberControl label="漏接帧" value={miss.frame} max={maxFrame} change={frame => changeMiss({ frame })} />
+        <NumericField label="握点离手最小间距" scrubLabel="拖动调节握点离手最小间距" scope="prop-miss-clearance"
+          value={String(miss.distance)} min={1} max={256} step={1} onCommit={distance => changeMiss({ distance })} />
+        <NumericField label="握点接近上限" scrubLabel="拖动调节握点接近上限" scope="prop-miss-approach"
+          value={String(miss.approach)} min={1} max={256} step={1} onCommit={approach => changeMiss({ approach })} />
+        <label><input type="checkbox" checked={miss.lift !== undefined}
+          onChange={event => changeMiss({ lift: event.target.checked ? 60 : undefined })} />手动设置飞行抬高量</label>
+        {miss.lift !== undefined && <NumberControl label="飞行抬高量" value={miss.lift} max={8192} change={lift => changeMiss({ lift })} />}
+      </>}
       <label>桌面接触线<select value={tableKey} onChange={event => { setTable(event.target.value); reset(); }}>
         <option value="">无，不参与碰撞</option>
         {choices.filter(item => item.line).map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
@@ -107,10 +146,16 @@ export function PropReboundControl({ snapshot, shot, layer, suspended }: Props) 
       </details>
       <label><input type="checkbox" checked={options.replaceInside} onChange={event => change({ replaceInside: event.target.checked })} />
         替换区间内已有位移键</label>
-      <Button variant="secondary" disabled={!plate} onClick={inspect}>检查落点和时序</Button>
+      <Button variant="secondary" disabled={!plate || miss.enabled && (!hand || !mark)} onClick={inspect}>检查落点和时序</Button>
       {plan?.status === 'planned' && <>
         <span role="status">第 {plan.releaseFrame} 帧脱手{plan.contactFrame !== null ? ' · 第 ' + plan.contactFrame + ' 帧接触' : ''}
           {' · 第 ' + plan.landingFrame + ' 帧落盘'}{plan.ignored ? ' · 桌面异深度，未碰撞' : ''}</span>
+        {plan.missEvidence && <p>第 {plan.missEvidence.passFrame} 帧擦过所选手，落地无人持有。
+          握点与手骨的三帧最近距离：{plan.missEvidence.nearestPx.toFixed(1)} px。</p>}
+        {onPreview && plan.missEvidence && <Button variant="secondary" onClick={() => {
+          if (editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id)
+            onPreview(plan.project, frameTimeMs(options.startFrame));
+        }}>预览漏接草稿</Button>}
         <Button onClick={apply}>写入可编辑位移键</Button>
       </>}
       {plan?.status === 'constraint' && <>

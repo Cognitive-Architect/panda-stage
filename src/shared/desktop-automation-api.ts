@@ -936,7 +936,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.appearance-turn.apply'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), input: AppearanceTurnInputSchema }),
   z.strictObject({ name: z.literal('prop.rebound.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
-    input: PropReboundInputSchema.omit({ shotId: true }) }),
+    input: PropReboundInputSchema.omit({ shotId: true }), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.rebound.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: PropReboundInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('prop.door-grip.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
