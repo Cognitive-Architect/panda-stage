@@ -28,11 +28,30 @@ export const RehearsalRequiredCueSchema = z.strictObject({
   kind: z.enum(['dialogue', 'sound', 'action']), shotId: z.uuid(), id: z.uuid(),
 });
 export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
+const RequiredAudioSource = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
+const RequiredAudioPart = RequiredAudioSource.extend({
+  clipId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema, sourceStartMs: TimeMsSchema,
+}).refine(part => part.endMs > part.startMs);
 export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
   required: RehearsalRequiredCueSchema,
   startMs: TimeMsSchema, endMs: TimeMsSchema,
-  audio: z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }).optional(),
-}).refine(row => row.endMs > row.startMs && Boolean(row.audio) === (row.required.kind !== 'action'))).min(1).max(8);
+  audio: RequiredAudioSource.optional(),
+  audioParts: z.array(RequiredAudioPart).min(2).max(3).optional(),
+}).refine(row => {
+  if (row.endMs <= row.startMs) return false;
+  if (row.required.kind === 'action') return !row.audio && !row.audioParts;
+  if (!row.audioParts) return !!row.audio;
+  if (row.audio || row.required.kind !== 'dialogue' ||
+      new Set(row.audioParts.map(part => part.clipId)).size !== row.audioParts.length) return false;
+  let cursor = row.startMs;
+  for (const [index, part] of row.audioParts.entries()) {
+    if (index > 0 && row.audioParts[index - 1]!.endMs > part.startMs) return false;
+    if (part.endMs <= cursor || cursor >= row.endMs) continue;
+    if (part.startMs > cursor) return false;
+    cursor = part.endMs;
+  }
+  return cursor >= row.endMs;
+})).min(1).max(8);
 const RehearsalAdoptionSchema = z.strictObject({
   mode: z.enum(['check', 'produce']),
   required: z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>

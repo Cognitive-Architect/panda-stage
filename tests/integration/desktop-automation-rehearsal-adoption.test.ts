@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -156,6 +157,56 @@ it('checks without history or retention, and never accepts missing required live
     expect(names()).toEqual(['出脚', '闪开']);
     expect(editorProjectStore.redo()).toBe(true);
     expect(names()).toEqual(['前镜修订', '后镜修订']);
+
+    // Reopen a formally authored partial dub: the first and third parts use the
+    // original, while the middle must prove a second distinct live file.
+    const replacementId = randomUUID(), replacementFile = path.join(root, 'assets/new-dub.wav');
+    const replacement = tone(900);
+    await writeFile(replacementFile, replacement);
+    const dubSource = ProjectSchema.parse({ ...project, assets: [...project.assets, sound(replacementId, 'new-dub', replacement)] });
+    const splice = (endMs: number) => applyDialogueVoiceSplice(dubSource, {
+      shotId: first.id, dialogueId: lineId!, label: '局部替录',
+      selected: { startMs: 130, endMs: 160 }, replacement: { assetId: replacementId, startMs: 0, endMs },
+    }, 'fixed');
+    const startDub = async (model: ReturnType<typeof splice>) => {
+      await projects.save(root, model);
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      const beforeDub = editorProjectStore.getSnapshot();
+      const { session: localSession, revision: localRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const runDub = async (action: object) => (await run('rehearsal', { session: localSession, action })).data;
+      const preview = await runDub({ kind: 'start', goal: '核对必要对白的三段实际录音', expectedRevision: localRevision,
+        shotIds: [first.id], variants: [{ label: '正式试演', operations: [{ name: 'shot.rename', shotId: first.id, title: '替录试演' }] }] });
+      return { beforeDub, confirmDub: (mode: 'check' | 'produce') => runDub({
+        kind: 'confirm', setId: preview.setId, candidateId: preview.candidates[0].id,
+        expectedRevision: localRevision, adoption: { mode, required: [required[0]] },
+        ...(mode === 'produce' && { acceptPartialMedia: true }),
+      }) };
+    };
+
+    const shortened = await startDub(splice(15));
+    expect(await shortened.confirmDub('produce')).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[0], error: expect.stringContaining('未连续覆盖') }] });
+    expect(editorProjectStore.getSnapshot()).toBe(shortened.beforeDub);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    const continuous = splice(30);
+    const dub = await startDub(continuous);
+    const exactDisk = await readFile(document);
+    expect(await dub.confirmDub('check')).toMatchObject({ status: 'adoption-checked', changed: false,
+      requirements: [{ required: required[0], startMs: 100, endMs: 200 }] });
+    expect(editorProjectStore.getSnapshot()).toBe(dub.beforeDub);
+    const replacementClipId = continuous.shots[0]!.dialogues[0]!.voiceSplice!.replacementClipId;
+    await writeFile(replacementFile, tone(101));
+    expect(await dub.confirmDub('produce')).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[0], missingClipIds: [replacementClipId], error: expect.stringContaining('当前版本') }] });
+    expect(editorProjectStore.getSnapshot()).toBe(dub.beforeDub);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(document)).toEqual(exactDisk);
+
+    await writeFile(replacementFile, replacement);
+    expect(await dub.confirmDub('produce')).toMatchObject({ status: 'confirmed', changed: true });
+    expect(names()?.[0]).toBe('替录试演');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     close();
     editorProjectStore.clear();

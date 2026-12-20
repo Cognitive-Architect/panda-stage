@@ -1,4 +1,5 @@
 import type { Project } from '../models/project';
+import { resolveDialogueVoiceParts } from '../selectors/dialogue-voice';
 import type { RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
 
 /** Check explicit creative requirements, not inferred script intent or a visual quality judgement. */
@@ -15,9 +16,30 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
       return { required: item, startMs: event.startMs, endMs: Math.min(event.endMs, shot.durationMs) };
     }
     const line = item.kind === 'dialogue' ? shot.dialogues.find(row => row.id === item.id) : undefined;
-    // A retained multi-file splice needs evidence for each source. Until that
-    // response is supported, do not count its first clip as full dialogue.
-    if (line?.voiceSplice) return { required: item, error: '此对白是多段剪接；本次不能核验完整同期录音。' } as const;
+    if (line?.voiceSplice) {
+      const splice = line.voiceSplice;
+      const startMs = line.startMs, endMs = line.endMs;
+      const parts = resolveDialogueVoiceParts(shot, line, id => project.assets.find(row => row.id === id));
+      if (endMs <= startMs || endMs > shot.durationMs || parts.length !== splice.clips.length ||
+          parts.some(({ clip, asset, endMs: audibleEnd }, index) => {
+            const registered = splice.clips[index]!;
+            const replacement = registered.id === splice.replacementClipId;
+            return clip.id !== registered.id || clip.assetId !== registered.assetId || clip.startMs !== registered.startMs ||
+              clip.endMs !== registered.endMs || clip.offsetMs !== registered.offsetMs || clip.muted || clip.volume <= 0 ||
+              asset.metadata?.status === 'error' || !asset.durationMs || audibleEnd !== clip.endMs ||
+              asset.sha256 !== (replacement ? splice.replacementHash : splice.sourceHash);
+          })) return { required: item, error: '必要对白的剪接录音缺失、静音或已变更。' } as const;
+      let cursor = startMs;
+      for (const part of parts) {
+        if (part.endMs <= cursor || cursor >= endMs) continue;
+        if (part.startMs > cursor) break;
+        cursor = part.endMs;
+      }
+      if (cursor < endMs) return { required: item, error: '必要对白的剪接录音未连续覆盖所选表演时段。' } as const;
+      return { required: item, startMs, endMs, audioParts: parts.map(({ clip, asset }) => ({
+        id: asset.id, sha256: asset.sha256!, clipId: clip.id, startMs: clip.startMs, endMs: clip.endMs, sourceStartMs: clip.offsetMs,
+      })) };
+    }
     const clipId = item.kind === 'dialogue' ? line?.audioClipId : item.id;
     const clip = clipId && shot.audioClips.find(row => row.id === clipId &&
       row.role === (item.kind === 'dialogue' ? 'dialogue' : 'sfx'));

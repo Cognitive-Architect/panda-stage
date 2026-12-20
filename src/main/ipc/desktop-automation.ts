@@ -2823,10 +2823,15 @@ export async function startDesktopAutomation(options: {
             const checkLiveRequiredAudio = async () => {
               if (!checks?.success) return [];
               const missing = new Set(await timeRehearsal('requiredAudioCheck', () => rehearsalDrafts.unavailableLiveAudio(
-                command.session.projectId, scope.root, checks.data.flatMap(row => row.audio ? [row.audio] : []))));
-              return checks.data.map(({ audio, ...row }) => ({ ...row,
-                ...(audio && missing.has(audio.id) && { error: '所需录音缺失、内容已变，或无法核验当前版本。' }),
-              }));
+                command.session.projectId, scope.root, checks.data.flatMap(row => row.audioParts ?? (row.audio ? [row.audio] : [])))));
+              return checks.data.map(({ audio, audioParts, ...row }) => {
+                const missingClipIds = audioParts?.filter(part => missing.has(part.id)).map(part => part.clipId) ?? [];
+                return { ...row,
+                  ...(missingClipIds.length > 0 && { missingClipIds }),
+                  ...((audio && missing.has(audio.id) || missingClipIds.length > 0) &&
+                    { error: '所需录音缺失、内容已变，或无法核验当前版本。' }),
+                };
+              });
             };
             if (adoption && prepared.data.status === 'adoption-check-ready') {
               const requirements = await checkLiveRequiredAudio();
