@@ -19,6 +19,11 @@ const idle = z.object({
   phase: z.enum(['inactive', 'cancelled', 'waiting', 'preparing', 'rendering', 'paused', 'ready', 'partial', 'skipped', 'failed']),
   mode: IdleModeSchema.optional(), scope: ExportScopeSchema.optional(), revision: count.optional(),
   completedFrames: count.optional(), totalFrames: count.optional(),
+  interruptions: count.optional(), journaledPrefixFrames: count.optional(),
+  timing: z.object({
+    finishedAttemptMs: count, interruptedAttemptMs: count, skippedOrFailedMs: count,
+    lastInterruptDrainMs: count.optional(),
+  }).optional(),
   result: z.object({ reason: z.string().max(120).optional() }).optional(),
 });
 const cache = z.object({

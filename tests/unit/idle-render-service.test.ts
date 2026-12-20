@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { IdleRenderService } from '../../src/main/services/IdleRenderService';
 import type { IdleProgress, IdleRenderResult } from '../../src/main/services/ExportService';
 import { IdleRenderActionSchema } from '../../src/shared/export-idle';
+import { ExportResourceResponseSchema } from '../../src/shared/export-resources';
 import { buildProject } from './domain/testProject';
 
 const target = { root: 'D:/a', projectId: 'id', instanceId: 5, revision: 1 };
@@ -248,6 +249,10 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   await vi.advanceTimersByTimeAsync(1000);
   expect(render).toHaveBeenCalledTimes(1);
   expect(current()).toMatchObject({ phase: 'waiting', revision: 2, completedFrames: 3, totalFrames: 12, interruptions: 1, journaledPrefixFrames: 3 });
+  const workbench = ExportResourceResponseSchema.parse({ kind: 'idle', data: current() });
+  expect(workbench).toMatchObject({ kind: 'idle', data: {
+    interruptions: 1, journaledPrefixFrames: 3, timing: current().timing,
+  } });
   available = true;
   await vi.advanceTimersByTimeAsync(400);
   expect(render).toHaveBeenCalledTimes(2);

@@ -92,6 +92,11 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
     </div>}
     {idle?.phase === 'rendering' && !!idle.totalFrames &&
       <progress aria-label="预渲染进度" value={idle.completedFrames} max={idle.totalFrames} />}
+    {active && idle.timing && <small>
+      有效预制用时 {(idle.timing.finishedAttemptMs / 1000).toFixed(2)} 秒 ·
+      中断 {idle.interruptions ?? 0} 次（{(idle.timing.interruptedAttemptMs / 1000).toFixed(2)} 秒）
+      {idle.journaledPrefixFrames !== undefined && ` · 已留存可续作 ${idle.journaledPrefixFrames} 帧`}
+    </small>}
     {!working && <div>
       <select aria-label="后台准备速度" value={mode} onChange={event => {
         const value = event.target.value as Mode;
