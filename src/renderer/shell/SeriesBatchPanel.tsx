@@ -5,7 +5,7 @@ import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useState } from 'react';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
-import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
+import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesEpisodeTakeover, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
 
 export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   template: ProjectTemplateSummary; directory: string;
@@ -27,6 +27,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
   const [savedBrief, setSavedBrief] = useState(blankSeriesBrief);
   const visible = rows.slice(0, count);
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
+  const [handoff, setHandoff] = useState<{ batchId: string; value: SeriesEpisodeTakeover }>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
   const [script, setScript] = useState('');
   const [shotId, setShotId] = useState('');
@@ -45,6 +46,9 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
         if (action.kind === 'plan') {
           if (response.value.planning) setPreviewPlan({ input: draftPlanInput, plan: response.value.planning });
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
+        else if (action.kind === 'takeover') {
+          if (response.value.takeover) setHandoff({ batchId: response.value.batchId, value: response.value.takeover });
+        }
         else {
           if (action.kind === 'submit' || action.kind === 'status' && receipt?.batchId !== action.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
@@ -63,6 +67,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
     const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }), 900);
     return () => window.clearTimeout(poll);
   }, [receipt, running, expanded]);
+  const handoffValue = handoff?.batchId === receipt?.batchId ? handoff?.value : undefined;
   const selectedEpisode = receipt?.episodes.find(row => row.episodeId === editing?.episodeId);
   const selectedShot = editing?.shots.find(row => row.id === shotId);
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
@@ -172,9 +177,44 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen }: {
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
         {focus && <button type="button" disabled={busy || !!running} onClick={() => onOpen(focus.projectRoot, focus)}>先看优先镜头</button>}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}
+        {row.projectRoot && row.projectId && receipt && <button type="button" disabled={busy} onClick={() => {
+          setHandoff(undefined);
+          void invoke({ kind: 'takeover', batchId: receipt.batchId, episodeId: row.episodeId,
+            projectId: row.projectId!, projectRoot: row.projectRoot! });
+        }}>查看本集交接</button>}
         {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running}
           onClick={() => void selectEpisode(row.episodeId)}>局部续作</button>}
       </li>})}</ul>}
+      {handoffValue && <section aria-label="本集交接">
+        <h3>{receipt?.episodes.find(row => row.episodeId === handoffValue.episodeId)?.name} · 本集交接（只读）</h3>
+        <p>{{
+          'verify-original-first': '原操作结果待核对，不要重发。',
+          'await-running': '该操作尚未结算，先查询原操作。',
+          'review-saved-edits': '保存版本或正式来源已有变化，续作前先核对手改。',
+          'review-local-gaps': '先核对缺项，再选择需要局部续作的内容。',
+          'skip-completed': '已有正式保存结果，不重复提交原要求。',
+          'review-pending': '尚无可确认的正式结果，先检查原请求。',
+        }[handoffValue.next]}</p>
+        {handoffValue.brief && <p>导演目标：{handoffValue.brief.goal}</p>}
+        <p>原操作：{handoffValue.originalOperationId}；已保存：{handoffValue.saved.updatedAt}</p>
+        <details><summary>原剧本</summary><pre>{handoffValue.originalInput.script}</pre></details>
+        {handoffValue.latestRequest && <details><summary>最近续作请求</summary>
+          <p>{handoffValue.latestRequest.operationId}</p><pre>{handoffValue.latestRequest.input.script}</pre>
+        </details>}
+        {handoffValue.historicalGaps.length > 0 && <details><summary>历史缺项（以最新粗剪核对为准）</summary>
+          <ul>{handoffValue.historicalGaps.map((gap, index) => <li key={index}>{gap.label}：{gap.detail ?? gap.status}</li>)}</ul>
+        </details>}
+        {handoffValue.candidates && <details><summary>保留排练（采纳状态未核对）· {handoffValue.candidates.total}</summary>
+          <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}</li>)}</ul>
+          {handoffValue.candidates.unreadableCount > 0 && <p>有 {handoffValue.candidates.unreadableCount} 条未能读取。</p>}
+        </details>}
+        {handoffValue.quota && <details><summary>本集本地额度（外部未授权）</summary>
+          <ul>{handoffValue.quota.totals.map(row => {
+            const label = row.metric.kind === 'money' ? row.metric.currency : row.metric.kind === 'model-call' ? '模型' : '生图';
+            return <li key={label}>{label}：已用 {row.used}，预留 {row.reserved}，未决 {row.unknown}，可分配 {row.available}</li>;
+          })}</ul>
+        </details>}
+      </section>}
       {receipt?.quota && <details>
         <summary>批次本地额度</summary>
         <p>只记录当前桌面主进程内的额度分配，不是外部服务许可，不会发出调用或收费。</p>

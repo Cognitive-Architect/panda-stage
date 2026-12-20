@@ -22,13 +22,14 @@ import { collectProjectResourceClosure, type ProjectResourceImportSelection } fr
 import { HashService } from './HashService';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema,
-  type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview } from '../../shared/series-production-api';
+  type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { ProjectService } from './ProjectService';
 import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } from './SeriesProductionPlan';
+import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
 import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
@@ -46,6 +47,7 @@ const Receipt = z.strictObject({
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
   pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
+  savedManifest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), canonicalRootSignature: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
   voicePickups: z.array(z.strictObject({ ordinal: z.number().int().min(1).max(4000), label: z.string().max(300),
     shotId: z.uuid().optional(), dialogueId: z.uuid().optional() })).max(64).optional(),
@@ -478,6 +480,7 @@ export class SeriesProductionService {
       return publicReceipt(record);
     }
     const journal = await this.require(action.batchId);
+    if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
     if (action.kind === 'plan-existing') {
       if (action.brief.source !== 'saved-episodes') throw new Error('请选择从已保存的原批次规划。');
       const parts = await Promise.all(journal.episodes.map(async row => {
@@ -587,6 +590,66 @@ export class SeriesProductionService {
     return publicReceipt(journal);
   }
 
+  private async inspectTakeover(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'takeover' }>): Promise<SeriesBatchReceipt> {
+    const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
+    const root = row?.projectRoot;
+    const denied = () => new Error('无法核对这个分集的原保存位置和工程身份；请恢复原位置后再读取交接。');
+    const pathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+    if (!root || row.projectId !== action.projectId || !path.isAbsolute(action.projectRoot) ||
+        pathKey(root) !== pathKey(action.projectRoot)) throw denied();
+    const canonicalRoot = await productionRoot(root).catch(() => null);
+    const rootInfo = await lstat(root).catch(() => null);
+    if (!canonicalRoot || !rootInfo?.isDirectory() || rootInfo.isSymbolicLink() ||
+        row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot)) throw denied();
+    const takeover = await this.projects.withSavedSnapshot(root, async ({ project }): Promise<SeriesEpisodeTakeover> => {
+      const template = project.seriesTemplate;
+      if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== journal.templateVersionId ||
+          template.episode?.episodeId !== action.episodeId || template.episode?.operationId !== row.episode.operationId)
+        throw denied();
+      const proofPending = needsSaveProof(row);
+      const source = !proofPending && project.genesisScriptSources?.find(item => item.id === row.sourceId);
+      const ownedShots = new Set(source ? source.shots.map(shot => shot.shotId) : []);
+      const shotIds = project.shots.filter(shot => ownedShots.has(shot.id)).map(shot => shot.id);
+      const savedState = !row.projectUpdatedAt ? 'no-receipt'
+        : row.projectUpdatedAt !== project.updatedAt || row.savedManifest && row.savedManifest !== digest(project) ? 'changed-since-receipt'
+        : row.savedManifest && row.canonicalRootSignature ? 'matches-receipt' : 'legacy-unverified';
+      const next = proofPending ? 'verify-original-first' : row.state === 'running' ? 'await-running'
+        : savedState === 'changed-since-receipt' || row.sourceId && !source ? 'review-saved-edits'
+        : row.state === 'completed' && savedState === 'matches-receipt' && source && shotIds.length ? 'skip-completed'
+        : row.state === 'completed' ? 'verify-original-first'
+        : row.state === 'partial' || row.state === 'failed' ? 'review-local-gaps' : 'review-pending';
+      const brief = journal.planning?.brief;
+      const quota = journal.quota && displaySeriesQuota(journal.quota);
+      const localQuota = quota?.episodes.find(item => item.episodeId === action.episodeId);
+      const drafts = this.recoveryProfile ? await createRehearsalDraftStore(this.recoveryProfile)
+        .list(project.id, root, 0, 20).catch(() => undefined) : undefined;
+      // We cannot prove a candidate against newer unsaved editor revisions here.
+      // Returning a durable draft never implies formal adoption or permission to apply it.
+      return { authority: 'local-desktop', episodeId: action.episodeId, projectId: project.id,
+        originalOperationId: row.episode.operationId, originalInput: row.input,
+        ...(row.attempt.operationId !== row.episode.operationId ? { latestRequest: {
+          operationId: row.attempt.operationId, input: row.attempt.input, expectedProjectUpdatedAt: row.attempt.expectedProjectUpdatedAt,
+        } } : {}),
+        priorOperationIds: row.pastOperations.map(item => item.id), state: row.state, next,
+        ...(brief ? { brief: { source: brief.source, goal: brief.goal, mustKeep: brief.mustKeep, freedom: brief.freedom,
+          deadline: brief.deadline, deliverables: brief.deliverables } } : {}),
+        plan: journal.planning?.episodes.find(item => item.episodeId === action.episodeId), bindings: template.resolved,
+        saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
+          sourceId: source ? source.id : undefined, shotIds },
+        historicalGaps: row.gaps ?? [],
+        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label }) => ({ id, label })),
+          total: drafts.total, unreadableCount: drafts.unreadableCount } } : {}),
+        ...(quota && localQuota ? { quota: { authority: quota.authority, external: quota.external, totals: localQuota.totals,
+          operations: quota.operations.filter(item => item.episodeId === action.episodeId) } } : {}),
+      };
+    });
+    // Do not splice a newer batch/operation or retargeted project into an older read.
+    const latest = await this.require(journal.batchId);
+    if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal))
+      throw new Error('交接记录在读取期间改变，请重新读取。');
+    return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], takeover };
+  }
+
   async settled(batchId: string): Promise<void> { await this.workers.get(batchId); }
 
   private async require(batchId: string) {
@@ -670,6 +733,9 @@ export class SeriesProductionService {
           })).project;
       }
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
+      const realRootSignature = digest(await productionRoot(root));
+      if (row.canonicalRootSignature && row.canonicalRootSignature !== realRootSignature)
+        throw new Error('记录中的分集根位置已改变，未覆盖。');
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
       if (previous) {
         needsProof = true;
@@ -677,6 +743,8 @@ export class SeriesProductionService {
         this.bindPlannedShots(journal, row, previous);
         project = await this.seedEditorialCut(root, project, row.resultingShotIds);
         row.projectUpdatedAt = project.updatedAt;
+        // Recovering an operation token does not establish the original saved contents.
+        row.savedManifest = undefined;
         row.state = row.plannedComplete ? 'completed' : 'partial';
         row.uncertainty = undefined;
         await this.write(journal); return;
@@ -690,6 +758,8 @@ export class SeriesProductionService {
       row.projectRoot = root;
       row.projectId = project.id;
       row.projectUpdatedAt = project.updatedAt;
+      row.canonicalRootSignature ??= realRootSignature;
+      row.savedManifest = undefined;
       row.state = 'running';
       await this.write(journal);
 
@@ -764,11 +834,13 @@ export class SeriesProductionService {
       project = (await this.projects.openReadOnly(root)).project;
       const formalSource = project.genesisScriptSources?.find(source => source.lastOperationId === planned.token || source.id === planned.token ||
         source.id === result.updateSourceId);
+      const sameFormalSave = Boolean(formalSource) && digest(project) === digest(formal);
       if (formalSource) this.bindPlannedShots(journal, row, formalSource);
       row.sourceId = formalSource?.id ?? row.sourceId;
       row.resultingShotIds = formalSource?.shots.map(shot => shot.shotId) ?? result.createdShotIds;
       project = await this.seedEditorialCut(root, project, row.resultingShotIds);
       row.projectUpdatedAt = project.updatedAt;
+      if (sameFormalSave) row.savedManifest = digest(project);
       row.state = row.plannedComplete ? 'completed' : 'partial';
       await this.write(journal);
     } catch (error) {

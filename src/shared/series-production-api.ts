@@ -110,6 +110,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('takeover'), batchId: z.uuid(), episodeId: z.uuid(), projectId: z.uuid(), projectRoot: Location }),
   z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(),
     operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional(),
     deliveries: z.array(OriginalSeriesDeliveryQuerySchema).max(12).refine(rows =>
@@ -174,8 +175,29 @@ const SeriesContinuePreview = z.strictObject({ episodeId: z.uuid(), savedAt: z.s
   hasConflicts: z.boolean(), changed: z.boolean(),
 });
 export type SeriesContinuePreview = z.infer<typeof SeriesContinuePreview>;
+const EpisodeTakeover = z.strictObject({
+  authority: z.literal('local-desktop'), episodeId: z.uuid(), projectId: z.uuid(), originalOperationId: z.uuid(),
+  originalInput: SeriesScriptInputSchema, latestRequest: z.strictObject({ operationId: z.uuid(), input: SeriesScriptInputSchema,
+    expectedProjectUpdatedAt: z.string().optional() }).optional(),
+  priorOperationIds: z.array(z.uuid()).max(32),
+  brief: SeriesProductionBriefSchema.pick({ source: true, goal: true, mustKeep: true, freedom: true, deadline: true, deliverables: true }).optional(),
+  plan: PlanningEpisode.optional(), bindings: z.record(z.uuid(), z.string()).optional(),
+  state: EpisodeResult.shape.state,
+  next: z.enum(['verify-original-first', 'await-running', 'review-saved-edits', 'review-local-gaps', 'skip-completed', 'review-pending']),
+  saved: z.strictObject({ updatedAt: z.string(), previousReceiptAt: z.string().optional(),
+    state: z.enum(['matches-receipt', 'changed-since-receipt', 'legacy-unverified', 'no-receipt']),
+    sourceId: z.uuid().optional(), shotIds: z.array(z.uuid()).max(1000) }),
+  historicalGaps: z.array(SeriesCutGapSchema).max(1000),
+  candidates: z.strictObject({
+    scope: z.literal('retained-preview-only'), adoption: z.literal('unverified'), entries: z.array(z.strictObject({ id: z.uuid(), label: z.string() })).max(20),
+    total: z.number().int().nonnegative(), unreadableCount: z.number().int().nonnegative(),
+  }).optional(),
+  quota: z.strictObject({ authority: SeriesQuotaReceiptSchema.shape.authority, external: SeriesQuotaReceiptSchema.shape.external,
+    totals: SeriesQuotaReceiptSchema.shape.episodes.element.shape.totals, operations: SeriesQuotaReceiptSchema.shape.operations }).optional(),
+});
+export type SeriesEpisodeTakeover = z.infer<typeof EpisodeTakeover>;
 export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), quota: SeriesQuotaReceiptSchema.optional(),
-  episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional() });
+  episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional() });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),
   z.strictObject({ ok: z.literal(false), message: z.string() }),
