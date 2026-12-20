@@ -9,11 +9,14 @@ import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
-import { SeriesDeliveryBatchSchema, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
+  type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import type { ExportQueue } from './ExportQueue';
 import type { ProjectService } from './ProjectService';
 
+const pathService = new PathService();
 const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).digest('hex');
 const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
@@ -65,7 +68,8 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
 
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'> &
-    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>) {}
+    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>,
+    private readonly hasUnsavedChanges?: (projectRoot: string) => boolean) {}
 
   private async batchItems(batchId: string) {
     const rows = [];
@@ -135,6 +139,59 @@ export class SeriesDeliveryService {
       return item?.ok ? { ...row, queue: QueueReceiptSchema.parse(item.data) } :
         { ...row, error: item?.reason ?? '未获得队列回执。' };
     }) };
+  }
+
+  /** This projection never supplies a path, a retry instruction, or proof of a provider charge. */
+  async inspectOriginalForEpisode(query: OriginalSeriesDeliveryQuery, episode: {
+    projectRoot: string; projectId: string;
+  }): Promise<OriginalSeriesDeliveryProof> {
+    const unavailable = (reason: OriginalSeriesDeliveryProof['reason']) => missingOriginalSeriesDelivery(query, reason);
+    const updated = (reason: OriginalSeriesDeliveryProof['reason'], state: OriginalSeriesDeliveryProof['state'],
+      next: OriginalSeriesDeliveryProof['next'], originalFileVerified = false): OriginalSeriesDeliveryProof =>
+      ({ ...unavailable(reason), state, next, originalFileVerified });
+    const checkRow = async () => QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: query.jobId }));
+    const root = await realpath(episode.projectRoot).catch(() => undefined);
+    if (!root) return unavailable('not-linked');
+    const row = await checkRow().catch(() => undefined);
+    const series = row?.series;
+    // Do not probe any file unless this exact owner's queue receipt matches
+    // the authorized, saved episode. A copied project ID is not its root.
+    if (!row || !series || row.jobId !== query.jobId || row.projectId !== episode.projectId ||
+        series.batchId !== query.deliveryBatchId || pathService.comparisonKey(series.projectRoot) !== pathService.comparisonKey(root))
+      return unavailable('not-linked');
+    if (query.expectedSourceSignature && series.sourceSignature !== query.expectedSourceSignature)
+      return unavailable('original-version-mismatch');
+    const retargeted = (value: typeof row) => value.retargets?.some(item => item.state === 'applying' || item.state === 'applied');
+    if (retargeted(row)) return unavailable('target-revised');
+    if (row.state !== 'completed') {
+      if (row.attempts === 0 && (row.state === 'preparing' || row.state === 'queued' || row.state === 'paused'))
+        return updated('pending', 'not-started', 'inspect-existing');
+      if (row.state === 'running' && row.completedFrames && row.totalFrames && row.completedFrames <= row.totalFrames)
+        return { ...updated('progress-reported', 'partial', 'inspect-existing'),
+          frames: { completed: row.completedFrames, total: row.totalFrames } };
+      return unavailable('no-terminal-proof');
+    }
+    if (!this.queue.inspectSeriesArtifact) return unavailable('queue-unavailable');
+    const inspected = await this.queue.inspectSeriesArtifact(query.jobId).catch(() => undefined);
+    const after = await checkRow().catch(() => undefined);
+    if (!inspected || !after) return unavailable('queue-unavailable');
+    if (retargeted(after) || inspected.outputPath !== row.outputPath || after.outputPath !== row.outputPath)
+      return unavailable('target-revised');
+    if (inspected.jobId !== row.jobId || after.jobId !== row.jobId || after.projectId !== row.projectId ||
+        inspected.state !== 'completed' || after.state !== 'completed' || after.attempts !== row.attempts ||
+        after.series?.batchId !== series.batchId || inspected.series.batchId !== series.batchId ||
+        after.series?.projectRoot !== series.projectRoot || inspected.series.projectRoot !== series.projectRoot ||
+        after.series?.requestFingerprint !== series.requestFingerprint || inspected.series.requestFingerprint !== series.requestFingerprint ||
+        after.series?.sourceSignature !== series.sourceSignature || inspected.series.sourceSignature !== series.sourceSignature)
+      return unavailable('original-version-mismatch');
+    if (inspected.verification === 'changed-or-unavailable') return unavailable('file-changed-or-unavailable');
+    if (inspected.verification !== 'verified') return unavailable('no-media-proof');
+    const current = await readSourceSignature(path.join(root, PROJECT_FILE_NAME)).catch(() => undefined);
+    // A sealed old result can still be known to exist without authorizing
+    // acceptance or replacement against a modified edit.
+    return current === series.sourceSignature && !this.hasUnsavedChanges?.(root)
+      ? updated('original-verified', 'completed', 'skip-completed', true)
+      : updated('historical-version', 'unknown', 'verify-first', true);
   }
 
   async command(action: SeriesDeliveryAction) {

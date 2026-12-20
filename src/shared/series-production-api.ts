@@ -1,4 +1,5 @@
 import { SeriesQuotaPolicySchema, SeriesQuotaBatchActionSchema, SeriesQuotaReceiptSchema } from './series-quota-api';
+import { OriginalSeriesDeliveryProofSchema, OriginalSeriesDeliveryQuerySchema } from './series-delivery-api';
 import { z } from 'zod';
 import { SeriesEpisodeOptionsSchema } from '../domain/models/seriesTemplate';
 import { DirectorCameraModeSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
@@ -110,7 +111,9 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(),
-    operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional() }),
+    operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional(),
+    deliveries: z.array(OriginalSeriesDeliveryQuerySchema).max(12).refine(rows =>
+      new Set(rows.map(row => row.jobId)).size === rows.length, '原交付任务不能重复核对。').optional() }),
   z.strictObject({ kind: z.literal('preview-prop'), value: SeriesPropFillSchema }),
   z.strictObject({ kind: z.literal('fill-prop'), value: SeriesPropFillSchema.extend({ preview: z.string().regex(/^[0-9a-f]{64}$/u) }) }),
   z.strictObject({ kind: z.literal('preview-continue'), value: SeriesBatchContinueSchema }),
@@ -156,6 +159,7 @@ const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
   historicalOmittedGaps: z.number().int().nonnegative().optional(),
   localProps: z.array(z.strictObject({ id: z.uuid(), name: z.string() })).optional(),
 })), localProviderCalls: z.literal(0), untrackedSpend: z.literal('unknown'),
+  deliveries: z.array(OriginalSeriesDeliveryProofSchema).max(12).optional(),
   restart: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid(),
     status: z.enum(['unverified', 'completed', 'partial', 'unknown', 'interrupted', 'cancelled']),
     units: z.array(z.strictObject({ id: z.string(), state: z.enum(['verified', 'unknown', 'pending', 'failed', 'cancelled']),

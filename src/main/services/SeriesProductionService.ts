@@ -1,5 +1,7 @@
 import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
 import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
+import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api';
+import type { SeriesDeliveryService } from './SeriesDeliveryService';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
@@ -209,7 +211,8 @@ export class SeriesProductionService {
   constructor(private readonly directory: string, private readonly projects: ProjectService,
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
-    private readonly recoveryProfile?: string) {}
+    private readonly recoveryProfile?: string,
+    private readonly originalDelivery?: () => Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined) {}
 
   private file(batchId: string) { return path.join(this.directory, validId.parse(batchId).toLowerCase() + '.json'); }
   private read(batchId: string) { return readBoundedJsonFile(this.file(batchId), MAX_RECORD, Journal, 'Series production journal'); }
@@ -545,7 +548,15 @@ export class SeriesProductionService {
             })) };
         } catch { return unknown; }
       }));
-      return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart } };
+      const delivery = this.originalDelivery?.();
+      const deliveries = action.deliveries && await Promise.all(action.deliveries.map(async query => {
+        const cut = episodes.find(row => row.episodeId === query.episodeId)?.cut;
+        if (!cut) return missingOriginalSeriesDelivery(query, 'not-linked');
+        if (!delivery) return missingOriginalSeriesDelivery(query, 'queue-unavailable');
+        return delivery.inspectOriginalForEpisode(query, cut).catch(() => missingOriginalSeriesDelivery(query, 'queue-unavailable'));
+      }));
+      return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart,
+        ...(deliveries ? { deliveries } : {}) } };
     }
     if (action.kind === 'recover') this.kick(action.batchId);
     if (action.kind === 'inspect-episode') {

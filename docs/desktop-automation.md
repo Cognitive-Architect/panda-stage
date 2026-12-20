@@ -217,6 +217,10 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 工作台通过「查询批次 → 批次本地额度」和 `status` 共读已用、预留、未决和可分配。分集的实际可分配值取批次余额与本集余额的较小值；原本集余额仍列为 `episodeHeadroom`。只保证同一桌面主进程中的多执行者串行；不适用于跨独立主进程协同，也不会发出服务请求、授权下单或承担真实费用。未知结果不能当作失败重放。
 
+### 核对原交付，不重播未知操作
+
+`series.production / review-cuts` 可在已有 `operations`（核对原工程采纳）旁传 `deliveries:[{episodeId,deliveryBatchId,jobId,expectedSourceSignature?}]`。工作台「粗剪交接与待补项 → 核对已有的 Agent 续作」同样可填原交付批次与任务。先核对原分集、工程 ID 和规范路径、交付批次及任务，才读取原文件的队列证据。未开始、仅有进度、已核对成片及未知分别显示。通过媒体证据且仍匹配当前保存版本才标记无需重发；丢件、版本变动、重设目标、未保存手修或证据不足不覆盖原结果。未决额度不会因导出状态变化而自动释放或结算；本入口不重跑、重试、改文件或调用外部服务。
+
 ## 系列场记
 
 「对白属性 → 局部换录与原速比较」只使用已导入的本地录音，不调用合成服务。圈定镜头内的半开目标区间、填写字词/呼吸标签，再选替录素材和它自己的源时间区间。Agent 用带会话与工程修订的 `dialogue.voice.splice.plan` 对照同一 `selection {label,selected:{startMs,endMs},replacement:{assetId,startMs,endMs},protectedSilences?}`。固定版不移动句尾，过长则明确提示截尾，较短留下静默；顺延版只调整本句后半与适用的自动字幕时钟，不移动其他对白、镜头、音乐或事件。手动字幕范围、说话对象及口型手修保留。选版若侵入下一句、受保护静默或影响已绑定的开门/音效触发点，就不应用。对画、音乐和音效相对位置的影响以真实原速预览为准，不自动猜词或挪播放点。

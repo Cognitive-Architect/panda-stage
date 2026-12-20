@@ -53,6 +53,26 @@ export const SeriesRetargetSchema = z.strictObject({
   expectedSavedAt: z.string().min(1).max(80).optional(),
 });
 export type SeriesRetarget = z.infer<typeof SeriesRetargetSchema>;
+export const OriginalSeriesDeliveryQuerySchema = z.strictObject({
+  episodeId: Id, deliveryBatchId: Id, jobId: Id, expectedSourceSignature: Revision.optional(),
+});
+export type OriginalSeriesDeliveryQuery = z.infer<typeof OriginalSeriesDeliveryQuerySchema>;
+export const OriginalSeriesDeliveryProofSchema = OriginalSeriesDeliveryQuerySchema.omit({ expectedSourceSignature: true }).extend({
+  state: z.enum(['not-started', 'partial', 'completed', 'unknown']),
+  next: z.enum(['inspect-existing', 'skip-completed', 'verify-first']),
+  reason: z.enum(['not-linked', 'queue-unavailable', 'original-version-mismatch', 'target-revised',
+    'pending', 'progress-reported', 'no-terminal-proof', 'file-changed-or-unavailable', 'no-media-proof',
+    'historical-version', 'original-verified']),
+  originalFileVerified: z.boolean(),
+  frames: z.strictObject({ completed: z.int().nonnegative(), total: z.int().positive() }).optional(),
+});
+export type OriginalSeriesDeliveryProof = z.infer<typeof OriginalSeriesDeliveryProofSchema>;
+export function missingOriginalSeriesDelivery(query: OriginalSeriesDeliveryQuery, reason: OriginalSeriesDeliveryProof['reason']):
+  OriginalSeriesDeliveryProof {
+  return { episodeId: query.episodeId, deliveryBatchId: query.deliveryBatchId, jobId: query.jobId,
+    state: 'unknown', next: 'verify-first', reason, originalFileVerified: false };
+}
+
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   SeriesAudioDeliveryActionSchema,
   z.strictObject({ kind: z.literal('list-source'), root: Path }),

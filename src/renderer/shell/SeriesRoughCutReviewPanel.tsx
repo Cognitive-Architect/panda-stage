@@ -19,15 +19,21 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
   const [review, setReview] = useState<SeriesCutReview>();
   const [operationId, setOperationId] = useState('');
   const [episodeId, setEpisodeId] = useState('');
-  const refresh = async () => {
+  const [deliveryJobId, setDeliveryJobId] = useState('');
+  const [deliveryBatchId, setDeliveryBatchId] = useState('');
+  const incompleteDeliveryInput = (!!deliveryJobId.trim() || !!deliveryBatchId.trim()) &&
+    (!episodeId || !deliveryJobId.trim() || !deliveryBatchId.trim());
+  const refresh = async (includeDelivery = true) => {
     setReview(undefined);
     const result = await invoke({ kind: 'review-cuts', batchId,
-      operations: operationId.trim() && episodeId ? [{ episodeId, operationId: operationId.trim() }] : undefined });
+      operations: operationId.trim() && episodeId ? [{ episodeId, operationId: operationId.trim() }] : undefined,
+      deliveries: includeDelivery && episodeId && deliveryJobId.trim() && deliveryBatchId.trim()
+        ? [{ episodeId, jobId: deliveryJobId.trim(), deliveryBatchId: deliveryBatchId.trim() }] : undefined });
     if (result?.batchId === batchId) setReview(result.review);
   };
   return <details>
     <summary>粗剪交接与待补项</summary>
-    <button type="button" disabled={busy} onClick={() => void refresh()}>核对最新已保存粗剪</button>
+    <button type="button" disabled={busy} onClick={() => void refresh(false)}>核对最新已保存粗剪</button>
     <details>
       <summary>核对已有的 Agent 续作</summary>
       <label>分集<select value={episodeId} onChange={event => setEpisodeId(event.target.value)}>
@@ -35,6 +41,10 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
         {episodes.map(row => <option key={row.episodeId} value={row.episodeId}>{row.name}</option>)}
       </select></label>
       <label>原制作操作编号<input value={operationId} onChange={event => setOperationId(event.target.value)} /></label>
+      <p>知道原交付任务时，可只读核对已落盘成片。核对不会重新导出或结算额度。</p>
+      <label>原交付批次编号<input value={deliveryBatchId} onChange={event => setDeliveryBatchId(event.target.value)} /></label>
+      <label>原交付任务编号<input value={deliveryJobId} onChange={event => setDeliveryJobId(event.target.value)} /></label>
+      <button type="button" disabled={busy || incompleteDeliveryInput} onClick={() => void refresh()}>核对原操作和交付</button>
     </details>
     {review && <>
       <p>本地分集没有外部服务调用，其他开销未核对。</p>
@@ -57,6 +67,17 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
             onClick={() => onContinue(row.episodeId, gap)}>回填本句</button>}
         </li>)}</ul>
       </li>)}</ul>
+      {review.deliveries?.map(row => <section key={row.jobId}>
+        <p>{episodes.find(episode => episode.episodeId === row.episodeId)?.name ?? row.episodeId} · 原交付 {row.jobId} · {{ 'not-started': '尚未开始', partial: '已报告部分进度',
+          completed: '原文件已核对，无须重发', unknown: '待核对，不重发' }[row.state]}</p>
+        <p>{{ 'not-linked': '没有核对到此分集所属的原交付记录', 'queue-unavailable': '本机队列暂无证据',
+          'original-version-mismatch': '交付身份或版本不符', 'target-revised': '输出目标已重新指定，不冒充原交付',
+          pending: '请查看原任务', 'progress-reported': '只报告原任务进度，未证明可从此帧续作',
+          'no-terminal-proof': '原任务没有确切的终态凭证', 'file-changed-or-unavailable': '成片文件已变化或不可用',
+          'no-media-proof': '原记录缺少成片证据', 'historical-version': '原成片仍在，但不是当前剪辑或暂时无法核对当前剪辑',
+          'original-verified': '已核对原输出文件及其绑定的当前保存版本' }[row.reason]}
+          {row.frames && ` · ${row.frames.completed}/${row.frames.total} 帧`}</p>
+      </section>)}
       {review.restart.map(row => <section key={row.operationId}>
         <p>Agent 续作：{{ unverified: '来源未核对', unknown: '有不确定结果，不重发', interrupted: '有可安全续作单元',
           completed: '已核对完成', partial: '仅部分核对通过', cancelled: '已取消' }[row.status]}</p>

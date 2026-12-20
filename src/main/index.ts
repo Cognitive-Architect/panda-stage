@@ -566,8 +566,9 @@ async function initialize(): Promise<void> {
       console.error('Post-save recovery coordination failed.', error);
     },
   });
+  let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'));
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery);
   const seriesContinuity = createDesktopAutomationSeries({
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
@@ -640,6 +641,8 @@ async function initialize(): Promise<void> {
       deliveryProcessor(exportFileSystem, ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
+    seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
+      autosaveService?.getProjectSnapshot(root)?.dirty === true);
   } catch {
     releaseQueueProfile?.();
     releaseQueueProfile = undefined;
@@ -1259,7 +1262,7 @@ async function initialize(): Promise<void> {
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
-      seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
+      seriesDelivery,
       readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {

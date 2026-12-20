@@ -496,6 +496,23 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const get = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId: deliveryBatchId }));
       await vi.waitFor(async () => expect((await get()).counts).toEqual({ paused: 10 }), { timeout: 4000 });
       const page = await get();
+      const pausedDelivery = page.items.find(row => row.state === 'paused')!;
+      const pausedEpisode = completed.episodes.find(row => row.projectId === pausedDelivery.projectId)!;
+      const pausedInput = { episodeId: pausedEpisode.episodeId, deliveryBatchId, jobId: pausedDelivery.jobId };
+      const pausedReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => delivery);
+      expect((await pausedReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+        .toMatchObject([{ ...pausedInput, state: 'not-started', next: 'inspect-existing', reason: 'pending', originalFileVerified: false }]);
+      expect(neverRender).not.toHaveBeenCalled();
+      const unexpectedProbe = vi.fn<typeof queue.inspectSeriesArtifact>(() => { throw new Error('Nonterminal jobs must not be probed'); });
+      const progressQueue = new SeriesDeliveryService(projects, { command: async () => ({
+        ...pausedDelivery, state: 'running', phase: 'rendering', attempts: 1, completedFrames: 13, totalFrames: 72,
+      }), submitMany: queue.submitMany.bind(queue), retarget: queue.retarget.bind(queue), inspectSeriesArtifact: unexpectedProbe });
+      const runningReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => progressQueue);
+      expect((await runningReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+        .toMatchObject([{ ...pausedInput, state: 'partial', next: 'inspect-existing', reason: 'progress-reported',
+          frames: { completed: 13, total: 72 }, originalFileVerified: false }]);
+      expect(unexpectedProbe).not.toHaveBeenCalled();
+
       for (const row of page.items) {
         const candidate = await preparedQueue.candidate(row.snapshotId!, row.jobId);
         expect(candidate.project.id).toBe(row.projectId);
@@ -582,8 +599,29 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           expect(started).toHaveLength(9);
           const originalDone = (await view()).items.filter(row => row.state === 'completed').map(row => ({ id: row.jobId, path: row.outputPath, media: row.media }));
           expect(originalDone.every(row => row.media && row.media.width > 0)).toBe(true);
-          const validLandscape = (await view()).items.find(row => row.state === 'completed' && row.series?.presetName === '横版')!;
+          const validLandscape = (await view()).items.find(row => row.state === 'completed' && row.projectId !== modified.id && row.series?.presetName === '横版')!;
           const proven = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
+          const episode = completed.episodes.find(row => row.projectId === validLandscape.projectId)!;
+          const originalQuery = { episodeId: episode.episodeId, deliveryBatchId, jobId: validLandscape.jobId,
+            expectedSourceSignature: validLandscape.series!.sourceSignature };
+          const handoff = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => worker);
+          const inquire = async (query = originalQuery) => (await handoff.command({
+            kind: 'review-cuts', batchId, deliveries: [query],
+          })).review!.deliveries![0];
+          expect(await inquire()).toMatchObject({ episodeId: episode.episodeId, jobId: validLandscape.jobId,
+            state: 'completed', next: 'skip-completed', originalFileVerified: true });
+          expect(await inquire()).not.toHaveProperty('outputPath');
+          const probe = vi.spyOn(activeQueue, 'inspectSeriesArtifact');
+          const wrongEpisode = completed.episodes.find(row => row.episodeId !== episode.episodeId)!;
+          expect(await inquire({ ...originalQuery, episodeId: wrongEpisode.episodeId })).toMatchObject({
+            state: 'unknown', reason: 'not-linked', originalFileVerified: false });
+          expect(await inquire({ ...originalQuery, deliveryBatchId: randomUUID() })).toMatchObject({
+            state: 'unknown', reason: 'not-linked', originalFileVerified: false });
+          expect(await inquire({ ...originalQuery, expectedSourceSignature: '0'.repeat(64) })).toMatchObject({
+            state: 'unknown', reason: 'original-version-mismatch', originalFileVerified: false });
+          expect(probe).not.toHaveBeenCalled();
+          probe.mockRestore();
+
           expect(proven).toMatchObject({ verification: 'verified', media: {
             width: 64, height: 36, fps: 24, frames: 72, durationMs: 3000,
           } });
@@ -596,7 +634,10 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           activeQueue.close();
           activeQueue = new ExportQueue(preparedQueue, exporter);
           await activeQueue.open();
+          worker = new SeriesDeliveryService(projects, activeQueue, () => true);
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'historical-version', originalFileVerified: true });
           worker = new SeriesDeliveryService(projects, activeQueue);
+          expect(await inquire()).toMatchObject({ state: 'completed', reason: 'original-verified', originalFileVerified: true });
           const request = { jobId: target.jobId, operationId: randomUUID(), mode: 'frozen' as const,
             outputPath: path.join(parent, '分集3-竖版-安全目标.mp4') };
           expect(await worker.command({ kind: 'retarget', request })).toMatchObject({ retargets: [expect.objectContaining({ state: 'applied' })] });
@@ -612,7 +653,17 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           expect(await worker.command({ kind: 'inspect-artifact', jobId: repaired.jobId })).toMatchObject({
             verification: 'verified', media: { width: 36, height: 64, fps: 24, frames: 72 },
           });
+          const movedEpisode = completed.episodes.find(row => row.projectId === repaired.projectId)!;
+          expect(await inquire({ episodeId: movedEpisode.episodeId, deliveryBatchId, jobId: repaired.jobId,
+            expectedSourceSignature: repaired.series!.sourceSignature }))
+            .toMatchObject({ state: 'unknown', reason: 'target-revised', originalFileVerified: false });
+          const origin = (await projects.openReadOnly(episode.projectRoot!)).project;
+          await projects.save(episode.projectRoot!, { ...origin, name: '人工修过的原分集' });
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'historical-version', originalFileVerified: true });
+          expect(started).toHaveLength(10);
           await writeFile(validLandscape.outputPath, 'not the published artifact');
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'file-changed-or-unavailable', originalFileVerified: false });
+          expect(started).toHaveLength(10);
           const changed = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
           expect(changed).toMatchObject({ verification: 'changed-or-unavailable' });
           expect(changed).not.toHaveProperty('media');
