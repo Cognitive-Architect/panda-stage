@@ -330,6 +330,8 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const EditorialCueRetimeShape = { ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
+  cueId: z.uuid(), deltaFrames: z.int().min(-240).max(240), audioPolicy: EffectRetimeAudioPolicySchema.optional() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
   sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).optional(),
   boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional() };
@@ -1038,6 +1040,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
+  z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape }),
+  z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
   z.strictObject({ name: z.literal('effects.retime.plan'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,

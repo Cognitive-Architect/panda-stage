@@ -221,6 +221,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 `series.production / review-cuts` 可在已有 `operations`（核对原工程采纳）旁传 `deliveries:[{episodeId,deliveryBatchId,jobId,expectedSourceSignature?}]`。工作台「粗剪交接与待补项 → 核对已有的 Agent 续作」同样可填原交付批次与任务。先核对原分集、工程 ID 和规范路径、交付批次及任务，才读取原文件的队列证据。未开始、仅有进度、已核对成片及未知分别显示。通过媒体证据且仍匹配当前保存版本才标记无需重发；丢件、版本变动、重设目标、未保存手修或证据不足不覆盖原结果。未决额度不会因导出状态变化而自动释放或结算；本入口不重跑、重试、改文件或调用外部服务。
 
+作品里同一源镜多次出镜时，用 `editorial.cue-retime.plan/apply` 的 `sequenceId,occurrenceId,cueId,deltaFrames,expectedRevision,session` 仅改选中的一次；`deltaFrames` 按作品时钟上的工程编辑帧格计算，不是 30/60 fps 等另选导出规格的帧数。计划回执 `fps`、编辑帧、实际源时刻和原生声音联动；采纳返回新 `takeId` 及 `previousTakeId`，同会话一次撤销。重开后可用作品序列编辑只恢复该出镜的原演法，不改源镜。适用于正常正放与正向变速下的原生接点、事件及有明确策略的跟随声；跨切点、改时后的关联声音或事件进入转场重叠、越出裁切、已有观众信息接点或不兼容关联时保留原演法。锁定项的源时间不动，此入口不重放原片。
+
 ## 系列场记
 
 「对白属性 → 局部换录与原速比较」只使用已导入的本地录音，不调用合成服务。圈定镜头内的半开目标区间、填写字词/呼吸标签，再选替录素材和它自己的源时间区间。Agent 用带会话与工程修订的 `dialogue.voice.splice.plan` 对照同一 `selection {label,selected:{startMs,endMs},replacement:{assetId,startMs,endMs},protectedSilences?}`。固定版不移动句尾，过长则明确提示截尾，较短留下静默；顺延版只调整本句后半与适用的自动字幕时钟，不移动其他对白、镜头、音乐或事件。手动字幕范围、说话对象及口型手修保留。选版若侵入下一句、受保护静默或影响已绑定的开门/音效触发点，就不应用。对画、音乐和音效相对位置的影响以真实原速预览为准，不自动猜词或挪播放点。

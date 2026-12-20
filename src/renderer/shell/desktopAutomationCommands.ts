@@ -1,3 +1,4 @@
+import { planEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
@@ -1635,6 +1636,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: changed.project, value: changed.cue };
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
+    }
+    if (command.name === 'editorial.cue-retime.plan' || command.name === 'editorial.cue-retime.apply') {
+      const plan = planEditorialCueRetime(current.project, command);
+      if (command.name === 'editorial.cue-retime.apply') editorProjectStore.editProject(() => plan.project, '仅对所选出镜改时');
+      const { changed: wouldChange, ...receipt } = plan.receipt;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
+        ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
     }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
       const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
