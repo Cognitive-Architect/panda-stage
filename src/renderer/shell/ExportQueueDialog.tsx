@@ -1,3 +1,4 @@
+import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { queueProblem, queueStateLabels } from './exportTaskState';
@@ -116,7 +117,8 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
 }
 
 function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft, openImpact }: { jobId: string; timeMs: number; disabled: boolean } & DraftNavigation) {
-  const [trace, setTrace] = useState<DeliveryProvenanceResult>();
+  const [lookup, setLookup] = useState<{ jobId: string; timeMs: number; trace: DeliveryProvenanceResult }>();
+  const trace = lookup?.jobId === jobId && lookup.timeMs === timeMs ? lookup.trace : undefined;
   const [problem, setProblem] = useState('');
   const [loading, setLoading] = useState(false);
   const request = useRef(0);
@@ -127,13 +129,15 @@ function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft
       setLoading(true); setProblem('');
       void window.pandaStage.exportPreparation.queue({ kind: 'provenance', jobId, timeMs }).then(reply => {
         if (id !== request.current) return;
-        if (reply.ok && 'status' in reply.data) setTrace(reply.data);
+        if (reply.ok && 'status' in reply.data) setLookup({ jobId, timeMs, trace: reply.data });
         else setProblem(reply.ok ? '无法读取此成片来源。' : queueProblem(reply.problem));
       }, () => { if (id === request.current) setProblem('目前无法读取此成片来源。'); }).finally(() => {
         if (id === request.current) setLoading(false);
       });
     }}>查这一刻的来源</Button>
     {trace && <FrozenSourceDetails trace={trace} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
+    {trace?.status === 'frozen' && trace.jobId === jobId && trace.outputTimeMs === timeMs &&
+      <DeliveryPointReview key={[jobId, timeMs, trace.capturedAt, trace.revision].join(':')} trace={trace} disabled={disabled} />}
     {problem && <p role="status">{problem}</p>}
   </>;
 }
