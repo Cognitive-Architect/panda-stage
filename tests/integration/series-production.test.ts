@@ -870,3 +870,56 @@ it('verifies the effective named recipe, not an overridden default dependency', 
     expect((await readdir(root)).includes('不覆盖异名.pandastage')).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('checks the staged named background against its pinned bytes without blocking an explicit override', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-named-background-pin-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '背景示例', { name: '背景示例' });
+    const [natural, fallback] = await Promise.all(['候选布景', '默认布景'].map(async (name, index) => {
+      const bytes = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="${index ? 'blue' : 'red'}"/></svg>`);
+      const asset = { id: randomUUID(), name, kind: 'image' as const, relativePath: `assets/backdrop-${index}.svg`,
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
+        sha256: createHash('sha256').update(bytes).digest('hex') };
+      await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
+      return { asset, bytes };
+    }));
+    const saved = await projects.save(pilot.projectRoot, { ...pilot.project, assets: [natural!.asset, fallback!.asset] });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '有两个布景', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+        slots: [{ id: randomUUID(), label: fallback!.asset.name, kind: 'background', defaultId: fallback!.asset.id, required: true }],
+      } });
+    const episodes = ['选名称', '选名称但原素材已变', '明确覆盖'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：实际背景\n时长：2s\n背景：候选布景',
+        ...(index === 2 ? { scene: { 1: { background: { kind: 'image' as const, assetId: fallback!.asset.id } } } } : {}) },
+    }));
+    const batchId = randomUUID();
+    const service = new SeriesProductionService(path.join(root, 'journal'), projects);
+    const createEpisode = projects.createAt.bind(projects);
+    const swapDuringQueue = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) {
+        await writeFile(path.join(template.projectRoot, natural!.asset.relativePath), fallback!.bytes);
+      }
+      return createEpisode(...args);
+    });
+    try {
+      await service.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes } });
+      await service.settled(batchId);
+    } finally { swapDuringQueue.mockRestore(); }
+    const { episodes: receipts } = await service.command({ kind: 'status', batchId });
+    expect(receipts).toMatchObject([
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(natural!.asset.relativePath)] }, { state: 'completed' },
+    ]);
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+    for (const [index, selected] of [[0, natural!], [2, fallback!]] as const) {
+      const result = await projects.openReadOnly(receipts[index]!.projectRoot!);
+      const shot = result.project.shots.find(row => row.name === '实际背景');
+      expect(shot?.layers.find(row => row.id === shot.backgroundLayerId)?.source).toEqual({ kind: 'asset', assetId: selected.asset.id });
+      expect(await readFile(path.join(result.projectRoot, selected.asset.relativePath))).toEqual(selected.bytes);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

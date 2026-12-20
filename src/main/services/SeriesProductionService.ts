@@ -7,6 +7,8 @@ import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
+import { planAutoScenes } from '../../domain/scene/scenePlanner';
+import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
 import type { MissingDialogueRecording } from '../../domain/scene/genesisScriptUpdate';
 import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
@@ -129,16 +131,11 @@ async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: Re
     if (!id || slot.kind === 'director' || slot.kind === 'recipe' || slot.kind === 'voice') continue;
     selections.push({ kind: slot.kind === 'actor' ? 'character' : 'image', id });
   }
-  for (const scene of Object.values(input.scene ?? {})) {
-    if (scene.included === false) continue;
-    if (scene.templateId) selections.push({ kind: 'shot-template', id: scene.templateId });
-    for (const actor of Object.values(scene.cast ?? {}))
-      if (actor !== 'skip') selections.push({ kind: 'character', id: actor.characterId });
-    for (const entry of [scene.background, ...Object.values(scene.props ?? {})]) {
-      if (!entry || entry === 'skip' || entry.kind === 'empty') continue;
-      selections.push(entry.kind === 'image' ? { kind: 'image', id: entry.assetId } : { kind: 'animation', id: entry.animationId });
-    }
-  }
+  // Resolve the same native stages Genesis uses against this frozen episode
+  // catalog. The final stage knows name matches and inherited template media,
+  // including when an explicit override replaces the template's own resource.
+  const { blocks } = parseScriptSceneInput(input.script);
+  const stages = planAutoScenes(project, blocks, input.scene);
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   const voiceBindings = new Map<string, string | null>(Object.entries(slotInputs.audioByOrdinal).map(([ordinal, voice]) => [ordinal, voice.audioAssetId]));
   for (const [ordinal, voice] of Object.entries(input.audioByOrdinal ?? {}))
@@ -146,9 +143,9 @@ async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: Re
   for (const id of voiceBindings.values()) if (id) selections.push({ kind: 'audio', id });
   for (const id of mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName).values())
     selections.push({ kind: 'action-recipe', id });
-  // Check only the explicitly bound media and its native dependency closure.
-  // Other catalog entries copied for editing do not certify or block this row.
-  const assets = collectProjectResourceClosure(project, selections).assets;
+  const assets = collectProjectResourceClosure(stages.candidateProject ?? project, [
+    ...selections, ...stages.createdShotIds.map(id => ({ kind: 'whole-shot' as const, id })),
+  ]).assets;
   const unsupported: string[] = [];
   const hashed = new Map<string, string>();
   const hash = new HashService();
