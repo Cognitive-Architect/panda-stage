@@ -15,7 +15,7 @@ import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpd
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -40,6 +40,7 @@ import { createProductionRecoveryStore, inspectProductionRestart, productionOutp
 import { resolveProjectAssetPath } from './project-asset-path';
 import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
+import { claimLocalProfileLease } from './local-profile-lease';
 
 const MAX_RECORD = 4_000_000;
 const Clock = z.string().min(1).max(80);
@@ -279,6 +280,20 @@ export class SeriesProductionService {
     return result;
   }
 
+  private lockBatch<T>(id: string, action: () => Promise<T>): Promise<T> {
+    return this.lock(id, async () => {
+      await mkdir(this.directory, { recursive: true });
+      const key = portablePathKey(await realpath(this.directory)) + '\0' + id.toLowerCase();
+      const release = await claimLocalProfileLease('series-batch', key).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE')
+          throw new Error('另一桌面实例正在写入此批次；请查询原操作结果，再重试。', { cause: error });
+        throw error;
+      });
+      try { return await action(); }
+      finally { await release(); }
+    });
+  }
+
   private presetFile(id: string) { return path.join(this.directory, 'presets', validId.parse(id).toLowerCase() + '.json'); }
   private async loadPreset(id: string, seriesId: string) {
     const preset = await readBoundedJsonFile(this.presetFile(id), 4096, SeriesProductionPresetSchema, 'Series production preset');
@@ -322,7 +337,7 @@ export class SeriesProductionService {
       });
       return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
     }
-    if (action.kind === 'quota') return this.lock(action.batchId.toLowerCase(), async () => {
+    if (action.kind === 'quota') return this.lockBatch(action.batchId, async () => {
       const journal = await this.require(action.batchId);
       if (!journal.quota) throw new Error('此批次没有可操作的本地额度计划。');
       const quota = reviseSeriesQuota(journal.quota, action.operation);
@@ -365,11 +380,11 @@ export class SeriesProductionService {
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         return { batchId: request.batchId, templateVersionId: template.seriesTemplate!.spec.versionId, episodes: [], planning: (await inspect(template)).planning };
       }
-      const journal = await this.lock(request.batchId, async () => {
+      return this.admitBatch(request.batchId, async () => {
         const existing = await this.read(request.batchId), fingerprint = digest(request);
         if (existing) {
           if (existing.fingerprint !== fingerprint) throw new Error('该批次 ID 对应的是另一份输入。');
-          return existing;
+          return { receipt: publicReceipt(existing), admitted: true };
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
@@ -386,17 +401,15 @@ export class SeriesProductionService {
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
           templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning, quota };
         await this.write(record);
-        return record;
+        return { receipt: publicReceipt(record), admitted: true };
       });
-      this.kick(journal.batchId);
-      return publicReceipt(journal);
     }
     if (action.kind === 'preview-prop' || action.kind === 'fill-prop') {
       const value = action.value;
-      return this.lock(value.batchId, async () => {
+      return this.lockBatch(value.batchId, async () => {
         const journal = await this.require(value.batchId);
         const row = journal.episodes.find(item => item.episode.episodeId === value.episodeId);
-        if (!row?.projectRoot || !row.projectId || !row.sourceId || needsSaveProof(row) || this.workers.has(value.batchId))
+        if (!row?.projectRoot || !row.projectId || !row.sourceId || needsSaveProof(row) || this.workers.has(value.batchId.toLowerCase()))
           throw new Error('请先核对并完成这个分集的后台保存。');
         const root = row.projectRoot, projectId = row.projectId;
         const original = row.gaps?.find(gap => gap.kind === 'prop' && gap.shotId === value.shotId &&
@@ -497,7 +510,7 @@ export class SeriesProductionService {
     }
     if (action.kind === 'continue') {
       const value = SeriesBatchContinueSchema.parse(action.value);
-      const { receipt, admitted } = await this.lock<{ receipt: SeriesBatchReceipt; admitted: boolean }>(value.batchId, async () => {
+      return this.admitBatch(value.batchId, async () => {
         const journal = await this.require(value.batchId);
         const row = journal.episodes.find(item => item.episode.episodeId === value.episodeId);
         if (!row || !row.projectRoot) throw new Error('该分集没有已保存的工程，无法局部续作。');
@@ -515,7 +528,7 @@ export class SeriesProductionService {
         if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
         // Admission and the worker read the same lock. A queued admission must
         // never replace an accepted operation before the worker gets its turn.
-        if (row.state === 'pending' || row.state === 'running' || this.workers.has(journal.batchId))
+        if (row.state === 'pending' || row.state === 'running' || this.workers.has(journal.batchId.toLowerCase()))
           throw new Error('这批分集仍在结算；请保留候选，再次查询已保存版本。');
         if (row.pastOperations.length >= 32) throw new Error('此分集续作记录已达上限。');
         if (this.editorOwns(row.projectRoot)) throw new Error('请先保存并关闭这一集的编辑器，再续作同一份工程。');
@@ -534,9 +547,9 @@ export class SeriesProductionService {
         await this.write(journal);
         return { receipt: publicReceipt(journal), admitted: true };
       });
-      if (admitted) this.kick(receipt.batchId);
-      return receipt;
     }
+    if (action.kind === 'recover') return this.admitBatch(action.batchId, async () =>
+      ({ receipt: publicReceipt(await this.require(action.batchId)), admitted: true }));
     const journal = await this.require(action.batchId);
     if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
     if (action.kind === 'prepare-portable-episode-check') return this.preparePortableEpisode(journal, action);
@@ -623,7 +636,6 @@ export class SeriesProductionService {
       return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart,
         ...(deliveries ? { deliveries } : {}) } };
     }
-    if (action.kind === 'recover') this.kick(action.batchId);
     if (action.kind === 'inspect-episode') {
       const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
       if (!row?.projectRoot || !row.projectId || needsSaveProof(row)) throw new Error('分集没有可续作的已确认版本。');
@@ -779,7 +791,7 @@ export class SeriesProductionService {
     return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], takeover };
   }
 
-  async settled(batchId: string): Promise<void> { await this.workers.get(batchId); }
+  async settled(batchId: string): Promise<void> { await this.workers.get(batchId.toLowerCase()); }
 
   private async require(batchId: string) {
     const result = await this.read(batchId);
@@ -787,17 +799,26 @@ export class SeriesProductionService {
     return result;
   }
 
-  private kick(batchId: string) {
-    if (this.workers.has(batchId)) return;
-    const job = this.lock(batchId, async () => {
-      const journal = await this.require(batchId);
-      for (const row of journal.episodes) {
-        if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
-        await this.perform(journal, row);
-      }
+  private admitBatch(batchId: string, admit: () => Promise<{ receipt: SeriesBatchReceipt; admitted: boolean }>) {
+    const key = batchId.toLowerCase();
+    return new Promise<SeriesBatchReceipt>((resolve, reject) => {
+      const job = this.lockBatch(batchId, async () => {
+        const { receipt, admitted } = await admit();
+        if (admitted) this.workers.set(key, job);
+        resolve(receipt);
+        if (!admitted) return;
+        // Journal admission and its worker use the same ownership interval.
+        // A different process cannot take the lease between ACK and dispatch.
+        const journal = await this.require(batchId);
+        for (const row of journal.episodes) {
+          if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
+          await this.perform(journal, row);
+        }
+      });
+      void job.finally(() => {
+        if (this.workers.get(key) === job) this.workers.delete(key);
+      }).catch(reject);
     });
-    this.workers.set(batchId, job);
-    void job.finally(() => this.workers.delete(batchId)).catch(() => undefined);
   }
 
   private bindPlannedShots(journal: Journal, row: Receipt, source: NonNullable<Project['genesisScriptSources']>[number]) {

@@ -219,7 +219,7 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 用 `series.production / quota {batchId,operation}` 记录本地操作。每个 `operation` 都指定 `episodeId,operationId,executorId,authorizationRef`。动作 `reserve` 带 `amounts`；`release` 只释放尚未用的预留；`record-unknown` 带原未决回执 `evidenceRef`，之后重开仍占额度；只有 `settle` 携最终 `evidenceRef` 及逐项 `charged` 可结算，无用量的原额度项填 0。同一结果重复核对不重复结算，不同内容或其他操作不能重用同一最终回执。开工前的保留额度以 `batch-plan` 为执行者，只有同一授权分集可处理。重复 `reserve` 返回既有状态，并不重新授权。
 
-工作台通过「查询批次 → 批次本地额度」和 `status` 共读已用、预留、未决和可分配。分集的实际可分配值取批次余额与本集余额的较小值；原本集余额仍列为 `episodeHeadroom`。只保证同一桌面主进程中的多执行者串行；不适用于跨独立主进程协同，也不会发出服务请求、授权下单或承担真实费用。未知结果不能当作失败重放。
+工作台通过「查询批次 → 批次本地额度」和 `status` 共读已用、预留、未决和可分配。分集的实际可分配值取批次余额与本集余额的较小值；原本集余额仍列为 `episodeHeadroom`。同机共用同一资料目录时，同一批次只允许一个桌面主进程写入，其他实例仍可查询；遇到占用，先查询原操作结果再重试。不支持跨设备协调，不发出服务请求、授权下单或承担真实费用。未知结果不能当作失败重放。
 
 ### 核对原交付，不重播未知操作
 

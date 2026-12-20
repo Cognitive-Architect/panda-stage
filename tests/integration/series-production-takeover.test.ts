@@ -286,7 +286,7 @@ it('admits only one continuation of the same saved dialogue and reopens each acc
     expect(await preview(candidate)).toMatchObject({ changed: true, hasConflicts: false });
     const [accepted, denied] = await Promise.allSettled([submit(first), submit(candidate)]);
     expect(accepted).toMatchObject({ status: 'fulfilled', value: { operationId: first.operationId, state: 'pending' } });
-    expect(denied).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('仍在结算') }) });
+    expect(denied).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringMatching(/仍在结算|已保存工程已变化/u) }) });
     await production.settled(batchId);
     const checked = await readStatus();
     expect(checked).toMatchObject({ operationId: first.operationId, state: 'completed' });

@@ -4,7 +4,7 @@ import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryP
 import type { SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { createServer } from 'node:net';
+import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
 import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
@@ -26,17 +26,9 @@ type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortCont
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
-/** Windows releases this named pipe even if the owner process is killed.
- * No commands or job data pass through it. A second editor remains usable. */
 export async function claimQueueProfile(profile: string) {
-  const key = createHash('sha256').update(profile.toLowerCase()).digest('hex');
-  const server = createServer(socket => socket.destroy());
-  const pipe = process.platform === 'win32' ? String.raw`\\.\pipe\panda-stage-queue-${key}` : '\0panda-stage-queue-' + key;
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(pipe, () => { server.unref(); resolve(); });
-  });
-  return () => { server.close(); };
+  const release = await claimLocalProfileLease('queue', profile.toLowerCase());
+  return () => { void release(); };
 }
 
 export class QueueCommandError extends Error {}

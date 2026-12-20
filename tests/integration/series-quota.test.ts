@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -13,7 +13,7 @@ const model = (units: number): SeriesQuotaAmount => ({ metric: { kind: 'model-ca
 const image = (units: number): SeriesQuotaAmount => ({ metric: { kind: 'image-generation' }, units });
 const money = (units: number, currency = 'USD'): SeriesQuotaAmount => ({ metric: { kind: 'money', currency }, units });
 
-it('serializes same-Main quota requests and keeps disjoint receipts durable on reopen without any provider call', async () => {
+it('serializes quota allocation across Main instances and keeps receipts durable without any provider call', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'series-local-quota-'));
   try {
     const projects = new ProjectService();
@@ -31,13 +31,37 @@ it('serializes same-Main quota requests and keeps disjoint receipts durable on r
     }, input: { script: '镜头：静场\n时长：1s', allowPartial: true } }));
     const [a, b, denied] = episodes.map(row => row.episode.episodeId) as [string, string, string];
     const protectedId = randomUUID();
-    const initial = await main.command({ kind: 'submit', value: { batchId, parentDirectory: folder, templateRoot: template.projectRoot, episodes,
-      quotaPolicy: { limits: [model(100), image(4), money(2000)], episodes: [
-        { episodeId: a, authorizationRef: 'approved-A', limits: [model(30), image(2)] },
-        { episodeId: b, authorizationRef: 'approved-B', limits: [model(100), image(1), money(1000)] },
-      ], protectedHolds: [{ episodeId: a, operationId: protectedId, amounts: [model(20)] }] } } });
-    expect(initial.quota?.batch[0]).toMatchObject({ reserved: 20, available: 80 });
-    await main.settled(batchId);
+    const otherMain = new SeriesProductionService(directory, new ProjectService());
+    let announceWorker!: () => void, releaseWorker!: () => void;
+    const workerEntered = new Promise<void>(resolve => { announceWorker = resolve; });
+    const waitForRelease = new Promise<void>(resolve => { releaseWorker = resolve; });
+    const createAt = projects.createAt.bind(projects);
+    const workerGate = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[0]!.name) {
+        announceWorker();
+        await waitForRelease;
+      }
+      return createAt(...args);
+    });
+    try {
+      const initial = await main.command({ kind: 'submit', value: { batchId, parentDirectory: folder, templateRoot: template.projectRoot, episodes,
+        quotaPolicy: { limits: [model(100), image(4), money(2000)], episodes: [
+          { episodeId: a, authorizationRef: 'approved-A', limits: [model(30), image(2)] },
+          { episodeId: b, authorizationRef: 'approved-B', limits: [model(100), image(1), money(1000)] },
+        ], protectedHolds: [{ episodeId: a, operationId: protectedId, amounts: [model(20)] }] } } });
+      expect(initial.quota?.batch[0]).toMatchObject({ reserved: 20, available: 80 });
+      await Promise.race([workerEntered, main.settled(batchId).then(() => { throw new Error('worker did not reach the gate'); })]);
+      expect((await otherMain.command({ kind: 'status', batchId })).episodes[0]?.state).toBe('pending');
+      await expect(otherMain.command({ kind: 'quota', batchId, operation: { action: 'reserve',
+        operationId: randomUUID(), executorId: 'other-main', episodeId: b, authorizationRef: 'approved-B', amounts: [model(1)],
+      } })).rejects.toThrow('另一桌面实例正在写入此批次');
+    } finally {
+      releaseWorker();
+      await main.settled(batchId);
+      workerGate.mockRestore();
+    }
+    expect((await otherMain.command({ kind: 'status', batchId })).episodes.map(row => row.state))
+      .toEqual(['completed', 'completed', 'completed']);
     const sessionId = randomUUID();
     const invoke = async (action: object) => {
       const command = DesktopAutomationSocketCommandSchema.parse({ name: 'series.production', sessionId, action });
@@ -91,11 +115,17 @@ it('serializes same-Main quota requests and keeps disjoint receipts durable on r
     expect((await status()).quota?.batch[0]?.available).toBe(1);
     const contenders = [bounds(randomUUID()), bounds(randomUUID(), 'writer-2')];
     const outcomes = await Promise.allSettled(contenders.map((row, index) =>
-      quota({ ...row, action: 'reserve', amounts: [model(1)] }, index ? batchId.toUpperCase() : batchId)));
+      (index ? otherMain : main).command({ kind: 'quota', batchId: index ? batchId.toUpperCase() : batchId,
+        operation: { ...row, action: 'reserve', amounts: [model(1)] } })));
     expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1);
     expect(outcomes.filter(outcome => outcome.status === 'rejected')).toHaveLength(1);
-    expect((await status()).quota?.batch[0]).toMatchObject({ used: 35, reserved: 63, unknown: 2, available: 0 });
     const winner = contenders[outcomes.findIndex(outcome => outcome.status === 'fulfilled')]!;
+    main = new SeriesProductionService(directory, new ProjectService());
+    const reopenedAllocation = (await status()).quota;
+    expect(reopenedAllocation?.batch[0]).toMatchObject({ used: 35, reserved: 63, unknown: 2, available: 0 });
+    expect(reopenedAllocation?.operations.filter(entry => contenders.some(row => row.operationId === entry.operationId)))
+      .toEqual([expect.objectContaining({ operationId: winner.operationId, state: 'reserved' })]);
+    expect(reopenedAllocation?.providerInvocations).toBe(0);
     await quota({ ...winner, action: 'release' });
     await quota({ ...oneLeft, action: 'release' });
     const otherUnits = bounds(randomUUID());
@@ -109,8 +139,7 @@ it('serializes same-Main quota requests and keeps disjoint receipts durable on r
     ]);
     await quota({ ...otherUnits, action: 'release' });
 
-    // Reconstruction is sequential on the same profile, not a guarantee
-    // for two independent Main processes writing one journal at the same time.
+    // The remaining transitions are also durable after reconstructing Main.
     main = new SeriesProductionService(directory, projects);
     const afterRestart = await status();
     expect(afterRestart.quota?.batch[0]).toMatchObject({ used: 35, reserved: 20, unknown: 2, available: 43 });
