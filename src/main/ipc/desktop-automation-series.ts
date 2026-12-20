@@ -645,7 +645,11 @@ export function createDesktopAutomationSeries(options: {
       if (!active) return reject('当前分集未关联系列。');
       const rows = series.assemblies ?? [];
       const prior = 'recordId' in command ? rows.find(row => row.id === command.recordId) : undefined;
-      if (command.action === 'list-assemblies') return ok({ assemblies: rows.slice().reverse() });
+      if (command.action === 'list-assemblies') {
+        const used = new Set(rows.map(row => row.episodeId));
+        return ok({ assemblies: rows.slice().reverse(), episodeLabels: series.episodes
+          .filter(row => used.has(row.episodeId)).map(row => ({ episodeId: row.episodeId, label: row.label })) });
+      }
       if (command.action === 'withdraw-assembly') {
         if (!prior || prior.episodeId !== active.episodeId) return reject('只有原分集可撤回这个组合。');
         if (prior.status !== 'withdrawn') {
@@ -673,7 +677,7 @@ export function createDesktopAutomationSeries(options: {
         if (!prior || !source || !captured) return reject('找不到所选组合或备选演法。');
         const timeMs = command.timeMs ?? captured.selection.contactMs;
         if (timeMs < captured.selection.startMs || timeMs >= captured.selection.endMs) return reject('请选择场记时段内的回拍位置。');
-        const reference = { recordId: prior.id, recordStatus: prior.status, episodeId: source.episodeId,
+        const reference = { recordId: prior.id, recordStatus: prior.status, episodeId: source.episodeId, episodeLabel: source.label,
           projectId: source.projectId, standIn: captured.selection.standIn ?? null, reason: captured.reason, wroteProject: false };
         const current = await readPinned(source);
         if (!current) return ok({ ...reference, locationStatus: 'source-unavailable' });

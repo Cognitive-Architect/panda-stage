@@ -16,7 +16,8 @@ function locatorMessage(data: Record<string, unknown>): string {
   const location = data.location as { shotName: string; timeMs: number; occurrence?: { projectTimeMs: number | null } };
   const at = location.occurrence?.projectTimeMs;
   const evidence = data.evidenceStatus === 'media-unavailable' ? ' 原件不可核对。' : data.evidenceStatus === 'changed' ? ' 保存内容已经改变。' : '';
-  return `${data.episodeId} · ${location.shotName} · 镜头 ${location.timeMs} ms${typeof at === 'number' ? ` / 成片 ${at} ms` : ''}。${evidence}`;
+  const label = typeof data.episodeLabel === 'string' && data.episodeLabel.trim() || '来源分集';
+  return `${label} · ${location.shotName} · 镜头 ${location.timeMs} ms${typeof at === 'number' ? ` / 成片 ${at} ms` : ''}。${evidence}`;
 }
 
 function AssemblyFields({ project, initialShot, onChoose }: {
@@ -118,6 +119,7 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
   project: Project; shotId: string | null; editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; dirty: boolean;
 }) {
   const [rows, setRows] = useState<AssemblyRecord[]>();
+  const [episodeLabels, setEpisodeLabels] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [selected, select] = useState('');
   const [selection, choose] = useState<AssemblySelection>();
   const [alternative, chooseAlternative] = useState<AssemblySelection>();
@@ -183,7 +185,9 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
         setReview(undefined);
       }
       const data = await invoke({ ...base, action: 'list-assemblies' });
-      setRows((data as { assemblies: AssemblyRecord[] }).assemblies);
+      const listed = data as { assemblies: AssemblyRecord[]; episodeLabels?: { episodeId: string; label: string }[] };
+      setRows(listed.assemblies);
+      setEpisodeLabels(new Map(listed.episodeLabels?.map(({ episodeId, label }) => [episodeId, label])));
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setBusy(false); }
   }
@@ -195,10 +199,11 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
     <p>从已保存实演记录版本和取舍。换场先检查已有项，不自动复制、改造、重新选角或传出素材。</p>
     <label>找回旧组合<select value={selected} disabled={busy} onChange={e => { select(e.target.value); setReview(undefined); clearEvidence(); }}>
       <option value="">新建组合</option>
-      {rows?.map(row => <option key={row.id} value={row.id}>{row.episodeId} · {row.reason} · {row.status === 'approved' ? '已认可' : row.status === 'withdrawn' ? '已撤认' : '只记录'}</option>)}
+      {rows?.map(row => <option key={row.id} value={row.id}>{episodeLabels.get(row.episodeId) || (row.episodeId === episodeId ? project.name : '来源分集')} · {row.reason} · {row.status === 'approved' ? '已认可' : row.status === 'withdrawn' ? '已撤认' : '只记录'}</option>)}
     </select></label>
     {record && <>
       <p>{record.director}：{record.reason}。适用条件：{record.conditions}</p>
+      <details><summary>追溯编号</summary><p>来源分集：{record.episodeId}</p></details>
       <ul>{record.projection.parts.map(part => <li key={part.kind}>{labels[part.kind]}：{part.label}（{part.version.slice(0, 8)}）</li>)}</ul>
       {record.trial && <p>保存的技术观察：{record.trial.reason}</p>}
       <p>{record.selection.standIn && `替代演法：${standIns[record.selection.standIn]}。 `}实演区间 {record.selection.startMs}–{record.selection.endMs} ms。</p>

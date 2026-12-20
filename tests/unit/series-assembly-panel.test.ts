@@ -29,10 +29,10 @@ it('keeps saved locations and frames on the same assembly and alternative', asyn
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     WorkbenchPerformanceCommandSchema.parse(command);
     switch (command.action) {
-      case 'list-assemblies': return { ok: true, data: { assemblies } };
+      case 'list-assemblies': return { ok: true, data: { assemblies, episodeLabels: [{ episodeId, label: '番外篇' }] } };
       case 'locate-assembly':
         if (command.alternativeIndex === 0) await pendingLocate;
-        return { ok: true, data: { episodeId, locationStatus: 'located', evidenceStatus: 'matching',
+        return { ok: true, data: { episodeId, episodeLabel: '番外篇', locationStatus: 'located', evidenceStatus: 'matching',
         location: { shotName: command.alternativeIndex === undefined ? '原版镜头' : '备选镜头', timeMs: command.alternativeIndex === undefined ? 250 : 300 },
       }};
       case 'observe-assembly':
@@ -74,7 +74,8 @@ it('keeps saved locations and frames on the same assembly and alternative', asyn
     expect(point()).toBeUndefined();
     expect(frame()).toBeUndefined();
     await act(async () => releaseLocate());
-    expect(point()).toContain('备选镜头');
+    expect(point()).toContain('番外篇 · 备选镜头');
+    expect(point()).not.toContain(episodeId);
     await click('回看落选实演');
     expect(point()).toContain('备选镜头');
     expect(frame()).toBe(alternateFrame);
