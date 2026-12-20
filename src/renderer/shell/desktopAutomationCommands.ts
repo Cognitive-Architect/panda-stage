@@ -1,5 +1,6 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
+import { assertEditorialVoicePreserved } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
@@ -1115,8 +1116,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
         : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
+      const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
+        ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
       editorProjectStore.editProject(() => next, '编辑作品序列');
-      return outcome(current.revision, { activeId: next.activeEditorialSequenceId });
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });
     }
     if (command.name === 'storyboard') {
       const { action } = command;

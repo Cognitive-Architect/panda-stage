@@ -225,6 +225,8 @@ Agent 使用 `rehearsal.action:{kind:"artwork-return-impact",expectedRevision,in
 
 作品里同一源镜多次出镜时，用 `editorial.cue-retime.plan/apply` 的 `sequenceId,occurrenceId,cueId,deltaFrames,expectedRevision,session` 仅改选中的一次；`deltaFrames` 按作品时钟上的工程编辑帧格计算，不是 30/60 fps 等另选导出规格的帧数。计划回执 `fps`、编辑帧、实际源时刻和原生声音联动；采纳返回新 `takeId` 及 `previousTakeId`，同会话一次撤销。重开后可用作品序列编辑只恢复该出镜的原演法，不改源镜。适用于正常正放与正向变速下的原生接点、事件及有明确策略的跟随声；跨切点、改时后的关联声音或事件进入转场重叠、越出裁切、已有观众信息接点或不兼容关联时保留原演法。锁定项的源时间不动，此入口不重放原片。
 
+剪切时要保护一份原声，可在正式 `editorial.sequence / occurrences` 的本次提交显式附 `preserveVoice:{occurrenceId,dialogueId,clipId,subtitleCueId?}`。只接受能核对登记源区间的单段原生录音及正放原速出镜。核对作品绝对入出点、音源区间、音量和原说话人；使用镜头原生字幕时只接受它完整落在独占画面，不把转场中的退隐当成未变；有独立字幕轨时须点名对应字幕；其作品时段也不得与任意转场重叠。角色必须有正式可核对的唯一画内说话实例，旁白独立处理。音画剪切会截断、移位或改变所选字幕时均拒绝，不写工程或历史。只改其他画面时原声不动；如需偏移，编辑者可明确给现有 `dialogueOffsetMs`，仍须核对声音和字幕均保持。未传保护参数时原行为不变。本入口不是持久工程锁，不重新合成原声，也不把被裁掉的采样自动补进新画面。
+
 `editorial.cue-retime-batch.plan/apply` 复用上面的作品时钟和原生接点：传 `expectedRevision,session,input:{sequenceId,steps,protectedFrames?}`。一次给 2–4 个明确的 `{occurrenceId,cueId,deltaFrames,audioPolicy?}`。可声明半开帧区间 `{startFrame,endFrame,reason}`，原因是 `approved-cut / original-voice / support / manual-edit`；这是导演声明，不是自动检测。两步会动同一元素、原生锁阻挡、越界或实际扫过保护帧时，回执给出失败步、已检查步数与可核对范围，不采纳部分修改。计划可选 `preview:"original"|"candidate"`，走原来的作品预览；冲突时不提供半成品候选。采纳后每次出镜只留下一个新演法，一次 Undo/Redo，源镜及原音不重建。只处理按顺序独立可行的明示接点，不猜测停顿、不自动挤压次要动作或证明踩点姿态。
 
 同一打开工程接回多个排练候选时，兼容的原生变更仍按当前修订合入一笔历史。旧候选的机位与人工改过的表情，或旧候选的表情与已经调整的机位，在同一镜头会返回 `framing-context-changed`。保留当前编辑和旧版以供比较；从当前版本重新试演，由导演明确决定。旧候选不会通过重新留存变成当前版。这是复核提示，不判定具体画面已经裁掉脸。

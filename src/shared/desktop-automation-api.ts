@@ -31,7 +31,7 @@ import { SeriesBatchActionSchema } from './series-production-api';
 import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
-import { EditorialOccurrenceSchema, EditorialSequenceSchema } from '../domain/models/editorialSequence';
+import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
@@ -1291,7 +1291,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('select'), expectedRevision: TimeMsSchema, sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('save'), expectedRevision: TimeMsSchema, sequence: EditorialSequenceSchema }),
     z.strictObject({ kind: z.literal('occurrences'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(),
-      occurrences: z.array(EditorialOccurrenceSchema).max(2048) }),
+      occurrences: z.array(EditorialOccurrenceSchema).max(2048), preserveVoice: EditorialVoiceGuardSchema.optional() }),
     z.strictObject({ kind: z.literal('references'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('rebind'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('locate'), sequenceId: z.uuid(), timeMs: TimeMsSchema, jump: z.boolean().optional() }),
