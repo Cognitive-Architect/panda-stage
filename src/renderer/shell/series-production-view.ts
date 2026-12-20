@@ -1,4 +1,4 @@
-import type { SeriesBatchReceipt, SeriesProductionPlan } from '../../shared/series-production-api';
+import type { SeriesBatchAction, SeriesBatchReceipt, SeriesProductionPlan } from '../../shared/series-production-api';
 
 export function visibleSeriesPlan({ draftPlanInput, previewPlan, savedPlan, receipt }: {
   draftPlanInput: string; previewPlan?: { input: string; plan: SeriesProductionPlan };
@@ -15,4 +15,27 @@ export function seriesPlanFocus(plan: SeriesProductionPlan | undefined, row: Ser
   const shotId = plan?.episodes.find(item => item.episodeId === row.episodeId)?.shots
     .find(shot => shot.block === priority.block)?.shotId;
   return shotId ? { shotId, projectId: row.projectId, projectRoot: row.projectRoot } : undefined;
+}
+
+/** A handoff is evidence for one settled episode receipt, not for its whole batch forever. */
+export function seriesHandoffStamp(receipt: SeriesBatchReceipt | undefined, episodeId: string) {
+  const episode = receipt?.episodes.find(row => row.episodeId === episodeId);
+  if (!receipt || !episode) return undefined;
+  return JSON.stringify([receipt.batchId, episode.episodeId, episode.projectRoot, episode.projectId,
+    episode.projectUpdatedAt, episode.operationId, episode.state, episode.sourceId,
+    receipt.quota?.episodes.find(row => row.episodeId === episodeId),
+    receipt.quota?.operations.filter(row => row.episodeId === episodeId)]);
+}
+
+export function exactSeriesHandoff(receipt: SeriesBatchReceipt | undefined,
+  query: Extract<SeriesBatchAction, { kind: 'takeover' }>, response: SeriesBatchReceipt) {
+  const value = response.takeover;
+  const episode = receipt?.episodes.find(row => row.episodeId === query.episodeId);
+  const stamp = seriesHandoffStamp(receipt, query.episodeId);
+  if (!episode || !value || !stamp || receipt?.batchId !== query.batchId || response.batchId !== query.batchId ||
+      episode.projectRoot !== query.projectRoot || episode.projectId !== query.projectId ||
+      value.episodeId !== query.episodeId || value.projectId !== query.projectId || value.state !== episode.state ||
+      value.saved.previousReceiptAt !== episode.projectUpdatedAt ||
+      (value.latestRequest?.operationId ?? value.originalOperationId) !== episode.operationId) return undefined;
+  return { stamp, value };
 }

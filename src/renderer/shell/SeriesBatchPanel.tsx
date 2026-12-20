@@ -1,8 +1,8 @@
 import { blankSeriesBrief, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
-import { seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
+import { exactSeriesHandoff, seriesHandoffStamp, seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
@@ -29,7 +29,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [savedBrief, setSavedBrief] = useState(blankSeriesBrief);
   const visible = rows.slice(0, count);
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
-  const [handoff, setHandoff] = useState<{ batchId: string; value: SeriesEpisodeTakeover }>();
+  const receiptRef = useRef(receipt);
+  receiptRef.current = receipt;
+  const handoffRequest = useRef(0);
+  const [handoff, setHandoff] = useState<{ stamp: string; value: SeriesEpisodeTakeover }>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
   const [script, setScript] = useState('');
   const [shotId, setShotId] = useState('');
@@ -42,6 +45,13 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
     result: SeriesContinuePreview; draftKey: string }>();
   async function invoke(action: SeriesBatchAction) {
     setBusy(true); setIssue('');
+    if (action.kind === 'continue' || action.kind === 'recover' || action.kind === 'submit') {
+      handoffRequest.current += 1;
+      setHandoff(undefined);
+    }
+    const handoffQuery = action.kind === 'takeover' ? {
+      serial: ++handoffRequest.current, stamp: seriesHandoffStamp(receipt, action.episodeId),
+    } : undefined;
     try {
       const response = await window.pandaStage.project.seriesProduction(action);
       if (response.ok) {
@@ -49,7 +59,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           if (response.value.planning) setPreviewPlan({ input: draftPlanInput, plan: response.value.planning });
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
-          if (response.value.takeover) setHandoff({ batchId: response.value.batchId, value: response.value.takeover });
+          if (handoffQuery?.serial === handoffRequest.current) {
+            const exact = exactSeriesHandoff(receiptRef.current, action, response.value);
+            if (exact && exact.stamp === handoffQuery.stamp) setHandoff(exact);
+          }
         }
         else {
           if (action.kind === 'submit' || action.kind === 'status' && receipt?.batchId !== action.batchId) {
@@ -69,7 +82,11 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
     const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }), 900);
     return () => window.clearTimeout(poll);
   }, [receipt, running, expanded]);
-  const handoffValue = handoff?.batchId === receipt?.batchId ? handoff?.value : undefined;
+  const handoffValue = handoff && handoff.stamp === seriesHandoffStamp(receipt, handoff.value.episodeId)
+    ? handoff.value : undefined;
+  useEffect(() => {
+    if (handoff && !handoffValue) setHandoff(undefined);
+  }, [handoff, handoffValue]);
   const selectedEpisode = receipt?.episodes.find(row => row.episodeId === editing?.episodeId);
   const selectedShot = editing?.shots.find(row => row.id === shotId);
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
