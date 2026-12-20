@@ -168,14 +168,16 @@ export class IdleRenderService {
       this.preserveInterruptedPrefix(task);
       const result = await this.render(work, signal, (completed, total, retained, resume) => {
         if (signal.aborted || this.task !== task) return;
-        if (completed === 0 && retained === undefined && task.phase === 'preparing') return;
+        // ExportService reports only after the candidate is frozen. The first
+        // capture can already be in flight with no completed frames or writes.
+        task.phase = 'rendering';
+        if (completed === 0 && retained === undefined) return;
         // Refeeding the encoder starts at zero. Keep only the already verified
         // prefix that still belongs to this attempt and survived cache checks.
         const carried = resume && task.checkpointIdentity === resume.identity && task.totalFrames === total
           ? Math.min(task.retainedFrames ?? 0, resume.limit) : 0;
         task.checkpointIdentity = resume?.identity;
         task.retainedFrames = retained === undefined ? undefined : Math.max(retained, carried);
-        if (completed > 0) task.phase = 'rendering';
         task.completedFrames = Math.max(completed, task.retainedFrames ?? 0);
         task.totalFrames = total;
       });
