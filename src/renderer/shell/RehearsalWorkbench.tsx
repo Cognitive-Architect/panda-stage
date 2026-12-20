@@ -1,3 +1,4 @@
+import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
@@ -511,8 +512,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} startRepair={(scope, operation) => handle(async run => {
         const opened = await run({ kind: 'repair-start', expectedRevision: revision, scope });
         showCandidates(String(opened.setId), opened.candidates as Candidate[]);
-        setRepair({ scope, motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames }, attempts: Number(opened.attempts ?? 0) });
-        if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
+        const budget = opened.durableBudget as { limit?: number; stopped?: unknown } | undefined;
+        const stopped = DurableRepairStopSchema.safeParse(budget?.stopped);
+        setRepair({ scope: budget?.limit ? { ...scope, maxAttempts: budget.limit } : scope,
+          motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames },
+          attempts: Number(opened.attempts ?? 0), stopped: stopped.success });
+        if (stopped.success) setNotice('本处已有明确停止依据：' + {
+          'no-gain': '导演判定无改善', worse: '导演判定变差', oscillation: '原生脚部轨迹重复',
+        }[stopped.data] + '。原版未改动，可继续人工对照。');
+        else if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />
     {repair && <section aria-label="单次脚部复查">
       <h3>限定范围 · F{repair.scope.range.startFrame}–F{repair.scope.range.endFrame}</h3>

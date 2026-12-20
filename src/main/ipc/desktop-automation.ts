@@ -12,7 +12,7 @@ import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
 import { RehearsalAdoptionProofSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
-import { createRepairBudgetStore } from './desktop-automation-repair-budget';
+import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import type { MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
@@ -353,7 +353,27 @@ export async function startDesktopAutomation(options: {
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
   const repairBudget = createRepairBudgetStore(options.userData);
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
-    limit: number; revision: number; instanceId: number }>();
+    limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
+  // One transient evidence/commit permission per exact marker in this Main.
+  // A competing set can still preview, but cannot dispatch a new trial,
+  // decide a verdict, or commit until this original result has settled.
+  const repairScopeBusy = new Set<string>();
+  // A verified terminal result with failed persistence still forbids another
+  // formal trial or adoption in this Main. Only a verified disk read can clear it.
+  const unconfirmedRepairStops = new Set<string>();
+  const unconfirmedRepairStop = () => failure('UNAVAILABLE',
+    '已得到正式停止依据，但尚未确认保存；本次桌面会话不会继续试修或采纳。');
+  function acquireRepairScope(directory: string) {
+    if (repairScopeBusy.has(directory)) return undefined;
+    repairScopeBusy.add(directory);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      repairScopeBusy.delete(directory);
+    };
+  }
+  const repairBusy = () => failure('UNAVAILABLE', '同一疑点的正式试修或复核仍在结算；等待原回执后再决定。');
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
@@ -365,7 +385,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -1205,6 +1225,12 @@ export async function startDesktopAutomation(options: {
       // collector only through the existing deadline, without resending the edit.
       if (request?.collectRehearsalReceipt && [...pending.values()].filter(row =>
         row.collectRehearsalReceipt && row.socket?.destroyed).length <= server.maxConnections) return;
+      if (request?.collectRepairScope) {
+        if ([...pending.values()].filter(row => row.collectRepairScope && row.socket?.destroyed).length <= server.maxConnections) return;
+        complete(activeRequestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+          message: '原试修连接已断开，未能核对结果。' });
+        return;
+      }
       if (request) clearTimeout(request.timer);
       pending.delete(activeRequestId);
     });
@@ -2476,10 +2502,10 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'rehearsal') {
         const action = command.action;
         const starting = action.kind === 'repair-start' && action.scope.tier === 'continuous' ? action : undefined;
-        const deriving = action.kind === 'repair-derive' && trackedRepairs.get(action.setId) ? action : undefined;
-        const tracked = deriving && trackedRepairs.get(deriving.setId);
-        if (starting || deriving && tracked) {
-          if (deriving && tracked && (deriving.expectedRevision !== tracked.revision || command.session.instanceId !== tracked.instanceId)) {
+        const follow = action.kind === 'repair-derive' || action.kind === 'repair-review' ? action : undefined;
+        const tracked = follow && trackedRepairs.get(follow.setId);
+        if (starting || follow && tracked) {
+          if (follow && tracked && (follow.expectedRevision !== tracked.revision || command.session.instanceId !== tracked.instanceId)) {
             reply(failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。'));
             return;
           }
@@ -2487,7 +2513,7 @@ export async function startDesktopAutomation(options: {
             reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
             return;
           }
-          const expectedRevision = (starting ?? deriving)!.expectedRevision;
+          const expectedRevision = (starting ?? follow)!.expectedRevision;
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
             if (!scope.ok) { reply(scope); return; }
             const bound = { root: scope.root, projectId: command.session.projectId };
@@ -2496,7 +2522,9 @@ export async function startDesktopAutomation(options: {
               if (starting) {
                 const { shotId, markerId, maxAttempts } = starting.scope;
                 const directory = await repairBudget.locate({ ...bound, shotId, markerId });
+                if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
                 const status = await repairBudget.read(directory);
+                if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
                 const limit = Math.min(3, maxAttempts);
                 // Continuous is the agent-driven scope. Older callers that omit
                 // the flag must not opt out of accounting for the same suspicion.
@@ -2509,40 +2537,98 @@ export async function startDesktopAutomation(options: {
                         result.data.revision !== starting.expectedRevision)
                       return failure('REVISION_CONFLICT', '未核对到原脚部试修范围。');
                     trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit,
-                      revision: starting.expectedRevision, instanceId: command.session.instanceId });
+                      revision: starting.expectedRevision, instanceId: command.session.instanceId, candidates: new Map() });
                     if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
                   }
                   return result;
                 }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { kind: 'start', ...status, limit });
                 return;
               }
-              if (!deriving || !tracked) return;
+              if (!follow || !tracked) return;
               const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId });
               if (directory !== tracked.directory) {
                 reply(failure('REVISION_CONFLICT', '同一疑点的工程位置已变，请重新授权。'));
                 return;
               }
-              const reservation = await repairBudget.reserve(directory, tracked.limit);
-              if (!reservation) {
+              const stop = (status: Awaited<ReturnType<typeof repairBudget.read>>) => ({ ok: true as const, data: {
+                status: 'repair-stopped', reason: status.stopped ?? 'attempt-cap', attempts: status.consumed,
+                durableBudget: { ...status, limit: tracked.limit },
+              } });
+              if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
+              const release = acquireRepairScope(directory);
+              if (!release) {
                 const status = await repairBudget.read(directory);
-                reply({ ok: true, data: { status: 'repair-stopped', reason: 'attempt-cap', attempts: status.consumed,
-                  durableBudget: { ...status, limit: tracked.limit } } });
+                reply(status.stopped ? stop(status) : unconfirmedRepairStops.has(directory) ? unconfirmedRepairStop() : repairBusy());
                 return;
               }
-              // The Renderer still checks the original revision and its exact
-              // set before work. A lost dispatch/result never frees the slot.
-              if (socket.destroyed) return;
-              dispatch(readyWindow, command, undefined, async result => {
-                if (!result.ok) return result;
-                const outcome = result.data.status === 'repair-candidate' ? 'candidate'
-                  : result.data.status === 'repair-no-candidate' ? 'no-candidate'
-                  : result.data.status === 'repair-stopped' ? 'stopped' : undefined;
-                const status = outcome ? await repairBudget.settle(directory, reservation, outcome).catch(() => reservation.budget)
-                  : reservation.budget;
-                return { ...result, data: { ...result.data, attempts: status.consumed,
-                  durableBudget: { ...status, limit: tracked.limit } } };
-              }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-              { kind: 'reserved', setId: deriving.setId, ...reservation.budget, limit: tracked.limit });
+              let dispatched = false;
+              try {
+                if (follow.kind === 'repair-review') {
+                  const status = await repairBudget.read(directory);
+                  if (status.stopped) { reply(stop(status)); return; }
+                  const verdict = follow.verdict;
+                  const settled = tracked.candidates.get(follow.candidateId);
+                  if ((verdict === 'no-gain' || verdict === 'worse') && !settled) {
+                    reply(failure('UNAVAILABLE', '试修结果尚未得到本地确认；不能把它记作已知停止。'));
+                    return;
+                  }
+                  if (socket.destroyed) return;
+                  dispatched = true;
+                  dispatch(readyWindow, command, undefined, async result => {
+                    if (!result.ok || !settled || (verdict !== 'no-gain' && verdict !== 'worse')) return result;
+                    if (result.data.status !== 'repair-stopped' || result.data.reason !== verdict ||
+                        result.data.role !== 'director-judgment' || result.data.setId !== follow.setId ||
+                        result.data.candidateId !== follow.candidateId) return result;
+                    unconfirmedRepairStops.add(directory);
+                    try {
+                      const status = await repairBudget.recordStop(directory, settled, follow.candidateId, verdict);
+                      if (!status.stopped) return unconfirmedRepairStop();
+                      unconfirmedRepairStops.delete(directory);
+                      const response = stop(status);
+                      return status.stopped === verdict ? { ...response, data: { ...result.data, ...response.data } } : response;
+                    } catch {
+                      return unconfirmedRepairStop();
+                    }
+                  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                  { kind: 'checked', action: 'review', setId: follow.setId, ...status, limit: tracked.limit }, release);
+                  return;
+                }
+                const reservation = await repairBudget.reserve(directory, tracked.limit);
+                if (!reservation || reservation.budget.stopped) {
+                  reply(stop(reservation?.budget ?? await repairBudget.read(directory)));
+                  return;
+                }
+                // A lost dispatch or result never frees a slot and never proves a terminal stop.
+                if (socket.destroyed) return;
+                dispatched = true;
+                dispatch(readyWindow, command, undefined, async result => {
+                  if (!result.ok) return result;
+                  const outcome = result.data.status === 'repair-candidate' ? 'candidate'
+                    : result.data.status === 'repair-no-candidate' ? 'no-candidate'
+                    : result.data.status === 'repair-stopped' ? 'stopped' : undefined;
+                  const candidate = z.object({ id: z.uuid() }).safeParse(result.data.candidate);
+                  const candidateId = outcome === 'candidate' && result.data.setId === follow.setId && candidate.success
+                    ? candidate.data.id : undefined;
+                  const terminalStop = outcome === 'stopped' && result.data.setId === follow.setId && result.data.reason === 'oscillation'
+                    ? { reason: 'oscillation' as const, source: 'native-repeated-motion' as const } : undefined;
+                  if (terminalStop) unconfirmedRepairStops.add(directory);
+                  const settled = outcome && (outcome !== 'candidate' || candidateId)
+                    ? await repairBudget.settle(directory, reservation, { outcome, candidateId, terminalStop }).catch(() => undefined)
+                    : undefined;
+                  if (terminalStop) {
+                    if (!settled?.stopped) return unconfirmedRepairStop();
+                    unconfirmedRepairStops.delete(directory);
+                  }
+                  if (settled && candidateId) tracked.candidates.set(candidateId, reservation);
+                  if (settled?.stopped) return stop(settled);
+                  const status = settled ?? reservation.budget;
+                  return { ...result, data: { ...result.data, attempts: status.consumed,
+                    durableBudget: { ...status, limit: tracked.limit } } };
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                { kind: 'reserved', setId: follow.setId, ...reservation.budget, limit: tracked.limit }, release);
+              } finally {
+                if (!dispatched) release();
+              }
             })().catch(() => reply(failure('COMMAND_FAILED', '无法核对本地试修记录；未继续试修。')));
           });
           return;
@@ -2710,6 +2796,9 @@ export async function startDesktopAutomation(options: {
         readObservationScope(readyWindow, command.session, beforeRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
+          const tracked = trackedRepairs.get(setId);
+          if (tracked && unconfirmedRepairStops.has(tracked.directory)) { reply(unconfirmedRepairStop()); return; }
+          if (tracked && repairScopeBusy.has(tracked.directory)) { reply(repairBusy()); return; }
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async prepared => {
             if (!prepared.ok) return prepared;
             const addObservation = (data: Record<string, unknown>) => {
@@ -2797,6 +2886,26 @@ export async function startDesktopAutomation(options: {
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
             }
             if (socket.destroyed) return;
+            let permit: MainRepairBudget | undefined;
+            let release: (() => void) | undefined;
+            if (tracked) {
+              const directory = await repairBudget.locate({ root: scope.root, projectId: command.session.projectId,
+                shotId: tracked.shotId, markerId: tracked.markerId }).catch(() => undefined);
+              if (directory !== tracked.directory || tracked.instanceId !== command.session.instanceId || tracked.revision !== beforeRevision)
+                return failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。');
+              release = acquireRepairScope(directory);
+              if (!release) return unconfirmedRepairStops.has(directory) ? unconfirmedRepairStop() : repairBusy();
+              if (unconfirmedRepairStops.has(directory)) { release(); return unconfirmedRepairStop(); }
+              const status = await repairBudget.read(directory).catch(() => undefined);
+              if (!status) { release(); return failure('UNAVAILABLE', '无法核对本地停止依据；未采纳试修。'); }
+              if (status.stopped) {
+                release();
+                return { ok: true, data: { status: 'repair-stopped', reason: status.stopped,
+                  attempts: status.consumed, durableBudget: { ...status, limit: tracked.limit } } };
+              }
+              permit = { kind: 'checked', action: 'confirm', setId, ...status, limit: tracked.limit };
+            }
+            if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;
               const { directorReceipt, ...data } = result.data;
@@ -2822,7 +2931,7 @@ export async function startDesktopAutomation(options: {
               }
               return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
                 warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
-            }, undefined, undefined, undefined, undefined, confirmation.data);
+            }, undefined, undefined, undefined, undefined, confirmation.data, undefined, undefined, permit, release);
             return undefined;
           }, undefined, undefined, undefined, undefined, true);
         });
@@ -2876,7 +2985,7 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
@@ -2902,6 +3011,7 @@ export async function startDesktopAutomation(options: {
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
+          ...(releaseRepairScope && { collectRepairScope: true }),
           onComplete: (result, fromRenderer) => {
             if (fromRenderer && authenticated !== undefined) {
               rendererReceipt = performance.now();
@@ -2912,9 +3022,14 @@ export async function startDesktopAutomation(options: {
                 if (phase) rehearsalPhasesMs[phase] = rendererReceipt - sentAt;
               }
             }
-            if (!projectResult) { reply(result); return; }
-            void Promise.resolve().then(() => projectResult(result)).then(value => { if (value) reply(value); },
-              () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
+            if (!projectResult) { releaseRepairScope?.(); reply(result); return; }
+            void Promise.resolve().then(() => projectResult(result)).then(value => {
+              releaseRepairScope?.();
+              if (value) reply(value);
+            }, () => {
+              releaseRepairScope?.();
+              reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.'));
+            });
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
         bindLateDirector?.(requestId, target.webContents.id);
