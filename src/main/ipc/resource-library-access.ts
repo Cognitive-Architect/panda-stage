@@ -6,7 +6,7 @@ import { libraryDefinitionDigest, nativeLibraryUpgradeReason } from '../services
 import { librarySlotKey, previewResourceLibraryCharacterSync } from '../../domain/services/ResourceLibraryCharacterSync';
 import path from 'node:path';
 import type { ProjectResourceImportChooseRequest } from '../../shared/project-resource-import-api';
-import type { ResourceLibraryOperation } from '../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryOperation } from '../../shared/resource-library-api';
 import type { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
 import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { AssetImportRevisionSnapshot } from '../services/AssetImportService';
@@ -38,6 +38,11 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   const snapshot = access.readSnapshot(scope.projectRoot);
   if (!snapshot || snapshot.project.id !== scope.project.id || snapshot.revision !== scope.baseRevision ||
       snapshot.openInstanceId !== scope.openInstanceId) throw new Error('工程版本已变化，请重新打开资源库操作。');
+  if (operation.kind === 'decide-version') {
+    const entry = await access.library.decideVersion(directory, operation.entryId, operation.versionId, operation.decision);
+    access.onPublished?.();
+    return { entry };
+  }
   if (operation.kind === 'muse-open-history') {
     if (!access.openMuseHistory) throw new Error('当前环境不可查看旧作原帧。');
     await access.openMuseHistory(operation, snapshot);
@@ -96,7 +101,7 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     const target = nativeLibraryDefinitions(snapshot.project, binding.kind, binding.actorId).find(row => row.id === binding.targetId);
     const entry = (await access.library.list(directory, { includeRetired: true }).catch(() => []))
       .find(row => row.id === binding.entryId && row.definitionId === binding.sourceId && row.kind === binding.kind);
-    const availableVersion = entry?.versions.at(-1);
+    const availableVersion = defaultLibraryVersion(entry);
     const sourceAvailable = !!entry?.versions.some(row => row.id === binding.versionId);
     const reason = nativeLibraryUpgradeReason(snapshot.project, binding);
     const canUpgrade = sourceAvailable && !entry?.retired && !!availableVersion && availableVersion.id !== binding.versionId && !reason;
@@ -114,7 +119,7 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     }
     return { installation: {
       installationId: binding.id, entryId: binding.entryId, kind: binding.kind, mode: binding.mode,
-      installedVersionId: binding.versionId, availableVersionId: entry?.versions.at(-1)?.id ?? null, retired: !!entry?.retired,
+      installedVersionId: binding.versionId, availableVersionId: defaultLibraryVersion(entry)?.id ?? null, retired: !!entry?.retired,
       localPresent: !!target, localChanged: !!target && libraryDefinitionDigest(snapshot.project, binding.kind, target) !== binding.installedSignature,
       canUpgrade, ...(reason ? { reason } : {}), sourceAvailable, name: target?.name ?? entry?.name ?? '已移除资源',
     } };
@@ -138,15 +143,18 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     if (link.mode === 'independent') throw new Error('独立角色不接收旧来源的更新。');
     const prior = await access.library.resolveVersion(directory, link.entryId, link.versionId);
     const latest = await access.library.resolveVersion(directory, link.entryId, operation.versionId);
+    if (!usableLibraryVersion(latest.version)) throw new Error('试装尚未认可，不能同步。');
     if (latest.entry.versions.findIndex(item => item.id === latest.version.id) <
         latest.entry.versions.findIndex(item => item.id === prior.version.id)) throw new Error('只能跟随比当前版本新的发布。');
-    const previous = await access.readLibraryProject(prior.projectRoot);
-    const next = await access.readLibraryProject(latest.projectRoot);
     const readEarlier = access.readLibraryProject;
+    // A reviewed baseline was already read and sealed in resolveVersion. Do
+    // not reopen it and accidentally compare against newer on-disk bytes.
+    const previous = prior.reviewedProject ?? await readEarlier(prior.projectRoot);
+    const next = latest.reviewedProject ?? await readEarlier(latest.projectRoot);
     const earlierVersions = new Map(await Promise.all([...new Set(Object.values(link.pendingSlots ?? {}))].map(async id => {
       try {
         const resolved = await access.library.resolveVersion(directory, link.entryId, id);
-        return [id, await readEarlier(resolved.projectRoot)] as const;
+        return [id, resolved.reviewedProject ?? await readEarlier(resolved.projectRoot)] as const;
       } catch { return [id, null] as const; }
     })).then(rows => rows.filter((row): row is readonly [string, typeof previous] => row[1] !== null)));
     const context = { earlierVersions, partMap: operation.partMap,
@@ -157,16 +165,17 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     await access.library.rememberProject(link.entryId, snapshot.projectRoot);
     const selection = await access.resources.selectSourceProject(
       { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
-      latest.projectRoot, false, false, { entryId: link.entryId, versionId: latest.version.id, characterId: latest.characterId,
+      latest.projectRoot, false, false, { entryId: link.entryId, versionId: latest.version.id, characterId: latest.characterId, reviewedDigest: latest.version.reviewedDigest,
         sync: { installedCharacterId: character.id, previous, context } });
     return { selection, sync };
   }
-  await access.library.rememberProject(operation.entryId, snapshot.projectRoot);
   const { projectRoot, characterId, entry, version } = await access.library.resolveVersion(directory, operation.entryId, operation.versionId);
   if (entry.retired) throw new Error('此条目已经退役，现有工程保留原版本。');
+  if (!usableLibraryVersion(version)) throw new Error('试装尚未认可，不能安装。');
+  await access.library.rememberProject(operation.entryId, snapshot.projectRoot);
   const selection = await access.resources.selectSourceProject(
     { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: scope.openInstanceId },
     projectRoot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot', { entryId: entry.id, versionId: version.id,
-      characterId, mode: operation.mode, resource: { kind: entry.kind, id: entry.definitionId } });
+      characterId, mode: operation.mode, reviewedDigest: version.reviewedDigest, resource: { kind: entry.kind, id: entry.definitionId } });
   return { selection };
 }

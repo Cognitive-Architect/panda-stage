@@ -1,7 +1,7 @@
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
@@ -52,6 +52,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
   const [resourceChoice, setResourceChoice] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
+  const [pendingReview, setPendingReview] = useState(false);
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
@@ -94,7 +95,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const entries = catalog?.entries.filter(item =>
     (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
     (!category || item.category === category) && (!tag || item.tags.includes(tag)) && (!favoriteOnly || item.favorite)) ?? [];
-  const visibleVersion = entry?.versions.findIndex(version => version.id === (versionId || entry.versions.at(-1)?.id)) ?? -1;
+  const activeVersion = entry?.versions.find(row => row.id === versionId) ?? defaultLibraryVersion(entry) ?? entry?.versions.at(-1);
+  const visibleVersion = activeVersion ? entry!.versions.indexOf(activeVersion) : -1;
   const purgeTarget = catalog && entry?.retired && entries.some(item => item.id === entry.id) && visibleVersion >= 0
     ? { libraryToken: catalog.libraryToken, entryId: entry.id, versionId: entry.versions[visibleVersion]!.id,
       name: entry.name, versionNumber: visibleVersion + 1 } : undefined;
@@ -158,7 +160,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         } : previous);
         setSelected(updated.id);
         setEditName(updated.name);
-        setVersionId('');
+        setVersionId(request.kind === 'publish' && request.pendingReview
+          ? updated.versions.find(row => row.requestId === request.requestId)?.id ?? '' : '');
       }
       if (response.status === 'sync-plan') {
         setSyncResult(response.sync);
@@ -217,8 +220,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     if (!catalog || !characterId) return;
     void operate(() => {
       const context = scope();
-      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags]);
-      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId,
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview)]);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...(pendingReview && { pendingReview: true as const }),
         category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
     });
   };
@@ -308,14 +311,25 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           </ul>
           {entries.length === 0 && <p>没有匹配的资源。</p>}
           {entry && <div className="animation-curve-fields">
-            <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
-              {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
+            <label>版本<select value={activeVersion?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
+              {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版{version.review && ({ pending: ' · 待认可', approved: ' · 已认可', rejected: ' · 未采用' })[version.review]}</option>)}
             </select></label>
+            {activeVersion?.review === 'pending' && !entry.retired && <div>
+              <p>发布不会替换已装角色。认可后只改变新选角的默认版本；旧作仍可继续用旧包。</p>
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+                kind: 'decide-version', libraryToken: catalog.libraryToken, scope: scope(), entryId: entry.id, versionId: activeVersion.id,
+                decision: 'approved',
+              }))}>认可为可选版本</Button>
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+                kind: 'decide-version', libraryToken: catalog.libraryToken, scope: scope(), entryId: entry.id, versionId: activeVersion.id,
+                decision: 'rejected',
+              }))}>不采用此版本</Button>
+            </div>}
             <label>导入关系<select value={importMode || DEFAULT_RESOURCE_LIBRARY_MODE} disabled={busy || !!entry.retired}
               onChange={event => setImportMode(event.target.value as ResourceLibraryMode)}>
               <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
             </select></label>
-            <Button disabled={busy || !!entry.retired} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
+            <Button disabled={busy || !!entry.retired || !activeVersion || !usableLibraryVersion(activeVersion)} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
               scope: scope(), entryId: entry.id, mode: importMode || DEFAULT_RESOURCE_LIBRARY_MODE, ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
             <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
               entryId: entry.id, patch: { favorite: !entry.favorite } }))}>{entry.favorite ? '取消收藏' : '收藏'}</Button>
@@ -349,6 +363,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
               </select></label>
               <label>分类<input maxLength={80} value={publishCategory} onChange={event => setPublishCategory(event.target.value)} /></label>
               <label>标签（用逗号分隔）<input value={publishTags} onChange={event => setPublishTags(event.target.value)} /></label>
+              <label><input type="checkbox" checked={pendingReview} onChange={event => setPendingReview(event.target.checked)} />
+                发布为待认可角色版本</label>
               <Button type="submit" disabled={busy || !characterId || snapshot.dirty}>发布新版本</Button>
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
@@ -378,7 +394,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           <ul>
             {installed.map(({ character, link }) => {
               const source = catalog?.entries.find(item => item.id === link.entryId);
-              const update = source?.versions.at(-1);
+              const update = defaultLibraryVersion(source);
               return <li key={character.id}>
                 <span>{character.name}</span>
                 <label>版本关系<select value={link.mode} disabled={busy || link.mode === 'independent'}

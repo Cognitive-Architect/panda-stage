@@ -3455,3 +3455,98 @@ async function resourcesTestImage(projects: ProjectService, projectRoot: string,
   await projects.save(projectRoot, next);
   return { project: next, assetId };
 }
+
+it('keeps a pending native character version out of default production until explicit review, without updating old installations', async () => {
+  const { automaticLibraryVersion } = await import('../../src/shared/resource-library-api');
+  const directory = await makeTempDir('panda-character-review-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library');
+  await mkdir(folder);
+  const projects = new ProjectService();
+  const library = new LocalResourceLibraryService(projects);
+  const handId = randomUUID();
+  const projectWithGrip = (x: number) => ProjectSchema.parse({ ...source.sourceProject, characters: source.sourceProject.characters.map(row =>
+    row.id !== source.characterId || row.mode !== 'adaptive-parts' ? row : { ...row, bones: [{
+      id: handId, parentBoneId: null, partId: row.parts[0]!.partId, semanticSlot: 'hand.R', name: '接物腕骨',
+      restLocal: { x, y: 3, rotationDeg: 0 }, length: 10,
+    }] }) });
+  const sourceFile = path.join(source.sourceRoot, 'project.json');
+  const publish = async (x: number, pendingReview?: true) => {
+    const saved = projectWithGrip(x);
+    await writeFile(sourceFile, JSON.stringify(saved));
+    return library.publishCharacter({ libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+      characterId: source.characterId, pendingReview });
+  };
+  const first = await publish(12);
+  const trial = await publish(42, true);
+  const rejected = await publish(83, true);
+  expect(trial.version).toMatchObject({ review: 'pending', previousVersionId: first.version.id, reviewedDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+  const trialRoot = (await library.resolveVersion(folder, first.entry.id, trial.version.id)).projectRoot;
+  const packagedFile = path.join(trialRoot, 'project.json');
+  const exact = await readFile(packagedFile);
+  const changed = JSON.parse(exact.toString()) as Project;
+  const trialActor = changed.characters[0]!;
+  if (trialActor.mode !== 'adaptive-parts') throw new Error('native trial lacked adaptive hand');
+  trialActor.bones![0]!.restLocal.x = 177;
+  await writeFile(packagedFile, JSON.stringify(changed));
+  await expect(library.decideVersion(folder, first.entry.id, trial.version.id, 'approved')).rejects.toThrow('结构已变化');
+  expect((await library.resolveVersion(folder, first.entry.id)).version.id).toBe(first.version.id);
+  await writeFile(packagedFile, exact);
+  expect((await library.resolveVersion(folder, first.entry.id)).version.id).toBe(first.version.id);
+  const mode = (await library.list(folder))[0];
+  expect(automaticLibraryVersion(mode)?.id).toBe(first.version.id);
+  const openEpisode = async (name: string) => {
+    const episode = await projects.create(path.join(directory, name + '.pandastage'), { name });
+    const scope = { projectRoot: episode.projectRoot, project: episode.project, baseRevision: 0, openInstanceId: 9 };
+    const readSnapshot = () => ({ ...scope, revision: 0 });
+    const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot });
+    const access = { library, resources, readSnapshot };
+    const install = async (versionId?: string) => {
+      const opened = await runLibraryOperation(access, folder, { kind: 'select', entryId: first.entry.id, versionId, mode: 'follow' }, scope);
+      if (!opened.selection?.ok || opened.selection.status !== 'selected') throw new Error('missing native character package');
+      await resources.importResources({ ...scope, sourceToken: opened.selection.sourceToken,
+        resources: [{ kind: 'character', id: source.characterId }] });
+      return (await projects.openReadOnly(episode.projectRoot)).project.characters[0];
+    };
+    return { access, scope, install, root: episode.projectRoot };
+  };
+  const historical = await openEpisode('older episode');
+  await expect(historical.install(trial.version.id)).rejects.toThrow('尚未认可');
+  const priorActor = await historical.install();
+  expect(priorActor).toMatchObject({ bones: [{ name: '接物腕骨', restLocal: { x: 12, y: 3 } }],
+    importProvenance: { library: { versionId: first.version.id, mode: 'follow' } } });
+  const next = await openEpisode('next episode');
+  for (const [versionId, decision] of [[rejected.version.id, 'rejected'], [trial.version.id, 'approved']] as const) {
+    await runLibraryOperation(next.access, folder, { kind: 'decide-version', entryId: first.entry.id, versionId, decision }, next.scope);
+  }
+  await expect(next.install(rejected.version.id)).rejects.toThrow('尚未认可');
+  const mediaPath = path.join(trialRoot, changed.assets[0]!.relativePath);
+  const exactAsset = await readFile(mediaPath), tamperedAsset = Buffer.from(exactAsset);
+  tamperedAsset[0] = tamperedAsset[0]! ^ 1;
+  await writeFile(mediaPath, tamperedAsset);
+  await expect(library.decideVersion(folder, first.entry.id, trial.version.id, 'approved')).rejects.toThrow('依赖已变化');
+  await expect(next.install()).rejects.toThrow('依赖已变化');
+  await writeFile(mediaPath, exactAsset);
+  const newActor = await next.install();
+  expect(newActor).toMatchObject({ bones: [{ name: '接物腕骨', restLocal: { x: 42, y: 3 } }],
+    importProvenance: { library: { versionId: trial.version.id, mode: 'follow' } } });
+  expect(automaticLibraryVersion((await library.list(folder))[0])).toBeUndefined();
+  expect((await projects.openReadOnly(historical.root)).project.characters[0]).toEqual(priorActor);
+  expect(await (await openEpisode('explicit older')).install(first.version.id)).toMatchObject({ bones: [{ restLocal: { x: 12 } }] });
+
+  const newer = await publish(52, true);
+  await library.decideVersion(folder, first.entry.id, newer.version.id, 'approved');
+  const current = (await projects.openReadOnly(next.root)).project;
+  const currentScope = { projectRoot: next.root, project: current, baseRevision: 0, openInstanceId: 10 };
+  const readCurrent = () => ({ ...currentScope, revision: 0 });
+  // Simulate reopening the same on-disk version yielding a different Project.
+  // Both reviewed comparisons must consume the exact checked snapshots instead.
+  const readUnchecked = vi.fn(async () => projectWithGrip(999));
+  const access = { library, resources: new ProjectResourceImportService({ projectService: projects,
+    getCurrentProjectSnapshot: readCurrent }), readSnapshot: readCurrent, readLibraryProject: readUnchecked };
+  const plannedSync = await runLibraryOperation(access, folder,
+    { kind: 'sync', characterId: newActor!.id }, currentScope);
+  expect(plannedSync.sync).toMatchObject({ installedVersionId: trial.version.id, availableVersionId: newer.version.id });
+  expect(readUnchecked).not.toHaveBeenCalled();
+  expect((await projects.openReadOnly(next.root)).project).toEqual(current);
+});

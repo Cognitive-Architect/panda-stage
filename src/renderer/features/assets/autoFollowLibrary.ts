@@ -1,3 +1,4 @@
+import { automaticLibraryVersion } from '../../../shared/resource-library-api';
 import type { Project } from '../../../domain/models/project';
 import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import type { EditorProjectStore, EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -82,9 +83,9 @@ export async function autoFollowLibrary({
     if (!current) break;
     const active = followed(current.project).find(row => row.kind === item.kind && row.id === item.id);
     const source = catalog.entries.find(row => row.id === item.entryId && row.kind === item.kind);
-    const latest = source?.versions.at(-1);
+    const latest = automaticLibraryVersion(source);
     if (!active || active.entryId !== item.entryId || !source || source.retired || !latest ||
-      !source.versions.some(row => row.id === active.versionId) || active.versionId === latest.id) continue;
+      !source.versions.some(row => row.id === active.versionId) || source.versions.indexOf(latest) <= source.versions.findIndex(row => row.id === active.versionId)) continue;
     if (!await synchronize(current) || snapshotIfSafe() !== current) break;
     const scope = { projectRoot: current.projectRoot, project: current.project, baseRevision: current.revision, openInstanceId: instance };
     const planned = item.kind === 'character'

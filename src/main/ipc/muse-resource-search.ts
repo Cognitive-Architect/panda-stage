@@ -1,3 +1,4 @@
+import { defaultLibraryVersion } from '../../shared/resource-library-api';
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
@@ -263,7 +264,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       [entry.name, entry.category, ...entry.tags].some(label => fold(label).includes(fold(term)))));
     let openedVersions = 0, libraryVersionsUnsearched = 0, libraryVersionsUnavailable = 0, libraryTruncated = false;
     for (const entry of candidates.slice(0, MAX_HITS)) {
-      const version = entry.versions.at(-1);
+      const version = defaultLibraryVersion(entry);
       if (!version) continue;
       const parent: Hit = { key: JSON.stringify(['library', entry.id, version.id]), name: entry.name, kind: entry.kind,
         labels: [entry.category, ...entry.tags].filter(Boolean), locator: { scope: 'library', entryId: entry.id, versionId: version.id, definitionId: entry.definitionId, uses: [] } };

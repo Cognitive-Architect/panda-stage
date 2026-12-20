@@ -1,3 +1,4 @@
+import { defaultLibraryVersion } from '../../../shared/resource-library-api';
 import { verifyPartSourceFile } from './verifyPartSourceFile';
 import { PartSourceEvidenceDetails } from './PartSourceEvidenceDetails';
 import { recordPartSourceEvidence } from '../../../domain/services/PartSourceEvidenceService';
@@ -356,7 +357,7 @@ export function AssetLibrary({
       if (!alive || result.status !== 'catalog') return;
       setLibraryUpdates(followers.filter(link => {
         const entry = result.entries.find(item => item.id === link.entryId);
-        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && entry.versions.at(-1)?.id !== link.versionId;
+        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && defaultLibraryVersion(entry)?.id !== link.versionId;
       }).length);
     }).catch(() => undefined);
     return () => { alive = false; };
