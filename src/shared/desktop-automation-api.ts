@@ -1,3 +1,4 @@
+import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
@@ -911,8 +912,15 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
   plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
   failure: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64), message: z.string().max(240) }),
+  checkpoint: z.strictObject({
+    seal: z.hash('sha256'), contentDigest: z.hash('sha256'),
+    assets: z.array(z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') })).min(1).max(16),
+    changes: z.array(RehearsalChangeSchema).max(192),
+  }).optional(),
 }).refine(value => value.completed <= value.plan.variant.operations.length &&
-  value.failure.step <= value.plan.variant.operations.length, 'Retained progress must belong to the original plan.');
+  value.failure.step <= value.plan.variant.operations.length &&
+  (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1),
+  'Retained progress must belong to the original plan.');
 export type RetainedRehearsalSequence = z.infer<typeof RetainedRehearsalSequenceSchema>;
 export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,
   expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
@@ -1763,6 +1771,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   cameraBorrowReference: CameraBorrowReferenceSchema.optional(),
   directorReceipt: DirectorReceiptSchema.optional(),
   rehearsalDraft: RehearsalDraftSchema.optional(),
+  retainedSequence: RetainedRehearsalSequenceSchema.optional(),
   prepareRehearsalConfirmation: z.literal(true).optional(),
   rehearsalConfirmationId: z.uuid().optional(),
   mainRepairBudget: MainRepairBudgetSchema.optional(),

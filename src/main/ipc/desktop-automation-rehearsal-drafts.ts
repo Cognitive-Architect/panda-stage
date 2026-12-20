@@ -176,14 +176,20 @@ export function createRehearsalDraftStore(userData: string) {
         } finally { await unlink(temp).catch(() => undefined); }
       });
     },
-    async assertLiveArtwork(projectId: string, root: string, versions: readonly ShotArtworkVersions['before'][] = []): Promise<void> {
+    async assertLiveArtwork(projectId: string, root: string, versions: readonly (ShotArtworkVersions['before'] & { relativePath?: string })[] = []): Promise<void> {
       if (!versions.length) return;
       const { project } = await projects.openReadOnly(root);
       if (project.id !== projectId) throw new Error('The artwork Project changed.');
-      for (const { id, sha256 } of new Map(versions.map(version => [version.id + '/' + version.sha256, version])).values()) {
+      let remaining = mediaBudget;
+      for (const { id, sha256, relativePath } of new Map(versions.map(version => [version.id + '/' + version.sha256, version])).values()) {
         const asset = project.assets.find(row => row.kind === 'image' && row.id === id);
-        if (!asset || asset.sha256 !== sha256) throw new Error('The artwork registration changed.');
-        await reader.read(root, project, asset);
+        if (!asset || asset.sha256 !== sha256 || (relativePath !== undefined && asset.relativePath !== relativePath))
+          throw new Error('The artwork registration changed.');
+        if (relativePath !== undefined && await reader.getByteLength(root, asset) > remaining)
+          throw new Error('The exact artwork check exceeds its byte budget.');
+        const { bytes } = await reader.read(root, project, asset);
+        if (relativePath !== undefined && (remaining -= bytes.byteLength) < 0)
+          throw new Error('The exact artwork check exceeds its byte budget.');
       }
     },
     async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {

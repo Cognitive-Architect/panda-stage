@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { LayerMotionService, ShotService } from '../../src/domain';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
@@ -669,7 +670,8 @@ it('recalls retained failed sequences across editor reopen, only from the origin
   const projects = new ProjectService();
   const created = await projects.create(root, { name: '试排留存' });
   const clone = await projects.create(copyRoot, { name: '试排留存' });
-  const fixture = buildProject();
+  const fixture = new ShotService().duplicate(buildProject(), IDS.shot);
+  const sibling = fixture.shots.find(row => row.id !== IDS.shot)!;
   const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
   const assets = await Promise.all(fixture.assets.map(async asset => {
     const relativePath = 'assets/' + asset.relativePath;
@@ -739,19 +741,79 @@ it('recalls retained failed sequences across editor reopen, only from the origin
     expect(recoveredFirst).toMatchObject({ ok: true,
       data: { status: 'sequence-recalled', sequence: { completed: 0, failure: { step: 1 } } } });
     const recalled = await send({ kind: 'sequence-recall', setId: lastId });
-    expect(recalled).toMatchObject({ ok: true, data: { status: 'sequence-recalled',
+    expect(recalled).toMatchObject({ ok: true, data: { status: 'sequence-recalled', reusablePrefix: 48,
       sequence: { completed: 48, failure: { step: 49 }, plan: { goal: '连续试排' } } } });
     expect(recalled.data.candidate).toBeUndefined();
     expect(recalled.data.sequence.plan.variant.operations).toHaveLength(49);
+    expect(recalled.data.sequence.checkpoint).toBeUndefined();
     const { baseline } = recalled.data.sequence;
     const corrected = randomUUID();
-    expect(await start(corrected, [...steps, short], baseline)).toMatchObject({ ok: true, data: { status: 'running' } });
-    await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: corrected }))
-      .toMatchObject({ ok: true, data: { status: 'ready', candidate: { id: corrected } } }));
+    const replacement = { ...short, edit: { ...short.edit, timeMs: 542 } };
+    const continueLast = () => send({ kind: 'sequence-continue', planId: corrected, setId: lastId,
+      expectedReceiptId: recalled.data.sequence.receiptId, replacement });
+    expect(await send({ kind: 'sequence-continue', planId: randomUUID(), setId: firstId,
+      expectedReceiptId: recoveredFirst.data.sequence.receiptId, replacement })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    // A different stored tail (even with the exact same saved receipt ID)
+    // must not inherit the old checkpoint. The prefix itself is Main-private.
+    const savedDraftRoot = path.join(dir, 'rehearsal-drafts');
+    const [scopeDirectory] = await readdir(savedDraftRoot);
+    const sequencePath = path.join(savedDraftRoot, scopeDirectory!, `sequence-${lastId}.json`);
+    const originalRecord = await readFile(sequencePath, 'utf8');
+    const changedRecord = JSON.parse(originalRecord);
+    expect(changedRecord.checkpoint).toMatchObject({ assets: [{ id: IDS.assetBg }], changes: [expect.any(Object)] });
+    changedRecord.plan.variant.operations[48] = short;
+    await writeFile(sequencePath, JSON.stringify(changedRecord));
+    expect(await continueLast()).toMatchObject({ ok: false, code: 'REVISION_CONFLICT',
+      message: expect.stringContaining('原排练步骤内容已变') });
+    await writeFile(sequencePath, originalRecord);
+    await bind();
+
+
+    const conflicting = new LayerMotionService().pastePoseSnapshot(editorProjectStore.getSnapshot()!.project,
+      { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500 }, { 'transform.offsetX': 777 });
+    editorProjectStore.open(root, conflicting);
+    await bind();
+    const conflictSnapshot = editorProjectStore.getSnapshot();
+    expect(await continueLast()).toMatchObject({ ok: true, data: { status: 'sequence-prefix-conflict',
+      comparisons: [expect.objectContaining({ current: expect.any(Object), proposed: expect.any(Object) })] } });
+    expect(editorProjectStore.getSnapshot()).toBe(conflictSnapshot);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
-    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected })).toMatchObject({ ok: true,
-      data: { status: 'confirmed', changed: true } });
-    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    const handEdited = (await projects.openReadOnly(root)).project;
+    await projects.save(root, { ...handEdited, shots: handEdited.shots.map(row => row.id === sibling.id
+      ? { ...row, name: '接手人已经手修此镜' } : row) });
+    await openOriginal();
+    await bind();
+    const imagePath = path.join(root, assets.find(row => row.id === IDS.assetBg)!.relativePath);
+    await writeFile(imagePath, 'changed original media during takeover');
+    expect(await continueLast()).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(imagePath, plate);
+    await bind(); // the CLI intentionally invalidates its revision cache after a conflict
+
+    const paste = vi.spyOn(LayerMotionService.prototype, 'pastePoseSnapshot');
+    try {
+      const continued = await continueLast();
+      if (!continued.ok) throw new Error(JSON.stringify(continued));
+      expect(continued).toMatchObject({ ok: true, data: { status: 'running', completed: 48, reusedPrefix: 48 } });
+      await vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId: corrected }))
+        .toMatchObject({ ok: true, data: { status: 'ready', reusedPrefix: 48, readOnly: true, completed: 49, candidate: { id: corrected } } }));
+      expect(paste).toHaveBeenCalledTimes(1);
+      expect(paste.mock.calls[0]?.[1]).toMatchObject({ timeMs: 542 });
+    } finally { paste.mockRestore(); }
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await send({ kind: 'compare', setId: corrected, candidateIds: [corrected] })).toMatchObject({ ok: true });
+    const beforeConfirmation = editorProjectStore.getSnapshot();
+    await writeFile(imagePath, 'changed original media after ready');
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected, acceptPartialMedia: true }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE', message: expect.stringContaining('只可回看') });
+    await writeFile(imagePath, plate);
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: corrected }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await send({ kind: 'retain', setId: corrected, candidateId: corrected }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('接手人已经手修此镜');
     expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: randomUUID() }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     await bind();

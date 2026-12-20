@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview } from '../../shared/production-feedback-draft';
 import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
@@ -2667,6 +2669,35 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && command.action.kind === 'sequence-continue') {
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          const projectId = command.session.projectId;
+          void (async () => {
+            const prior = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId).catch(() => undefined);
+            if (!prior) return reply(failure('NOT_FOUND', '当前工程及原目录下没有对应的失败计划。'));
+            if (prior.receiptId !== action.expectedReceiptId || action.planId === action.setId)
+              return reply(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
+            if (!prior.checkpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
+            try { await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint.assets); }
+            catch { return reply(failure('REVISION_CONFLICT', '原前缀引用的图片无法按原注册和内容核验；请核对后显式重排。')); }
+            const current = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId);
+            if (!isDeepStrictEqual(current, prior))
+              return reply(failure('REVISION_CONFLICT', '原续排回执在核对期间已变化。'));
+            if (socket.destroyed) return;
+            readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+              if (socket.destroyed) return;
+              if (!live.ok) { reply(live); return; }
+              if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
+              dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
+                undefined, undefined, undefined, undefined, undefined, prior);
+            });
+          })().catch(() => reply(failure('COMMAND_FAILED', '无法核对原前缀资源和回执；未进行续排。')));
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && (command.action.kind === 'sequence-retain' || command.action.kind === 'sequence-recall' ||
           command.action.kind === 'sequence-list' || command.action.kind === 'sequence-discard')) {
         const action = command.action;
@@ -2683,7 +2714,8 @@ export async function startDesktopAutomation(options: {
           }
           if (action.kind === 'sequence-recall' || action.kind === 'sequence-list') {
             const read = action.kind === 'sequence-recall'
-              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(sequence => ({ status: 'sequence-recalled', sequence }))
+              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(({ checkpoint, ...sequence }) =>
+                ({ status: 'sequence-recalled', sequence, reusablePrefix: checkpoint ? sequence.completed : 0 }))
               : rehearsalDrafts.listSequences(projectId, scope.root).then(list => ({ status: 'sequence-list', ...list }));
             void read.then(data => {
               if (socket.destroyed) return;
@@ -2990,7 +3022,7 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
@@ -3048,6 +3080,7 @@ export async function startDesktopAutomation(options: {
             ...(typeof rehearsalConfirmation === 'string' ? { rehearsalConfirmationId: rehearsalConfirmation } : {}),
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
             ...(mainRepairBudget ? { mainRepairBudget } : {}),
+            ...(retainedSequence ? { retainedSequence } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

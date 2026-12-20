@@ -565,7 +565,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const instanceId = editorProjectStore.getProjectInstanceId();
         return snapshot && instanceId !== null ? { ...snapshot, instanceId } : undefined;
       },
-      verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation,
+      verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, prepareConfirmation: request.prepareRehearsalConfirmation,
       confirmationId: request.rehearsalConfirmationId, voiceLevelVerified, mainRepairBudget: request.mainRepairBudget,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };

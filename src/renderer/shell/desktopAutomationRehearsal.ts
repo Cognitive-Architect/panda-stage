@@ -1,3 +1,4 @@
+import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
@@ -68,6 +69,7 @@ type SequencePlan = {
   runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
   failure?: { step: number; operation: string; message: string };
   retained?: RetainedRehearsalSequence;
+  reusedPrefix?: number;
   inputCost: number;
 };
 type Set = {
@@ -92,6 +94,8 @@ type Editor = {
   current: { project: Project; revision: number };
   readLive?: () => (Editor['current'] & { instanceId: number }) | undefined;
   verifiedDraft?: RehearsalDraft;
+  retainedSequence?: RetainedRehearsalSequence;
+  stagedPrefix?: { proof: NonNullable<RetainedRehearsalSequence['checkpoint']>; completed: number; receiptId: string; priorPlan: RetainedRehearsalSequence['plan'] };
   prepareConfirmation?: true;
   confirmationId?: string;
   voiceLevelVerified?: true;
@@ -149,7 +153,7 @@ function scheduleRehearsalBatchTurn() {
         sequence.status = 'failed';
       } finally {
         if (sequence.status !== 'running') {
-          sequence.cost = sequence.retained ? sequence.inputCost : 256;
+          sequence.cost = sequence.retained ? sequence.inputCost + JSON.stringify(sequence.retained.checkpoint ?? null).length * 2 : 256;
           delete sequence.runner;
         }
         scheduleRehearsalBatchTurn();
@@ -485,6 +489,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     return { status: sequence.status, setId: set.id, revision: set.revision,
       completed: sequence.completed, remaining: sequence.total - sequence.completed, total: sequence.total,
       ...(sequence.failure && { failure: sequence.failure }),
+      ...(sequence.reusedPrefix && { reusedPrefix: sequence.reusedPrefix, readOnly: true }),
       ...(candidate && { candidate: summary(candidate, set.base) }) };
   }
 
@@ -820,10 +825,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
 
+    if (action.kind === 'sequence-continue') {
+      const before = editor.retainedSequence;
+      if (!before || before.projectId !== session.projectId || before.plan.planId !== action.setId ||
+          before.receiptId !== action.expectedReceiptId || action.planId === action.setId)
+        return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为续排指定新计划 ID。' };
+      if (!before.checkpoint)
+        return { ok: false, code: 'UNAVAILABLE', message: '此留存可读，但没有已验证的成功前缀；请显式重排。' };
+      const operations = [...before.plan.variant.operations];
+      if (action.replacement) operations[before.completed] = action.replacement;
+      return executeDesktopRehearsal({ name: 'rehearsal', session, action: {
+        kind: 'start-sequence', planId: action.planId, expectedRevision: action.expectedRevision,
+        goal: before.plan.goal, shotIds: before.plan.shotIds, variant: { label: before.plan.variant.label, operations },
+      } }, { ...editor, stagedPrefix: { proof: before.checkpoint, completed: before.completed, receiptId: before.receiptId, priorPlan: before.plan } });
+    }
+
     if (action.kind === 'start-sequence') {
       if (editor.current.revision !== action.expectedRevision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请重新读取后排练。' };
-      const signature = bytesToHex(sha256(JSON.stringify(action)));
+      const signature = bytesToHex(sha256(JSON.stringify(editor.stagedPrefix ? [action, editor.stagedPrefix.receiptId] : action)));
       const existing = sets.get(action.planId);
       if (existing) return existing.sequence?.signature === signature ? result(sequenceProgress(existing)) :
         { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
@@ -842,8 +862,42 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.expectedBaseline && action.expectedBaseline !== baseline)
         return { ok: false, code: 'REVISION_CONFLICT', message: '留存计划的工程基准已改变；对照后显式重新排练，不回放旧计划。' };
       let draft = base;
+      const prefix = editor.stagedPrefix;
+      if (prefix) {
+        // Durable JSON omits missing values; native changes explicitly carry
+        // them to distinguish a new keyed value from a deletion.
+        const changes: RehearsalChange[] = prefix.proof.changes.map(change =>
+          ({ ...change, before: change.before, after: change.after }));
+        if (sequenceCheckpointContentDigest(prefix.priorPlan, prefix.completed, changes) !== prefix.proof.contentDigest)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '留存前缀或原排练步骤内容已变；请显式重排。' };
+        const merged = applyRehearsalChanges(base, changes, { requireSemanticBaseline: true });
+        if (merged.conflicts.length) {
+          const byPath = new Map(changes.map(change => [pathKey(change.path), change]));
+          const paths = merged.conflicts.slice(0, 24);
+          let budget = 8192;
+          const comparisons = paths.flatMap(path => {
+            const change = byPath.get(pathKey(path));
+            if (!change) return [];
+            const current = readRehearsalValue(base, path).value;
+            const row = { path, before: change.before, current, proposed: change.after };
+            const size = JSON.stringify(row).length * 4;
+            if (size > budget) return [];
+            budget -= size;
+            return [row];
+          });
+          return result({ status: 'sequence-prefix-conflict', revision, paths, comparisons,
+            omittedPaths: Math.max(0, merged.conflicts.length - paths.length) });
+        }
+        const check = sequencePrefixProof(base, prefix.priorPlan, prefix.completed, changes);
+        if (!check || check.seal !== prefix.proof.seal ||
+            stableReceiptJson(check.assets) !== stableReceiptJson(prefix.proof.assets))
+          return result({ status: 'sequence-prefix-dependency-changed', revision, candidate: undefined });
+        draft = ProjectSchema.parse(merged.project);
+      }
       const inputCost = JSON.stringify(action).length * 2 + 512;
-      const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: 0, cost: inputCost, inputCost };
+      const initialCost = inputCost + (prefix ? JSON.stringify(prefix.proof.changes).length * 2 : 0);
+      const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: prefix?.completed ?? 0,
+        cost: initialCost, inputCost, reusedPrefix: prefix?.completed };
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
@@ -873,8 +927,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
           sequence.failure = { step: sequence.completed + (failed ? 1 : 0),
             operation: failed?.name ?? phase, message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
+          let proof: RetainedRehearsalSequence['checkpoint'];
+          if (failed && sequence.completed) try {
+            const changes = rehearsalChanges(base, draft, shotIds);
+            const checked = sequencePrefixProof(base, action, sequence.completed, changes);
+            if (checked && totalUse() + JSON.stringify(checked).length * 2 <= CHANGE_BUDGET) proof = checked;
+          } catch { /* keeping the no-checkpoint failed receipt is still useful */ }
           sequence.retained = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline, plan: action,
-            completed: sequence.completed, failure: sequence.failure };
+            completed: sequence.completed, failure: sequence.failure, ...(proof && { checkpoint: proof }) };
           sequence.status = 'failed';
         }
       } };
@@ -1032,6 +1092,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     }
     if (set.sequence && set.sequence.status !== 'ready' && (action.kind !== 'release' || action.candidateId))
       return { ok: false, code: 'UNAVAILABLE', message: '整段排练尚无完整候选，不能回看或采纳局部结果。' };
+    if (set.sequence?.reusedPrefix && action.kind !== 'compare' && action.kind !== 'observe' &&
+        action.kind !== 'preview' && action.kind !== 'release') {
+      return { ok: false, code: 'UNAVAILABLE', message: '续排候选只可回看；请用当前工程显式重新排练后采纳。' };
+    }
     if (action.kind === 'batch-shortlist') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };
       if (editor.current.revision !== set.revision) {

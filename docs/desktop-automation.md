@@ -790,3 +790,6 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 候选组匿名、顺序打散。用普通 `preview` 原速看匿名版；盲看投影保留口型时钟，但隐藏原生字幕和界面提示，静音，不会删除画面素材本身画进去的文字。每个匿名候选看过后用 `intent-note {setId,candidateId,expectedRevision,saw,unclear}` 记录实际看到的掩饰与不清楚之处。再用 `intent-reveal {setId,expectedRevision}` 查看意图与可用停顿；盲看期间不能读差异、留存或采纳。导演可还原声音后原速复看，选择其一并填 `confirm.directorNote` 走现有正式采纳；没有自动胜出或替导演宣称验收。
 
 **回访制作私稿（M64/M66）**：在场记的返工回执对照中填写本次制作操作编号，展开「回访私稿」。桌面与 CLI 使用同一套 `production.feedback-draft`，传当前 `session`、原 `operationId`、对应 `generation`（如有）和 `action`。`{kind:"open"}` 读取同一工程根和操作的本机私稿；`{kind:"save",expectedVersion:0,fields:{expected,observed,workaround,remaining,cause,outcome}}` 须有本会话同工程的已结束回执才可新建，后续更新先读取当前版本。缺少耗时不填，主动审美选择不计作机械负担，回访状态由作者自报而非应用验收。可选 `issueNumber`、`repeatCount` 和 `activeMinutes`。脱敏预览仅输出允许的分类和统计，不包含自由文本、路径或操作编号；本入口没有发布、上传或写回工单的操作。
+
+
+有些严格限定的成功前缀可以续用：`rehearsal / sequence-continue` 传原 `setId`、`expectedReceiptId`、新 `planId`、`expectedRevision`，可显式传 `replacement` 替换失败的那一步。只复用已留档的普通独立图片根位移键前缀；核对原工程目录、相关镜头、图片文件原内容与实际原生改动，再对当前工程三方合入前缀，仅试算剩余步骤。受影响源镜的手改或素材变化先停止，不覆盖或重跑。未触及镜头的手改保持；失败在第一项、旧记录无前缀证据和其他类型前缀只可查看，须重新排练。续排回执标记 `readOnly: true`，仅完整候选可比较、观察和试播。它不能派生、合版、提取、另存候选或采纳，即使接受部分媒体也不能放行；如需写入正式工程，应从当前工程显式重新排练。普通首次排练的采纳不变。
