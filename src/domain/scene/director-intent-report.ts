@@ -23,7 +23,8 @@ function summarizeCandidate(shot: Shot, project: Project, style: string, samples
       .map(layer => ({ layerId: layer.id, x: layer.x, y: layer.y, scaleX: layer.scaleX, scaleY: layer.scaleY, rotationDeg: layer.rotationDeg,
         visible: layer.visible })) };
   });
-  return { style, durationMs: shot.durationMs, timeline, poses: measured, cameraKeys: shot.camera?.keys.slice(0, 48) ?? [],
+  return { style, durationMs: shot.durationMs, timeline, poses: measured,
+    ...(shot.direction?.cameraDecision ? { cameraDecision: shot.direction.cameraDecision } : {}), cameraKeys: shot.camera?.keys.slice(0, 48) ?? [],
     audio: shot.audioClips.slice(0, 96).map(clip => ({ assetId: clip.assetId, startMs: clip.startMs, endMs: clip.endMs, sourceOffsetMs: clip.offsetMs })),
     dialogue: shot.dialogues.slice(0, 96).map(line => ({ id: line.id, layerId: line.speakerLayerId, startMs: line.startMs,
       endMs: line.endMs, voiced: !!line.audioClipId })) };
@@ -31,7 +32,7 @@ function summarizeCandidate(shot: Shot, project: Project, style: string, samples
 
 export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: readonly string[], samples: readonly number[] = []) {
   const project = plan.candidateProject, intent = plan.direction?.intent;
-  if (!project || !intent) return undefined;
+  if (!project || (!intent && !plan.direction?.cameraChoices)) return undefined;
   const warnings: { reason: string; correction: string }[] = [];
   const matchingActors = new Set<string>();
   const affectedActors = new Set(plan.directorAffectedActorIds);
@@ -43,7 +44,7 @@ export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: re
       if (layer.source.kind !== 'character') return [];
       const { characterId } = layer.source;
       const name = project.characters.find(row => row.id === characterId)?.name ?? layer.name;
-      const role = intent.roles?.find(row => [layer.id, layer.name, characterId, name].some(value => normalize(row.actor) === normalize(value)));
+      const role = intent?.roles?.find(row => [layer.id, layer.name, characterId, name].some(value => normalize(row.actor) === normalize(value)));
       if (role) matchingActors.add(role.actor);
       const mode = role?.mode === 'retain' ? 'retain'
         : affectedActors.has(layer.id) ? role?.mode ?? 'directed' : 'unchanged';
@@ -61,7 +62,7 @@ export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: re
       other?.name ?? comparison.direction?.style.name ?? '替代方案', samples));
     return [{ shotId, title: shot.name, actors, candidates }];
   });
-  for (const role of intent.roles ?? []) if (!matchingActors.has(role.actor))
+  for (const role of intent?.roles ?? []) if (!matchingActors.has(role.actor))
     warnings.push({ reason: `未找到演员「${role.actor}」。`, correction: '用正式角色名或 ID 指定角色，并确认演员已经出场。' });
   if (!shots.length) warnings.push({ reason: '当前范围没有可排练的镜头。', correction: '检查镜头对应、时段、对白及逐行冲突，再规划。' });
   return { intent, shots, warnings, handoff: '用 script.plan 预览候选；确认后按镜头与图层 ID 在原时间轴继续精修。' };

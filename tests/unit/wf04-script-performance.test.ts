@@ -1637,3 +1637,58 @@ it('directs six-person exchanges by line, leaving intentional stillness and nati
     ...intent, exchanges: [{ ...intent.exchanges[0]!, ordinal: 9 }],
   } } })).toThrow('未选中或未排轴');
 });
+
+it('overrides only generated cameras, traces current/shot/episode precedence and drops temporary choice from future tasks', () => {
+  const project = buildWf04Project();
+  const script = ['第一镜', '第二镜', '第三镜'].map((name, index) =>
+    '镜头：' + name + '\n时长：12s\n出场：师兄、小师妹\n对白：\n' + (index === 0 ? '师兄' : '小师妹') + '：我的节奏不变。').join('\n---\n');
+  const before = planScriptPerformance(project, script, { direction: { styleId: 'exaggerated' } });
+  const request = { styleId: 'exaggerated', cameraChoices: { episode: 'keep-native' as const,
+    shots: [{ block: 2, mode: 'style' as const }], current: { block: 2, mode: 'keep-native' as const } } };
+  const run = (direction: typeof request | { styleId: string; cameraChoices: Omit<typeof request.cameraChoices, 'current'> }) =>
+    planScriptPerformance(project, script, { direction });
+  const current = run(request);
+  const shots = (plan: typeof before) => plan.createdShotIds.map(id => plan.candidateProject!.shots.find(shot => shot.id === id)!);
+  expect(shots(before).every(shot => shot.camera?.keys.length)).toBe(true);
+  expect(shots(current).every(shot => !shot.camera?.keys.length)).toBe(true);
+  expect(shots(current).map(shot => shot.direction?.cameraDecision?.source)).toEqual(['episode', 'current', 'episode']);
+  const remaining = { episode: request.cameraChoices.episode, shots: request.cameraChoices.shots };
+  const cancelled = run({ ...request, cameraChoices: remaining });
+  expect(shots(cancelled).map(shot => [shot.direction?.cameraDecision?.source, Boolean(shot.camera?.keys.length)]))
+    .toEqual([['episode', false], ['shot', true], ['episode', false]]);
+  const timing = (plan: typeof before) => shots(plan).map(shot => ({
+    duration: shot.durationMs, audio: shot.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs]),
+    dialogue: shot.dialogues.map(line => [line.text, line.startMs, line.endMs]),
+    events: shot.timelineEvents.map(event => [event.type, event.startMs, event.endMs]),
+  }));
+  expect(timing(current)).toEqual(timing(before));
+  const retained = ProjectSchema.parse(captureGenesisScriptSource(current));
+  expect(retained.genesisScriptSources?.at(-1)?.direction?.cameraChoices).toEqual(remaining);
+  expect(retained.shots.find(shot => shot.id === current.createdShotIds[1])?.direction?.cameraDecision)
+    .toMatchObject({ source: 'current', mode: 'keep-native', generated: false });
+  expect(summarizeDirectorIntent(current, current.createdShotIds)?.shots[1]?.candidates[0]?.cameraDecision?.source).toBe('current');
+
+  const exchange = { focus: '保留群戏时钟', exchanges: [{ ordinal: 1, listener: { actor: '小师妹' } }] };
+  const explicit = planScriptPerformance(project, script, { bindSpeakerInstances: true,
+    direction: { styleId: 'exaggerated', intent: exchange } });
+  const combined = planScriptPerformance(project, script, { bindSpeakerInstances: true, direction: {
+    ...request, intent: exchange, cameraChoices: { ...remaining, current: { block: 1, mode: 'style' } },
+  } });
+  expect(timing(combined)).toEqual(timing(explicit));
+  expect(shots(combined).map(shot => [shot.direction?.cameraDecision?.source, Boolean(shot.camera?.keys.length)]))
+    .toEqual([['current', false], ['shot', true], ['episode', false]]);
+
+  const silentScript = script.split('\n---\n').map((block, index) => index === 2 ? block.split('\n对白：')[0] : block).join('\n---\n');
+  const filtered = planScriptPerformance(project, silentScript, { direction: {
+    styleId: 'exaggerated', intent: { focus: '只调整第一镜演员', blocks: [1] },
+    cameraChoices: { shots: [{ block: 3, mode: 'style' }], current: { block: 2, mode: 'keep-native' } },
+  } });
+  const selective = shots(filtered);
+  expect(selective).toHaveLength(3);
+  expect(selective[2]!.dialogues).toHaveLength(0);
+  expect(selective.slice(1).map(shot => [shot.direction?.cameraDecision, shot.timelineEvents.length, shot.camera])).toEqual([
+    [{ source: 'current', mode: 'keep-native', generated: false }, 0, undefined],
+    [{ source: 'shot', mode: 'style', generated: false }, 0, undefined],
+  ]);
+
+});

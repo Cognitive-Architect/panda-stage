@@ -99,8 +99,13 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
-  const direction = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
+  const baseDirection: Receipt['input']['direction'] = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
     source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
+  if (input.episodeCamera && (!baseDirection || input.update))
+    throw new Error('本集机位选项需要一个既有导演风格，且仅用于新排镜头。');
+  const direction = baseDirection && input.episodeCamera ? {
+    ...baseDirection, cameraChoices: { ...baseDirection.cameraChoices, episode: input.episodeCamera },
+  } : baseDirection;
   const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
   for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
   const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };

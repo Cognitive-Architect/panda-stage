@@ -48,17 +48,28 @@ export const DirectorIntentSchema = z.strictObject({
     .refine(rows => new Set(rows.map(row => row.ordinal)).size === rows.length, 'Each exchange needs a distinct line.').optional(),
 });
 export type DirectorIntent = z.infer<typeof DirectorIntentSchema>;
+export const DirectorCameraModeSchema = z.enum(['style', 'keep-native']);
+const cameraChoice = z.strictObject({ block: z.int().positive(), mode: DirectorCameraModeSchema });
+const cameraChoices = z.strictObject({
+  episode: DirectorCameraModeSchema.optional(),
+  shots: z.array(cameraChoice).max(96).refine(rows => new Set(rows.map(row => row.block)).size === rows.length,
+    'Each block may have one camera choice.').optional(),
+  current: cameraChoice.optional(),
+});
 export const ScriptDirectionSchema = z.strictObject({
   styleId: DirectorStyleId,
   alternateStyleId: DirectorStyleId.optional(),
   keepTake: z.boolean().optional(),
   intent: DirectorIntentSchema.optional(),
   beats: z.array(DirectorBeatSchema).max(96).optional(),
+  cameraChoices: cameraChoices.optional(),
 });
 export type ScriptDirection = z.infer<typeof ScriptDirectionSchema>;
 export const ShotDirectionSchema = z.strictObject({
   style: DirectorStyleSchema, sourceKey: z.string().min(1).max(128),
   beats: z.array(DirectorBeatSchema).max(96).optional(),
   intent: DirectorIntentSchema.optional(),
+  cameraDecision: z.strictObject({ mode: DirectorCameraModeSchema,
+    source: z.enum(['current', 'shot', 'episode', 'style']), generated: z.boolean() }).optional(),
   continuityWarnings: z.array(z.string().max(240)).max(16).optional(),
 });

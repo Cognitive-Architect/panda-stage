@@ -1861,7 +1861,11 @@ function planScriptPerformanceStyle(
   let comparison: { project: Project; name: string; primaryName: string } | undefined;
   if (candidate && options.direction && directionStyle) {
     const plain = candidate;
-    const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction, directionStyle, plannedDialogues, createId);
+    const blocksByShotId = options.direction.cameraChoices ? new Map(scenePlan.blocks.flatMap(
+      block => block.createdShotId ? [[block.createdShotId, block.blockIndex] as const] : [],
+    )) : undefined;
+    const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction,
+      directionStyle, plannedDialogues, createId, blocksByShotId);
     candidate = staged.project;
     if (options.direction.keepTake) {
       const otherId = options.direction.alternateStyleId;

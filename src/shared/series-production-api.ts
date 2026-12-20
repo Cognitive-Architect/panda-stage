@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SeriesEpisodeOptionsSchema } from '../domain/models/seriesTemplate';
-import { ScriptDirectionSchema } from '../domain/models/directorStyle';
+import { DirectorCameraModeSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { AudioOverrideForSeriesSchema, GenesisRecipeSelectionsSchema, GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { ProjectNameSchema } from './project-api';
 import { ProductionRecoveryBlockerSchema, ProductionRecoveryConflictSchema } from './structured-script-input';
@@ -9,6 +9,7 @@ const Location = z.string().trim().min(1).max(4096);
 export const SeriesScriptInputSchema = z.strictObject({
   script: z.string().trim().min(1).max(32000),
   direction: ScriptDirectionSchema.optional(),
+  episodeCamera: DirectorCameraModeSchema.optional(),
   scene: GenesisSceneOverridesSchema.optional(),
   audioByOrdinal: AudioOverrideForSeriesSchema.optional(),
   recipeByName: GenesisRecipeSelectionsSchema.optional(),

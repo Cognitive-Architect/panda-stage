@@ -70,6 +70,7 @@ export interface DirectorGeneratedReaction {
 export function applyDirectorStylePass(
   project: Project, createdIds: readonly string[], rawScript: string, direction: ScriptDirection,
   style: DirectorStyle, dialogues: readonly PlannedScriptDialogueRow[], createId: () => string,
+  blocksByShotId?: ReadonlyMap<string, number>,
 ): { project: Project; reactions: DirectorGeneratedReaction[] } {
   const created = new Set(createdIds);
   const reactions: DirectorGeneratedReaction[] = [];
@@ -84,12 +85,19 @@ export function applyDirectorStylePass(
   let priorCast: ReturnType<typeof continuityCast> = new Map();
   const edited = project.shots.map((shot): Shot => {
     if (!created.has(shot.id)) return shot;
+    const choices = direction.cameraChoices;
+    const block = blocksByShotId?.get(shot.id);
+    const one = choices?.current?.block === block ? choices?.current : undefined;
+    const shotChoice = choices?.shots?.find(row => row.block === block);
+    const cameraMode = one?.mode ?? shotChoice?.mode ?? choices?.episode ?? 'style';
+    const cameraSource = one ? 'current' as const : shotChoice ? 'shot' as const : choices?.episode ? 'episode' as const : 'style' as const;
     const available = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
     const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
       (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
     if (intent && (intent.blocks || intent.ordinals) && !belongs.length) {
       priorCast = continuityCast(project, shot, lastValidFrameTime(shot.durationMs - 1, project.fps));
-      return shot;
+      return choices ? { ...shot, direction: { ...(shot.direction ?? { style, sourceKey: sourceKey(rawScript) }),
+        cameraDecision: { mode: cameraMode, source: cameraSource, generated: false } } } : shot;
     }
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
     const explicitExchange = belongs.some(line => exchanges.has(line.ordinal));
@@ -223,7 +231,7 @@ export function applyDirectorStylePass(
     const durationMs = explicitExchange ? shot.durationMs : Math.max(shot.durationMs,
       Math.max(0, ...belongs.map(line => line.endMs ?? 0), ...existingEvents.map(event => event.endMs)) + style.tailMs);
     let camera = shot.camera;
-    if (!retain.has('camera') && !camera?.keys.length && directionSources.length) {
+    if (cameraMode === 'style' && !retain.has('camera') && !camera?.keys.length && directionSources.length) {
       const centerX = project.width / 2, centerY = project.height / 2;
       const keys = new Map<number, { timeMs: number; centerX: number; centerY: number; zoom: number; rotationDeg: number }>();
       keys.set(0, { timeMs: 0, centerX, centerY, zoom: 1, rotationDeg: 0 });
@@ -258,7 +266,9 @@ export function applyDirectorStylePass(
     if (crossed.length) continuityWarnings.push(`相邻镜头中${crossed.join('、')}的在画状态改变，请检查出入画衔接。`);
     priorCast = continuityCast(project, evaluatedShot, lastValidFrameTime(durationMs - 1, project.fps));
     return { ...evaluatedShot,
-      direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}), beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
+      direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}),
+        ...(choices ? { cameraDecision: { mode: cameraMode, source: cameraSource, generated: camera !== shot.camera } } : {}),
+        beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
         continuityWarnings: exchangeWarnings.length || continuityWarnings.length
           ? [...exchangeWarnings, ...continuityWarnings].slice(0, 16) : undefined } };
   });

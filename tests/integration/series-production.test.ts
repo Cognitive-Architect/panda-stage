@@ -73,18 +73,28 @@ it('reopens episodes using their actual selected recording, recipe and director,
       episodes: [input, input, { ...input, direction: { styleId: 'quick' },
         audioByOrdinal: { '1': { audioAssetId: voices[0]!.id, sourceEndMs: 500 } },
         recipeByName: { 本集出场: calmRecipe!.id },
-      }].map((request, index) => ({ name: `Slot episode ${index + 1}`, episode: {
+      }, { ...input, episodeCamera: 'keep-native' as const }].map((request, index) => ({ name: `Slot episode ${index + 1}`, episode: {
         episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId, productionOrder: index + 1,
         storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const, ...(index ? { bindings: switched } : {}),
       }, input: request })) } });
     await worker.settled(batchId);
     const checked = await worker.command({ kind: 'status', batchId });
-    expect(checked.episodes.map(row => [row.state, row.notices])).toEqual(Array(3).fill(['completed', []]));
+    expect(checked.episodes.map(row => [row.state, row.notices])).toEqual(Array(4).fill(['completed', []]));
     const opened = await Promise.all(checked.episodes.map(row => projects.openReadOnly(row.projectRoot!)));
-    const [first, second, override] = opened.map(row => row.project.shots[0]!);
+    const [first, second, override, suppressCamera] = opened.map(row => row.project.shots[0]!);
     expect(first!.direction?.style.id).toBe('restrained');
     expect(second!.direction?.style.id).toBe('exaggerated');
     expect(override!.direction?.style.id).toBe('quick');
+    expect(suppressCamera!.direction).toMatchObject({ style: { id: 'exaggerated' },
+      cameraDecision: { mode: 'keep-native', source: 'episode', generated: false } });
+    expect(suppressCamera!.camera?.keys ?? []).toEqual([]);
+    expect(opened[3]!.project.genesisScriptSources?.[0]?.direction).toMatchObject({
+      styleId: 'exaggerated', cameraChoices: { episode: 'keep-native' },
+    });
+    expect(suppressCamera!.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs]))
+      .toEqual(second!.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs]));
+    expect(suppressCamera!.timelineEvents.map(event => [event.type, event.startMs, event.endMs]))
+      .toEqual(second!.timelineEvents.map(event => [event.type, event.startMs, event.endMs]));
     expect(first!.camera?.keys.map(key => key.zoom)).toContain(1.14);
     expect(second!.camera?.keys.map(key => key.zoom)).toContain(1.7);
     expect(first!.audioClips[0]).toMatchObject({ assetId: voices[0]!.id, endMs: 600 });
