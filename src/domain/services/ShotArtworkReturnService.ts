@@ -112,3 +112,42 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
   return { project: candidate, rows, referenceOnly, dimensions: { old: [original.width, original.height], new: [replacement.width, replacement.height] },
     referenceCount: references?.length };
 }
+
+/** Both the library proof and the paused Player use this exact read-only plan.
+ * A frozen action reference may follow its own replaced Part art, not its
+ * tracks, geometry, other Parts, or independently authored appearance.
+ */
+export function planReadOnlyShotArtworkComparison(project: Project, shotId: string,
+  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>): Project {
+  const result = planShotArtworkReturn(project, { ...artwork, targets: [target] }, shotId).project;
+  const shot = project.shots.find(row => row.id === shotId);
+  const layer = shot?.layers.find(row => row.id === target.layerId);
+  const after = result.shots.find(row => row.id === shotId)?.layers.find(row => row.id === target.layerId);
+  const edit = after?.characterAppearance?.partImages?.[target.partId];
+  if (!layer || edit?.kind !== 'image' || edit.assetId !== artwork.replacementAssetId) {
+    throw new Error('没有可独立试演的认可版画稿。');
+  }
+  const character = resolveLayerCharacter(project, layer);
+  const part = character?.mode === 'adaptive-parts' && character.parts.find(row => row.partId === target.partId);
+  const original = part && resolveCharacterPartVisualSource(part);
+  if (!original || original.kind !== 'image' || original.assetId !== artwork.originalAssetId) {
+    throw new Error('没有可独立试演的认可版画稿。');
+  }
+  const motion = layer.shotMotion;
+  const basis = motion?.adaptiveBasis;
+  const parts = basis?.parts.map(reference =>
+    reference.target.layerId === target.layerId && reference.target.partId === target.partId &&
+    stableReceiptJson(reference.visualSource) === stableReceiptJson(original)
+      ? { ...reference, visualSource: edit } : reference);
+  const expectedLayer = { ...layer,
+    characterAppearance: { ...layer.characterAppearance,
+      partImages: { ...layer.characterAppearance?.partImages, [target.partId]: edit } },
+    ...(motion && basis && parts ? { shotMotion: { ...motion, adaptiveBasis: { ...basis, parts } } } : {}),
+  };
+  const expected = { ...project, updatedAt: result.updatedAt, shots: project.shots.map(row => row !== shot ? row :
+    { ...row, layers: row.layers.map(entry => entry === layer ? expectedLayer : entry) }) };
+  if (stableReceiptJson(expected) !== stableReceiptJson(result)) {
+    throw new Error('该画稿会牵连动作或其他部件，不能单独试演。原镜保留。');
+  }
+  return result;
+}

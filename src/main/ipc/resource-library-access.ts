@@ -1,6 +1,5 @@
 import { OLD_SHOT_IMPACT_SCOPE_LIMIT, previewLibraryCharacterShotImpact } from '../../domain/services/LibraryCharacterShotImpact';
-import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
-import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { planReadOnlyShotArtworkComparison } from '../../domain/services/ShotArtworkReturnService';
 import { sealReviewedLibraryMedia } from '../services/resource-library-review-seal';
 import { lstat, realpath } from 'node:fs/promises';
 import { matchesSelectedSource } from '../services/selected-source-version';
@@ -234,20 +233,7 @@ async function verifyOldShotArtworkProposal(
   if (!original?.sha256 || !replacement?.sha256) throw artworkChanged();
 
   const target = { layerId, partId: candidate.localPartId };
-  const result = planShotArtworkReturn(project, { ...candidate.artwork, targets: [target] }, shotId).project;
-  const layer = project.shots.find(shot => shot.id === shotId)?.layers.find(row => row.id === layerId);
-  const after = result.shots.find(shot => shot.id === shotId)?.layers.find(row => row.id === layerId);
-  const edit = after?.characterAppearance?.partImages?.[target.partId];
-  if (!layer || !after || edit?.kind !== 'image' || edit.assetId !== replacementAssetId) {
-    throw new Error('没有可独立试演的认可版画稿。');
-  }
-  const appearance = { ...layer.characterAppearance,
-    partImages: { ...layer.characterAppearance?.partImages, [target.partId]: edit } };
-  const expected = { ...project, updatedAt: result.updatedAt, shots: project.shots.map(shot => shot.id !== shotId ? shot :
-    { ...shot, layers: shot.layers.map(row => row.id !== layerId ? row : { ...row, characterAppearance: appearance }) }) };
-  if (stableReceiptJson(expected) !== stableReceiptJson(result)) {
-    throw new Error('该画稿会牵连动作或其他部件，不能单独试演。原镜保留。');
-  }
+  planReadOnlyShotArtworkComparison(project, shotId, target, candidate.artwork);
   return { status: 'verified-read-only' as const, revision: snapshot.revision, shotId, layerId, sourcePartId,
     localPartId: target.partId, original: { id: original.id, sha256: original.sha256 },
     replacement: { id: replacement.id, sha256: replacement.sha256 } };

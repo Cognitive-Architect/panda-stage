@@ -1,4 +1,4 @@
-import { planShotArtworkReturn } from '../../../domain/services/ShotArtworkReturnService';
+import { planReadOnlyShotArtworkComparison } from '../../../domain/services/ShotArtworkReturnService';
 import type { Project } from '../../../domain/models/project';
 import { CANVAS_IMAGE_MAX_BYTES, type AssetCanvasImageReadRequest, type AssetCanvasImageReadResponse } from '../../../shared/asset-canvas-image-api';
 import type { ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
@@ -29,9 +29,9 @@ export function prepareApprovedArtworkShotPreview(source: EditorProjectSnapshot,
     if (!reply || !saved || reply.mimeType === 'image/svg+xml') throw new Error('未得到两张确切的原始位图。');
     return [asset.id, { sha: asset.sha256, reply }] as const;
   }));
-  const { project } = planShotArtworkReturn(source.project, { originalAssetId: fresh.original.id, replacementAssetId: fresh.replacement.id,
-    targets: [{ layerId: fresh.layerId, partId: fresh.localPartId }] }, fresh.shotId);
-  if (project === source.project) throw new Error('找不到可在旧镜单独试看的认可部件。');
+  const project = planReadOnlyShotArtworkComparison(source.project, fresh.shotId,
+    { layerId: fresh.layerId, partId: fresh.localPartId },
+    { originalAssetId: fresh.original.id, replacementAssetId: fresh.replacement.id });
   const selected = candidate ? project : source.project;
   const shot = selected.shots.find(row => row.id === fresh.shotId);
   if (!shot) throw new Error('所选旧镜不在当前工程。');

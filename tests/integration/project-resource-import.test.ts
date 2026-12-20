@@ -3660,7 +3660,11 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   const first = oneMirror.shots.at(-1)!, second = edited.shots.at(-1)!;
   const active = new LayerService().createFromAdaptiveCharacter(edited, first.id, character.id, { x: 40, y: 30 });
   const untouched = new LayerService().createFromAdaptiveCharacter(active.project, second.id, character.id, { x: 100, y: 80 });
-  edited = editShotApproval(untouched.project, second.id, 'finalize');
+  const motion = createCharacterPartAnimationClip(untouched.project, first.id, active.layer.id);
+  const withMotion = ProjectSchema.parse({ ...untouched.project, shots: untouched.project.shots.map(shot => shot.id !== first.id ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id === active.layer.id ? { ...layer, shotMotion: motion } : layer),
+  }) });
+  edited = editShotApproval(withMotion, second.id, 'finalize');
   await projects.save(host.projectRoot, edited);
   snapshot = { ...snapshot, project: edited };
   const inspectReport = async (impactScope: unknown, proposalPartId?: string) => {
@@ -3737,7 +3741,7 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   const template = local.project.shots.find(shot => shot.id === first.id)!;
   const largeEpisode = ProjectSchema.parse({ ...local.project, shots: [...local.project.shots,
     ...Array.from({ length: 40 }, (_, index) => ({ ...template, id: randomUUID(), name: '旧镜 ' + index,
-      layers: template.layers.map(layer => ({ ...layer, id: randomUUID() })) })),
+      layers: template.layers.map(layer => ({ ...layer, id: randomUUID(), shotMotion: undefined })) })),
   ] });
   snapshot = { ...snapshot, project: largeEpisode };
   await expect(inspect({ kind: 'episode' })).rejects.toThrow('请选择一个镜头或单个实例');
