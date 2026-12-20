@@ -406,7 +406,7 @@ function directRootMove(before: Project, after: Project, operation: Variant['ope
   if (before === after || operation.name !== 'layer.keyframe' || operation.edit.kind !== 'move') return [];
   const changes = rehearsalChanges(before, after, [operation.shotId]);
   const { layerId, edit: { fromTimeMs, toTimeMs } } = operation;
-  const frames = new Map<string, Set<number>>();
+  const frames = new Map<string, globalThis.Set<number>>();
   for (const change of changes) {
     const location = directorRootKeyLocator(change.path);
     if (!location || location.layerId !== layerId || !('timeMs' in change.path.at(-1)!) ||

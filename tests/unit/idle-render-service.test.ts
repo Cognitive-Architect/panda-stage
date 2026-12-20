@@ -249,9 +249,11 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   await vi.advanceTimersByTimeAsync(1000);
   expect(render).toHaveBeenCalledTimes(1);
   expect(current()).toMatchObject({ phase: 'waiting', revision: 2, completedFrames: 3, totalFrames: 12, interruptions: 1, journaledPrefixFrames: 3 });
-  const workbench = ExportResourceResponseSchema.parse({ kind: 'idle', data: current() });
+  const liveStatus = current();
+  if (!('timing' in liveStatus)) throw new Error('The active idle task must report timing.');
+  const workbench = ExportResourceResponseSchema.parse({ kind: 'idle', data: liveStatus });
   expect(workbench).toMatchObject({ kind: 'idle', data: {
-    interruptions: 1, journaledPrefixFrames: 3, timing: current().timing,
+    interruptions: 1, journaledPrefixFrames: 3, timing: liveStatus.timing,
   } });
   available = true;
   await vi.advanceTimersByTimeAsync(400);

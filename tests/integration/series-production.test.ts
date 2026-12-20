@@ -929,7 +929,7 @@ it.each(['changed', 'missing', 'missing-video'] as const)('checks staged backgro
     const episodes = ['选名称', '选名称但原素材已变', '明确覆盖', '按名选可用背景'].map((name, index) => ({
       name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
         storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
-      input: { script: '镜头：实际背景\n时长：2s\n' + (damage === 'missing-video' && index < 2
+      input: { allowPartial: true, script: '镜头：实际背景\n时长：2s\n' + (damage === 'missing-video' && index < 2
         ? '模板：带视频的结构' : '背景：' + (index === 3 ? fallback!.asset.name : natural!.asset.name)),
         ...(index === 2 ? { scene: { 1: { background: { kind: 'image' as const, assetId: fallback!.asset.id } } } } : {}) },
     }));
