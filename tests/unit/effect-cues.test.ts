@@ -292,7 +292,9 @@ it('keeps the chosen reaction and per-clip policies together from planned previe
       ] }] });
     if (!candidateSet.ok) throw new Error(candidateSet.message);
     const { setId, candidates } = candidateSet.data;
-    const [{ id: candidateId, paths }] = candidates as { id: string; paths: { field?: string }[][] }[];
+    const [candidate] = candidates as { id: string; paths: { field?: string }[][] }[];
+    if (!candidate) throw new Error('Expected a native rehearsal candidate.');
+    const { id: candidateId, paths } = candidate;
     const address = { setId, candidateId };
     expect(candidateSet.data).toMatchObject({ candidates: [{ linkedSoundChanges: [{ clipId: follow, beforeMs: early, afterMs: earlyNext }],
       fixedSoundTimings: [{ clipId: fixed, atMs: early }] }] });
