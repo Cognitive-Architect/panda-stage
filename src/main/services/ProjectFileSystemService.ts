@@ -109,12 +109,23 @@ export class ProjectFileSystemService {
     await rm(projectRoot, { recursive: true, force: true });
   }
 
-  async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false): Promise<void> {
+  async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
+    allowMissingAsset?: (relativePath: string) => boolean): Promise<void> {
     const copied = new Set<string>();
     for (const relativePath of paths) {
       // A persisted reference can be missing or unsafe in a legacy project.
-      const source = relativePath.includes(':') ? null
-        : await resolveProjectAssetPath(sourceRoot, relativePath, { preservePermissionErrors: true });
+      let source: string | null;
+      try {
+        source = relativePath.includes(':') ? null : await resolveProjectAssetPath(sourceRoot, relativePath, {
+          preservePermissionErrors: true, preserveMissingErrors: Boolean(allowMissingAsset),
+        });
+      } catch (error) {
+        // Only an absent optional catalog entry can be skipped. Do not
+        // downgrade permissions, malformed paths or non-files to absence.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !allowMissingAsset) throw error;
+        if (allowMissingAsset(relativePath)) continue;
+        throw new Error(`Cannot copy required Project asset: ${relativePath}`, { cause: error });
+      }
       if (!source || !(await stat(source)).isFile()) {
         if (requireAll) throw new Error(`Cannot copy required Project asset: ${relativePath}`);
         continue;

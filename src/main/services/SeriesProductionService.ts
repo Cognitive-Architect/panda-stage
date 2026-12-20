@@ -122,7 +122,15 @@ function mergeEpisodeRecipeBindings(defaults: Readonly<Record<string, string>>, 
   return merged;
 }
 
-async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: ReturnType<typeof planSeriesEpisode>,
+function episodeDependencyAssets(project: Project, selections: readonly ProjectResourceImportSelection[]) {
+  // Same-version native copies can use media (such as video) that cross-project
+  // import does not support. Capture the dependency before that import filter.
+  const observed = new Map<string, Asset>();
+  collectProjectResourceClosure(project, selections, asset => observed.set(asset.id, asset));
+  return [...observed.values()];
+}
+
+function pinnedEpisodeAssets({ project, resolved }: ReturnType<typeof planSeriesEpisode>,
   input: Receipt['input']) {
   if (!project?.seriesTemplate) throw new Error('无法核对本集固定素材。');
   const selections: ProjectResourceImportSelection[] = [];
@@ -143,21 +151,24 @@ async function verifyPinnedEpisodeAssets(root: string, { project, resolved }: Re
   for (const id of voiceBindings.values()) if (id) selections.push({ kind: 'audio', id });
   for (const id of mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName).values())
     selections.push({ kind: 'action-recipe', id });
-  const assets = collectProjectResourceClosure(stages.candidateProject ?? project, [
+  return episodeDependencyAssets(stages.candidateProject ?? project, [
     ...selections, ...stages.createdShotIds.map(id => ({ kind: 'whole-shot' as const, id })),
-  ]).assets;
+  ]);
+}
+
+async function verifyPinnedEpisodeAssets(root: string, assets: readonly Asset[]) {
   const unsupported: string[] = [];
   const hashed = new Map<string, string>();
   const hash = new HashService();
   for (const asset of assets) {
+    const copied = await resolveProjectAssetPath(root, asset.relativePath);
+    if (!copied) throw new Error(`找不到固定素材：${asset.relativePath}`);
     if (!asset.sha256) {
       unsupported.push(asset.relativePath);
       continue;
     }
     let actual = hashed.get(asset.relativePath);
     if (!actual) {
-      const copied = await resolveProjectAssetPath(root, asset.relativePath);
-      if (!copied) throw new Error(`找不到固定素材：${asset.relativePath}`);
       actual = (await hash.hashFile(copied)).hex;
       hashed.set(asset.relativePath, actual);
     }
@@ -821,6 +832,7 @@ export class SeriesProductionService {
 
   private async perform(journal: Journal, row: Receipt) {
     const priorPickups = row.voicePickups;
+    const missingCatalog = new Set<string>();
     let needsProof = needsSaveProof(row);
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
@@ -844,8 +856,17 @@ export class SeriesProductionService {
         const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
         project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot,
           pinned, episodePlanning, { isCurrent: template => digest(template) === journal.templateSignature,
-            verifyCopiedAssets: async (copiedRoot, planned) => {
-              row.pinnedMediaUnverified = await verifyPinnedEpisodeAssets(copiedRoot, planned, row.attempt.input);
+            prepareCopy: (copiedRoot, planned) => {
+              const pinnedAssets = pinnedEpisodeAssets(planned, row.attempt.input);
+              const pinnedPaths = new Set(pinnedAssets.map(asset => asset.relativePath));
+              return {
+                allowMissingAsset: relativePath => {
+                  if (pinnedPaths.has(relativePath)) return false;
+                  missingCatalog.add(relativePath);
+                  return true;
+                },
+                verifyCopy: async () => { row.pinnedMediaUnverified = await verifyPinnedEpisodeAssets(copiedRoot, pinnedAssets); },
+              };
             },
           })).project;
       }
@@ -905,6 +926,20 @@ export class SeriesProductionService {
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
       const projected = planned.plan.candidateProject;
+      if (projected && (missingCatalog.size || (existing && !row.sourceId))) {
+        // Genesis can bind an additional resource by name. After a crash
+        // the copied base may already exist, so recheck actual selected
+        // catalog files then as well. Generated stand-ins are not copied.
+        const catalogIds = new Set(project.assets.map(asset => asset.id));
+        const selected = episodeDependencyAssets(projected, planned.plan.createdShotIds.map(id => ({
+          kind: 'whole-shot', id,
+        })));
+        for (const asset of selected) {
+          if (catalogIds.has(asset.id) && (missingCatalog.has(asset.relativePath) ||
+            (existing && !await resolveProjectAssetPath(root, asset.relativePath))))
+            throw new Error(`找不到固定素材：${asset.relativePath}`);
+        }
+      }
       const voicePickups = input.update ? (priorPickups ?? []).map(pickup => {
         if (pickup.shotId && pickup.dialogueId) return pickup;
         // Learn the formal identity only from a selected addition or from
@@ -926,7 +961,9 @@ export class SeriesProductionService {
           ? [] : [`第 ${pickup.ordinal} 句缺少“${pickup.label}”配音，保留工程待补录。`];
       });
       row.voicePickups = voicePickups.length ? voicePickups : undefined;
-      row.notices = [...missingPickups, ...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
+      row.notices = [...missingPickups,
+        ...(missingCatalog.size ? [`已跳过 ${missingCatalog.size} 个缺失的目录素材（本集未使用）。`] : []),
+        ...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
         ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));

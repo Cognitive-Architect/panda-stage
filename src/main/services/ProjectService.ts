@@ -207,7 +207,10 @@ export class ProjectService {
     episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
     templateEvidence?: {
       isCurrent: (template: Project) => boolean;
-      verifyCopiedAssets: (root: string, planned: ReturnType<typeof planSeriesEpisode>) => Promise<void>;
+      prepareCopy: (root: string, planned: ReturnType<typeof planSeriesEpisode>) => {
+        allowMissingAsset: (relativePath: string) => boolean;
+        verifyCopy: () => Promise<void>;
+      };
     },
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
@@ -239,7 +242,7 @@ export class ProjectService {
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择分集编号与剧情时段后再创建系列工程。');
         return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
           source, planned ? { requireAllAssets: true, commitGuard: () => undefined,
-            ...(templateEvidence ? { verifyCopy: () => templateEvidence.verifyCopiedAssets(projectRoot, planned) } : {}),
+            ...templateEvidence?.prepareCopy(projectRoot, planned),
           } : undefined);
       } catch (error) {
         throw this.mapError('create', projectRoot, error);
@@ -388,12 +391,14 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: () => Promise<void> }): Promise<ProjectDocument> {
+    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: () => Promise<void>;
+      allowMissingAsset?: (relativePath: string) => boolean }): Promise<ProjectDocument> {
     await this.fileSystem.createProjectTree(projectRoot);
     try {
       const project = snapshot();
       if (copyFrom) {
-        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath), options?.requireAllAssets);
+        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath),
+          options?.requireAllAssets, options?.allowMissingAsset);
       }
       await options?.verifyCopy?.();
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);

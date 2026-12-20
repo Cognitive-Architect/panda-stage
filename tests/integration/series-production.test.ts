@@ -23,6 +23,7 @@ import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { LayerService } from '../../src/domain/services/LayerService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
 function script(index: number, partial = false, revised = false) {
@@ -871,7 +872,7 @@ it('verifies the effective named recipe, not an overridden default dependency', 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('checks the staged named background against its pinned bytes without blocking an explicit override', async () => {
+it.each(['changed', 'missing', 'missing-video'] as const)('checks staged background files and isolates a %s template asset', async damage => {
   const root = await mkdtemp(path.join(tmpdir(), 'series-named-background-pin-'));
   try {
     const projects = new ProjectService();
@@ -880,21 +881,43 @@ it('checks the staged named background against its pinned bytes without blocking
       const bytes = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="${index ? 'blue' : 'red'}"/></svg>`);
       const asset = { id: randomUUID(), name, kind: 'image' as const, relativePath: `assets/backdrop-${index}.svg`,
         mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
-        sha256: createHash('sha256').update(bytes).digest('hex') };
+        sha256: !index && damage === 'missing' ? undefined : createHash('sha256').update(bytes).digest('hex') };
       await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
       return { asset, bytes };
     }));
-    const saved = await projects.save(pilot.projectRoot, { ...pilot.project, assets: [natural!.asset, fallback!.asset] });
+    let prepared: typeof pilot.project = { ...pilot.project, assets: [natural!.asset, fallback!.asset] };
+    const videoPath = 'assets/scene-video.mp4', videoId = randomUUID();
+    if (damage === 'missing-video') {
+      // The native layer/closure only needs registered bytes for this copy
+      // fixture; no decoding or playback is part of admission.
+      const videoBytes = Buffer.from('registered native video bytes');
+      await writeFile(path.join(pilot.projectRoot, videoPath), videoBytes);
+      const shotService = new ShotService();
+      const scene = shotService.create(ProjectSchema.parse({ ...prepared, assets: [...prepared.assets,
+        { id: videoId, kind: 'video', name: '表演视频', relativePath: videoPath, mimeType: 'video/mp4', width: 2, height: 2,
+          sha256: createHash('sha256').update(videoBytes).digest('hex'),
+          videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 2,
+            presentationTicks: [0, 1], hasAudio: false } },
+      ] }), { name: '模板源镜头', durationMs: 2000 });
+      const sourceShot = scene.shots.at(-1)!;
+      const { project: withImage, layer } = new LayerService().createFromAsset(scene, sourceShot.id,
+        { version: 2, type: 'asset-image', assetId: fallback!.asset.id, position: { x: 960, y: 540 } });
+      prepared = shotService.saveShotTemplate(ProjectSchema.parse({ ...withImage, shots: withImage.shots.map(shot => shot.id === sourceShot.id
+        ? { ...shot, layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] } : shot),
+      }), sourceShot.id, { name: '带视频的结构' });
+    }
+    const saved = await projects.save(pilot.projectRoot, prepared);
     const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
       parentDirectory: root, templateName: '有两个布景', series: {
         seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
         retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
         slots: [{ id: randomUUID(), label: fallback!.asset.name, kind: 'background', defaultId: fallback!.asset.id, required: true }],
       } });
-    const episodes = ['选名称', '选名称但原素材已变', '明确覆盖'].map((name, index) => ({
+    const episodes = ['选名称', '选名称但原素材已变', '明确覆盖', '按名选可用背景'].map((name, index) => ({
       name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
         storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
-      input: { script: '镜头：实际背景\n时长：2s\n背景：候选布景',
+      input: { script: '镜头：实际背景\n时长：2s\n' + (damage === 'missing-video' && index < 2
+        ? '模板：带视频的结构' : '背景：' + (index === 3 ? fallback!.asset.name : natural!.asset.name)),
         ...(index === 2 ? { scene: { 1: { background: { kind: 'image' as const, assetId: fallback!.asset.id } } } } : {}) },
     }));
     const batchId = randomUUID();
@@ -902,7 +925,9 @@ it('checks the staged named background against its pinned bytes without blocking
     const createEpisode = projects.createAt.bind(projects);
     const swapDuringQueue = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
       if (args[1] === episodes[1]!.name) {
-        await writeFile(path.join(template.projectRoot, natural!.asset.relativePath), fallback!.bytes);
+        const target = path.join(template.projectRoot, damage === 'missing-video' ? videoPath : natural!.asset.relativePath);
+        if (damage === 'changed') await writeFile(target, fallback!.bytes);
+        else await rm(target);
       }
       return createEpisode(...args);
     });
@@ -912,14 +937,22 @@ it('checks the staged named background against its pinned bytes without blocking
     } finally { swapDuringQueue.mockRestore(); }
     const { episodes: receipts } = await service.command({ kind: 'status', batchId });
     expect(receipts).toMatchObject([
-      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(natural!.asset.relativePath)] }, { state: 'completed' },
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(damage === 'missing-video' ? videoPath : natural!.asset.relativePath)] },
+      { state: 'completed' }, { state: 'completed' },
     ]);
     expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
-    for (const [index, selected] of [[0, natural!], [2, fallback!]] as const) {
+    for (const [index, selected] of [[0, natural!], [2, fallback!], [3, fallback!]] as const) {
+      if (index !== 0 && damage !== 'changed')
+        expect(receipts[index]!.notices).toContain('已跳过 1 个缺失的目录素材（本集未使用）。');
       const result = await projects.openReadOnly(receipts[index]!.projectRoot!);
       const shot = result.project.shots.find(row => row.name === '实际背景');
-      expect(shot?.layers.find(row => row.id === shot.backgroundLayerId)?.source).toEqual({ kind: 'asset', assetId: selected.asset.id });
-      expect(await readFile(path.join(result.projectRoot, selected.asset.relativePath))).toEqual(selected.bytes);
+      if (index === 0 && damage === 'missing-video') {
+        expect(shot?.layers.map(row => row.source)).toContainEqual({ kind: 'video', assetId: videoId });
+        expect(await readFile(path.join(result.projectRoot, videoPath), 'utf8')).toBe('registered native video bytes');
+      } else {
+        expect(shot?.layers.find(row => row.id === shot.backgroundLayerId)?.source).toEqual({ kind: 'asset', assetId: selected.asset.id });
+        expect(await readFile(path.join(result.projectRoot, selected.asset.relativePath))).toEqual(selected.bytes);
+      }
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
