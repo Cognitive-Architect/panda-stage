@@ -12,7 +12,7 @@ import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpd
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -20,8 +20,10 @@ import type { Project } from '../../domain/models/project';
 import { seriesEpisodeScriptDefaults, type planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
 import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
 import { HashService } from './HashService';
+import { selectedSourceVersion } from './selected-source-version';
+import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
-import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema,
+import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
   type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
@@ -31,7 +33,7 @@ import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator'
 import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } from './SeriesProductionPlan';
 import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
-import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
+import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -73,6 +75,37 @@ const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }
   ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
   projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
+
+const portablePathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+
+async function inspectPortableAsset(root: string, asset: Asset): Promise<
+  { status: 'verified'; sha256: string } | { status: 'missing' | 'different' | 'not-verified' }> {
+  try {
+    const canonicalRoot = await realpath(root);
+    if (portablePathKey(canonicalRoot) !== portablePathKey(root)) return { status: 'not-verified' };
+    const ownedAssets = path.join(canonicalRoot, 'assets');
+    const assetsInfo = await lstat(ownedAssets);
+    if (!assetsInfo.isDirectory() || assetsInfo.isSymbolicLink() ||
+        portablePathKey(await realpath(ownedAssets)) !== portablePathKey(ownedAssets)) return { status: 'not-verified' };
+    const candidate = path.resolve(canonicalRoot, asset.relativePath);
+    const selected = await resolveProjectAssetPath(canonicalRoot, asset.relativePath, {
+      preserveMissingErrors: true, preservePermissionErrors: true,
+    });
+    if (!selected || portablePathKey(selected) !== portablePathKey(candidate)) return { status: 'not-verified' };
+    const info = await lstat(candidate, { bigint: true });
+    if (!info.isFile() || !asset.sha256) return { status: 'not-verified' };
+    const version = selectedSourceVersion(info);
+    const actual = await new HashService().hashFile(selected, undefined, version);
+    // Recheck project-owned routing after streaming, not just the opened fd.
+    if (portablePathKey(await realpath(ownedAssets)) !== portablePathKey(ownedAssets) ||
+        portablePathKey(await realpath(candidate)) !== portablePathKey(selected) ||
+        portablePathKey(await realpath(root)) !== portablePathKey(canonicalRoot))
+      return { status: 'not-verified' };
+    return actual.hex === asset.sha256 ? { status: 'verified', sha256: actual.hex } : { status: 'different' };
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'not-verified' };
+  }
+}
 
 function mergeEpisodeRecipeBindings(defaults: Readonly<Record<string, string>>, explicit?: Readonly<Record<string, string>>) {
   const merged = new Map<string, string>();
@@ -240,6 +273,8 @@ export class SeriesProductionService {
   }
 
   async command(action: SeriesBatchAction): Promise<SeriesBatchReceipt> {
+    if (action.kind === 'inspect-portable-episode-check') return this.inspectPortableEpisode(action);
+
     if (action.kind === 'save-preset' || action.kind === 'read-preset') {
       if (!path.isAbsolute(action.templateRoot)) throw new Error('请给出模板绝对路径。');
       const spec = (await this.projects.readSeriesTemplate(action.templateRoot)).seriesTemplate!.spec;
@@ -480,6 +515,7 @@ export class SeriesProductionService {
     }
     const journal = await this.require(action.batchId);
     if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
+    if (action.kind === 'prepare-portable-episode-check') return this.preparePortableEpisode(journal, action);
     if (action.kind === 'plan-existing') {
       if (action.brief.source !== 'saved-episodes') throw new Error('请选择从已保存的原批次规划。');
       const parts = await Promise.all(journal.episodes.map(async row => {
@@ -592,7 +628,10 @@ export class SeriesProductionService {
     return publicReceipt(journal);
   }
 
-  private async inspectTakeover(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'takeover' }>): Promise<SeriesBatchReceipt> {
+  /** Sender-side authorization remains exactly the local H08 owner check. */
+  private async withOriginalEpisode<T>(journal: Journal,
+    action: Extract<SeriesBatchAction, { kind: 'takeover' | 'prepare-portable-episode-check' }>,
+    read: (project: Project, row: Receipt, root: string) => Promise<T>): Promise<T> {
     const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
     const root = row?.projectRoot;
     const denied = () => new Error('无法核对这个分集的原保存位置和工程身份；请恢复原位置后再读取交接。');
@@ -603,11 +642,79 @@ export class SeriesProductionService {
     const rootInfo = await lstat(root).catch(() => null);
     if (!canonicalRoot || !rootInfo?.isDirectory() || rootInfo.isSymbolicLink() ||
         row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot)) throw denied();
-    const takeover = await this.projects.withSavedSnapshot(root, async ({ project }): Promise<SeriesEpisodeTakeover> => {
+    const projectFile = path.join(root, PROJECT_FILE_NAME);
+    const portableIdentity = action.kind === 'prepare-portable-episode-check' ? await productionOutputIdentity(projectFile) : undefined;
+    const result = await this.projects.withSavedSnapshot(root, async ({ project }) => {
       const template = project.seriesTemplate;
       if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== journal.templateVersionId ||
           template.episode?.episodeId !== action.episodeId || template.episode?.operationId !== row.episode.operationId)
         throw denied();
+      return read(project, row, root);
+    });
+    // Do not splice a newer batch/operation or retargeted project into an older read.
+    const latest = await this.require(journal.batchId);
+    if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal) ||
+        portableIdentity && digest(await productionOutputIdentity(projectFile)) !== digest(portableIdentity))
+      throw new Error('交接记录在读取期间改变，请重新读取。');
+    return result;
+  }
+
+  private async preparePortableEpisode(journal: Journal,
+    action: Extract<SeriesBatchAction, { kind: 'prepare-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
+    if (action.shareMetadata !== true || action.assetIds.length > 32 || new Set(action.assetIds).size !== action.assetIds.length)
+      throw new Error('只允许明确选择要共享的有限元数据。');
+    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, _row, root) => {
+      const template = project.seriesTemplate!;
+      const assets = [];
+      for (const assetId of action.assetIds) {
+        const asset = project.assets.find(item => item.id === assetId);
+        if (!asset) throw new Error('所选素材不属于原分集保存版。');
+        const evidence = await inspectPortableAsset(root, asset);
+        assets.push({ assetId, ...(evidence.status === 'verified' ? { sha256: evidence.sha256 } : {}) });
+      }
+      return PortableEpisodeCheckPacketSchema.parse({ version: 1, packetId: randomUUID(), projectId: project.id,
+        episodeId: action.episodeId, seriesId: template.spec.seriesId, templateId: template.spec.templateId,
+        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets });
+    });
+    return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], portablePacket };
+  }
+
+  private async inspectPortableEpisode(action: Extract<SeriesBatchAction, { kind: 'inspect-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
+    const packet = PortableEpisodeCheckPacketSchema.parse(action.packet);
+    const denied = () => new Error('请明确选择接收设备上同一原生分集的安全本机目录。');
+    if (!path.isAbsolute(action.projectRoot)) throw denied();
+    const root = await productionRoot(action.projectRoot).catch(() => null);
+    const info = await lstat(action.projectRoot).catch(() => null);
+    if (!root || portablePathKey(root) !== portablePathKey(action.projectRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
+    const file = path.join(root, PROJECT_FILE_NAME);
+    const fileIdentity = await productionOutputIdentity(file);
+    const portableCheck = await this.projects.withSavedSnapshot(root, async ({ project }) => {
+      const template = project.seriesTemplate;
+      if (project.id !== packet.projectId || template?.kind !== 'episode' || template.episode?.episodeId !== packet.episodeId ||
+          template.spec.seriesId !== packet.seriesId || template.spec.templateId !== packet.templateId ||
+          template.spec.versionId !== packet.templateVersionId) throw denied();
+      const assets = [];
+      for (const selected of packet.assets) {
+        const asset = project.assets.find(item => item.id === selected.assetId);
+        if (!asset) { assets.push({ assetId: selected.assetId, status: 'missing' as const }); continue; }
+        const evidence = await inspectPortableAsset(root, asset);
+        const status: NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'] =
+          evidence.status === 'missing' ? 'missing' : !selected.sha256 || evidence.status === 'not-verified' ? 'not-verified'
+            : evidence.status === 'verified' && evidence.sha256 === selected.sha256 ? 'verified-bytes' : 'different';
+        assets.push({ assetId: selected.assetId, status });
+      }
+      return { authority: 'metadata-comparison-only' as const, wroteProject: false as const,
+        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets };
+    });
+    if (await productionRoot(action.projectRoot).catch(() => null) !== root ||
+        digest(await productionOutputIdentity(file)) !== digest(fileIdentity))
+      throw new Error('接收目录在核对期间变化，请重新选择。');
+    return { batchId: packet.packetId, templateVersionId: packet.templateVersionId, episodes: [], portableCheck };
+  }
+
+  private async inspectTakeover(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'takeover' }>): Promise<SeriesBatchReceipt> {
+    const takeover = await this.withOriginalEpisode(journal, action, async (project, row, root): Promise<SeriesEpisodeTakeover> => {
+      const template = project.seriesTemplate!;
       const proofPending = needsSaveProof(row);
       const source = !proofPending && project.genesisScriptSources?.find(item => item.id === row.sourceId);
       const ownedShots = new Set(source ? source.shots.map(shot => shot.shotId) : []);
@@ -645,10 +752,6 @@ export class SeriesProductionService {
           operations: quota.operations.filter(item => item.episodeId === action.episodeId) } } : {}),
       };
     });
-    // Do not splice a newer batch/operation or retargeted project into an older read.
-    const latest = await this.require(journal.batchId);
-    if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal))
-      throw new Error('交接记录在读取期间改变，请重新读取。');
     return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], takeover };
   }
 

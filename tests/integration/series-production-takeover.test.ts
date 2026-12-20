@@ -1,6 +1,6 @@
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -8,8 +8,9 @@ import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createRehearsalDraftStore } from '../../src/main/ipc/desktop-automation-rehearsal-drafts';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { HashService } from '../../src/main/services/HashService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
-import { SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
+import { PortableEpisodeCheckPacketSchema, SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 
 it('reads exactly one saved episode after restarting the authenticated desktop socket without changing any project, candidate or quota', async () => {
@@ -132,3 +133,112 @@ it('reads exactly one saved episode after restarting the authenticated desktop s
     await rm(folder, { recursive: true, force: true });
   }
 }, 30_000);
+
+it('compares opt-in metadata with an isolated receiver without granting access to the original journal or rewriting either Project', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'series-portable-episode-'));
+  try {
+    const folder = await realpath(directory);
+    const projects = new ProjectService();
+    const producer = new SeriesProductionService(path.join(folder, 'sender-journal'), projects);
+    const pilot = await projects.createAt(folder, '本机样例', { name: '本机样例' });
+    const rows = await Promise.all(['red', 'yellow', 'blue', 'green', 'purple'].map(async (color, index) => {
+      const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      const relativePath = 'assets/source-' + index + '.svg';
+      await writeFile(path.join(pilot.projectRoot, relativePath), bytes);
+      return { id: randomUUID(), name: '内部素材 ' + color, kind: 'image' as const, relativePath, mimeType: 'image/svg+xml',
+        width: 1, height: 1, usage: 'background' as const, keywords: [],
+        ...(index !== 3 ? { sha256: createHash('sha256').update(bytes).digest('hex') } : {}) };
+    }));
+    const author = await projects.save(pilot.projectRoot, { ...pilot.project, assets: rows });
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: author.project,
+      revision: 0, parentDirectory: folder, templateName: '版本化样例', series });
+    const batchId = randomUUID(), episodeId = randomUUID(), operationId = randomUUID();
+    await producer.command({ kind: 'submit', value: { batchId, parentDirectory: folder, templateRoot: template.projectRoot, episodes: [{
+      name: '本机送出原件', episode: { episodeId, operationId, productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' },
+      input: { script: '镜头：仅本机剧本文字\n时长：1s', allowPartial: true },
+    }] } });
+    await producer.settled(batchId);
+    const row = (await producer.command({ kind: 'status', batchId })).episodes[0]!;
+    expect(row.state).toBe('completed');
+    const originalRoot = row.projectRoot!, projectId = row.projectId!;
+    const originalFile = path.join(originalRoot, 'project.json');
+    const earlier = await readFile(originalFile);
+    const journal = path.join(folder, 'sender-journal', batchId + '.json'), originalJournal = await readFile(journal);
+    const copyRoot = path.join(folder, '接收端实际目录.pandastage');
+    await cp(originalRoot, copyRoot, { recursive: true });
+    const prepare = { kind: 'prepare-portable-episode-check' as const, batchId, episodeId, projectId, projectRoot: originalRoot,
+      shareMetadata: true as const, assetIds: rows.slice(0, 4).map(asset => asset.id) };
+    await expect(producer.command({ ...prepare, projectRoot: copyRoot })).rejects.toThrow('原保存位置');
+    const issued = SeriesBatchReceiptSchema.parse(await producer.command(prepare)).portablePacket!;
+    expect(issued.assets).toEqual(rows.slice(0, 4).map(row => ({ assetId: row.id, ...(row.sha256 ? { sha256: row.sha256 } : {}) })));
+    expect(JSON.stringify(issued)).not.toMatch(/内部素材|仅本机剧本|source-|sender-journal|next|authorization/u);
+    expect(JSON.stringify(issued)).not.toContain(operationId);
+    expect(JSON.stringify(issued)).not.toContain(batchId);
+    expect(PortableEpisodeCheckPacketSchema.safeParse({ ...issued, grant: 'upload' }).success).toBe(false);
+
+    const readerJournal = path.join(folder, 'receiver-does-not-have-journal');
+    const receiver = new SeriesProductionService(readerJournal, new ProjectService());
+    const check = { kind: 'inspect-portable-episode-check' as const, projectRoot: copyRoot, packet: issued };
+    const checkReceipt = async () => SeriesBatchReceiptSchema.parse(await receiver.command(check)).portableCheck!;
+    expect(await checkReceipt()).toMatchObject({ authority: 'metadata-comparison-only', saved: 'same-saved-manifest',
+      assets: [{ status: 'verified-bytes' }, { status: 'verified-bytes' }, { status: 'verified-bytes' }, { status: 'not-verified' }], wroteProject: false,
+    });
+    await rm(path.join(copyRoot, rows[0]!.relativePath));
+    await writeFile(path.join(copyRoot, rows[1]!.relativePath), await readFile(path.join(copyRoot, rows[4]!.relativePath)));
+    const incoming = path.join(copyRoot, rows[2]!.relativePath);
+    const cleanBytes = await readFile(incoming);
+    const preHash = HashService.prototype.hashFile;
+    let swapped = false;
+    const swapOnBoundRead = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (
+      this: HashService, file, signal, version,
+    ) {
+      if (!swapped && file === incoming && version) {
+        swapped = true;
+        // Simulate a legitimate local update replacing the selected storage
+        // while its metadata is being checked. It is no longer a trusted read.
+        await writeFile(incoming + '.new', 'changed during bound check');
+        await rename(incoming + '.new', incoming);
+      }
+      return preHash.call(this, file, signal, version);
+    });
+    try {
+      expect(await checkReceipt()).toMatchObject({ assets: [
+        { status: 'missing' }, { status: 'different' }, { status: 'not-verified' }, { status: 'not-verified' },
+      ] });
+      expect(swapped).toBe(true);
+    } finally {
+      swapOnBoundRead.mockRestore();
+      await writeFile(incoming, cleanBytes);
+    }
+    if (process.platform !== 'win32') {
+      const localAssets = path.join(copyRoot, 'assets');
+      const savedAssets = path.join(copyRoot, 'retained-assets');
+      await rename(localAssets, savedAssets);
+      await symlink(savedAssets, localAssets, 'dir');
+      try {
+        expect((await checkReceipt()).assets.every(asset => asset.status === 'not-verified')).toBe(true);
+      } finally {
+        await rm(localAssets);
+        await rename(savedAssets, localAssets);
+      }
+    }
+    const copied = (await projects.openReadOnly(copyRoot)).project;
+    const local = await projects.save(copyRoot, { ...copied, shots: copied.shots.map(shot => ({ ...shot, name: '接收端已手修' })) });
+    const edited = await readFile(path.join(copyRoot, 'project.json'));
+    expect(await checkReceipt()).toMatchObject({ saved: 'local-saved-version-differs',
+      assets: [{ status: 'missing' }, { status: 'different' }, { status: 'verified-bytes' }, { status: 'not-verified' }],
+    });
+    await expect(receiver.command({ ...check, packet: { ...issued, projectId: randomUUID() } })).rejects.toThrow('同一原生分集');
+    await expect(receiver.command({ ...check, packet: { ...issued, templateVersionId: randomUUID() } })).rejects.toThrow('同一原生分集');
+    expect(await readFile(path.join(copyRoot, 'project.json'))).toEqual(edited);
+    expect((await projects.openReadOnly(copyRoot)).project).toEqual(local.project);
+    expect(await readFile(originalFile)).toEqual(earlier);
+    expect(await readFile(journal)).toEqual(originalJournal);
+    expect(await readdir(folder)).not.toContain('receiver-does-not-have-journal');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
