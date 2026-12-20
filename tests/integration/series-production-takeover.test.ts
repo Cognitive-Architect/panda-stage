@@ -242,3 +242,92 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('admits only one continuation of the same saved dialogue and reopens each accepted operation with its own result', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'series-continuation-receipt-'));
+  try {
+    const directory = path.join(folder, 'journal'), batchId = randomUUID(), episodeId = randomUUID();
+    const projects = new ProjectService();
+    let production = new SeriesProductionService(directory, projects);
+    const pilot = await projects.createAt(folder, '续作先导集', { name: '续作先导集' });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      parentDirectory: folder, templateName: '续作系列', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [],
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+      } });
+    const script = (first: string) => '镜头：原镜\n时长：3s\n对白：\n旁白：' + first + '\n旁白：第二句保留。';
+    await production.command({ kind: 'submit', value: { batchId, parentDirectory: folder, templateRoot: template.projectRoot,
+      episodes: [{ name: '原分集', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { script: script('故事原句。'), allowPartial: true } }],
+    } });
+    await production.settled(batchId);
+    const readStatus = async () => SeriesBatchReceiptSchema.parse(await production.command({ kind: 'status', batchId })).episodes[0]!;
+    const original = await readStatus();
+    const root = original.projectRoot!;
+    const saved = (await projects.openReadOnly(root)).project;
+    const shot = saved.shots[0]!;
+    const [target, untouched] = shot.dialogues;
+    const makeRequest = (text: string, expectedProjectUpdatedAt: string) => {
+      const operationId = randomUUID();
+      return { batchId, episodeId, operationId, expectedProjectUpdatedAt, input: {
+        script: script(text), allowPartial: true,
+        update: { sourceId: original.sourceId!, blocks: { '1': shot.id },
+          dialogues: { '1': target!.id, '2': untouched!.id },
+          scope: { shotIds: [shot.id], dialogueIds: [target!.id], properties: ['dialogue'], operationId } },
+      } };
+    };
+    const preview = async (value: ReturnType<typeof makeRequest>) =>
+      (await production.command({ kind: 'preview-continue', value })).continuation;
+    const submit = async (value: ReturnType<typeof makeRequest>) =>
+      SeriesBatchReceiptSchema.parse(await production.command({ kind: 'continue', value })).episodes[0]!;
+    const first = makeRequest('第一份修改。', saved.updatedAt);
+    const candidate = makeRequest('第二份建议。', saved.updatedAt);
+    expect(await preview(first)).toMatchObject({ changed: true, hasConflicts: false });
+    expect(await preview(candidate)).toMatchObject({ changed: true, hasConflicts: false });
+    const [accepted, denied] = await Promise.allSettled([submit(first), submit(candidate)]);
+    expect(accepted).toMatchObject({ status: 'fulfilled', value: { operationId: first.operationId, state: 'pending' } });
+    expect(denied).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('仍在结算') }) });
+    await production.settled(batchId);
+    const checked = await readStatus();
+    expect(checked).toMatchObject({ operationId: first.operationId, state: 'completed' });
+    const firstSave = (await projects.openReadOnly(root)).project;
+    expect(firstSave.shots[0]!.dialogues).toMatchObject([{ id: target!.id, text: '第一份修改。' }, untouched!]);
+
+    // The other proposal is still in the caller's hands. Only a new preview
+    // against the now-saved version may replace the first edit.
+    await expect(submit(candidate)).rejects.toThrow('已保存工程已变化');
+    const second = makeRequest('第二份建议。', firstSave.updatedAt);
+    expect(await preview(second)).toMatchObject({ changed: true, hasConflicts: false });
+    await submit(second);
+    await production.settled(batchId);
+    const latest = await readStatus();
+    expect(latest).toMatchObject({ operationId: second.operationId, state: 'completed' });
+    const secondSave = (await projects.openReadOnly(root)).project;
+    expect(secondSave.shots[0]!.dialogues).toMatchObject([{ id: target!.id, text: '第二份建议。' }, untouched!]);
+
+    const journalFile = path.join(directory, batchId + '.json');
+    const projectFile = path.join(root, 'project.json');
+    const before = await readFile(projectFile);
+    const journal = await readFile(journalFile);
+    production = new SeriesProductionService(directory, projects);
+    expect(await submit(first)).toMatchObject({ operationId: first.operationId, state: checked.state,
+      projectUpdatedAt: checked.projectUpdatedAt, sourceId: checked.sourceId });
+    expect(await submit(second)).toEqual(latest);
+    expect(await readStatus()).toEqual(latest);
+    await expect(submit({ ...first, input: { ...first.input, script: script('不属于该回执。') } })).rejects.toThrow('请求内容不同');
+    await production.settled(batchId);
+    expect(await readFile(projectFile)).toEqual(before);
+    expect(await readFile(journalFile)).toEqual(journal);
+
+    const legacy = JSON.parse(journal.toString());
+    delete legacy.episodes[0].pastOperations.find((operation: { id: string }) => operation.id === first.operationId).result;
+    const legacyBytes = JSON.stringify(legacy);
+    await writeFile(journalFile, legacyBytes);
+    await expect(submit(first)).rejects.toThrow('旧记录没有该操作的保存回执');
+    expect(await readStatus()).toEqual(latest);
+    expect(await readFile(projectFile)).toEqual(before);
+    expect(await readFile(journalFile, 'utf8')).toBe(legacyBytes);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -40,13 +40,16 @@ import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitiv
 
 const MAX_RECORD = 4_000_000;
 const Clock = z.string().min(1).max(80);
+// Keep old receipts bounded; do not keep entire mutable episode outputs for each retry.
+const SettledOperation = z.strictObject({ state: z.enum(['partial', 'completed', 'failed']),
+  projectUpdatedAt: Clock.optional(), sourceId: z.uuid().optional() });
 const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), input: SeriesScriptInputSchema,
   expectedProjectUpdatedAt: Clock.optional() });
 const Receipt = z.strictObject({
   ...SeriesEpisodeProductionInputSchema.shape,
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
-  pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
+  pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string(), result: SettledOperation.optional() })).max(32),
   pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
   savedManifest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), canonicalRootSignature: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
@@ -67,11 +70,14 @@ const validId = z.uuid();
 const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+const episodeReceiptIdentity = (row: Receipt) => ({
+  name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
+  storyEnd: row.episode.storyEnd, projectRoot: row.projectRoot, projectId: row.projectId,
+  ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
+});
 const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }: Journal) => ({ batchId, templateVersionId, planning,
   ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodes.map(row => ({
-  name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
-  storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
-  ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
+  ...episodeReceiptIdentity(row), operationId: row.attempt.operationId, state: row.state,
   ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
   projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
@@ -482,8 +488,7 @@ export class SeriesProductionService {
     }
     if (action.kind === 'continue') {
       const value = SeriesBatchContinueSchema.parse(action.value);
-      if (this.workers.has(value.batchId)) throw new Error('这批分集仍在结算；请先再次查询。');
-      const record = await this.lock(value.batchId, async () => {
+      const { receipt, admitted } = await this.lock<{ receipt: SeriesBatchReceipt; admitted: boolean }>(value.batchId, async () => {
         const journal = await this.require(value.batchId);
         const row = journal.episodes.find(item => item.episode.episodeId === value.episodeId);
         if (!row || !row.projectRoot) throw new Error('该分集没有已保存的工程，无法局部续作。');
@@ -491,27 +496,37 @@ export class SeriesProductionService {
         const previous = row.pastOperations.find(item => item.id === value.operationId);
         if (row.attempt.operationId === value.operationId || previous) {
           if ((previous?.fingerprint ?? row.attempt.fingerprint) !== fingerprint) throw new Error('此操作 ID 的请求内容不同。');
-          return journal;
+          const receipt = publicReceipt(journal);
+          if (!previous) return { receipt, admitted: false };
+          const result = previous.result;
+          if (!result) throw new Error('旧记录没有该操作的保存回执；请核对原工程，不会重复执行。');
+          return { receipt: { ...receipt, episodes: receipt.episodes.map(item => item.episodeId === value.episodeId
+            ? { ...episodeReceiptIdentity(row), operationId: previous.id, ...result } : item) }, admitted: false };
         }
         if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
+        // Admission and the worker read the same lock. A queued admission must
+        // never replace an accepted operation before the worker gets its turn.
+        if (row.state === 'pending' || row.state === 'running' || this.workers.has(journal.batchId))
+          throw new Error('这批分集仍在结算；请保留候选，再次查询已保存版本。');
         if (row.pastOperations.length >= 32) throw new Error('此分集续作记录已达上限。');
         if (this.editorOwns(row.projectRoot)) throw new Error('请先保存并关闭这一集的编辑器，再续作同一份工程。');
         const project = (await this.projects.openReadOnly(row.projectRoot)).project;
         if (project.id !== row.projectId || project.updatedAt !== value.expectedProjectUpdatedAt) throw new Error('已保存工程已变化，请重新核对版本。');
         if (row.sourceId && (value.input.update?.sourceId !== row.sourceId || !value.input.update.scope))
           throw new Error('已有作品的续作必须指定原剧本来源和局部返工范围。');
-        row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint });
+        row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint,
+          result: SettledOperation.parse({ state: row.state, projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId }) });
         row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt };
         row.state = 'pending';
         row.pendingToken = undefined;
         row.uncertainty = undefined;
         row.plannedComplete = undefined;
-        row.priorSignature = undefined;
+        row.priorSignature = digest(project);
         await this.write(journal);
-        return journal;
+        return { receipt: publicReceipt(journal), admitted: true };
       });
-      this.kick(record.batchId);
-      return publicReceipt(record);
+      if (admitted) this.kick(receipt.batchId);
+      return receipt;
     }
     const journal = await this.require(action.batchId);
     if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
