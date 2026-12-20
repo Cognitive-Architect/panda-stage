@@ -2,11 +2,12 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { EnsembleRhythmSelectionSchema, type EnsembleRhythmSelection } from '../models/ensembleRhythm';
 import type { Project } from '../models/project';
+import { SHOT_TIMELINE_MARKER_LIMIT } from '../models/shot';
 import { setEffectMarker } from '../services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 
 type Mark = { sourceMarkerId: string; label: string; sourceFrame: number; targetFrame: number; timeMs: number };
-type Blocker = { code: 'invalid-source-clock' | 'invalid-lock' | 'target-too-short' | 'marker-conflict'; message: string };
+type Blocker = { code: 'invalid-source-clock' | 'invalid-lock' | 'target-too-short' | 'marker-conflict' | 'marker-capacity'; message: string };
 type Candidate = { marks: Mark[]; lockedIntervals: { fromMarkerId: string; toMarkerId: string; frames: number }[] };
 
 function distribute(gaps: readonly number[], fixed: ReadonlySet<number>, targetFrames: number): number[] | null {
@@ -96,6 +97,14 @@ export function planEnsembleRhythm(project: Project, shotId: string, raw: Ensemb
       shot.timelineMarkers?.some(marker => marker.id !== id && marker.name === name && marker.timeMs === row.timeMs);
   });
   if (colliding) return blocked({ code: 'marker-conflict', message: `「${colliding.label}」已有同名同时间标记，或上次采纳的标记已被调整。原标记未改动。` });
+  const markers = shot.timelineMarkers ?? [];
+  const present = new Set(markers.map(marker => marker.id));
+  const newMarkers = selected.marks.filter(row => !present.has(
+    markerIdentity(project, shotId, recipe.id, dialogue.id, row.sourceMarkerId))).length;
+  const availableSlots = SHOT_TIMELINE_MARKER_LIMIT - markers.length;
+  if (newMarkers > availableSlots) return { ...blocked({ code: 'marker-capacity',
+    message: `本镜只剩 ${availableSlots} 个标记位置，本次需新增 ${newMarkers} 个。先少选几个节拍，已存在的标记不会重建。` }),
+    newMarkers, availableSlots };
   return { ...report, canApply: true as const, blockers: [], ...selected };
 }
 

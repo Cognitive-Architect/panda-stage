@@ -5,6 +5,8 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { applyEnsembleRhythm } from '../../src/domain/actions/ensemble-rhythm';
 import { setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { ProjectSchema } from '../../src/domain';
+import { SHOT_TIMELINE_MARKER_LIMIT } from '../../src/domain/models/shot';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
@@ -111,6 +113,31 @@ it('adapts exact authored beats to a voiced new dialogue without touching the ne
     ] });
     expect(restored.actionRecipes).toEqual(before.project.actionRecipes);
     expect(restored.assets).toEqual(before.project.assets);
+
+    const withCapacity = (open: number) => ProjectSchema.parse({ ...before.project,
+      shots: before.project.shots.map(shot => shot.id !== targetId ? shot : { ...shot,
+        timelineMarkers: Array.from({ length: SHOT_TIMELINE_MARKER_LIMIT - open }, (_, index) => ({
+          id: randomUUID(), name: '导演原标记 ' + index, timeMs: index,
+        })),
+      }),
+    });
+    editor.open(root, withCapacity(2));
+    const fullSoon = editor.getSnapshot()!;
+    expect(run('plan', selection)).toMatchObject({ ok: true, data: { plan: {
+      canApply: false, newMarkers: 3, availableSlots: 2, blockers: [{ code: 'marker-capacity' }],
+    } } });
+    expect(run('apply', selection)).toMatchObject({ ok: true, data: { markerIds: [], changed: false } });
+    expect(editor.getSnapshot()).toBe(fullSoon);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    editor.open(root, withCapacity(3));
+    expect(run('plan', selection)).toMatchObject({ ok: true, data: { plan: { canApply: true } } });
+    expect(run('apply', selection)).toMatchObject({ ok: true, data: { changed: true } });
+    const exactlyFull = editor.getSnapshot()!;
+    expect(exactlyFull.project.shots[1]!.timelineMarkers).toHaveLength(SHOT_TIMELINE_MARKER_LIMIT);
+    expect(run('apply', selection)).toMatchObject({ ok: true, data: { markerIds: expect.any(Array), changed: false } });
+    expect(editor.getSnapshot()).toBe(exactlyFull);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {
     editor.clear();
     await rm(folder, { recursive: true, force: true });

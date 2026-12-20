@@ -17,6 +17,8 @@ import {
   ShotRetainedBeyondDurationSchema,
 } from './timelineIntelligence';
 
+export const SHOT_TIMELINE_MARKER_LIMIT = 512;
+
 function validateShotMotionKeyTimes(
   shot: { durationMs: number; layers: readonly Pick<Layer, 'shotMotion'>[] },
   context: z.RefinementCtx,
@@ -121,7 +123,7 @@ const ShotDataSchema = z
     audioClips: z.array(AudioClipSchema),
     creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema).default([]),
-    timelineMarkers: z.array(TimelineMarkerSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
+    timelineMarkers: z.array(TimelineMarkerSchema).max(SHOT_TIMELINE_MARKER_LIMIT).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     effectCues: z.array(EffectCueSchema).max(512).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     layers: z.array(LayerSchema),
     /** The only layer rendered with the background cover contract. */
