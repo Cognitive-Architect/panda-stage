@@ -24,6 +24,9 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     if (command.action === 'query') return { ok: true, data: {
       resources: command.resourceRecordId === legacy.id ? [legacy] : [], recommendations: [], counterexamples: [], excludedRecommendations: [],
     } };
+    if (command.action === 'review-performance') return { ok: true, data: {
+      definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64), sceneContextHash: 'f'.repeat(64),
+    } };
     return { ok: true, data: {} };
   });
   vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
@@ -70,6 +73,42 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
       action: 'record-resource-use', resourceRecordId: saved?.resource.id,
     }));
+    const setText = async (name: string, value: string) => act(async () => {
+      const input = [...host.querySelectorAll('label')].find(label => label.textContent?.trim() === name)!.querySelector('input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const select = async (name: string, value: string) => act(async () => {
+      const input = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent?.trim() === name)!.querySelector('select')!;
+      input.value = value;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const share = () => [...host.querySelectorAll('label')].find(label => label.textContent?.includes('同时允许在该范围'))
+      ?.querySelector<HTMLInputElement>('input');
+    const press = async (name: string) => act(async () => {
+      const button = [...host.querySelectorAll('button')].find(item => item.textContent === name)!;
+      expect(button.disabled).toBe(false);
+      button.click();
+    });
+    await setText('理由', '保留选择理由');
+    await setText('适用条件', '本场有效');
+    await press('确认评审此已保存片段');
+    await select('范围', 'work');
+    await act(async () => share()?.click());
+    expect(share()?.checked).toBe(true);
+    await select('范围', 'style');
+    expect(share()).toBeUndefined();
+    await select('范围', 'series');
+    expect(share()?.checked).toBe(false);
+    await act(async () => share()?.click());
+    await select('用途', 'counterexample');
+    expect(share()).toBeUndefined();
+    await select('用途', 'example');
+    expect(share()?.checked).toBe(false);
+    await press('认可本段');
+    const approved = calls.mock.calls.map(([request]) => request.command).find(command => command.action === 'approve-resource');
+    expect(approved).toMatchObject({ approval: { scope: { kind: 'series' } } });
+    expect(approved).not.toHaveProperty('expectedSceneContextHash');
     await render('action-a', 3);
     expect(host.textContent).toContain('保留 A 的场记');
   } finally {

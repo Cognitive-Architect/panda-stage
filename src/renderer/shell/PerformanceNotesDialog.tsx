@@ -338,10 +338,10 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>理由来源 <input maxLength={256} placeholder="留空为记录人" value={reasonAuthor} onChange={e => setReasonAuthor(e.target.value)}/></label>
             <label>对照引用备注（不保存画面）<input maxLength={128} value={comparisonId} onChange={e => setComparisonId(e.target.value)}/></label>
             <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); }}/></label>
-            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); }}>
+            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series'); setRetainMethod(false); }}>
+            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series'); setRetainMethod(false); setShareScene(false); }}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option>
             </select></label>
             {scope !== 'style' && usage === 'example' && reviewCurrent && !!reviewed?.sceneContextHash &&
