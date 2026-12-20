@@ -21,6 +21,7 @@ const layers = new LayerService();
 const midpoint = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 const sameDepth = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+const minimumMissOpacity = 0.01;
 const height = (start: Point, end: Point) => Math.max(18, Math.hypot(end.x - start.x, end.y - start.y) * 0.26);
 
 /** A planned, deliberate single contact/rebound, not automatic scene collision. */
@@ -57,7 +58,7 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
         throw new Error('脱手拍核不到指定起手人物的现有挂接，或已有手写切换。');
       }
       const held = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, releaseMs, project)).layers.find(row => row.id === prop.id);
-      if (!held?.visible || held.opacity <= 0.01 || held.parentSpaceUnavailable || held.parentAttachmentFallback || held.effectiveCameraSpace === 'screen') {
+      if (!held?.visible || held.opacity <= minimumMissOpacity || held.parentSpaceUnavailable || held.parentAttachmentFallback || held.effectiveCameraSpace === 'screen') {
         throw new Error('脱手前的原始挂接不可精确求值；未使用回退姿态。');
       }
       base = layers.setParentKey(project, shot.id, prop.id, releaseMs, null);
@@ -171,6 +172,9 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
     const sample = projectShotDialogueVisual(next, authoredShot, evaluateShotAtTime(authoredShot, timeMs, next))
       .layers.find(row => row.id === prop.id);
     if (!sample?.visible || sample.parentSpaceUnavailable) throw new Error('编排区间内有道具不可见或坐标不可用的帧。');
+    if (miss && timeMs === frameTimeMs(input.landingFrame) && sample.opacity <= minimumMissOpacity) {
+      throw new Error('落地帧道具不可见，无法证明漏接后的落点；保留原版。');
+    }
     const matrix = evaluatedLayerWorldMatrix(sample);
     if (Math.hypot(matrix.tx - point.x, matrix.ty - point.y) > 1e-4) {
       throw new Error('现有控制改变了道具位置，无法保证指定接触或落点。');
@@ -212,7 +216,7 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
       const handActor = evaluated(frame, receiver.id, next, authoredShot);
       const held = evaluated(frame, prop.id, next, authoredShot);
       const world = handActor.characterBonePose?.find(row => row.boneId === miss.handId)?.world;
-      if (!world || handActor.opacity <= 0.01 || held.opacity <= 0.01 || handActor.parentAttachmentFallback || held.parentAttachmentFallback ||
+      if (!world || handActor.opacity <= minimumMissOpacity || held.opacity <= minimumMissOpacity || handActor.parentAttachmentFallback || held.parentAttachmentFallback ||
           !sameDepth(handActor.effectiveDepth ?? 0, held.effectiveDepth ?? 0)) {
         throw new Error('漏接拍缺手姿，或不在同一有效深度；仅有位置不能证明擦过。');
       }

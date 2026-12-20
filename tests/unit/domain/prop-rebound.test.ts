@@ -233,6 +233,26 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     expect(initial.shots.find(row => row.id === command.shotId)!.layers.find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
   });
 
+  it('does not certify a missed prop whose authored fade makes its landing invisible', () => {
+    const { initial, command } = setup();
+    const withFade = (to: number) => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : { ...shot,
+        timelineEvents: [...shot.timelineEvents, { id: randomUUID(), layerId: command.layerId, type: 'opacity',
+          startMs: frameTimeMs(14), endMs: frameTimeMs(command.landingFrame), from: 1, to, easing: 'linear' }],
+      }),
+    });
+    const faded = withFade(0);
+    const shot = faded.shots.find(row => row.id === command.shotId)!;
+    const at = (frame: number) => evaluateShotAtTime(shot, frameTimeMs(frame), faded).layers
+      .find(row => row.id === command.layerId);
+    expect(at(13)).toMatchObject({ visible: true, opacity: 1 });
+    expect(at(command.landingFrame)).toMatchObject({ visible: true, opacity: 0 });
+    expect(() => planPropRebound(faded, command)).toThrow('落地帧道具不可见');
+    expect(shot.layers.find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+    expect(planPropRebound(withFade(0.5), command)).toMatchObject({ status: 'planned',
+      missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } });
+  });
+
   it('uses the same exact miss proof in formal preview and applies as one undoable edit', () => {
     const { initial, command } = setup();
     const { shotId, ...input } = command;
