@@ -251,6 +251,20 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     // rendering its neighbors or disclosing their camera/audio context.
     const actorOnly = await series(mainSearch);
     expect(actorOnly.ok && (actorOnly.data.rows as SeriesPerformanceSearchRow[])[0]?.source?.context).toBeUndefined();
+    expect(await series({ ...mainSearch, terms: ['稳住上身'] }, targetScope)).toMatchObject({
+      ok: true, data: { rows: [{ reason: '稳住上身', status: 'verified' }] },
+    });
+    const unavailableRoot = path.join(folder, 'checking-offline-performance.pandastage');
+    await rename(moved, unavailableRoot);
+    try {
+      expect(await series({ ...mainSearch, terms: ['稳住上身'] }, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });
+      const currentRecord = await data({ action: 'query', resourceRecordId: resource.id });
+      const [row] = currentRecord.resources as { approval: { note?: string; performance: { conditions: string } }; evidenceStatus: string }[];
+      expect(row).toMatchObject({ evidenceStatus: 'unavailable', approval: { performance: { conditions: '' } } });
+      expect(row?.approval).not.toHaveProperty('note');
+    } finally {
+      await rename(unavailableRoot, moved);
+    }
     const sceneProof = await data({ action: 'review-performance', resourceRecordId: resource.id });
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),
       expectedSceneContextHash: sceneProof.sceneContextHash as string,
@@ -321,11 +335,22 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       ...staged, characters: staged.characters.map(item => item.id === actor.id ? { ...actor, actions: [{ ...action, placement: { ...action.placement, offsetX: 3 } }] } : item),
     });
     expect(await data({ action: 'locate-resource', resourceRecordId: resource.id })).toMatchObject({ evidenceStatus: 'stale' });
-    expect(await series({ ...mainSearch, terms: ['开门'] })).toMatchObject({ ok: true, data: { rows: [
-      { status: 'stale', purpose: '开门表演', reason: '稳住上身' },
+    expect(await series({ ...mainSearch, terms: ['开门'] })).toMatchObject({ ok: true, data: { rows: [] } });
+    const staleSearch = await series({ ...mainSearch, terms: ['稳住上身'] });
+    expect(staleSearch).toMatchObject({ ok: true, data: { rows: [
+      { status: 'stale', purpose: '', reason: '稳住上身', conditions: '' },
     ] } });
-    const staleSearch = await series({ ...mainSearch, terms: ['开门'] });
     expect(staleSearch.ok && (staleSearch.data.rows as SeriesPerformanceSearchRow[])[0]?.source).toBeUndefined();
+    await rename(moved, unavailableRoot);
+    try {
+      const retained = await series({ ...mainSearch, terms: ['稳住上身'] }, targetScope);
+      expect(retained).toMatchObject({ ok: true, data: { rows: [
+        { status: 'unavailable', purpose: '', reason: '稳住上身', conditions: '' },
+      ] } });
+      expect(retained.ok && (retained.data.rows as SeriesPerformanceSearchRow[])[0]?.source).toBeUndefined();
+    } finally {
+      await rename(unavailableRoot, moved);
+    }
 
     expect(await data({ action: 'query', episodeId: 'e1', recommendResources: true })).toMatchObject({ recommendations: [] });
     const secondPin = (await data({ action: 'save-resource', resource })).sourcePin as { definitionHash: string };
@@ -557,6 +582,27 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
         expect.objectContaining({ sourceEpisodeId: 'e1', resourceRecordId: 'handoff-alias', status: 'verified' }),
       ]),
     } });
+
+    const legacyId = 'legacy-approved-action';
+    await data({ action: 'save-resource', resource: { ...resource, id: legacyId, selection: undefined } });
+    for (const note of ['旧审阅理由', '当前审阅理由']) {
+      await data({ action: 'approve-resource', resourceRecordId: legacyId,
+        approval: { director: 'Director', scope: { kind: 'series' }, note } });
+    }
+    const legacyRecord = async () => ((await data({ action: 'query', resourceRecordId: legacyId })).resources as
+      { approval: object; approvalHistory?: object[] }[])[0]!;
+    expect(await legacyRecord()).toMatchObject({ approval: { note: '当前审阅理由' },
+      approvalHistory: [{ note: '旧审阅理由', outcome: 'superseded' }] });
+    await rename(moved, unavailableRoot);
+    try {
+      const hidden = await legacyRecord();
+      expect(hidden).toMatchObject({ approval: { scope: { kind: 'series' } },
+        approvalHistory: [{ scope: { kind: 'series' }, outcome: 'superseded' }] });
+      expect(hidden.approval).not.toHaveProperty('note');
+      expect(hidden.approvalHistory?.[0]).not.toHaveProperty('note');
+    } finally {
+      await rename(unavailableRoot, moved);
+    }
 
   } finally {
     await rm(folder, { recursive: true, force: true });

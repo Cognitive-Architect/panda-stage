@@ -342,6 +342,10 @@ function archiveApprovals(resource: Resource, approvals: Approval[], outcome: No
   if (!sourcePin || !approvals.length) return resource.approvalHistory;
   return [...(resource.approvalHistory ?? []), ...approvals.map(approval => ({ ...approval, sourcePin, outcome }))];
 }
+function retainablePerformanceNote(approval: Approval): string | undefined {
+  return approval.retainMethodText && approval.note && approval.performance?.usage === 'example' &&
+    approval.performance.styleChoice?.motive !== 'constraint' ? approval.note : undefined;
+}
 function samePerformance(left: Resource['selection'], right: Resource['selection']) {
   return left?.shotId === right?.shotId && left?.layerId === right?.layerId && left?.eventId === right?.eventId &&
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
@@ -1161,9 +1165,12 @@ export function createDesktopAutomationSeries(options: {
     const pageSize = 12;
     let found = 0;
     const shown: { episode: Episode; resource: Resource; permission: SearchableApproval }[] = [];
+    const liveEvidence = new Map<string, string>();
     const finish = async (nextOffset: number | null) => {
       if (shown.length) {
-        const current = await latestPerformanceSeries(inSeries.id);
+        const current = await latestPerformanceSeries(inSeries.id, async () => (await Promise.all(
+          [...liveEvidence].map(async ([root, version]) => version === await projectFileVersion(root).catch(() => undefined)),
+        )).every(Boolean));
         const stillLinked = (episode: Episode) => current?.episodes.some(row => row.episodeId === episode.episodeId &&
           row.projectId === episode.projectId && samePath(row.projectRoot, episode.projectRoot) && row.label === episode.label);
         if (!current || !stillLinked(target) || !shown.every(({ episode, resource, permission }) => {
@@ -1187,10 +1194,9 @@ export function createDesktopAutomationSeries(options: {
       for (const approved of approvals) {
         const { approval, range, hash } = approved;
         const baseRow = { sourceEpisodeId: episode.episodeId, episodeLabel: episode.label, projectId: episode.projectId,
-          resourceRecordId: resource.id, purpose: resource.suitability, reason: approval.note ?? '', conditions: range.conditions,
-          sourceRecordedAt: resource.sourcePin!.projectUpdatedAt,
+          resourceRecordId: resource.id, sourceRecordedAt: resource.sourcePin!.projectUpdatedAt,
           scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const };
-        const labels = [baseRow.purpose, baseRow.reason, baseRow.conditions, episode.label];
+        const labels = [episode.label];
         let status: SeriesPerformanceSearchRow['status'] = verified.status;
         let source: SeriesPerformanceSearchRow['source'];
         if (verified.status === 'verified' && 'project' in verified) {
@@ -1220,11 +1226,18 @@ export function createDesktopAutomationSeries(options: {
             }
           }
         }
-        if (!matches(labels)) continue;
+        // A failed occurrence may only contribute the explicitly retained
+        // method text, never the old source's purpose, conditions or locators.
+        const purpose = status === 'verified' ? resource.suitability : '';
+        const conditions = status === 'verified' ? range.conditions : '';
+        const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
+        if (status !== 'verified' && !reason) continue;
+        if (!matches([...labels, purpose, reason, conditions])) continue;
         if (found++ < offset) continue;
         if (rows.length >= pageSize) return finish(offset + pageSize);
         shown.push({ episode, resource, permission: approved });
-        rows.push({ ...baseRow, status, ...(source ? { source } : {}) });
+        if (source && verified.status === 'verified') liveEvidence.set(verified.root, verified.version);
+        rows.push({ ...baseRow, purpose, reason, conditions, status, ...(source ? { source } : {}) });
       }
     }
     return finish(null);
@@ -1473,7 +1486,28 @@ export function createDesktopAutomationSeries(options: {
           actualUses.push({ ...use, evidenceStatus: target?.status !== 'verified' ? target?.status ?? 'unavailable' :
             verified.status !== 'verified' ? verified.status : actual && actual.definitionHash === use.definitionHash ? 'verified' : 'stale' });
         }
-        resources.push({ ...resource, approval: resource.approval ?? resource.scopedApprovals?.[0], status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,
+        const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
+          if (pinned.kind !== 'character-action') return row;
+          const range = row.performance;
+          if (verified.status === 'verified' && resourceEvidence(verified.project, pinned).status === 'verified' &&
+              (!range || row.performanceHash && performanceEvidence(verified.project, pinned, range) === row.performanceHash)) return row;
+          const { note, ...record } = row;
+          void note;
+          if (!range) return record;
+          const { comparisonId, styleChoice, ...review } = range;
+          void comparisonId;
+          const allowedText = matchesRecommendationScope(row.scope, command) && retainablePerformanceNote(row);
+          return { ...record, ...(allowedText && { note: allowedText }), performance: { ...review, conditions: '',
+            ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
+        };
+        const approval = resource.approval ?? resource.scopedApprovals?.[0];
+        resources.push({ ...resource,
+          ...(evidenceStatus !== 'verified' && resource.kind === 'character-action' && { suitability: '' }),
+          approval: approval && displayApproval(approval),
+          ...(resource.scopedApprovals && { scopedApprovals: resource.scopedApprovals.map(row => displayApproval(row)) }),
+          ...(resource.approvalHistory && { approvalHistory: resource.approvalHistory.map(row =>
+            displayApproval(row, { ...resource, sourcePin: row.sourcePin })) }),
+          status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,
           evidenceStatus, name: source && source.status === 'verified' ? source.resource.name : null, actualUses,
           useStatus: actualUses.length ? 'recorded-from-native' : resource.status === 'used' ? 'declared-only' : 'not-recorded' });
       }
@@ -1618,9 +1652,9 @@ export function createDesktopAutomationSeries(options: {
         const history = (resource.approvalHistory ?? []).filter(row => row.outcome !== 'superseded').reverse();
         for (const row of [...approvalsOf(resource), ...history]) {
           if (retainedMethods.length >= limit) break;
-          if (!row.retainMethodText || !row.note || row.performance?.usage !== 'example' ||
-              row.performance.styleChoice?.motive === 'constraint' || !matchesRecommendationScope(row.scope, command)) continue;
-          const methodKey = fingerprint([resource.id, row.scope, row.note]);
+          const text = retainablePerformanceNote(row);
+          if (!text || !row.performance || !matchesRecommendationScope(row.scope, command)) continue;
+          const methodKey = fingerprint([resource.id, row.scope, text]);
           if (selected.has(methodKey)) continue;
           selected.add(methodKey);
           let sourceEvidence: SeriesRetainedMethod['sourceEvidence'];
@@ -1638,7 +1672,7 @@ export function createDesktopAutomationSeries(options: {
               performanceEvidence(source.project, resource, row.performance) !== row.performanceHash ? 'stale' : 'verified';
           }
           retainedMethods.push({ resourceRecordId: resource.id, sourceEpisodeId: resource.episodeId, scope: row.scope,
-            text: row.note, sourceEvidence });
+            text, sourceEvidence });
         }
       }
     }

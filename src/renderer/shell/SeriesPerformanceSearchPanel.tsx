@@ -54,7 +54,8 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       const label = source && source.actorName + ' · ' + source.layerName + ' · ' + source.shotName;
       return <li key={JSON.stringify([row.sourceEpisodeId, row.resourceRecordId, row.scope, context?.occurrence.token])}>
         <p>{row.episodeLabel} · {row.purpose || row.reason || '已认可表演'} · {scopeLabels[row.scope]} · {statuses[row.status]}</p>
-        <p>{row.reason} · 适用条件：{row.conditions}</p>
+        {row.status !== 'verified' ? <p>仅保留获准理由，例片不能借。</p> :
+          <p>{row.reason} · 适用条件：{row.conditions}</p>}
         {source && <><p>{label} · {source.actionName} · {source.startMs}–{source.endMs} ms
           {source.identities.length === 1 ? ` · 系列角色：${source.identities[0]!.label}` : ''}</p>
           <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
