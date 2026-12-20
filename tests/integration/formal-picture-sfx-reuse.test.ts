@@ -102,7 +102,24 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       return JSON.parse(stdout).packets as unknown[];
     };
 
-    const first = await deliver('first', project, impact1);
+    const first = await (async () => {
+      vi.stubEnv('PANDA_STAGE_EXPORT_FRAME_TIMING', '1');
+      try { return await deliver('first', project, impact1); }
+      finally { vi.unstubAllEnvs(); }
+    })();
+    const coldStats = first.result.exportStats!;
+    expect(first.result.probe).toMatchObject({ hasAudio: true, audioCodecName: 'aac' });
+    expect(coldStats).toMatchObject({ route: 'pipe', encodedReuseFrames: 0, soundtrack: 'mixed', avMux: 'performed',
+      intervals: { prepareMs: expect.any(Number), mediaPreparationMs: expect.any(Number),
+        renderAndStreamMs: expect.any(Number), encoderTailMs: expect.any(Number),
+        muxMs: expect.any(Number), probeMs: expect.any(Number), cleanupAndPublishMs: expect.any(Number) },
+      frameWork: { loadMs: expect.any(Number), mediaSupplyMs: expect.any(Number), renderRoundTripMs: expect.any(Number),
+        sinkBackpressureMs: expect.any(Number), finalDrainMs: expect.any(Number), renderedPayloadBytes: expect.any(Number) } });
+    expect(coldStats.renderedFrames).toBeGreaterThan(0);
+    expect(coldStats.frameWork!.renderedPayloadBytes).toBeGreaterThan(0);
+    expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
+    expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);
+    expect(coldStats.elapsedMs).toBeGreaterThanOrEqual(coldStats.publishedMs!);
     if (isVoice) {
       const dubbed = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
         audioClips: shot.audioClips.map(clip => ({ ...clip, assetId: alternateSoundId })),

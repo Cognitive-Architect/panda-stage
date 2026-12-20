@@ -53,6 +53,13 @@ export const QueueItemSchema = z.strictObject({
     soundtrack: z.enum(['reused', 'mixed']).optional(),
     avMux: z.enum(['performed', 'unchanged-edition', 'not-needed']).optional(),
     checkpoint: z.string().optional(), fallbacks: z.array(z.string()).optional(),
+    intervals: z.record(z.string(), z.number().nonnegative()).optional(),
+    publishedMs: z.number().nonnegative().optional(),
+    frameWork: z.strictObject({
+      loadMs: z.number().nonnegative(), mediaSupplyMs: z.number().nonnegative(),
+      renderRoundTripMs: z.number().nonnegative(), sinkBackpressureMs: z.number().nonnegative(),
+      finalDrainMs: z.number().nonnegative(), renderedPayloadBytes: z.number().int().nonnegative(),
+    }).optional(),
   }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;

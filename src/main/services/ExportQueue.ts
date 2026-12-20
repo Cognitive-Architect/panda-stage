@@ -598,8 +598,8 @@ export class ExportQueue {
         entry.completedAt = new Date().toISOString();
         if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
         if (record?.exportStats) {
-          const { intervals, renderedByShot, ...summary } = record.exportStats;
-          void intervals; void renderedByShot;
+          const { renderedByShot, ...summary } = record.exportStats;
+          void renderedByShot;
           entry.stats = summary;
         }
       });

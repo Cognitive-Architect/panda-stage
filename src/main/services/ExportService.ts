@@ -171,6 +171,8 @@ export interface ExportJobRecord {
   exportStats?: {
     elapsedMs: number;
     intervals: Record<string, number>;
+    publishedMs?: number;
+    frameWork?: FrameExportMetrics['timing'];
     renderedFrames: number;
     renderedByShot?: Record<string, number>;
     discardedCaptures: number;
@@ -1926,6 +1928,7 @@ export class ExportService {
             pipe.end();
             await pipeCompletion;
             if (pipeError) throw pipeError;
+            mark('encoderTailMs');
             if (h264Encoder) {
               const hardwareProbe = await adapter.probeVideo(silentVideoPath, active.controller.signal);
               this.assertFormalProbeMatches(hardwareProbe, settings, record.totalFrames, null);
@@ -1989,7 +1992,7 @@ export class ExportService {
       this.throwIfCancelled(active);
 
       if (!restoredVideo) {
-        if (!segmented) mark(pipe ? 'encoderTailMs' : 'encodeMs');
+        if (!segmented && !pipe) mark('encodeMs');
         if (!publishesPicture && this.visualIntermediate?.active && cachePlan?.writable !== false) {
           await encodedToRetain?.retain(silentVideoPath, signal);
         }
@@ -2110,6 +2113,7 @@ export class ExportService {
       }
       finalOutputStagingPath = null;
       mark('cleanupAndPublishMs');
+      const publishedMs = Math.round(performance.now() - startedAt);
       await visualReuse?.publish();
       const elapsedMs = Math.round(performance.now() - startedAt);
       const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
@@ -2117,7 +2121,8 @@ export class ExportService {
         ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
         avMux: restoredEdition ? 'unchanged-edition' : audioMixPlan ? 'performed' : 'not-needed',
         ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
-        elapsedMs, intervals, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
+        elapsedMs, intervals, publishedMs, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
+        ...(render.timing && { frameWork: render.timing }),
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
