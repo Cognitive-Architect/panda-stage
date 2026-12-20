@@ -362,7 +362,9 @@ function stop(){
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
   seekRedraw=null;pendingSeek=null;stop();
-  index=Math.max(0,Math.min(length-1,value));render();
+  index=Math.max(0,Math.min(length-1,value));
+  travel=index===lastFrame()?-1:1;
+  render();
 }
 function queueSeek(){
   stop();pendingSeek=Number(seek.value);
@@ -450,7 +452,7 @@ play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(direction.value==='reverse'&&(index<=lower||index>upper))index=upper;
   if(direction.value==='bounce'&&(index<lower||index>upper))index=lower;
   if(direction.value==='forward'&&(index<lower||index>=upper))index=lower;
-  travel=index===upper?-1:1;
+  if(index===lower||index===upper)travel=index===upper?-1:1;
   playing=true;play.textContent='暂停';render();syncAudio();
 };
 function setLoopBoundary(edge){

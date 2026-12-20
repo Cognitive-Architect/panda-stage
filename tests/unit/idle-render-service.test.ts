@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { IdleRenderService } from '../../src/main/services/IdleRenderService';
-import type { IdleRenderResult } from '../../src/main/services/ExportService';
+import type { IdleProgress, IdleRenderResult } from '../../src/main/services/ExportService';
 import { IdleRenderActionSchema } from '../../src/shared/export-idle';
 import { buildProject } from './domain/testProject';
 
@@ -189,9 +189,11 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   let available = true;
   let settle!: () => void;
   let active!: AbortSignal;
-  const render = vi.fn(async (work: { revision: number }, signal: AbortSignal, report: (completed: number, total: number, retained?: number) => void) => {
+  let progress!: IdleProgress;
+  const render = vi.fn(async (work: { revision: number }, signal: AbortSignal, report: typeof progress) => {
     active = signal;
-    if (work.revision === 1) report(4, 12, 3);
+    progress = report;
+    if (work.revision === 1) report(4, 12, 3, { identity: 'same', limit: 0 });
     await new Promise<void>(resolve => { settle = resolve; });
     report(9, 12, 9);
     return ready;
@@ -221,9 +223,21 @@ it('keeps only the journalled prefix after input and a later-shot edit, yields t
   expect(render.mock.calls[1]?.[0]).toMatchObject({ revision: 2 });
 
   expect(current()).toMatchObject({ phase: 'preparing', completedFrames: 3 });
+  progress(1, 12, 1, { identity: 'same', limit: 3 });
+  expect(current()).toMatchObject({ phase: 'rendering', completedFrames: 3 });
   service.activity();
   edit({ ...project, shots: [first, { ...editedLater, name: '再改后镜' }] });
   expect(current()).toMatchObject({ phase: 'waiting', revision: 3, completedFrames: 3, interruptions: 2 });
+  settle();
+  await vi.advanceTimersByTimeAsync(400);
+  progress(1, 12, 1, { identity: 'same', limit: 3 });
+  expect(current()).toMatchObject({ completedFrames: 3 });
+  // A failed read shortens the prefix, even before a replacement frame is captured.
+  progress(1, 12, 1, { identity: 'same', limit: 1 });
+  expect(current()).toMatchObject({ completedFrames: 1 });
+  progress(0, 12, 0, { identity: 'different-renderer', limit: 3 });
+  expect(current()).toMatchObject({ completedFrames: 0 });
+  progress(3, 12, 3, { identity: 'different-renderer', limit: 3 });
 
   edit({ ...project, assets: project.assets.map(asset => ({ ...asset, name: asset.name + ' 更新' })), shots: [first, editedLater] });
   expect(current()).toMatchObject({ phase: 'waiting', revision: 4, completedFrames: 0 });

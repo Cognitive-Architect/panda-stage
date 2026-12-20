@@ -10,6 +10,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { MainProjectAssetReader } from '../../src/main/services/ExportPreparationService';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -229,6 +230,40 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
       continuous: { ...reopened.action.continuous, reuseOf: changedShot.jobId, reuseUnchangedShot: true },
     } })).rejects.toThrow(/不匹配/);
     expect(renders).toBe(afterShotEdit);
+
+    const observeOne = async (group: typeof reopened, reuseOf?: string) => {
+      const jobId = randomUUID();
+      pendingJobs.add(jobId);
+      await run('rehearsal', { session: group.session, action: {
+        ...group.action, jobId, candidateIds: [group.action.setId],
+        continuous: { startFrame: 0, endFrame: 2, ...(reuseOf && { reuseOf, reuseUnchangedShot: true }) },
+      } });
+      return completed(jobId);
+    };
+    const initial = await observeOne(reopened);
+    const read = vi.spyOn(MainProjectAssetReader.prototype, 'read').mockRejectedValueOnce(new Error('Temporary read failure'));
+    try {
+      const redrawn = await observeOne(reopened, initial.jobId);
+      expect(redrawn).toMatchObject({ status: 'completed', unchangedShotReuse: { status: 'fresh', reason: 'original-media-not-verified' } });
+      const count = renders;
+      const next = await observeOne(reopened, redrawn.jobId);
+      expect(next).toMatchObject({ status: 'completed', unchangedShotReuse: { status: 'verified' },
+        candidates: [{ reusedFrames: 3 }] });
+      expect(renders).toBe(count);
+    } finally { read.mockRestore(); }
+
+    // A 2x2, two-frame red/green APNG is still imported with the ordinary PNG MIME type.
+    const animation = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAACAAAAAgAAAAAAAAAAAAEABQAA4wibPQAAABRJREFUeJxj/M/A8J+BgYGBiQEKAB8XAgJPlM6+AAAAGmZjVEwAAAABAAAAAgAAAAIAAAAAAAAAAAABAAUAAHh7cekAAAAYZmRBVAAAAAJ4nGNk+M/wn4GBgYGJAQoAHhgCAjJqffAAAAAASUVORK5CYII=', 'base64');
+    await writeFile(assetFile, animation);
+    editorProjectStore.editProject(model => ({ ...model, assets: model.assets.map(asset => asset.id !== IDS.assetBg ? asset : {
+      ...asset, sha256: createHash('sha256').update(animation).digest('hex'),
+    }) }), '换成动态 PNG');
+    const animated = await plan();
+    const original = await observeOne(animated);
+    expect(original.status).toBe('completed');
+    const retry = await observeOne(animated, original.jobId);
+    expect(retry).toMatchObject({ status: 'completed', unchangedShotReuse: { status: 'fresh', reason: 'original-media-not-verified' } });
+    expect(retry.candidates[0]).not.toHaveProperty('reusedFrames');
   } finally {
     stop?.();
     observation.cancelActiveCapture();

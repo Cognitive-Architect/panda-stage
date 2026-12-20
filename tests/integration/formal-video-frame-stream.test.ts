@@ -418,8 +418,12 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps, audio: false }, 'mp4'),
     } }) as unknown as FrozenExportInput;
 
-    const pending = service.renderIdle(input(project), interrupt.signal, (_completed, _total, retained) => {
-      if (retained === 3) interrupt.abort();
+    let identity: string | undefined;
+    const pending = service.renderIdle(input(project), interrupt.signal, (_completed, _total, retained, resume) => {
+      if (retained === 3) {
+        identity = resume?.identity;
+        interrupt.abort();
+      }
     });
     await expect(pending).rejects.toThrow();
     expect(interrupt.signal.aborted).toBe(true);
@@ -428,6 +432,18 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
 
     captures.length = 0;
     const unrelated = ProjectSchema.parse({ ...project, shots: [shot, { ...later, name: '后镜另改' }] });
+    expect(identity).toBeTruthy();
+    const second = new AbortController();
+    let reloaded: { identity: string; limit: number } | undefined;
+    await expect(service.renderIdle(input(unrelated), second.signal, (completed, _total, _retained, resume) => {
+      if (completed === 1) {
+        reloaded = resume;
+        second.abort();
+      }
+    })).rejects.toThrow();
+    expect(second.signal.aborted).toBe(true);
+    expect(reloaded).toEqual({ identity, limit: 3 });
+    expect(captures).toEqual([]);
     const resumed = await service.renderIdle(input(unrelated), new AbortController().signal, () => {});
     expect(resumed).toMatchObject({ status: 'ready', totalFrames: 12, renderedFrames: 9, encoderInputFrames: 12 });
     expect(captures).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);

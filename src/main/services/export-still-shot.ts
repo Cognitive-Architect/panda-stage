@@ -7,10 +7,12 @@ import { prepareRepeatFrame } from './export-repeat-frame';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
-  if (media?.kind !== 'image') return false;
-  const { bytes } = media;
-  if (media.mimeType === 'image/jpeg') return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  if (media.mimeType !== 'image/png' || bytes.length < 33 ||
+  return media?.kind === 'image' && isStillImageBytes(media.mimeType, media.bytes);
+}
+
+export function isStillImageBytes(mimeType: string, bytes: Uint8Array): boolean {
+  if (mimeType === 'image/jpeg') return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (mimeType !== 'image/png' || bytes.length < 33 ||
       ![137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value)) return false;
   // APNG's acTL precedes IDAT. Inspect bounded chunk headers, never the pixels.
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

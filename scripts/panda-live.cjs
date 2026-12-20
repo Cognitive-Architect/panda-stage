@@ -16,7 +16,7 @@ function call(port, request, timeout = 23_000) {
     let response = '';
     socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
     socket.on('data', chunk => { response += chunk; });
-    socket.once('timeout', () => socket.destroy(new Error('Desktop command timed out.')));
+    socket.once('timeout', () => socket.destroy(Object.assign(new Error('Desktop command timed out.'), { code: 'ETIMEDOUT' })));
     socket.once('error', reject);
     socket.once('end', () => {
       try { resolve(JSON.parse(response)); } catch { reject(new Error('The desktop editor returned an invalid result.')); }
@@ -626,7 +626,7 @@ function defaultSessionDirs() {
   return ['Panda Stage', 'panda-stage'].map(name => path.join(appData, name));
 }
 
-async function discover(dir) {
+async function discover(dir, deadline) {
   let files;
   try { files = await fs.readdir(dir, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
@@ -637,14 +637,20 @@ async function discover(dir) {
     const results = await Promise.all(candidates.slice(offset, offset + 16).map(async entry => {
       try {
         const descriptor = await readDescriptor(path.join(dir, entry.name));
-        const result = await command(descriptor, 'session.info', {}, 700);
+        // A packaged auto-start must resolve every candidate before deciding
+        // that no editor (or just one editor) is live. Share one startup budget.
+        const timeout = deadline === undefined ? 700 : Math.max(1, Math.ceil(deadline - performance.now()));
+        const result = await command(descriptor, 'session.info', {}, timeout);
         const data = result.ok && result.data;
         if (data && data.protocol === descriptor.protocol &&
             data.sessionId === SESSION_FILENAME.exec(entry.name)[1] && typeof data.appVersion === 'string') {
           return { descriptor, processId: data.processId, editorReady: data.editorReady,
             info: { protocol: data.protocol, sessionId: data.sessionId, appVersion: data.appVersion } };
         }
-      } catch { /* Disconnected or stale local session. */ }
+      } catch (error) {
+        if (deadline !== undefined && error.code === 'ETIMEDOUT') throw error;
+        // Disconnected or stale local session.
+      }
       return null;
     }));
     for (const session of results) if (session) live.push(session);
@@ -655,7 +661,7 @@ async function discover(dir) {
 async function findLiveSessions(options) {
   const file = options['--session-file'];
   const folder = options['--session-dir'] ?? (file && path.dirname(path.resolve(file)));
-  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
+  const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
   if (file && !SESSION_FILENAME.test(path.basename(file))) {
     // Explicit custom descriptor paths still participate, but only after a live identity handshake.
     try {
@@ -888,10 +894,12 @@ function tryDesktopStartupGate() {
   });
 }
 
-async function awaitPackagedStreamSession(initial, discoverSessions, startEditor, acquireStartupGate) {
+async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
   const expiry = performance.now() + 15_000;
-  let live = initial, gate, pid, selectedId;
+  const discoverSessions = async () => (await Promise.all(defaultSessionDirs().map(dir => discover(dir, expiry)))).flat();
+  let gate, pid, selectedId;
   try {
+    let live = await discoverSessions();
     do {
       if (live.length > 1) return { ok: false, code: 'SESSION_REQUIRED',
         message: 'More than one desktop session is live. Select one with --session; no command was sent.' };
@@ -909,7 +917,7 @@ async function awaitPackagedStreamSession(initial, discoverSessions, startEditor
         if (gate) {
           // A concurrent launcher may have created the session before we got the gate.
           live = await discoverSessions();
-          if (!live.length) pid = await startEditor();
+          if (!live.length && performance.now() < expiry) pid = await startEditor();
           else continue;
         }
       }
@@ -918,6 +926,10 @@ async function awaitPackagedStreamSession(initial, discoverSessions, startEditor
     } while (performance.now() < expiry);
     return { ok: false, code: 'UNAVAILABLE',
       message: 'The desktop did not become ready. Check sessions and select the intended editor; no command was sent.' };
+  } catch (error) {
+    if (error.code !== 'ETIMEDOUT') throw error;
+    return { ok: false, code: 'SESSION_REQUIRED',
+      message: 'An editor did not answer in time. Check sessions and select the intended editor explicitly; no command was sent.' };
   } finally { if (gate) gate.close(); }
 }
 
@@ -942,20 +954,18 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   let descriptor, startedEditor;
   if (options['--session-file'] && name !== 'sessions') {
     descriptor = await readDescriptor(options['--session-file']);
+  } else if (name === 'stream' && startEditor && !options['--session-dir'] && !options['--session']) {
+    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate);
+    if (!ready.ok) return ready;
+    descriptor = ready.session.descriptor;
+    startedEditor = ready.startedEditor;
   } else {
     const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
-    const discoverSessions = async () => (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(discover))).flat();
-    const sessions = await discoverSessions();
+    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
     if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
-    let chosen = options['--session']
+    const chosen = options['--session']
       ? sessions.find(session => session.info.sessionId === options['--session'])
       : sessions.length === 1 ? sessions[0] : undefined;
-    if (name === 'stream' && startEditor && !folder && !options['--session'] && sessions.length <= 1) {
-      const ready = await awaitPackagedStreamSession(sessions, discoverSessions, startEditor, acquireStartupGate);
-      if (!ready.ok) return ready;
-      chosen = ready.session;
-      startedEditor = ready.startedEditor;
-    }
     if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
       ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
     descriptor = chosen.descriptor;

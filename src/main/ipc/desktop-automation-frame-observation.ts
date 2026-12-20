@@ -1,6 +1,6 @@
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
-import { isFrozenStill } from '../services/export-still-shot';
+import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
 import { flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
@@ -394,7 +394,8 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
       if (await this.getByteLength(root, asset) > remaining) return false;
       const loaded = await this.read(root, project, asset);
       remaining -= loaded.bytes.byteLength;
-      if (remaining < 0 || this.fingerprints?.get(key) !== digest) return false;
+      if (remaining < 0 || this.fingerprints?.get(key) !== digest ||
+          loaded.mimeType !== asset.mimeType || !isStillImageBytes(loaded.mimeType, loaded.bytes)) return false;
     }
     return true;
   }
@@ -899,12 +900,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       temporary: true, retentionMs }
     : { ...describeBatch(batch, gui), jobId: id };
 
+  const liveConsumers = (batch: Batch) => batch.consumers
+    ? [...batch.consumers].filter(id => !consumers.get(id)?.cancelled).length : 1;
+
   function cancelConsumer(batch: Batch, id: string) {
     const consumer = consumers.get(id);
     if (batch.status !== 'running' || batch.cancelling || consumer?.cancelled) return false;
     if (consumer && batch.consumers!.size > 1) {
       consumer.cancelled = true;
-      if ([...batch.consumers!].some(other => !consumers.get(other)?.cancelled)) return true;
+      if (liveConsumers(batch)) return true;
     }
     if (!cancelWaiting(batch)) {
       batch.cancelling = true;
@@ -977,13 +981,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
   };
   const makeRoom = (needed = 1, prior?: Job, priorBatch?: Batch) => {
-    const batchSlots = (batch: Batch) => batch.assessment.length + Math.max(0, (batch.consumers?.size ?? 1) - 1);
+    const batchSlots = (batch: Batch) => batch.assessment.length + Math.max(0, liveConsumers(batch) - 1);
     const fixed = [...jobs.values()].filter(job => job === prior || job.status === 'running' || comparisonUses.has(job)).length
       + [...batches.values()].reduce((sum, batch) => sum +
         (batch === priorBatch || batch.status === 'running' ? batchSlots(batch) : 0), 0);
     if (fixed + needed > maxReceipts) return false;
     const used = () => jobs.size + [...batches.values()].reduce((sum, batch) => sum + batchSlots(batch), 0);
-    while (used() + needed > maxReceipts) {
+    // Evict cancelled aliases before retiring a take. Its original handle
+    // stays reserved with the batch so lookup cannot revive a cancelled ID.
+    const cancelled = [...consumers].filter(([id, row]) => row.cancelled && id !== row.batch.id);
+    while (used() + cancelled.length + needed > maxReceipts) {
+      const alias = cancelled.shift();
+      if (alias) {
+        alias[1].batch.consumers!.delete(alias[0]);
+        consumers.delete(alias[0]);
+        continue;
+      }
       const oldestBatch = [...batches.values()].find(batch => batch !== priorBatch && batch.status !== 'running');
       const oldest = [...jobs.values()].find(job => job !== prior && job.status !== 'running' && !comparisonUses.has(job));
       if (oldestBatch) retireBatch(oldestBatch);
@@ -1477,7 +1490,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const replaceQueuedId = action.continuous?.replaceQueuedJobId;
     const replaced = replaceQueuedId ? accessibleBatch(replaceQueuedId) : undefined;
-    if (replaceQueuedId && (!replaced || (replaced.consumers?.size ?? 0) > 1 || !waiting.has(replaced) ||
+    if (replaceQueuedId && (!replaced || liveConsumers(replaced) > 1 || !waiting.has(replaced) ||
         !matchesObservationScope(replaced, projectRoot, session, action.expectedRevision) ||
         replaced.scope.setId !== action.setId || replaced.scope.shotId !== action.shotId ||
         replaced.audit || replaced.alignment || batch.audit || batch.alignment || previousBatch)) {
@@ -1522,7 +1535,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const replacementPosition = replaced ? [...waiting.keys()].indexOf(replaced) : -1;
     if (replaced && cancelWaiting(replaced)) {
       replaced.replacedByJobId = batch.id;
-      batch.replacesJobId = replaced.id;
+      batch.replacesJobId = replaceQueuedId;
     }
     if (frameIndexes) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
     batches.set(batch.id, batch);
@@ -1536,8 +1549,6 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }, replacementPosition);
 
     async function runCandidates(frozenBaseline: Snapshot) {
-      const workspace = makePreparation(budget, batch.frozenMedia);
-      batch.cancelPreparation = id => { workspace.cancel(id); };
       const priority = new Set(batch.priorityFrames?.map(frame => frameTimeMs(frame, frozenBaseline.project.fps)));
       const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
         common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(0, MAX_OBSERVATION_SAMPLES)) : undefined;
@@ -1705,6 +1716,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (invalidateStaleContinuous(batch)) return;
         if (verifiedFlatReuse && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
+        // A failed loan discards its tentative reader. Fresh captures and
+        // subsequent loans must use the same final set of fingerprints.
+        const workspace = makePreparation(budget, batch.frozenMedia);
+        batch.cancelPreparation = id => { workspace.cancel(id); };
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
         for (const entry of schedule) {

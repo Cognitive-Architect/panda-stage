@@ -8,12 +8,12 @@ import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
-import type { ExportService, IdleRenderResult } from './ExportService';
+import type { ExportService, IdleProgress, IdleRenderResult } from './ExportService';
 
 type Identity = { root: string; projectId: string; instanceId: number };
 type Target = Identity & { revision: number };
 type Work = Target & { plan: IdleRenderPlan };
-type Render = (work: Work, signal: AbortSignal, progress: (completed: number, total: number, retained?: number) => void) => Promise<IdleRenderResult>;
+type Render = (work: Work, signal: AbortSignal, progress: IdleProgress) => Promise<IdleRenderResult>;
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
 type ScopeEvidence = {
   shot: Project['shots'][number];
@@ -22,7 +22,7 @@ type ScopeEvidence = {
 };
 type Task = Work & {
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
-  result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number;
+  result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
 };
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
 
@@ -166,13 +166,18 @@ export class IdleRenderService {
       if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
       task.evidence = evidence;
       this.preserveInterruptedPrefix(task);
-      const result = await this.render(work, signal, (completed, total, retained) => {
+      const result = await this.render(work, signal, (completed, total, retained, resume) => {
         if (signal.aborted || this.task !== task) return;
-        if (completed === 0 && task.phase === 'preparing') return;
-        task.phase = 'rendering';
-        task.completedFrames = completed;
+        if (completed === 0 && retained === undefined && task.phase === 'preparing') return;
+        // Refeeding the encoder starts at zero. Keep only the already verified
+        // prefix that still belongs to this attempt and survived cache checks.
+        const carried = resume && task.checkpointIdentity === resume.identity && task.totalFrames === total
+          ? Math.min(task.retainedFrames ?? 0, resume.limit) : 0;
+        task.checkpointIdentity = resume?.identity;
+        task.retainedFrames = retained === undefined ? undefined : Math.max(retained, carried);
+        if (completed > 0) task.phase = 'rendering';
+        task.completedFrames = Math.max(completed, task.retainedFrames ?? 0);
         task.totalFrames = total;
-        task.retainedFrames = retained;
       });
       if (signal.aborted || this.task !== task) return;
       if (result.reason === 'busy') {

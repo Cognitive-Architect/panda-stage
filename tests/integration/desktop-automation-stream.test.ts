@@ -371,6 +371,50 @@ it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundl
   }
 }, 20_000);
 
+it.skipIf(process.platform === 'darwin')('waits for a slow packaged session before starting or choosing an editor', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-slow-'));
+  const dir = path.join(home, 'Panda Stage');
+  await mkdir(dir);
+  vi.stubEnv('APPDATA', home);
+  vi.stubEnv('XDG_CONFIG_HOME', home);
+  const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs');
+  const start = vi.fn(async () => { throw new Error('The existing editor is still active.'); });
+  const sessionId = randomUUID();
+  const result = { ok: true, data: { sessionId, protocol: 1, appVersion: 'slow', editorReady: true } };
+  const server = createServer(socket => {
+    const lines = createInterface({ input: socket });
+    lines.once('line', line => {
+      const { stream } = JSON.parse(line);
+      if (stream) socket.end(JSON.stringify({ id: stream.id, result }) + '\n');
+      else setTimeout(() => { if (!socket.destroyed) socket.end(JSON.stringify(result)); }, 800);
+    });
+  });
+  async function probe() {
+    const input = new PassThrough(), output = new PassThrough();
+    input.end(JSON.stringify({ id: 'info', command: { name: 'session.info' } }) + '\n');
+    await runDesktopAutomationCli(['stream'], output, input, start, async () => ({ close() {} }));
+    return JSON.parse(output.read().toString());
+  }
+  let other: Awaited<ReturnType<typeof openWire>> | undefined;
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing TCP port.');
+    await writeFile(path.join(dir, 'desktop-automation-' + sessionId + '.json'), JSON.stringify({
+      protocol: 1, port: address.port, credential: 'a'.repeat(64),
+    }));
+    expect(await probe()).toMatchObject({ id: 'info', result });
+    other = await openWire(dir, () => { throw new Error('Do not select the fastest editor.'); });
+    expect(await probe()).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' });
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    other?.stop();
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10_000);
+
 it('returns bounded parallel reads by ID without overtaking bind or writes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-parallel-'));
   const projectId = randomUUID(), shotId = randomUUID();

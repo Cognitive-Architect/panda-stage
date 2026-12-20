@@ -1043,11 +1043,24 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     const blocker = at(1), oldest = at(2), next = at(3), replacement = at(4);
     await run('rehearsal', { session, action: blocker });
     const thirdLease = await waiting;
+    // More than a full receipt budget can join and leave the same live take.
+    for (let i = 0; i < 13; i++) {
+      const jobId = randomUUID();
+      expect((await run('rehearsal', { session, action: { ...blocker, jobId } })).data)
+        .toMatchObject({ jobId, status: 'running' });
+      expect((await run('job.cancel', { jobId })).data).toMatchObject({ status: 'cancelled', accepted: true });
+      expect((await run('job.status', { jobId })).data).toMatchObject({ status: 'cancelled' });
+    }
+    expect(thirdLease.aborted).toBe(false);
     for (const request of [oldest, next]) {
       expect((await run('rehearsal', { session, action: request })).data).toMatchObject({ queued: true });
     }
-    expect((await run('rehearsal', { session, action: { ...replacement,
-      continuous: { ...replacement.continuous, replaceQueuedJobId: oldest.jobId } } })).data)
+    const observer = randomUUID();
+    await run('rehearsal', { session, action: { ...oldest, jobId: observer } });
+    const replace = { ...replacement, continuous: { ...replacement.continuous, replaceQueuedJobId: oldest.jobId } };
+    await expect(run('rehearsal', { session, action: replace })).rejects.toThrow(/只能替代/);
+    await run('job.cancel', { jobId: observer });
+    expect((await run('rehearsal', { session, action: replace })).data)
       .toMatchObject({ replacesJobId: oldest.jobId, queued: true });
     expect((await run('job.status', { jobId: oldest.jobId })).data)
       .toMatchObject({ status: 'cancelled', replacedByJobId: replacement.jobId });

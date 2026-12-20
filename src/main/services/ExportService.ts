@@ -247,12 +247,14 @@ export interface IdleRenderResult {
   elapsedMs: number;
 }
 
-type IdleProgress = (completed: number, total: number, retained?: number) => void;
+type IdleResume = { identity: string; limit: number };
+export type IdleProgress = (completed: number, total: number, retained?: number, resume?: IdleResume) => void;
 
 interface ActiveJob {
   idleHints?: IdleShotHints;
   idleProgress?: IdleProgress;
   idleRetainedFrames?: number;
+  idleResume?: IdleResume;
   jobId: string;
   controller: AbortController;
   acceptsCancellation: boolean;
@@ -2455,6 +2457,8 @@ export class ExportService {
     let resumedFrames = 0;
     const retained = schedule?.idleFrameResume ? new Set<number>() : undefined;
     active.idleRetainedFrames = retained ? 0 : undefined;
+    const prior = retained && schedule?.checkpoint?.();
+    active.idleResume = prior ? { identity: prior.attemptIdentity, limit: prior.storedPrefix(totalFrames) } : undefined;
     let previousStill: { key: string; bytes: Uint8Array } | undefined;
     let writeFailure: Error | null = null;
     const timing = schedule?.trace ? {
@@ -2520,6 +2524,7 @@ export class ExportService {
           // A foreground handoff can change the raster environment.
           retained.clear();
           active.idleRetainedFrames = 0;
+          active.idleResume = undefined;
         }
         record.phase = 'rendering';
         frameUpdate();
@@ -2586,6 +2591,11 @@ export class ExportService {
         if (checkpointBytes && !schedule?.rgbaAttemptId && config.width !== undefined && config.height !== undefined) {
           try { assertExportPngSize(checkpointBytes, config.width, config.height); }
           catch { checkpointBytes = undefined; }
+        }
+        if (!checkpointBytes && active.idleResume && frame.frameIndex < active.idleResume.limit) {
+          // A missing or corrupt entry ends the old prefix before redrawing it.
+          active.idleResume.limit = frame.frameIndex;
+          frameUpdate(true);
         }
         if (checkpointBytes) {
           this.throwIfCancelled(active);
@@ -2876,7 +2886,7 @@ export class ExportService {
       const progress = this.activeJob.idleProgress;
       const retained = this.activeJob.idleRetainedFrames;
       if (retained === undefined) progress(record.completedFrames, record.totalFrames);
-      else progress(record.completedFrames, record.totalFrames, retained);
+      else progress(record.completedFrames, record.totalFrames, retained, this.activeJob.idleResume);
       return;
     }
     const update: ExportJobUpdate = {

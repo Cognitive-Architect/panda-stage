@@ -131,6 +131,14 @@ export class ExportFrameCheckpoint {
       ? this.attemptIdentity + '-' + index + '.frame' : undefined;
   }
 
+  /** Bound a previously verified prefix by the files still on disk for this
+   * exact attempt. Presence alone never grants a new frame or bypasses read(). */
+  storedPrefix(limit: number) {
+    let count = 0;
+    while (count < limit && this.files.has(this.attemptIdentity + '-' + count + '.frame')) count++;
+    return count;
+  }
+
   async read(index: number): Promise<Uint8Array | undefined> {
     const name = this.name(index);
     const entry = name ? this.files.get(name) : undefined;

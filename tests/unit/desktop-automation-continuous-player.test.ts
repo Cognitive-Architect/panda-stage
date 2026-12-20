@@ -692,6 +692,12 @@ it('plays the exact reverse and bounce frames at a legal custom speed without at
     expect(frame()).toBe('F27');
     advance(43);
     expect(frame()).toBe('F26');
+    play();
+    advance(120);
+    expect(frame()).toBe('F26');
+    play();
+    advance(43);
+    expect(frame()).toBe('F25');
     advance(300);
     expect(frame()).toBe('F20');
     expect(playLabel()).toBe('播放');
