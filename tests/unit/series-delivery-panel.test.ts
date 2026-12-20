@@ -187,3 +187,70 @@ it('requires a different master confirmation for every saved cut, range and outp
     vi.unstubAllGlobals();
   }
 });
+
+it('retains per-delivery handback receipts and only offers trace for the verified row', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const [{ DEFAULT_EXPORT_OUTPUT_CONFIGURATION }, { QueueReceiptSchema }] = await Promise.all([
+    import('../../src/shared/export-output-profile'), import('../../src/shared/export-queue'),
+  ]);
+  const batchId = crypto.randomUUID();
+  const rows = ['甲集', '乙集'].map((projectName, index) => QueueReceiptSchema.parse({
+    jobId: crypto.randomUUID(), projectName, projectId: crypto.randomUUID(), revision: 0,
+    capturedAt: '2026-12-20T00:00:00.000Z', dirty: false, outputPath: 'D:/' + projectName + '.mp4',
+    state: 'completed', format: 'mp4', attempts: 1,
+    series: { batchId, requestFingerprint: 'a'.repeat(64), projectRoot: 'D:/' + projectName + '.pandastage',
+      sourceUpdatedAt: '2026-12-20T00:00:00.000Z', sourceSignature: 'b'.repeat(64), sequenceName: '正片',
+      presetId: crypto.randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      libraryVersions: [], productionOrder: index, priority: index },
+  }));
+  let masterRechecks = 0;
+  let failRecheck: (() => void) | undefined;
+  const request = vi.fn(async (action: SeriesDeliveryAction) => {
+    if (action.kind === 'status') return { ok: true, value: { items: rows } };
+    if (action.kind !== 'inspect-artifact') throw new Error('Unexpected operation');
+    const row = rows.find(candidate => candidate.jobId === action.jobId)!;
+    const good = row === rows[1];
+    if (good && ++masterRechecks === 2) return await new Promise<{ ok: false; message: string }>(resolve => {
+      failRecheck = () => resolve({ ok: false, message: '交付任务已变化，请重新核对这一份。' });
+    });
+    return SeriesDeliveryResponseSchema.parse({ ok: true, value: { jobId: row.jobId, state: row.state,
+      outputPath: row.outputPath, series: row.series, verification: good ? 'verified' : 'changed-or-unavailable',
+      ...(good && { media: { width: 64, height: 36, fps: 24, durationMs: 250, video: 'h264', audio: 'aac', frames: 6, warnings: [] } }),
+      handback: { savedProject: { status: good ? 'missing' : 'frozen-version' },
+        file: good ? 'original-verified' : 'missing', disposition: good ? 'local-master' : 'rough-cut',
+        audioTrack: good ? 'recorded-present' : 'unknown', listening: 'unverified', unresolvedAnchors: 'not-certified' },
+    } });
+  });
+  vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const btn = (label: string) => [...host.querySelectorAll('button')].filter(item => item.textContent === label);
+  try {
+    await act(async () => root.render(createElement(SeriesDeliveryPanel, {
+      renderTrace: inspection => createElement('span', { 'data-frozen-trace': inspection.jobId }, '回查冻结出镜'),
+    })));
+    await act(async () => btn('查看批次')[0]!.click());
+    await act(async () => btn('核对本集交回')[0]!.click());
+    expect(host.textContent).toContain('影片文件缺失');
+    expect(host.textContent).toContain('保存版与此任务的冻结来源一致');
+    expect(host.querySelector('[data-frozen-trace]')).toBeNull();
+    await act(async () => btn('核对本集交回')[1]!.click());
+    expect(host.querySelectorAll('[aria-label="本机交回检查"]')).toHaveLength(2);
+    expect(host.textContent).toContain('缺少原生工程');
+    expect(host.textContent).toContain('影片文件缺失');
+    expect(host.querySelector('[data-frozen-trace]')?.getAttribute('data-frozen-trace')).toBe(rows[1]!.jobId);
+    await act(async () => btn('核对本集交回')[1]!.click());
+    expect(host.querySelector('[data-frozen-trace]')).toBeNull();
+    expect(host.querySelectorAll('[aria-label="本机交回检查"]')).toHaveLength(1);
+    expect(host.textContent).toContain('影片文件缺失');
+    await act(async () => failRecheck!());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('交付任务已变化');
+    expect(host.querySelector('[data-frozen-trace]')).toBeNull();
+    expect(host.textContent).not.toContain('缺少原生工程');
+    expect(host.textContent).toContain('影片文件缺失');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

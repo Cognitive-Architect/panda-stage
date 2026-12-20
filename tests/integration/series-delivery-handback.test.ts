@@ -1,0 +1,106 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it, vi } from 'vitest';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { readDeliveryIdentity } from '../../src/main/services/ExportPreparationService';
+import { ExportQueue } from '../../src/main/services/ExportQueue';
+import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
+import { resolveMediaToolPaths } from '../../src/main/services/production-resources';
+import type { QueueItem } from '../../src/shared/export-queue';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
+
+const exec = promisify(execFile);
+
+it('keeps real local film and editable project verification separate for each frozen delivery', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-local-handback-'));
+  const projects = new ProjectService();
+  const store = new ExportQueueStore(path.join(directory, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  const exporter = { getJob: () => null, getActiveJobId: () => null, startFormalExport: vi.fn(),
+    startPngSequenceExport: vi.fn(), interruptIdle: async () => undefined, cancelJob: () => false };
+  const queue = new ExportQueue(store, exporter);
+  const require = createRequire(import.meta.url);
+  const paths = resolveMediaToolPaths({ isPackaged: false, resourcesPath: directory,
+    resolvePackageJson: name => require.resolve(`${name}/package.json`) });
+  const tool = new FFmpegAdapter(paths);
+  let liveDirty = false;
+  try {
+    const batchId = randomUUID();
+    const fixtures = await Promise.all((['rough-cut', 'master'] as const).map(async (kind, i) => {
+      const document = await projects.createAt(directory, '第 ' + (i + 1) + ' 集', { name: '同名分集' });
+      const root = await realpath(document.projectRoot);
+      const saved = await projects.save(root, new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 1000 }));
+      const projectFile = path.join(root, 'project.json');
+      const outputPath = path.join(directory, 'Episode ' + i + '.mp4');
+      await exec(paths.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=64x36:r=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=420:sample_rate=48000', '-t', '0.25',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ac', '2', outputPath]);
+      await exec(paths.ffmpegPath, ['-v', 'error', '-xerror', '-i', outputPath, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-']);
+      const probe = await tool.probeVideo(outputPath);
+      expect(probe).toMatchObject({ width: 64, height: 36, frameCount: 6, hasAudio: true, audioChannels: 2 });
+      const now = new Date().toISOString();
+      const row: QueueItem = {
+        jobId: randomUUID(), signature: 'a'.repeat(64), projectId: saved.project.id, projectName: saved.project.name,
+        revision: 0, capturedAt: now, dirty: false, outputPath, format: 'mp4', state: 'completed', attempts: 1,
+        sourceIdentity: (await readDeliveryIdentity(outputPath))!,
+        media: { width: probe.width, height: probe.height, fps: probe.fps, durationMs: probe.durationSeconds * 1000,
+          video: probe.codecName, audio: probe.audioCodecName, frames: probe.frameCount, warnings: [] },
+        series: { batchId, requestFingerprint: 'b'.repeat(64), projectRoot: root, sourceUpdatedAt: saved.project.updatedAt,
+          sourceSignature: createHash('sha256').update(await readFile(projectFile)).digest('hex'), sequenceName: '原镜头顺序',
+          presetId: randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, productionOrder: i, priority: i,
+          libraryVersions: [], approval: kind === 'master' ? { kind, approved: true } : { kind } },
+      };
+      return { root, projectFile, outputPath, row, project: saved.project };
+    }));
+    await store.save({ version: 1, paused: false, resumeOnStartup: false, items: fixtures.map(item => item.row) });
+    await queue.open();
+    const service = new SeriesDeliveryService(projects, queue, () => liveDirty);
+    const inspect = async (row: QueueItem) => SeriesDeliveryResponseSchema.parse({ ok: true,
+      value: await service.command({ kind: 'inspect-artifact', jobId: row.jobId }) });
+    const [draft, master] = fixtures as [typeof fixtures[number], typeof fixtures[number]];
+    expect(await inspect(draft.row)).toMatchObject({ ok: true, value: { verification: 'verified', handback: {
+      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut',
+      file: 'original-verified', audioTrack: 'recorded-present', listening: 'unverified', unresolvedAnchors: 'not-certified',
+    } } });
+    liveDirty = true;
+    expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
+      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
+    } } });
+    const beforeFilm = await readFile(draft.outputPath);
+    await projects.save(draft.root, { ...draft.project, shots: draft.project.shots.map(shot => ({ ...shot, name: '另一端只改这一镜' })) });
+    expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'verified', handback: {
+      savedProject: { status: 'different-version' }, file: 'original-verified',
+    } } });
+    expect(await readFile(draft.outputPath)).toEqual(beforeFilm);
+    await rename(draft.outputPath, draft.outputPath + '.retained');
+    expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'changed-or-unavailable', handback: {
+      savedProject: { status: 'different-version' }, file: 'missing', audioTrack: 'unknown',
+    } } });
+    expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: { file: 'original-verified' } } });
+    await writeFile(draft.outputPath, await readFile(master.outputPath));
+    expect(await inspect(draft.row)).toMatchObject({ value: { verification: 'changed-or-unavailable', handback: { file: 'unverified' } } });
+    await rename(master.projectFile, master.projectFile + '.retained');
+    expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
+      savedProject: { status: 'missing' }, file: 'original-verified', audioTrack: 'recorded-present',
+    } } });
+    await writeFile(master.projectFile, await readFile(draft.projectFile));
+    expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
+      savedProject: { status: 'wrong-project' }, file: 'original-verified',
+    } } });
+    expect(exporter.startFormalExport).not.toHaveBeenCalled();
+  } finally {
+    queue.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
+  }
+}, 15000);

@@ -32,10 +32,24 @@ const Bake = z.strictObject({
   jobId: Id, originalOccurrenceId: Id,
   results: z.array(z.strictObject({ ok: z.literal(true), jobId: Id, data: QueueReceiptSchema })).length(1),
 });
+export const SeriesArtifactHandbackSchema = z.strictObject({
+  savedProject: z.strictObject({
+    status: z.enum(['frozen-version', 'different-version', 'missing', 'unreadable', 'wrong-project', 'changed-during-check']),
+    savedAt: z.string().optional(), editorHasUnsavedChanges: z.boolean().optional(),
+  }),
+  file: z.enum(['original-verified', 'retargeted-verified', 'missing', 'unverified', 'not-completed']),
+  disposition: z.enum(['rough-cut', 'local-master', 'unspecified']),
+  audioTrack: z.enum(['recorded-present', 'recorded-absent', 'unknown']),
+  listening: z.literal('unverified'),
+  unresolvedAnchors: z.literal('not-certified'),
+});
+export type SeriesArtifactHandback = z.infer<typeof SeriesArtifactHandbackSchema>;
+
 export const SeriesArtifactInspectionSchema = z.strictObject({
   jobId: Id, state: QueueReceiptSchema.shape.state, outputPath: z.string(),
   verification: z.enum(['verified', 'not-completed', 'changed-or-unavailable', 'no-media-evidence']),
   series: SeriesDeliveryTagSchema, media: DeliveryMediaSchema.optional(), stemMedia: SeriesAudioFileSchema.optional(),
+  handback: SeriesArtifactHandbackSchema.optional(),
 });
 export type SeriesArtifactInspection = z.infer<typeof SeriesArtifactInspectionSchema>;
 export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [

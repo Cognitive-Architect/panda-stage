@@ -1,6 +1,6 @@
 import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
@@ -21,7 +21,9 @@ const retargetable = (row: SeriesDeliveryResultRow, batchId: string): QueueRecei
   return receipt?.series?.batchId === batchId && ['attention', 'failed', 'paused'].includes(receipt.state) ? receipt : undefined;
 };
 
-export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
+export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
+  roots?: string[]; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+}) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
   const [directory, setDirectory] = useState('');
@@ -37,7 +39,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [landscape, setLandscape] = useState(true);
   const [portrait, setPortrait] = useState(true);
   const [masters, setMasters] = useState<ReadonlySet<string>>(() => new Set());
-  const [inspection, setInspection] = useState<SeriesArtifactInspection>();
+  const [inspections, setInspections] = useState<Record<string, SeriesArtifactInspection>>({});
   const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
   const [nextPath, setNextPath] = useState('');
@@ -51,7 +53,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     retargetAttempt.current = null;
   }
   function replaceResults(rows: SeriesDeliveryResultRow[]) {
-    clearRetarget(); setResults(rows); setInspection(undefined); setPage({ offset: 0, total: 0 });
+    clearRetarget(); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
     setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false);
@@ -104,7 +106,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     const log = attempt && refreshed?.retargets?.find(item => item.operationId === attempt.operationId);
     if (!refreshed || !retargetable(refreshed, batchId) || log?.state === 'applied') clearRetarget();
     else if (log?.state === 'failed') retargetAttempt.current = null;
-    setResults(value.items); setPage({ offset: value.offset, total: value.total }); setInspection(undefined);
+    setResults(value.items); setPage({ offset: value.offset, total: value.total }); setInspections({});
   }
   return <details>
     <summary>跨工程批量交付横版和竖版</summary>
@@ -198,6 +200,10 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     {!!results.length && <ol>{results.map(row => {
       const queue = 'queue' in row ? row.queue : undefined;
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
+      const inspected = receipt && inspections[receipt.jobId];
+      const inspection = receipt && inspected && inspected.outputPath === receipt.outputPath && inspected.state === receipt.state &&
+        inspected.series.sourceSignature === receipt.series?.sourceSignature ? inspected : undefined;
+      const handback = inspection?.handback;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
       const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
@@ -213,11 +219,19 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
         {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
         {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
-        {receipt?.state === 'completed' && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+        {receipt?.series && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+          // Until a new check completes, a previously verified artifact need
+          // not still be there. Clear this row and its locator before I/O.
+          setInspections(previous => {
+            if (!previous[receipt.jobId]) return previous;
+            const remaining = { ...previous };
+            delete remaining[receipt.jobId];
+            return remaining;
+          });
           const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId });
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
-          setInspection(value);
-        })}>核对实际成片</button>}
+          setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
+        })}>核对本集交回</button>}
         {receipt && ['failed', 'attention', 'preparing', 'queued', 'paused', 'running'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
             const value = await run({ kind: 'cancel-item', jobId: receipt.jobId, batchId });
@@ -234,6 +248,22 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
             : inspection.verification === 'not-completed' ? '此项尚未完成。' : '没有足够的实际媒体证据。'}</p>}
+        {handback && <div aria-label="本机交回检查">
+          <p>原生工程：{{
+            'frozen-version': '可重新打开，保存版与此任务的冻结来源一致。',
+            'different-version': '可重新打开，但当前保存版与影片的冻结来源不同；保留历史影片。',
+            'missing': '缺少原生工程或其保存文件；先恢复这集工程，影片结果单独保留。',
+            'unreadable': '原生工程不可读；检查磁盘或恢复备份，再核对这一集。',
+            'wrong-project': '原目录已换成其他工程；请恢复原工程，不按同名文件认领。',
+            'changed-during-check': '核对期间工程已变化；重新读取本集保存版。',
+          }[handback.savedProject.status]}{handback.savedProject.editorHasUnsavedChanges ? ' 此工程还有未保存的编辑。' : ''}</p>
+          {handback.file === 'missing' && <p>影片文件缺失。可从当前保存版确认新目标补交，不覆盖上版。</p>}
+          {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
+          <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
+            : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
+            {' '}待决候选请回原工程核对；这份文件回执不证明候选已解决。</p>
+        </div>}
+        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection)}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
         {'diagnosticCode' in row && row.diagnosticCode && <details>

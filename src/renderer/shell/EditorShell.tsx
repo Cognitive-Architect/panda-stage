@@ -4477,7 +4477,7 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
-        currentProjectId={projectSnapshot?.project.id} openImpact={entry => {
+        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot} openImpact={entry => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
           if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||

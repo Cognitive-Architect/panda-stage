@@ -11,6 +11,7 @@ import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
   type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import type { SeriesArtifactHandback, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import type { ExportQueue } from './ExportQueue';
@@ -194,11 +195,63 @@ export class SeriesDeliveryService {
       : updated('historical-version', 'unknown', 'verify-first', true);
   }
 
-  async command(action: SeriesDeliveryAction) {
-    if (action.kind === 'inspect-artifact') {
-      if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
-      return this.queue.inspectSeriesArtifact(action.jobId);
+  private async checkEditableSource(receipt: ReturnType<typeof QueueReceiptSchema.parse>,
+    series: NonNullable<typeof receipt.series>): Promise<SeriesArtifactHandback['savedProject']> {
+    const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' as const : 'unreadable' as const;
+    try {
+      const root = await realpath(series.projectRoot);
+      if (pathService.comparisonKey(root) !== pathService.comparisonKey(series.projectRoot)) return { status: 'wrong-project' };
+      const file = path.join(root, PROJECT_FILE_NAME);
+      const linked = async () => (await lstat(file)).isFile() &&
+        pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
+      if (!await linked()) return { status: 'unreadable' };
+      const before = digest(await readFile(file));
+      const { project } = await this.projects.openReadOnly(root);
+      if (!await linked() || before !== digest(await readFile(file))) return { status: 'changed-during-check' };
+      if (project.id !== receipt.projectId) return { status: 'wrong-project' };
+      return { status: before === series.sourceSignature ? 'frozen-version' : 'different-version',
+        savedAt: project.updatedAt, ...(this.hasUnsavedChanges && { editorHasUnsavedChanges: this.hasUnsavedChanges(root) }) };
+    } catch (error) {
+      return { status: absent(error) };
     }
+  }
+
+  private async inspectHandback(jobId: string): Promise<SeriesArtifactInspection> {
+    if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
+    const receipt = () => this.queue.command({ kind: 'status', jobId }).then(QueueReceiptSchema.parse);
+    const row = await receipt();
+    const series = row.series;
+    if (!series || row.jobId !== jobId) throw new Error('找不到指定任务的本机交付回执。');
+    const savedProject = await this.checkEditableSource(row, series);
+    const artifact = await this.queue.inspectSeriesArtifact(jobId);
+    if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
+      throw new Error('交付任务已变化，请重新核对这一份。');
+    }
+    const fileMissing = artifact.verification === 'changed-or-unavailable' &&
+      await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
+    const after = await receipt();
+    const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
+      tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
+      tag.sourceSignature === series.sourceSignature && tag.approval?.kind === series.approval?.kind &&
+      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId;
+    if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
+      artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
+      !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
+    const retargeted = after.retargets?.some(change => change.state === 'applied');
+    const handback: SeriesArtifactHandback = {
+      savedProject,
+      file: artifact.verification === 'verified' ? retargeted ? 'retargeted-verified' : 'original-verified'
+        : artifact.verification === 'not-completed' ? 'not-completed' : fileMissing ? 'missing' : 'unverified',
+      disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
+      audioTrack: artifact.verification !== 'verified' ? 'unknown'
+        : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
+      listening: 'unverified', unresolvedAnchors: 'not-certified',
+    };
+    return { ...artifact, handback };
+  }
+
+  async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId);
     if (action.kind === 'retry-item' || action.kind === 'cancel-item') {
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
       if (row.series?.batchId !== action.batchId) throw new Error('没有找到这个批次里的指定交付项。');

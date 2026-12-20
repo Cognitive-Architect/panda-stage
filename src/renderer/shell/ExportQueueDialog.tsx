@@ -163,7 +163,20 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
 }
 
 
-export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openImpact }: { onClose: () => void } & DraftNavigation) {
+function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: string; durationMs: number } & DraftNavigation) {
+  const [position, setPosition] = useState('0');
+  const timeMs = Math.round(Number(position) * 1000);
+  return <div className="export-review-actions">
+    <label>回查成片秒数<input type="number" value={position} min={0} step={0.01}
+      max={Math.max(0, (durationMs - 1) / 1000)} onChange={event => setPosition(event.target.value)} /></label>
+    <ShowFrozenSource key={String(timeMs)} jobId={jobId} timeMs={timeMs} {...navigation}
+      disabled={!position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= durationMs} />
+  </div>;
+}
+
+export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, openDraft, openImpact }: {
+  onClose: () => void; currentProjectRoot?: string;
+} & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState<QueuePage>();
   const [offset, setOffset] = useState(0);
@@ -224,7 +237,14 @@ export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openIm
       <span title={previous.outputPath}>旧版 · {previous.outputPath.split(/[\\/]/u).pop()}</span>
       <IconButton variant="secondary" title="取消选定" aria-label="取消选定" icon={<X size={14} />} onClick={() => setPrevious(undefined)} />
     </div>}
-    <SeriesDeliveryPanel />
+    <SeriesDeliveryPanel renderTrace={inspection => {
+      if (!inspection.media) return null;
+      // Never navigate into a copied project just because it shares a UUID.
+      const sameRoot = !!currentProjectRoot && inspection.series.projectRoot === currentProjectRoot;
+      return <SeriesFrozenSource key={inspection.jobId + ':' + inspection.outputPath} jobId={inspection.jobId}
+        durationMs={inspection.media.durationMs} currentProjectId={sameRoot ? currentProjectId : undefined}
+        openDraft={sameRoot ? openDraft : undefined} openImpact={sameRoot ? openImpact : undefined} />;
+    }} />
     <ol aria-label="导出任务">
       {page?.total === 0 && <li className="export-queue-empty">暂无导出任务</li>}
       {page?.items.slice(start, start + size).map((item, i) => {
