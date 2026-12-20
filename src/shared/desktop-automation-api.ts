@@ -1,3 +1,4 @@
+import { PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
@@ -1251,6 +1252,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('pickup.inspect'), expectedRevision: TimeMsSchema, input: PropPickupContinuitySchema }),
     z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
       reverse: z.literal(true).optional(), preview: z.literal(true).optional() }),

@@ -1,4 +1,5 @@
 import { planEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
+import { inspectPropPickupContinuity } from '../../domain/services/PropPickupContinuityService';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
@@ -1069,6 +1070,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
       if (action.kind === 'inspect') return outcome(current.revision, {
         activeId: project.activeEditorialSequenceId, sequences: action.sequenceId
           ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
