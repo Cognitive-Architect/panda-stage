@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { LocalResourceLibraryDialog } from '../../src/renderer/features/assets/LocalResourceLibraryDialog';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../src/shared/resource-library-api';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -245,6 +246,101 @@ it('scopes an approved old-shot report to the current project instance and mount
     await act(async () => root.unmount());
     host.remove();
     editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('shows only both exact approved local bitmap reads for one selected old-shot part, and drops late bytes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const approved = '10000000-0000-4000-8000-000000000055';
+  const sourcePartId = crypto.randomUUID(), localPartId = crypto.randomUUID();
+  const original = { id: IDS.assetChar, sha256: 'a'.repeat(64) };
+  const replacement = { id: IDS.assetChar2, sha256: 'b'.repeat(64) };
+  const entry = { id: entryId, kind: 'character' as const, name: '邮差', category: '', tags: [], favorite: false,
+    sourceProjectId: IDS.project, definitionId: IDS.character,
+    versions: [{ id: version, publishedAt: '2026-12-16T15:15:00.000Z' },
+      { id: approved, publishedAt: '2026-12-16T15:17:00.000Z', review: 'approved' as const }] };
+  const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library A', libraryToken: token, entries: [entry] };
+    if (request.kind !== 'sync' || !request.impactScope) throw new Error('A comparison cannot apply or select a shared update.');
+    return { status: 'sync-plan', sync: {
+      characterId: IDS.character, entryId, installedVersionId: version, availableVersionId: approved,
+      mode: 'follow', structuralChange: false, changes: [],
+      occurrenceImpact: { scope: request.impactScope, rows: [{ shotId: IDS.shot, shotName: '待试旧镜', layerId: IDS.layerChar,
+        layerName: '旧演员', motionEventCount: 1, parts: [{ sourcePartId, localPartId, name: '袖口', status: 'available',
+          artwork: { originalAssetId: original.id, replacementAssetId: replacement.id } }] }] },
+      ...(request.proposalPartId && { verifiedArtworkProposal: { status: 'verified-read-only', revision: request.scope.baseRevision,
+        shotId: IDS.shot, layerId: IDS.layerChar, sourcePartId, localPartId, original, replacement } }),
+    } };
+  });
+  let delayReplacement = false, failReplacement = false;
+  let finish: (() => void) | undefined;
+  const read = vi.fn<(request: AssetCanvasImageReadRequest) => Promise<AssetCanvasImageReadResponse>>(async request => {
+    const ready: AssetCanvasImageReadResponse = { ok: true, status: 'ready', assetId: request.assetId,
+      mimeType: 'image/png', width: 1, height: 1, byteLength: 1, bytes: new Uint8Array([request.assetId === original.id ? 17 : 34]) };
+    if (request.assetId !== replacement.id) return ready;
+    if (failReplacement) return { ok: false, error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH', assetId: request.assetId,
+      message: 'image changed after the proposal' } };
+    return delayReplacement ? new Promise(resolve => { finish = () => resolve(ready); }) : ready;
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit }, assets: { readCanvasImage: read } });
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockImplementationOnce(() => 'blob:old').mockImplementationOnce(() => 'blob:new');
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+  const base = buildProject();
+  const project = { ...base, characters: base.characters.map(character => ({ ...character,
+    importProvenance: { sourceProjectId: IDS.project, sourceDefinitionId: IDS.character,
+      library: { entryId, versionId: version, mode: 'follow' as const } } })) };
+  const projectRoot = 'D:/original.pandastage';
+  editorProjectStore.open(projectRoot, project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const onSelect = vi.fn();
+  const render = () => root.render(createElement(LocalResourceLibraryDialog, {
+    snapshot: editorProjectStore.getSnapshot()!, onClose: vi.fn(), onSelect,
+  }));
+  const click = async (label: string) => {
+    await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === label)!.click());
+  };
+  const pair = () => document.querySelector('[aria-label="认可版画稿对照"]');
+  try {
+    await act(async () => render());
+    await click('看认可版对旧镜的影响');
+    await click('核对画稿');
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'sync', versionId: approved, libraryToken: token,
+      proposalPartId: sourcePartId, impactScope: { kind: 'instance', shotId: IDS.shot, layerId: IDS.layerChar } }));
+    expect(read.mock.calls.flat()).toEqual([original, replacement].map(({ id: assetId, sha256 }) => ({ projectRoot, assetId, sha256 })));
+    expect(pair()?.textContent).toContain('不代表镜头合成画面；未采纳');
+    const images = [...pair()!.querySelectorAll('img')];
+    expect(images.map(image => [image.alt, image.getAttribute('src')])).toEqual([['旧镜原画', 'blob:old'], ['认可版新画', 'blob:new']]);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(onSelect).not.toHaveBeenCalled();
+    await click('关闭画稿对照');
+    expect(revokeUrl.mock.calls.flat()).toEqual(['blob:old', 'blob:new']);
+
+    failReplacement = true;
+    await click('核对画稿');
+    expect(pair()?.textContent).toContain('无法核对两张原始位图');
+    expect(pair()?.querySelector('img')).toBeNull();
+    expect(createUrl).toHaveBeenCalledTimes(2);
+    failReplacement = false;
+    delayReplacement = true;
+    await click('核对画稿');
+    expect(finish).toBeDefined();
+    await act(async () => {
+      editorProjectStore.open('D:/same-id-copy.pandastage', project);
+      render();
+    });
+    await act(async () => finish!());
+    expect(pair()).toBeNull();
+    expect(createUrl).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    createUrl.mockRestore();
+    revokeUrl.mockRestore();
     vi.unstubAllGlobals();
   }
 });

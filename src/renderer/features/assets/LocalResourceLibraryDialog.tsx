@@ -1,3 +1,4 @@
+import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,6 +12,9 @@ import { Button, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
 
+type SyncPlan = Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync'];
+type OldShotImpact = NonNullable<SyncPlan['occurrenceImpact']>;
+type OldShotImpactRow = OldShotImpact['rows'][number];
 type PurgePlan = Extract<ResourceLibraryNativeResponse, { status: 'purge-plan' }>['plan'];
 type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; name: string; versionNumber: number };
 const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
@@ -67,15 +71,19 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
+  const [syncResult, setSyncResult] = useState<SyncPlan>();
   const [occurrenceReport, setOccurrenceReport] = useState<{
     revision: number; projectRoot: string; instanceId: number; catalog: Catalog;
-    impact: NonNullable<NonNullable<typeof syncResult>['occurrenceImpact']>;
+    impact: OldShotImpact; characterId: string; entryId: string; versionId: string;
   }>();
+  const [artworkComparison, setArtworkComparison] = useState<ApprovedArtworkComparisonScope & { report: NonNullable<typeof occurrenceReport> }>();
+  const startingArtworkComparison = useRef(false);
   const [impactShot, setImpactShot] = useState('');
   const impact = occurrenceReport?.revision === snapshot.revision && occurrenceReport.projectRoot === snapshot.projectRoot &&
     occurrenceReport.instanceId === editorProjectStore.getProjectInstanceId() && occurrenceReport.catalog === catalog
     ? occurrenceReport.impact : undefined;
+  const currentComparison = impact && artworkComparison?.report === occurrenceReport && artworkComparison?.stillCurrent()
+    ? artworkComparison : undefined;
   const [syncSelection, setSyncSelection] = useState<ProjectResourceImportSessionState>();
   const [partChoices, setPartChoices] = useState<Record<string, string>>({});
   const pendingPublication = useRef<{ key: string; id: string } | null>(null);
@@ -141,7 +149,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
 
   async function operate(build: () => ResourceLibraryNativeRequest) {
     const api = window.pandaStage.projectResourceImport.library;
-    if (!api || busy || !isCurrent()) return;
+    if (!api || busy || startingArtworkComparison.current || !isCurrent()) return;
+    setArtworkComparison(undefined);
     setBusy(true);
     setCheckedPurge(undefined);
     setInstallation(undefined);
@@ -184,7 +193,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
             latest?.projectRoot !== request.scope.projectRoot || latest.revision !== request.scope.baseRevision ||
             currentInstance !== request.scope.openInstanceId) return;
           setOccurrenceReport({ revision: latest.revision, projectRoot: latest.projectRoot,
-            instanceId: request.scope.openInstanceId, catalog, impact: response.sync.occurrenceImpact });
+            instanceId: request.scope.openInstanceId, catalog, impact: response.sync.occurrenceImpact,
+            characterId: response.sync.characterId, entryId: response.sync.entryId, versionId: response.sync.availableVersionId });
           setSyncResult(undefined);
           setSyncSelection(undefined);
         } else {
@@ -270,6 +280,42 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         resource: { kind: current.kind, id: current.id }, category: resourceNames[current.kind], requestId };
     });
   };
+
+  async function compareOldShotArtwork(row: OldShotImpactRow, part: OldShotImpactRow['parts'][number]) {
+    const report = impact && occurrenceReport;
+    const api = window.pandaStage.projectResourceImport.library;
+    if (!report || !api || busy || startingArtworkComparison.current || part.status !== 'available' ||
+        !part.artwork || !part.localPartId) return;
+    const stillCurrent = () => isCurrent() && liveCatalog.current === report.catalog &&
+      editorProjectStore.getSnapshot()?.revision === report.revision;
+    if (!stillCurrent()) return;
+    startingArtworkComparison.current = true;
+    setBusy(true);
+    setError('');
+    setArtworkComparison(undefined);
+    try {
+      const response = await api({ kind: 'sync', libraryToken: report.catalog.libraryToken, scope: scope(),
+        characterId: report.characterId, versionId: report.versionId,
+        impactScope: { kind: 'instance', shotId: row.shotId, layerId: row.layerId }, proposalPartId: part.sourcePartId });
+      if (!stillCurrent()) return;
+      if (response.status === 'error') throw new Error(response.message);
+      const proof = response.status === 'sync-plan' && !response.retired &&
+        response.sync.characterId === report.characterId && response.sync.entryId === report.entryId &&
+        response.sync.availableVersionId === report.versionId ? response.sync.verifiedArtworkProposal : undefined;
+      if (!proof || proof.revision !== report.revision || proof.shotId !== row.shotId || proof.layerId !== row.layerId ||
+          proof.sourcePartId !== part.sourcePartId || proof.localPartId !== part.localPartId ||
+          proof.original.id !== part.artwork.originalAssetId || proof.replacement.id !== part.artwork.replacementAssetId) {
+        throw new Error('画稿对应已变化，请重新核对旧镜。');
+      }
+      setArtworkComparison({ report, proof, projectRoot: report.projectRoot, stillCurrent,
+        title: [row.shotName, row.layerName, part.name].join(' · ') });
+    } catch (cause) {
+      if (stillCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法核对画稿。');
+    } finally {
+      startingArtworkComparison.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  }
 
   const changeMode = (characterId: string, entryId: string, versionId: string, mode: ResourceLibraryMode) => {
     if (!isCurrent()) return;
@@ -495,8 +541,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
               {part.name}：{part.artwork ? '可试演 · ' + [part.artwork.originalAssetId, part.artwork.replacementAssetId]
                 .map(id => project.assets.find(asset => asset.id === id)?.name ?? id).join(' → ') +
                 (part.sharedOriginalReferences ? ' · 保留原画的 ' + part.sharedOriginalReferences + ' 个引用' : '') : part.reason}
+              {part.status === 'available' && part.artwork && part.localPartId && <Button
+                variant="secondary" disabled={busy} onClick={() => void compareOldShotArtwork(row, part)}>核对画稿</Button>}
             </li>)}</ul>}
           </li>)}</ul>
+          {currentComparison && <ApprovedArtworkComparison scope={currentComparison} onClose={() => setArtworkComparison(undefined)} />}
         </section>}
         {syncResult && <section aria-label="资源版本差异">
           <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')

@@ -79,6 +79,10 @@ export function registerProjectResourceImportIpcHandlers(
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
         const result = await runLibraryOperation(libraryAccess, chosen.directory, request, 'scope' in request ? request.scope : undefined);
+        if (request.kind === 'sync' && request.proposalPartId &&
+            (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)) {
+          throw new Error('资源库窗口已变化，请重新核对画稿。');
+        }
         if ('museFrame' in result && result.museFrame) {
           if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
             throw new Error('资源库窗口已变化，请重新选取目录。');
