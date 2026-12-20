@@ -1,3 +1,4 @@
+import { resolveRecordingSourceRange } from '../audio-contract';
 import {
   DIALOGUE_SPEAKER_NARRATOR,
   ProjectSchema,
@@ -841,22 +842,16 @@ export function matchDialogueAudioRows(
         const assetDurationMs = audioAsset.durationMs!;
         const start = request.sourceStartMs ?? defaultSourceStartMs;
         const requestedEnd = request.sourceEndMs ?? defaultSourceEndMs ?? assetDurationMs;
-        const trimTail = request.allowOneMsSourceTailTrim === true && request.sourceEndMs === assetDurationMs + 1;
-        const end = trimTail ? assetDurationMs : requestedEnd;
-        if (
-          !Number.isSafeInteger(start) ||
-          !Number.isSafeInteger(end) ||
-          start < 0 ||
-          end <= start ||
-          end > assetDurationMs
-        ) {
+        const range = resolveRecordingSourceRange(start, requestedEnd, assetDurationMs,
+          request.allowOneMsSourceTailTrim === true && request.sourceEndMs !== undefined);
+        if (!range) {
           issue = 'SOURCE_RANGE_INVALID';
-          issueMessage = `源区间 ${start}–${end}ms 超出音频真实时长 ${formatAudioDurationMs(assetDurationMs)}。`;
+          issueMessage = `源区间 ${start}–${requestedEnd}ms 超出音频真实时长 ${formatAudioDurationMs(assetDurationMs)}。`;
         } else {
-          sourceStartMs = start;
-          sourceEndMs = end;
-          durationMs = end - start;
-          if (trimTail) sourceTailTrimmedMs = 1;
+          sourceStartMs = range.startMs;
+          sourceEndMs = range.endMs;
+          durationMs = range.endMs - range.startMs;
+          sourceTailTrimmedMs = range.sourceTailTrimmedMs;
         }
       }
     }

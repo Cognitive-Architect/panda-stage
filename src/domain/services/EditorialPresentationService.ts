@@ -1,3 +1,4 @@
+import { recordingTailTrimNotice, resolveRecordingSourceRange } from '../audio-contract';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { EditorialPresentationSchema, EditorialSubtitleSchema, type EditorialPresentation, type EditorialSubtitle } from '../models/editorialPresentation';
@@ -19,7 +20,8 @@ const parseStamp = (text: string) => {
 const formatStamp = (time: number) => [Math.floor(time / 3_600_000), Math.floor(time / 60_000) % 60, Math.floor(time / 1000) % 60]
   .map(value => String(value).padStart(2, '0')).join(':') + ',' + String(time % 1000).padStart(3, '0');
 
-export function inspectSrt(input: string, durationMs: number, styleId?: string) {
+export function inspectSrt(input: string, durationMs: number, styleId?: string,
+  { allowOneMsRecordingTailTrim = false } = {}) {
   if (input.length > 2_000_000) throw new Error('字幕文件过大，单次最多处理 2 MB 文本。');
   const issues: { block: number; message: string }[] = [];
   const cues: EditorialSubtitle[] = [];
@@ -31,16 +33,22 @@ export function inspectSrt(input: string, durationMs: number, styleId?: string) 
     const [head, ...rest] = lines;
     const [left, right] = head?.split(/\s*-->\s*/u) ?? [];
     const startMs = left && parseStamp(left);
-    const endMs = right && parseStamp(right.split(/\s+/u)[0] ?? '');
+    const requestedEndMs = right && parseStamp(right.split(/\s+/u)[0] ?? '');
+    const range = typeof startMs === 'number' && typeof requestedEndMs === 'number'
+      ? resolveRecordingSourceRange(startMs, requestedEndMs, durationMs, allowOneMsRecordingTailTrim) : undefined;
     const text = rest.join('\n').trim();
-    if (typeof startMs !== 'number' || typeof endMs !== 'number' || endMs <= startMs || endMs > durationMs || !text || text.length > 6000) {
+    if (!range || !text || text.length > 6000) {
       if (section) issues.push({ block: index + 1, message: '字幕文字或时间无效，或超出所选作品。' });
       return;
     }
     if (right?.trim().includes(' ') || /<\/?[bui]|<font/iu.test(text))
       issues.push({ block: index + 1, message: 'SRT 的内联样式或位置不能与作品样式无损交换，按纯文本导入。' });
     const plain = text.replace(/<\/?(?:b|u|i|s|font)(?:\s+[^>]+)?>/giu, '').trim();
-    if (plain) cues.push(EditorialSubtitleSchema.parse({ id: crypto.randomUUID(), text: plain, startMs, endMs, styleId }));
+    if (plain) {
+      if (range.sourceTailTrimmedMs) issues.push({ block: index + 1, message: recordingTailTrimNotice });
+      cues.push(EditorialSubtitleSchema.parse({ id: crypto.randomUUID(), text: plain,
+        startMs: range.startMs, endMs: range.endMs, styleId }));
+    }
   });
   return { cues: cues.sort((a, b) => a.startMs - b.startMs), issues };
 }

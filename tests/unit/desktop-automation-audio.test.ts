@@ -2,6 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import { DialogueService, evaluateShotAtTime, LayerService, ProjectSchema, projectShotDialogueVisual, ShotService, type Project } from '../../src/domain';
 import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMix';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
+import { inspectSrt } from '../../src/domain/services/EditorialPresentationService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -761,6 +762,39 @@ it('reviews supplied transcript bounds without guessing or overwriting confirmed
   expect(read({ ...request, recordingEpisodeStartMs: 0, timing: { kind: 'manual' } })).toMatchObject({ ok: false });
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('aligns an exact one-ms recording tail in both supplied formats without relaxing subtitle import', () => {
+  const scenes = new ShotService();
+  const project = scenes.create(scenes.setDuration(fixture(), IDS.shot, 9125), { name: '校对场', durationMs: 3000 });
+  const command = open(project, project.shots.at(-1)!.id);
+  const before = editorProjectStore.getSnapshot();
+  const text = '1\n00:00:00,100 --> 00:00:00,120\n前镜\n\n2\n00:00:01,700 --> 00:00:02,001\n有效尾音\n\n3\n00:00:01,100 --> 00:00:02,002\n超出录音\n\n4\n00:00:02,000 --> 00:00:02,001\n空尾音';
+  const lines = ['有效尾音', '超出录音', '空尾音'].map((line, index) => ({ ordinal: index + 1, text: line }));
+  for (const timing of [{ kind: 'srt', text }, { kind: 'time-table', cues: [
+    { text: '前镜', startMs: 100, endMs: 120 },
+    { text: '有效尾音', startMs: 1700, endMs: 2001 },
+    { text: '超出录音', startMs: 1100, endMs: 2002 },
+    { text: '空尾音', startMs: 2000, endMs: 2001 },
+  ] }]) {
+    expect(command({ name: 'dialogue.alignment.inspect', recordingAssetId: assetId, recordingEpisodeStartMs: 9000,
+      timing, lines })).toMatchObject({ ok: true, data: {
+      recognized: false, issues: [{ block: 2, message: expect.stringContaining('1 ms') }, { block: 3 }, { block: 4 }],
+      rows: [
+        { status: 'exact-text-needs-listening', candidates: [
+          { sourceStartMs: 1700, sourceEndMs: 2000, episodeRange: { startMs: 10700, endMs: 11000 } },
+        ] },
+        { status: 'missing', candidates: [] }, { status: 'missing', candidates: [] },
+      ],
+    } });
+  }
+  expect(inspectSrt(text, 2000).cues.map(cue => cue.text)).toEqual(['前镜']);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(command({ name: 'dialogue.schedule.plan', startMs: 9125, rows: [
+    { ordinal: 1, text: '有效尾音', speakerType: 'narrator', speakerName: '旁白', manualAudioAssetId: assetId,
+      sourceStartMs: 1700, sourceEndMs: 2001, episodeRange: { startMs: 10700, endMs: 11001 } },
+  ] })).toMatchObject({ ok: true, data: { canApply: true, matches: [{ sourceEndMs: 2000, sourceTailTrimmedMs: 1 }] } });
 });
 
 it('compares a sourced take by exact dialogue identity without changing protected, repeated or omitted lines', async () => {

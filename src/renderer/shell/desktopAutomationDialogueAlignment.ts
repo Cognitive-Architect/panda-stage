@@ -1,4 +1,5 @@
 import type { Project } from '../../domain';
+import { recordingTailTrimNotice, resolveRecordingSourceRange } from '../../domain/audio-contract';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { isAudioAssetReady } from '../../domain/services/AutoSubtitleAudioService';
 import { inspectSrt } from '../../domain/services/EditorialPresentationService';
@@ -29,17 +30,20 @@ export function inspectDialogueAlignment(project: Project, command: Alignment) {
   const { asset, durationMs, startMs, endMs } = locateDialogueRecording(project, command);
   if (new Set(lines.map(line => line.ordinal)).size !== lines.length) throw new Error('剧本行序号重复。');
 
-  const srt = timing.kind === 'srt' ? inspectSrt(timing.text, durationMs) : undefined;
-  const raw = timing.kind === 'time-table' ? timing.cues : srt?.cues ?? [];
-  if (raw.length > 300) throw new Error('当前检查最多处理 300 条时间标记。');
+  const srt = timing.kind === 'srt'
+    ? inspectSrt(timing.text, durationMs, undefined, { allowOneMsRecordingTailTrim: true }) : undefined;
   const issues = [...srt?.issues ?? []];
-  const cues = raw.flatMap((cue, index) => {
-    if (cue.endMs <= cue.startMs || cue.endMs > durationMs) {
+  const raw = timing.kind === 'time-table' ? timing.cues.flatMap((cue, index) => {
+    const range = resolveRecordingSourceRange(cue.startMs, cue.endMs, durationMs, true);
+    if (!range) {
       issues.push({ block: index + 1, message: '时间标记超出录音，请手工校正。' });
       return [];
     }
-    return [{ ...cue, key: key(cue.text) }];
-  }).sort((a, b) => a.startMs - b.startMs)
+    if (range.sourceTailTrimmedMs) issues.push({ block: index + 1, message: recordingTailTrimNotice });
+    return [{ ...cue, endMs: range.endMs }];
+  }) : srt?.cues ?? [];
+  if (raw.length > 300) throw new Error('当前检查最多处理 300 条时间标记。');
+  const cues = raw.map(cue => ({ ...cue, key: key(cue.text) })).sort((a, b) => a.startMs - b.startMs)
     .map((cue, index) => ({ ...cue, chronologicalCandidateIndex: index + 1 }));
   const keyed = lines.map(line => ({ line, key: key(line.text) }));
   return {
