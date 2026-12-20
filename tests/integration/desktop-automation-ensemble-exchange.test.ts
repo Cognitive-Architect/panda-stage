@@ -9,6 +9,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { ensembleExchangeFixture } from '../helpers/ensembleExchangeFixture';
+import { buildProject, IDS } from '../unit/domain/testProject';
 
 it('retains an approved reusable exchange, previews late release, applies one history entry and reopens one native cue', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-exchange-'));
@@ -52,5 +53,86 @@ it('retains an approved reusable exchange, previews late release, applies one hi
   } finally {
     editor.clear();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('returns the same partial extraction receipt from native plan/save and reopens an independently editable tail', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-extract-pages-'));
+  const root = path.join(folder, 'extraction.pandastage');
+  try {
+    const files = new ProjectService();
+    const created = await files.create(root, { name: '独立配方分页' });
+    const source = buildProject();
+    const shot = source.shots[0]!;
+    const actor = shot.layers.find(layer => layer.id === IDS.layerChar)!;
+    const otherId = randomUUID();
+    const shotBody = { ...shot, durationMs: 7000, layers: [...shot.layers, { ...actor, id: otherId, name: '另一个出镜', zIndex: actor.zIndex + 1 }],
+      timelineEvents: Array.from({ length: 50 }, (_, i) => ({
+        id: randomUUID(), layerId: i % 2 ? actor.id : otherId, type: 'expression' as const,
+        expressionId: IDS.expressionAngry, startMs: i * 100, endMs: i * 100 + 42,
+      })),
+      camera: { mode: 'manual' as const, keys: [{ timeMs: 6250, centerX: 520, centerY: 300, zoom: 1.6,
+        rotationDeg: 0, interpolationToNext: 'linear' as const }] },
+    };
+    await files.save(root, { ...source, id: created.project.id, shots: [shotBody] });
+    editor.open(root, (await files.openReadOnly(root)).project);
+    const sessionId = randomUUID();
+    const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 10_000, sessionId,
+      command: { ...command, session: { sessionId, projectId: created.project.id, instanceId: editor.getProjectInstanceId() },
+        expectedRevision: editor.getSnapshot()!.revision },
+    }), () => false);
+    const plan = (selection: object) => {
+      const receipt = run({ name: 'recipe.ensemble.extract.plan', ...selection });
+      if (!receipt.ok) throw new Error(receipt.message);
+      return receipt.data;
+    };
+    const save = (selection: object) => {
+      const result = run({ name: 'recipe.ensemble.extract.apply', ...selection });
+      if (!result.ok) throw new Error(result.message);
+      return result.data;
+    };
+    const input = { shotId: shot.id, title: '表情节奏', layerIds: [actor.id, otherId], startMs: 0, endMs: 7000, kinds: ['expression'] };
+    let before = editor.getSnapshot()!;
+    const first = plan(input);
+    expect(first.receipt).toMatchObject({ totalSteps: 50, remaining: { steps: 2, fromMs: 4800 },
+      omissions: [{ kind: 'camera-key', objectId: shot.id, fromMs: 6250 }] });
+    expect(editor.getSnapshot()).toBe(before);
+    const firstReceipt = first.receipt as { sourceHash: string; remaining: { continuation: { sourceHash: string; offset: number } } };
+    expect(save({ ...input, expectedSourceHash: firstReceipt.sourceHash }).receipt).toEqual(first.receipt);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const tail = { ...input, title: '末次反应', continuation: firstReceipt.remaining.continuation };
+    const nativeBefore = editor.getSnapshot()!.project;
+    editor.updateProject({ ...nativeBefore, characters: nativeBefore.characters.map(character =>
+      character.id === IDS.character && character.mode === 'single-image' ? { ...character, expressions: character.expressions.map(expression =>
+        expression.id === IDS.expressionAngry ? { ...expression, assetId: IDS.assetChar } : expression) } : character) },
+    '修改原表情图片但保留同名同ID');
+    const changed = editor.getSnapshot();
+    const beforeRejectedApply = editor.history.getSnapshot().undoCount;
+    expect(editor.getSnapshot()?.project.shots).toEqual(nativeBefore.shots);
+    expect(run({ name: 'recipe.ensemble.extract.apply', ...tail })).toMatchObject({ ok: false,
+      message: expect.stringContaining('来源或提取条件已变化') });
+    expect(editor.getSnapshot()).toBe(changed);
+    expect(editor.history.getSnapshot().undoCount).toBe(beforeRejectedApply);
+    expect(editor.undo()).toBe(true);
+    before = editor.getSnapshot()!;
+    const remaining = plan(tail);
+    expect(remaining.receipt).toMatchObject({ pageStartMs: 4800, remaining: null,
+      provenance: [{ ordinal: 48, source: { objectId: shotBody.timelineEvents[48]!.id } },
+        { ordinal: 49, source: { objectId: shotBody.timelineEvents[49]!.id } }],
+    });
+    expect(editor.getSnapshot()).toBe(before);
+    const second = save(tail);
+    expect(second.receipt).toEqual(remaining.receipt);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    await files.save(root, editor.getSnapshot()!.project);
+    editor.clear();
+    const reopened = (await files.openReadOnly(root)).project;
+    expect(reopened.shots).toEqual(before.project.shots);
+    expect(reopened.actionRecipes?.find(recipe => recipe.id === second.recipeId)?.ensemble?.steps
+      .map(step => [step.kind, step.offsetMs])).toEqual([['expression', 0], ['expression', 100]]);
+  } finally {
+    editor.clear();
+    await rm(folder, { recursive: true, force: true });
   }
 });

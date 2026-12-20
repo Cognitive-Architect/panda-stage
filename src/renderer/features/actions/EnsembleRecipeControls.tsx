@@ -1,7 +1,7 @@
 import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
 import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
 import { EnsembleReferenceEvidence, EnsembleReferencePanel, prepareEnsembleReferenceDraft, type EnsembleReferenceDraft } from './EnsembleReferencePanel';
-import { extractEnsembleRecipe, planEnsembleExtraction } from '../../../domain/actions/extract-ensemble-recipe';
+import { EnsembleExtractionKinds, extractEnsembleRecipe, planEnsembleExtraction, type ExtractEnsembleInput } from '../../../domain/actions/extract-ensemble-recipe';
 import { useState } from 'react';
 import { actionRecipeBindingOptions, saveActionRecipe } from '../../../domain/actions/action-recipe';
 import { applyEnsembleRecipe } from '../../../domain/actions/ensemble-recipe';
@@ -33,19 +33,29 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
   const [reference, setReference] = useState<EnsembleReferenceDraft>();
   const capturedRoot = editorProjectStore.getEditingSnapshot()?.projectRoot;
   const [sounds, setSounds] = useState<string[]>([]);
+  const [selectParts, setSelectParts] = useState(false);
+  const [kinds, setKinds] = useState<NonNullable<ExtractEnsembleInput['kinds']>>([]);
+  const [continuation, setContinuation] = useState<ExtractEnsembleInput['continuation']>();
   const [name, setName] = useState('可复用多人表演');
   const [start, setStart] = useState(Math.min(shot.durationMs - 1, Math.max(0, Math.round(currentTimeMs))));
   const [end, setEnd] = useState(shot.durationMs);
   const [report, setReport] = useState<ReturnType<typeof planEnsembleExtraction>>();
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
-  const action = (save: boolean) => {
+  function clearPlan() { setReport(undefined); setContinuation(undefined); setStatus(''); }
+  const action = (save: boolean, next = continuation) => {
     try {
       const live = editorProjectStore.getEditingSnapshot();
       if (!live || live.project !== project) throw new Error('此工程已变更，请重新预览。');
       const input = { shotId: shot.id, name, layerIds: picked, audioClipIds: sounds, startMs: start, endMs: end,
+        ...(selectParts ? { kinds } : {}), ...(next ? { continuation: next } : {}),
+        ...(save && report ? { expectedSourceHash: report.receipt.sourceHash } : {}),
         ...(reference ? { reference: prepareEnsembleReferenceDraft(project, picked, reference) } : {}) };
-      if (!save) setReport(planEnsembleExtraction(project, input));
+      if (!save) {
+        setReport(planEnsembleExtraction(project, input));
+        setContinuation(next);
+        setStatus('');
+      }
       else {
         const change = editorProjectStore.editProjectWithResult(current => {
           const { project: next, ...result } = extractEnsembleRecipe(current, input);
@@ -61,24 +71,32 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
   return <details>
     <summary>从现有多人表演提取</summary>
     <form className="animation-curve-fields" onSubmit={event => { event.preventDefault(); action(false); }}>
-      <label>提取名称<input value={name} onChange={event => { setName(event.target.value); setReport(undefined); }} /></label>
+      <label>提取名称<input value={name} onChange={event => { setName(event.target.value); clearPlan(); }} /></label>
       <label>起点 ms<input type="number" min={0} max={shot.durationMs} value={start}
-        onChange={event => { setStart(Number(event.target.value)); setReport(undefined); }} /></label>
+        onChange={event => { setStart(Number(event.target.value)); clearPlan(); }} /></label>
       <label>终点 ms<input type="number" min={0} max={shot.durationMs} value={end}
-        onChange={event => { setEnd(Number(event.target.value)); setReport(undefined); }} /></label>
+        onChange={event => { setEnd(Number(event.target.value)); clearPlan(); }} /></label>
       {shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && layer.source.kind !== 'control').map(layer => <label key={layer.id}>
         <input type="checkbox" checked={picked.includes(layer.id)} onChange={event => {
-          setPicked(event.target.checked ? [...picked, layer.id] : picked.filter(id => id !== layer.id)); setReport(undefined);
+          setPicked(event.target.checked ? [...picked, layer.id] : picked.filter(id => id !== layer.id)); clearPlan();
         }} />{layer.name}</label>)}
-      {shot.audioClips.filter(clip => clip.role !== 'dialogue').map(clip => <label key={clip.id}>
+      {shot.audioClips.filter(clip => clip.role !== 'dialogue' || selectParts && kinds.includes('dialogue') && kinds.includes('sound')).map(clip => <label key={clip.id}>
         <input type="checkbox" checked={sounds.includes(clip.id)} onChange={event => {
-          setSounds(event.target.checked ? [...sounds, clip.id] : sounds.filter(id => id !== clip.id)); setReport(undefined);
-        }} />声音：{clip.name}</label>)}
+          setSounds(event.target.checked ? [...sounds, clip.id] : sounds.filter(id => id !== clip.id)); clearPlan();
+        }} />{clip.role === 'dialogue' ? '对白录音（仅支持完整对齐的原音量）' : '声音'}：{clip.name}</label>)}
       {capturedRoot && <EnsembleReferencePanel project={project} projectRoot={capturedRoot} shot={shot} picked={picked}
-        draft={reference} setDraft={draft => { setReference(draft); setReport(undefined); }} />}
-      <Button type="submit" disabled={picked.length < 2 || !name.trim()}>预览提取</Button>
+        draft={reference} setDraft={draft => { setReference(draft); clearPlan(); }} />}
+      <label><input type="checkbox" checked={selectParts} onChange={event => {
+        setSelectParts(event.target.checked); clearPlan();
+      }}/>只选可搬用的步骤类型</label>
+      {selectParts && EnsembleExtractionKinds.map(kind => <label key={kind}>
+        <input type="checkbox" checked={kinds.includes(kind)} onChange={event => {
+          setKinds(event.target.checked ? [...kinds, kind] : kinds.filter(item => item !== kind)); clearPlan();
+        }}/>{{ action: '角色动作', expression: '表情', preset: '位移与内建动作', mouth: '口型',
+          dialogue: '对白文字', sound: '选中的声音', effect: '特效', prop: '道具交接' }[kind]}</label>)}
+      <Button type="submit" disabled={picked.length < 2 || !name.trim() || selectParts && !kinds.length}>预览提取</Button>
       {report && <>
-        <Button variant="secondary" type="button" onClick={() => { setReport(undefined); setStatus(''); }}>取消预览</Button>
+        <Button variant="secondary" type="button" onClick={clearPlan}>取消预览</Button>
         <Button type="button" onClick={() => action(true)}>保存为可发布配方</Button>
       </>}
     </form>
@@ -90,6 +108,14 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
       {report.ensemble.reference && <small>原帧 {report.ensemble.reference.source.firstFrame + 1}–{report.ensemble.reference.source.lastFrame + 1}
         {report.ensemble.reference.handoffFrames.length > 0 && ` · 交接 ${report.ensemble.reference.handoffFrames.map(frame => frame + 1).join('、')}`}</small>}
       {report.dependencies.length > 0 && <small>素材依赖：{report.dependencies.map(asset => asset.name ?? asset.assetId).join('、')}</small>}
+      <p>本批从原片 {report.receipt.pageStartMs} ms 起保存 {report.receipt.provenance.length} 步（每批最多 {report.receipt.stepLimit} 步）。</p>
+      {report.receipt.remaining && <p>尚余 {report.receipt.remaining.steps} 步，原片 {report.receipt.remaining.fromMs}–{report.receipt.remaining.toMs} ms。
+        <Button variant="secondary" type="button" onClick={() => action(false, report.receipt.remaining?.continuation)}>预览下一批</Button></p>}
+      {report.receipt.omittedCount > 0 && <details><summary>不能原样搬用的对象（{report.receipt.omittedCount}）</summary>
+        <ul>{report.receipt.omissions.map(row => <li key={JSON.stringify(row)}>{row.kind} · {row.objectId} · {row.fromMs}–{row.toMs} ms · {
+          { 'missing-source': '缺来源', 'unportable-key': '独立机位不是可搬用预设', 'unportable-event': '此原生事件不支持转换',
+            'slot-limit': '超出角色/道具槽', 'cue-limit': '超出同步提取范围', 'needs-target-source': '需在目标重新选动作区间', 'muted-source': '原音轨静音，未带走', 'unportable-dialogue-audio': '录音与句子范围或音量不兼容，只保留文字' }[row.reason]
+        }</li>)}</ul></details>}
       {report.warnings.map(warning => <p key={warning}>{warning}</p>)}
     </>}
     {status && <p role="status">{status}</p>}
