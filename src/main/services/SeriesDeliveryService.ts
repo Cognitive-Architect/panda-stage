@@ -252,6 +252,9 @@ export class SeriesDeliveryService {
 
   async command(action: SeriesDeliveryAction) {
     if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId);
+    if (action.kind === 'urgent-item') return QueueReceiptSchema.parse(await this.queue.command({
+      kind: 'series-urgency', jobId: action.jobId, batchId: action.batchId, urgent: action.urgent,
+    }));
     if (action.kind === 'retry-item' || action.kind === 'cancel-item') {
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
       if (row.series?.batchId !== action.batchId) throw new Error('没有找到这个批次里的指定交付项。');

@@ -232,6 +232,15 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
           setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
         })}>核对本集交回</button>}
+        {receipt?.seriesUrgentNext && <span> · 下一个同批安全机会优先</span>}
+        {receipt?.series && receipt.state === 'queued' && receipt.snapshotId &&
+          <button type="button" disabled={busy} onClick={() => void operate(async () => {
+            const urgent = !receipt.seriesUrgentNext;
+            const value = await run({ kind: 'urgent-item', jobId: receipt.jobId, batchId, urgent });
+            if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到加急回执。');
+            setResults(previous => previous.map(item => item.jobId === value.jobId ? value
+              : urgent && 'seriesUrgentNext' in item ? { ...item, seriesUrgentNext: undefined } : item));
+          })}>{receipt.seriesUrgentNext ? '取消加急' : '优先此交付项'}</button>}
         {receipt && ['failed', 'attention', 'preparing', 'queued', 'paused', 'running'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
             const value = await run({ kind: 'cancel-item', jobId: receipt.jobId, batchId });

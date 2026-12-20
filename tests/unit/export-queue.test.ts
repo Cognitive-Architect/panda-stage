@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
+import { SeriesDeliveryActionSchema } from '../../src/shared/series-delivery-api';
 import type { FrozenExportInput, TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { ExportJobRecord, FullProbeExportResult } from '../../src/main/services/ExportService';
 import { QueueIndexSchema, QueuePageSchema, QueueReceiptSchema, type QueueIndex, type QueueSubmission } from '../../src/shared/export-queue';
@@ -16,14 +20,17 @@ function queueHarness() {
   const snapshot = { project: { id: randomUUID(), name: '月宫快递' }, revision: 3, openInstanceId: 4, dirty: true } as TrackedProjectSnapshot;
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
+  const preparation = new Map<string, Promise<void>>();
   const store = {
     batchReader: () => ({ read: vi.fn(), getByteLength: vi.fn() }),
     retain: vi.fn(async () => undefined),
     load: async () => QueueIndexSchema.parse(disk),
     save: async (index: QueueIndex) => { disk = QueueIndexSchema.parse(index); },
     freeze: vi.fn(async (_root: string, _snapshot: TrackedProjectSnapshot, request: QueueSubmission) => {
-      const candidate = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
+      await preparation.get(request.jobId);
+      const stub = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
         capturedAt: new Date().toISOString() } as FrozenExportInput['candidate'];
+      const candidate = { ...stub, mediaManifest: [] };
       inputs.set(request.jobId, { candidate, media: [] });
       return candidate;
     }),
@@ -54,6 +61,11 @@ function queueHarness() {
   let queue = make();
   return { store, started, errors, snapshot, setStats: (value: ExportJobRecord['exportStats']) => { stats = value; }, setBusy: (value: boolean) => { busy = value; },
     finishing: () => { canCancel = false; }, finish: () => process!.done(),
+    holdPreparation: (id: string) => {
+      let finish!: () => void;
+      preparation.set(id, new Promise(resolve => { finish = resolve; }));
+      return () => { preparation.delete(id); finish(); };
+    },
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
     action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
@@ -189,4 +201,87 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
     elapsedMs: 812, publishedMs: 810, intervals: { muxMs: 155 },
   } });
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
+});
+
+function seriesOrder(batchId: string, priority: number): QueueSubmission {
+  const job = order();
+  return { ...job, series: {
+    batchId, requestFingerprint: 'f'.repeat(64), projectRoot: 'D:/episodes/source.pandastage',
+    sourceUpdatedAt: new Date(0).toISOString(), sourceSignature: 'a'.repeat(64),
+    sequenceName: '正片', presetId: job.jobId, presetName: '交付',
+    productionOrder: priority + 1, priority, output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, libraryVersions: [],
+  } };
+}
+
+it('honors one frozen urgent item at the next same-batch slot without interrupting or reordering the other jobs', async () => {
+  const q = queueHarness();
+  const batchId = randomUUID();
+  const active = order(), other = order(), late = order();
+  const waiting = seriesOrder(batchId, 0), normal = seriesOrder(batchId, 1), urgent = seriesOrder(batchId, 2);
+  const completePreparation = q.holdPreparation(waiting.jobId);
+  for (const job of [active, other, waiting, normal, late, urgent]) await q.submit(job);
+  await tick();
+  expect(q.started).toEqual([active.jobId]);
+  q.finishing(); // This job cannot currently accept a cancel.
+  const service = new SeriesDeliveryService(new ProjectService(), {
+    command: q.action, submitMany: vi.fn(), retarget: vi.fn(),
+  });
+  const urgency = (jobId: string, urgent: boolean, id: string = batchId) =>
+    service.command(SeriesDeliveryActionSchema.parse({ kind: 'urgent-item', jobId, batchId: id, urgent }));
+  await expect(urgency(waiting.jobId, true)).rejects.toThrow('NOT_WAITING');
+  await expect(urgency(urgent.jobId, true, randomUUID())).rejects.toThrow('SERIES_BATCH_MISMATCH');
+  expect(await urgency(normal.jobId, true)).toMatchObject({ seriesUrgentNext: true });
+  expect(await urgency(urgent.jobId, true)).toMatchObject({ seriesUrgentNext: true });
+  expect(await q.action({ kind: 'status', jobId: normal.jobId })).not.toHaveProperty('seriesUrgentNext');
+  const stillOriginal = [active, other, waiting, normal, late, urgent].map(job => job.jobId);
+  expect((await q.page()).items.map(row => row.jobId)).toEqual(stillOriginal);
+  expect(q.started).toEqual([active.jobId]);
+  q.finish(); await tick();
+  expect(q.started).toEqual([active.jobId, other.jobId]);
+  q.finish(); await tick();
+  expect(q.started).toEqual([active.jobId, other.jobId, urgent.jobId]);
+  q.finish(); await tick();
+  expect(q.started).toEqual([active.jobId, other.jobId, urgent.jobId]); // only the explicit urgent item bypassed preparation
+  expect(await q.action({ kind: 'status', jobId: urgent.jobId })).not.toHaveProperty('seriesUrgentNext');
+  completePreparation(); await tick();
+  for (const job of [waiting, normal, late]) {
+    expect(q.started.at(-1)).toBe(job.jobId);
+    q.finish(); await tick();
+  }
+  expect(q.started).toEqual([active, other, urgent, waiting, normal, late].map(job => job.jobId));
+  expect((await q.page()).counts).toEqual({ completed: 6 });
+});
+
+it('keeps a pending urgent reservation across restart behind the ordinary resume policy, and clears it on item pause or cancel', async () => {
+  const q = queueHarness(), batchId = randomUUID();
+  const normal = seriesOrder(batchId, 0), urgent = seriesOrder(batchId, 1), cancelled = seriesOrder(batchId, 2);
+  const urgency = (jobId: string, urgent: boolean) => q.action({ kind: 'series-urgency', jobId, batchId, urgent });
+  await q.action({ kind: 'pause' });
+  await q.submit(normal); await q.submit(urgent); await q.submit(cancelled); await tick();
+  await urgency(urgent.jobId, true);
+  expect(await urgency(urgent.jobId, false)).not.toHaveProperty('seriesUrgentNext');
+  await urgency(urgent.jobId, true);
+  await q.action({ kind: 'pause', jobId: urgent.jobId });
+  expect(await q.action({ kind: 'status', jobId: urgent.jobId })).toMatchObject({ state: 'paused' });
+  expect(await q.action({ kind: 'status', jobId: urgent.jobId })).not.toHaveProperty('seriesUrgentNext');
+  await q.action({ kind: 'resume', jobId: urgent.jobId });
+  await urgency(cancelled.jobId, true);
+  await q.action({ kind: 'cancel', jobId: cancelled.jobId });
+  expect(await q.action({ kind: 'status', jobId: cancelled.jobId })).not.toHaveProperty('seriesUrgentNext');
+  await urgency(urgent.jobId, true);
+  await q.reopen(); await tick();
+  expect(await q.page()).toMatchObject({ paused: true, resumeOnStartup: false });
+  expect(await q.action({ kind: 'status', jobId: urgent.jobId })).toMatchObject({ state: 'queued', seriesUrgentNext: true });
+  expect(q.started).toEqual([]);
+  await q.action({ kind: 'resume' }); await tick();
+  expect(q.started).toEqual([urgent.jobId]);
+  await q.reopen(); await tick();
+  expect(await q.action({ kind: 'status', jobId: urgent.jobId })).toMatchObject({ state: 'queued', attempts: 0, seriesUrgentNext: true });
+  expect(q.started).toEqual([urgent.jobId]);
+  await q.action({ kind: 'resume' }); await tick();
+  expect(q.started).toEqual([urgent.jobId, urgent.jobId]);
+  q.finish(); await tick();
+  expect(q.started).toEqual([urgent.jobId, urgent.jobId, normal.jobId]);
+  q.finish(); await tick();
+  expect((await q.page()).counts).toEqual({ cancelled: 1, completed: 2 });
 });

@@ -83,6 +83,7 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id }),
   z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
+  z.strictObject({ kind: z.literal('urgent-item'), jobId: Id, batchId: Id, urgent: z.boolean() }),
   z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
   z.strictObject({ kind: z.literal('otio.bake'), jobId: Id, projectRoot: Path, projectId: Id,
     expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),

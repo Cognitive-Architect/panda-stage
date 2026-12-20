@@ -63,6 +63,16 @@ function mediaFingerprint(manifest: FrozenExportInput['candidate']['mediaManifes
     .sort((a, b) => a[0]!.localeCompare(b[0]!)))).digest('hex');
 }
 
+// Urgency substitutes at the next slot already belonging to that batch. It
+// does not move the ordinary queue or jump an unrelated item at its head.
+function nextQueueItem(index: QueueIndex) {
+  const head = index.items.find(item => item.state === 'queued' || item.state === 'preparing');
+  const batch = head?.series;
+  const urgent = batch && index.items.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
+    item.series?.batchId === batch.batchId && item.series.requestFingerprint === batch.requestFingerprint);
+  return urgent || (head?.state === 'queued' ? head : undefined);
+}
+
 export class ExportQueue {
   private index: QueueIndex = { version: 1, resumeOnStartup: false, paused: false, items: [] };
   private current?: Current;
@@ -453,13 +463,22 @@ export class ExportQueue {
         const at = action.before ? index.items.findIndex(i => i.jobId === action.before) : index.items.length;
         if (at < 0) throw new QueueCommandError('UNKNOWN_JOB');
         index.items.splice(at, 0, item);
+      } else if (action.kind === 'series-urgency') {
+        if (item.series?.batchId !== action.batchId) throw new QueueCommandError('SERIES_BATCH_MISMATCH');
+        if (item.state !== 'queued' || !item.snapshotId) throw new QueueCommandError('NOT_WAITING');
+        if (action.urgent) {
+          for (const peer of index.items) if (peer.series?.batchId === action.batchId) delete peer.seriesUrgentNext;
+          item.seriesUrgentNext = true;
+        } else delete item.seriesUrgentNext;
       } else if (action.kind === 'cancel') {
         if (finished(item)) return;
         this.interrupt(item.jobId);
         item.state = 'cancelled';
+        delete item.seriesUrgentNext;
       } else if (action.kind === 'pause' && ['queued', 'running'].includes(item.state)) {
         this.interrupt(item.jobId);
         item.state = 'paused';
+        delete item.seriesUrgentNext;
       } else if (action.kind === 'resume' && item.state === 'paused') {
         item.state = 'queued';
       } else if (action.kind === 'retry' && ['failed', 'attention'].includes(item.state)) {
@@ -502,7 +521,7 @@ export class ExportQueue {
 
   private wake(delay = 0) {
     if (this.stopped || this.current || this.index.paused || this.storageError || this.timer ||
-        !this.index.items.some(i => i.state === 'queued')) return;
+        !nextQueueItem(this.index)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.advance().catch(() => { this.storageError = true; });
@@ -513,8 +532,8 @@ export class ExportQueue {
   private async advance() {
     if (this.stopped || this.current || this.index.paused || this.storageError) return;
     if (this.foregroundBusy() || this.exporter.getActiveJobId()) { this.wake(500); return; }
-    const item = this.index.items.find(i => i.state === 'queued' || i.state === 'preparing');
-    if (item?.state !== 'queued') return;
+    const item = nextQueueItem(this.index);
+    if (!item) return;
     const id = item.jobId;
     const current: Current = { id };
     this.current = current;
@@ -522,7 +541,7 @@ export class ExportQueue {
     try {
       const started = await this.change(index => {
         const entry = find(index, id);
-        if (!entry || entry.state !== 'queued' || index.paused) return false;
+        if (!entry || nextQueueItem(index)?.jobId !== id || index.paused) return false;
         entry.state = 'running';
         delete entry.reason;
         return true;
@@ -569,6 +588,7 @@ export class ExportQueue {
           entry.state = 'completed';
           entry.attempts++;
           entry.outputPath = result.outputPath;
+          delete entry.seriesUrgentNext;
           entry.stemMedia = result.media;
           if (identity) entry.sourceIdentity = identity;
           entry.completedAt = new Date().toISOString();
@@ -595,6 +615,7 @@ export class ExportQueue {
         entry.state = 'completed';
         entry.attempts++;
         entry.outputPath = outputPath;
+        delete entry.seriesUrgentNext;
         if (media) entry.media = media;
         if (identity) entry.sourceIdentity = identity;
         entry.completedAt = new Date().toISOString();
@@ -612,6 +633,7 @@ export class ExportQueue {
       await this.change(index => {
         const entry = find(index, id)!;
         if (entry.state !== 'running') return;
+        delete entry.seriesUrgentNext;
         const native = current.nativeId && this.exporter.getJob(current.nativeId);
         if (native && native.status === 'cancelled') { entry.state = 'cancelled'; return; }
         entry.attempts++;

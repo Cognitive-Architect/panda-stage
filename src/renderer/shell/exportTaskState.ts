@@ -32,6 +32,8 @@ const reasons: Record<string, string> = {
   INTERRUPTED: '上次导出中断',
   FROZEN_INPUT_UNAVAILABLE: '快照素材已变化，请从工程重新提交。',
   SNAPSHOT_INCOMPATIBLE: '快照无法读取，请从工程重新提交。',
+  NOT_WAITING: '任务不在可调整的等候状态。',
+  SERIES_BATCH_MISMATCH: '交付项不属于指定批次。',
   CLEANUP_PENDING: '临时文件待清理',
   DISK_FULL: '磁盘空间不足，请腾出空间后重试。',
   EBUSY: '文件被占用', EAGAIN: '资源暂不可用', EMFILE: '打开的文件过多', ETIMEDOUT: '等待超时',
