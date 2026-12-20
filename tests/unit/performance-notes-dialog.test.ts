@@ -179,3 +179,59 @@ it('never displays retained text from an older style reply or editor instance wh
     vi.unstubAllGlobals();
   }
 });
+
+it('loads the next retained-method page without showing stale page content in a new scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  let release!: (result: unknown) => void;
+  const pending = new Promise<unknown>(resolve => { release = resolve; });
+  const row = (text: string) => ({ resourceRecordId: 'method', sourceEpisodeId: 'e1',
+    scope: { kind: 'series' }, text, sourceEvidence: 'unavailable' });
+  const response = (text: string, retainedNextOffset: number | null) => ({ ok: true, data: {
+    resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+    retainedMethods: [row(text)], retainedNextOffset,
+  } });
+  const bridge = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    if (command.action === 'performance-context') {
+      return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    }
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'query') {
+      if (command.retainedOffset === 12) return response('尾页内容', 24);
+      if (command.retainedOffset === 24) return pending;
+      return response(command.recommendationStyle ? '新范围内容' : '首批内容', command.recommendationStyle ? null : 12);
+    }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    const more = () => [...host.querySelectorAll('button')].find(row => row.textContent === '下一页说明');
+    expect(host.textContent).toContain('首批内容');
+    await act(async () => more()?.click());
+    expect(host.textContent).toContain('尾页内容');
+    expect(host.textContent).not.toContain('首批内容');
+    await act(async () => more()?.click());
+    const input = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('本集查找的风格'))!.querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '新风格');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('新范围内容');
+    await act(async () => release(response('已过期内容', null)));
+    expect(host.textContent).not.toContain('已过期内容');
+    expect(host.textContent).not.toContain('尾页内容');
+    expect(bridge.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', recommendationStyle: '新风格', retainedOffset: 0,
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

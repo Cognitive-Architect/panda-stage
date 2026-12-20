@@ -99,7 +99,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [styleException, setStyleException] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
   const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; retainedMethods: SeriesRetainedMethod[]; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string }>();
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; retainedMethods: SeriesRetainedMethod[]; retainedNextOffset: number | null; retainedOffset: number; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string }>();
+  const [methodPage, setMethodPage] = useState<{ context: string; offset: number }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
@@ -137,6 +138,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const receivingStyleTag = receivingStyle.trim();
   const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, refresh]);
   const currentRecommendations = records?.contextKey === recommendationContext ? records : undefined;
+  const retainedOffset = methodPage?.context === recommendationContext ? methodPage.offset : 0;
+  const retainedPage = currentRecommendations?.retainedOffset === retainedOffset ? currentRecommendations : undefined;
   useLayoutEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -154,7 +157,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     if (!seriesId || !episodeId) return;
     let live = true;
     const work = { projectRoot, projectId, revision, openInstanceId, episodeId };
-    const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const, recommendResources: true as const };
+    const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const, recommendResources: true as const, retainedOffset };
     const task = async () => {
       const data = await send(work, { ...base,
         ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}),
@@ -174,10 +177,11 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       setRecords({ current, selectionKey, contextKey: recommendationContext,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
         excludedRecommendations: data.excludedRecommendations as Recommendation[],
-        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit', retainedMethods: (data.retainedMethods ?? []) as SeriesRetainedMethod[] });
+        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit', retainedMethods: (data.retainedMethods ?? []) as SeriesRetainedMethod[],
+        retainedOffset, retainedNextOffset: typeof data.retainedNextOffset === 'number' ? data.retainedNextOffset : null });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
-  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId, recommendationContext]);
+  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId, recommendationContext, retainedOffset]);
 
   function choose(id: string) {
     const selected = events.find(item => item.id === id);
@@ -382,15 +386,19 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         {removal && <p>将清理 {removal.approvalCount} 条历史认可，保留 {removal.actualUseCount} 条正式使用记录，不改旧工程。
           <Button variant="secondary" disabled={!ready || !removal.canClear} onClick={() => void operate('clear')}>清理历史</Button></p>}
       </>}
-      {!!currentRecommendations?.retainedMethods.length && <section aria-label="已认可的文字手法">
+      {(!!retainedPage?.retainedMethods.length || retainedOffset > 0) && <section aria-label="已认可的文字手法">
         <h3>已认可的文字手法</h3>
-        <ul>{currentRecommendations.retainedMethods.map((method, index) => <li key={`${method.resourceRecordId}:${index}`}>
+        {!!retainedPage?.retainedMethods.length && <ul>{retainedPage.retainedMethods.map((method, index) => <li key={`${method.resourceRecordId}:${index}`}>
           {method.text} · {{
             verified: '已核对例片记录', unavailable: '原工程不可读，例片不能借',
             mismatched: '原工程身份不符，例片不能借', stale: '旧例片已失效',
             excluded: '此范围已停荐例片', withdrawn: '已撤回例片认可', 'not-checked': '例片未核对',
           }[method.sourceEvidence]}
-        </li>)}</ul>
+        </li>)}</ul>}
+        {retainedPage?.retainedNextOffset != null && <Button variant="secondary" disabled={busy}
+          onClick={() => setMethodPage({ context: recommendationContext, offset: retainedPage.retainedNextOffset! })}>下一页说明</Button>}
+        {retainedOffset > 0 && <Button variant="secondary" disabled={busy}
+          onClick={() => setMethodPage(undefined)}>返回首批说明</Button>}
       </section>}
       {receivingStyleTag && currentRecommendations?.styleSourceLimit && <p>此风格的表演来源超过 24 集，暂不生成归纳建议。</p>}
       {currentRecommendations && currentRecommendations.styleSuggestions.length > 0 && <section aria-label="待确认的风格建议">

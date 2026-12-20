@@ -864,7 +864,10 @@ export function createDesktopAutomationSeries(options: {
       if (previousCount !== series.facts.length) await save(store, workbench);
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
-    if (command.action === 'query') return query(series, command);
+    if (command.action === 'query') {
+      const result = await query(series, command);
+      return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
+    }
     if (command.action === 'reject-style-suggestion') {
       const candidates = new Map<string, { key: string; witnesses: string[] }>();
       const checked = await query(series, { name: command.name, action: 'query', seriesId: series.id,
@@ -1712,23 +1715,29 @@ export function createDesktopAutomationSeries(options: {
         constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
     }).slice(0, command.limit ?? 12);
     const retainedMethods: SeriesRetainedMethod[] = [];
+    let retainedNextOffset: number | null = null;
     if (command.recommendResources && current) {
       // Scope and explicit retention belong to the director's approved text. Old media access is never inferred from that text.
       const checked = new Map<string, ReturnType<typeof verify>>();
       const selected = new Set<string>();
       const limit = command.limit ?? 12;
-      for (const resource of series.resources) {
-        if (retainedMethods.length >= limit) break;
+      const retainedOffset = command.retainedOffset ?? offset;
+      let eligible = 0;
+      records: for (const resource of series.resources) {
         const episode = byEpisode.get(resource.episodeId);
         if (!episode) continue;
         const history = (resource.approvalHistory ?? []).filter(row => row.outcome !== 'superseded').reverse();
         for (const row of [...approvalsOf(resource), ...history]) {
-          if (retainedMethods.length >= limit) break;
           const text = retainablePerformanceNote(row);
           if (!text || !row.performance || !matchesRecommendationScope(row.scope, command)) continue;
           const methodKey = fingerprint([resource.id, row.scope, text]);
           if (selected.has(methodKey)) continue;
           selected.add(methodKey);
+          if (eligible++ < retainedOffset) continue;
+          if (retainedMethods.length >= limit) {
+            retainedNextOffset = retainedOffset + retainedMethods.length;
+            break records;
+          }
           let sourceEvidence: SeriesRetainedMethod['sourceEvidence'];
           if ('outcome' in row) sourceEvidence = row.outcome === 'withdrawn' ? 'withdrawn' : 'stale';
           else if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) sourceEvidence = 'excluded';
@@ -1747,6 +1756,18 @@ export function createDesktopAutomationSeries(options: {
             text, sourceEvidence });
         }
       }
+      // A style rejection builds its witness inside the write queue; it does
+      // not deliver retained text. Read clients must recheck before delivery.
+      if (!rejectionCandidates && retainedMethods.length) {
+        const latest = await latestPerformanceSeries(series.id);
+        const original = new Map(series.resources.map(row => [row.id, row]));
+        const stillLinked = latest?.episodes.some(row => row.episodeId === current.episodeId &&
+          row.projectId === current.projectId && samePath(row.projectRoot, current.projectRoot));
+        if (!stillLinked || !retainedMethods.every(method => {
+          const resource = latest?.resources.find(item => item.id === method.resourceRecordId);
+          return !!resource && fingerprint(resource) === fingerprint(original.get(method.resourceRecordId));
+        })) return reject('保留说明已变化，请重新查找。');
+      }
     }
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
@@ -1756,7 +1777,7 @@ export function createDesktopAutomationSeries(options: {
     return ok({
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
-      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations, retainedMethods } : {}),
+      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations, retainedMethods, retainedNextOffset } : {}),
       ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
