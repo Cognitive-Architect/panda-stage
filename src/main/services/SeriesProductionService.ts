@@ -209,7 +209,7 @@ async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySe
 
 async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
   'project' | 'projectRoot' | 'baseRevision' | 'openInstanceId'>,
-  input: Receipt['input']) {
+  input: Receipt['input'], operationId: string) {
   const { project } = capture;
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
@@ -247,9 +247,13 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
       }
     }
   }
+  // A new batch continuation stays a new write even when it asks for the
+  // same text as an older edit. Keep explicit Genesis identities intact.
+  const update = input.update && scope && !scope.operationId
+    ? { ...input.update, scope: { ...scope, operationId } } : input.update;
   const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
     direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
-    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update: input.update }, missingRecording);
+    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording);
   if (!planned.ok) throw new Error(planned.message);
   return { planned, slotInputs, unboundSlots };
 }
@@ -500,7 +504,8 @@ export class SeriesProductionService {
       const importer = new AssetImportService({ projectService: this.projects, getCurrentProjectSnapshot: snapshot });
       const scripts = new GenesisScriptService({ projects: this.projects, importer, getSnapshot: snapshot, getSavedProject: () => project,
         settleRecoveredSave: () => false });
-      const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 }, value.input);
+      const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 },
+        value.input, value.operationId);
       const update = planned.update;
       if (!update) throw new Error('没有可预览的局部返工。');
       return { ...publicReceipt(journal), continuation: { episodeId: value.episodeId, savedAt: project.updatedAt,
@@ -943,7 +948,7 @@ export class SeriesProductionService {
       });
       const input = row.attempt.input;
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
-      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, input);
+      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, input, row.attempt.operationId);
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);

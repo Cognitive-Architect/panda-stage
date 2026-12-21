@@ -30,6 +30,58 @@ function script(index: number, partial = false, revised = false) {
   return `镜头：第 ${index} 集的门口\n时长：3s\n出场：张三\n对白：\n张三：${revised ? '已修正这句对白。' : '第 ' + index + ' 集开场。'}${partial ? '\n表演：\n1｜角色动作｜不存在的动作' : ''}`;
 }
 
+it('saves A→B→A as three distinct continuations without replaying an old operation', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-continue-edit-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '返工样片', { name: '返工样片' });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      parentDirectory: root, templateName: '返工模板', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const journalDirectory = path.join(root, 'journal');
+    const worker = new SeriesProductionService(journalDirectory, projects);
+    const batchId = randomUUID(), episodeId = randomUUID();
+    await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot,
+      episodes: [{ name: '返工分集', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { script: script(1), allowPartial: true } }] } });
+    await worker.settled(batchId);
+    const [episode] = (await worker.command({ kind: 'status', batchId })).episodes;
+    expect(episode?.state).toBe('completed');
+    const projectRoot = episode!.projectRoot!;
+    const initial = (await projects.openReadOnly(projectRoot)).project;
+    const shot = initial.shots.find(row => row.name === '第 1 集的门口')!;
+    const dialogueId = shot.dialogues[0]!.id;
+    const reopen = () => projects.openReadOnly(projectRoot).then(({ project }) => project);
+    const versions = ['第一版改词。', '第二版改词。', '第一版改词。'];
+    const operations = [];
+    for (const lineText of versions) {
+      const value = { batchId, episodeId, operationId: randomUUID(), expectedProjectUpdatedAt: (await reopen()).updatedAt,
+        input: { script: script(1).replace('第 1 集开场。', lineText), allowPartial: true,
+          update: { sourceId: episode!.sourceId!, blocks: { '1': shot.id }, dialogues: { '1': dialogueId },
+            scope: { shotIds: [shot.id], dialogueIds: [dialogueId], properties: ['dialogue' as const] } } } };
+      const preview = await worker.command({ kind: 'preview-continue', value });
+      expect(preview.continuation).toMatchObject({ changed: true, hasConflicts: false,
+        rows: expect.arrayContaining([expect.objectContaining({ kind: 'dialogue', status: 'update', targetId: dialogueId })]) });
+      await worker.command({ kind: 'continue', value });
+      await worker.settled(batchId);
+      const [receipt] = (await worker.command({ kind: 'status', batchId })).episodes;
+      const persisted = await reopen();
+      expect(receipt).toMatchObject({ operationId: value.operationId, state: 'completed', projectUpdatedAt: persisted.updatedAt });
+      expect(persisted.shots.find(row => row.id === shot.id)?.dialogues.find(row => row.id === dialogueId)?.text).toBe(lineText);
+      operations.push({ value, updatedAt: persisted.updatedAt });
+    }
+    const bytes = await readFile(path.join(projectRoot, 'project.json'));
+    const restarted = new SeriesProductionService(journalDirectory, projects);
+    for (const { value, updatedAt } of operations) {
+      const [receipt] = (await restarted.command({ kind: 'continue', value })).episodes;
+      expect(receipt).toMatchObject({ operationId: value.operationId, state: 'completed', projectUpdatedAt: updatedAt });
+    }
+    expect(await readFile(path.join(projectRoot, 'project.json'))).toEqual(bytes);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('reopens episodes using their actual selected recording, recipe and director, with explicit script input overriding template slots', async () => {
   const parent = await mkdtemp(path.join(tmpdir(), 'series-slot-routing-'));
   try {
