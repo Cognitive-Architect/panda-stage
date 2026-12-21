@@ -245,6 +245,9 @@ export class HiddenWindowManager {
       skipTaskbar: true,
       webPreferences: {
         preload: path.join(__dirname, '../../preload/hidden.js'),
+        // This window exists to produce frames while hidden. Chromium's
+        // background clock can otherwise delay every canvas blob by a second.
+        backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,

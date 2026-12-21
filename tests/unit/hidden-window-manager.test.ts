@@ -17,7 +17,7 @@ const { FakeBrowserWindow } = vi.hoisted(() => {
     deferCloseEvent = false;
     private readonly listeners = new Map<string, () => void>();
 
-    constructor() {
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) {
       FakeBrowserWindow.instances.push(this);
     }
 
@@ -61,6 +61,18 @@ describe('HiddenWindowManager frame failure correlation', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('keeps hidden frame capture on the foreground clock without exposing a window', async () => {
+    const manager = new HiddenWindowManager();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    expect(FakeBrowserWindow.instances[0]?.options).toMatchObject({
+      show: false, skipTaskbar: true,
+      webPreferences: { backgroundThrottling: false, sandbox: true, contextIsolation: true, nodeIntegration: false },
+    });
+    manager.releaseJob();
   });
 
   it('falls back only the next formal Job after an explicit-sync frame timeout', async () => {
