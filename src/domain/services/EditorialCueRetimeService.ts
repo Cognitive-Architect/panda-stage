@@ -143,21 +143,23 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
     ...timed('audio', span.shot.audioClips, after.shot.audioClips, row => [row.startMs, row.endMs]),
     ...timed('marker', span.shot.timelineMarkers ?? [], after.shot.timelineMarkers ?? [], row => [row.timeMs, row.timeMs + 1]),
   ];
-  const visibility: Sweep[] = [];
+  const persistentSwitches: Sweep[] = [];
   if (checkProtection) {
-    const movedVisibility = new Map<string, string>();
+    const movedSwitches = new Map<string, { layerId: string; id: string; type: 'visibility' | 'flip' }>();
     const movedEventIds = new Set(moved.filter(row => row.kind === 'event').map(row => row.id));
     for (const event of span.shot.timelineEvents) {
-      if (event.type === 'visibility' && movedEventIds.has(event.id) && !movedVisibility.has(event.layerId))
-        movedVisibility.set(event.layerId, event.id);
+      if ((event.type === 'visibility' || event.type === 'flip') && movedEventIds.has(event.id)) {
+        const channel = event.layerId + ':' + event.type;
+        if (!movedSwitches.has(channel)) movedSwitches.set(channel, { layerId: event.layerId, id: event.id, type: event.type });
+      }
     }
-    for (const [layerId, id] of movedVisibility) {
+    for (const { layerId, id, type } of movedSwitches.values()) {
       const layer = span.shot.layers.find(row => row.id === layerId);
       if (!layer) continue;
       const switches = (shot: EditorialSpan['shot']) =>
-        shot.timelineEvents.filter(row => row.type === 'visibility' && row.layerId === layerId);
+        shot.timelineEvents.filter(row => row.type === type && row.layerId === layerId);
       const before = switches(span.shot), updated = switches(after.shot);
-      // Visibility persists after the key's nominal interval. Compare the native
+      // Layer switches persist after the key's nominal interval. Compare the native
       // channel at both clocks' breakpoints, including the remaining clip tail.
       const boundaries = [...new Set([firstFrame, afterLastFrame, ...[...before, ...updated].flatMap(row =>
         [firstSampleAtSource(row.startMs), firstSampleAtSource(row.startMs, true)])])].sort((a, b) => a - b);
@@ -165,16 +167,18 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
         const startFrame = boundaries[index]!, endFrame = boundaries[index + 1]!;
         const time = editorialSourceTime(span, sample(startFrame));
         const graphicTime = resolveExportFrameAuthoringTime(time, span.shot.durationMs);
-        if (evaluateLayerPreTrackState(span.shot, layer, time, project, before, graphicTime).visible !==
-            evaluateLayerPreTrackState(after.shot, layer, time, project, updated, graphicTime).visible) {
-          const previous = visibility.at(-1);
+        // Compare the rendered state: the current native layer evaluator exposes its flip via flipX.
+        const field = type === 'visibility' ? 'visible' : 'flipX';
+        if (evaluateLayerPreTrackState(span.shot, layer, time, project, before, graphicTime)[field] !==
+            evaluateLayerPreTrackState(after.shot, layer, time, project, updated, graphicTime)[field]) {
+          const previous = persistentSwitches.at(-1);
           if (previous?.id === id && previous.endFrame === startFrame) previous.endFrame = endFrame;
-          else visibility.push({ kind: 'event', id, startFrame, endFrame });
+          else persistentSwitches.push({ kind: 'event', id, startFrame, endFrame });
         }
       }
     }
   }
-  return { moved, visibility };
+  return { moved, persistentSwitches };
 }
 
 /** Rehearse explicit native moves in order, publish exactly one complete candidate, or keep the original. */
@@ -210,9 +214,9 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
       if (stableReceiptJson(current.shot.dialogues) !== stableReceiptJson(after.shot.dialogues) ||
           stableReceiptJson(current.shot.dialogueAnchors) !== stableReceiptJson(after.shot.dialogueAnchors))
         throw new Error('正式对白或锚点会变化；未移动。');
-      const { moved: sweeps, visibility } = retimeSweeps(draft, current, after, protectedFrames.length > 0);
+      const { moved: sweeps, persistentSwitches } = retimeSweeps(draft, current, after, protectedFrames.length > 0);
       if (!sweeps.length) throw new Error('未核对到正式接点内容的移动。');
-      const protectionSweeps = [...sweeps, ...visibility];
+      const protectionSweeps = [...sweeps, ...persistentSwitches];
       for (const protectedFrame of protectedFrames) {
         const sweep = protectionSweeps.find(row => row.startFrame < protectedFrame.endFrame && protectedFrame.startFrame < row.endFrame);
         if (sweep) return blocked({ ...at, kind: 'protected-frame', sweep, protectedFrame,

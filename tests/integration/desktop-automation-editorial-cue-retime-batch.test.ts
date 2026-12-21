@@ -220,9 +220,11 @@ it.each([
   }
 });
 
-it('protects later exported visibility after moving a hide key past its restoring show key', () => {
+it.each(['visibility', 'flip'] as const)('protects later exported %s after moving a switch past its restoring key', type => {
   const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const firstMove = randomUUID(), secondMove = randomUUID(), hide = randomUUID(), shake = randomUUID();
+  const switchValue = (normal: boolean) => type === 'visibility' ? { type, visible: normal }
+    : { type, axis: 'horizontal' as const, flipped: !normal };
   const base = buildProject();
   const seed = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
     shots: base.shots.map(shot => ({ ...shot, timelineEvents: [
@@ -232,9 +234,9 @@ it('protects later exported visibility after moving a hide key past its restorin
         from: { x: 20, y: 0 }, to: { x: 30, y: 0 } },
       { id: shake, type: 'shake', layerId: IDS.layerAsset, startMs: 960, endMs: 1000,
         amplitudeX: 20, amplitudeY: 0, frequencyHz: 5 },
-      { id: hide, type: 'visibility', layerId: IDS.layerChar, startMs: 100, endMs: 100, visible: false },
-      { id: randomUUID(), type: 'visibility', layerId: IDS.layerChar, startMs: 180, endMs: 180, visible: true },
-      { id: randomUUID(), type: 'visibility', layerId: IDS.layerChar, startMs: 750, endMs: 750, visible: true, switchClock: 'frame' },
+      { id: hide, layerId: IDS.layerChar, startMs: 100, endMs: 100, ...switchValue(false) },
+      { id: randomUUID(), layerId: IDS.layerChar, startMs: 180, endMs: 180, ...switchValue(true) },
+      { id: randomUUID(), layerId: IDS.layerChar, startMs: 750, endMs: 750, ...switchValue(true), ...(type === 'visibility' && { switchClock: 'frame' }) },
     ] })),
     editorialSequences: [{ id: sequenceId, name: '显隐保护', occurrences: [
       { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1500 },
@@ -253,8 +255,9 @@ it('protects later exported visibility after moving a hide key past its restorin
     ], protectedFrames: [{ startFrame: frame, endFrame: frame + 1, reason: 'manual-edit' }] });
     const visibleAt = (project: Project, frame: number) => {
       const shot = editorialClock(project).spans[0]!.shot;
-      return evaluateFormalExportFrame(project, shot, exportFrameTimeMs(frame, project.fps), [])
-        .evaluatedShot.layers.some(layer => layer.id === IDS.layerChar);
+      const layer = evaluateFormalExportFrame(project, shot, exportFrameTimeMs(frame, project.fps), [])
+        .evaluatedShot.layers.find(layer => layer.id === IDS.layerChar);
+      return type === 'visibility' ? !!layer : layer?.flipX === false;
     };
     let previewProject: Project | undefined;
     const call = (kind: 'plan' | 'apply', frame: number) =>
