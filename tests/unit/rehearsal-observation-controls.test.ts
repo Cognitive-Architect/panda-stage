@@ -866,6 +866,7 @@ it('offers the selected take’s exact event at the output sample beyond the fir
     await act(async () => choose('疑点出镜', firstId));
     await act(async () => type('疑点序列帧', '3'));
     expect(options()).toEqual(['', 'timeline-event:' + original.id]);
+    expect(field<HTMLSelectElement>('疑点原生事件', 'select')?.options[1]?.textContent).toMatch(/^显示 · /u);
     await act(async () => choose('疑点出镜', secondId));
     await act(async () => type('疑点序列帧', '13'));
     expect(panel.textContent).toContain('167 ms');

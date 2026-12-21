@@ -1,3 +1,4 @@
+import { ANY_EVENT_TYPE_LABEL } from '../domain/services/TimelineEventBatchService';
 import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../domain/selectors/editorialTiming';
@@ -62,7 +63,7 @@ export function editorialReviewTargets(audition: Project, shotId: string, occurr
       .map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),
     ...shot.timelineEvents.filter(row => (!layerId || row.layerId === layerId) && auditSourceActiveAt(row, sourceTimeMs))
       .map(row => ({ kind: 'timeline-event' as const, id: row.id,
-        label: row.type + ' · ' + (byLayer.get(row.layerId) ?? '') + ' · ' + row.startMs + ' ms' })),
+        label: ANY_EVENT_TYPE_LABEL[row.type] + ' · ' + (byLayer.get(row.layerId) ?? '') + ' · ' + row.startMs + ' ms' })),
     ...(shot.timelineMarkers ?? []).filter(row => (!layerId || row.footContact?.layerId === layerId) && row.timeMs === sourceTimeMs)
       .map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
   ];
