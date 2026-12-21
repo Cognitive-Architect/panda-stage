@@ -18,7 +18,7 @@ import {
   type AnimationPlaybackTimeline,
 } from './animationPlayback';
 import { createAnimationImageBlob } from './animationImageBytes';
-import { readFlaGraphicFramePreview } from './flaGraphicFramePreview';
+import { GraphicPlaybackImages, readFlaGraphicFramePreview } from './flaGraphicFramePreview';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { shotStore } from '../../stores/shotStore';
@@ -766,6 +766,7 @@ interface AnimationPreviewProps {
 }
 
 type FrameLoadResult = 'loaded' | 'stale' | 'error';
+type PreviewFrame = string | HTMLCanvasElement;
 
 function previewSourceFrame(
   offset: number, totalFrames: number, playback?: TalkingAnimationPlayback, stillFrame?: number,
@@ -783,7 +784,7 @@ export function AnimationPreview({
   active = true,
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
-  const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [display, setDisplay] = useState<PreviewFrame | null>(null);
   const [frameRasterBounds, setFrameRasterBounds] = useState<{
     rect: PreviewRect;
     visibleRect: PreviewRect | null;
@@ -796,7 +797,7 @@ export function AnimationPreview({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const frameIndexRef = useRef(0);
-  const frameUrlRef = useRef<string | null>(null);
+  const displayRef = useRef<PreviewFrame | null>(null);
   const loadRequestRef = useRef(0);
   const playingRef = useRef(false);
   const playbackTimelineRef = useRef<AnimationPlaybackTimeline | null>(null);
@@ -807,16 +808,17 @@ export function AnimationPreview({
   const activeRef = useRef(active);
   activeRef.current = active;
   const wasActiveRef = useRef(active);
+  const graphicImages = useRef<GraphicPlaybackImages | null>(null);
   const totalPreviewFrames = stillFrame !== undefined || playback?.mode === 'single frame' ? 1
     : playback ? playback.lastFrame - playback.firstFrame + 1 : previewTimelineSpec.totalFrames;
   const repeats = playback?.mode === 'loop' || playback?.mode === 'loop reverse';
   const displayedSourceFrame = previewSourceFrame(frameIndex, previewTimelineSpec.totalFrames, playback, stillFrame);
   const lastFrameIndex = Math.max(0, totalPreviewFrames - 1);
 
-  const replaceFrameUrl = useCallback((nextUrl: string | null): void => {
-    if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
-    frameUrlRef.current = nextUrl;
-    setFrameUrl(nextUrl);
+  const replaceDisplay = useCallback((next: PreviewFrame | null): void => {
+    if (typeof displayRef.current === 'string') URL.revokeObjectURL(displayRef.current);
+    displayRef.current = next;
+    setDisplay(next);
   }, []);
 
   const loadFrame = useCallback(async (
@@ -830,8 +832,10 @@ export function AnimationPreview({
       (candidate) => candidate.ordinal === sample.frameOrdinal,
     ) ?? animation.frames[requestedIndex];
     if (!frame) return 'error';
-    setLoading(true);
-    setError(null);
+    if (!playingRef.current) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const structuredFrame = 'kind' in animation && animation.kind === 'fla-graphic' &&
         Boolean(animation.structure?.frames.some((candidate) => candidate.ordinal === frame.ordinal));
@@ -843,25 +847,16 @@ export function AnimationPreview({
           throw new Error('项目中的帧图片缺失或哈希不匹配。');
         }
       }
-      let previewBytes: Uint8Array;
-      let previewMimeType: string;
+      let next: PreviewFrame;
       let nextRasterBounds: { rect: PreviewRect; visibleRect: PreviewRect | null } | null = null;
-      if ('kind' in animation && animation.kind === 'fla-graphic') {
-        const preview = await readFlaGraphicFramePreview(
-          animation,
-          project,
-          projectRoot,
-          frame.ordinal,
-          sample.internalTimeMs,
-        );
-        previewBytes = preview.bytes;
-        previewMimeType = preview.mimeType;
-        if (preview.structured && preview.rasterRect) {
-          nextRasterBounds = {
-            rect: preview.rasterRect,
-            visibleRect: preview.visibleRect ?? null,
-          };
-        }
+      if (structuredFrame && 'kind' in animation && animation.kind === 'fla-graphic') {
+        const visual = evaluateFlaGraphicVisual({ definition: animation, frameOrdinal: frame.ordinal,
+          mode: 'definition', internalTimeMs: sample.internalTimeMs });
+        if (!visual?.structureFrame) throw new Error('无法读取当前动作帧。');
+        const session = graphicImages.current ??= new GraphicPlaybackImages();
+        const raster = await session.draw(visual, project, projectRoot);
+        next = raster.canvas;
+        nextRasterBounds = { rect: raster.rect, visibleRect: raster.visibleRect };
       } else {
         if (!frame.assetId) throw new Error('项目中的帧图片缺失或哈希不匹配。');
         const response = await window.pandaStage.assets.readCanvasImage({
@@ -870,18 +865,19 @@ export function AnimationPreview({
           sha256: frame.sha256 ?? '',
         });
         if (!response.ok) throw new Error(response.error.message);
-        previewBytes = response.bytes;
-        previewMimeType = response.mimeType;
+        if (requestId !== loadRequestRef.current) return 'stale';
+        if (!['image/png', 'image/jpeg', 'image/svg+xml'].includes(response.mimeType)) {
+          throw new Error('Frame image MIME type is invalid.');
+        }
+        next = blobUrl(response.bytes, response.mimeType);
       }
       if (requestId !== loadRequestRef.current) return 'stale';
-      if (!['image/png', 'image/jpeg', 'image/svg+xml'].includes(previewMimeType)) {
-        throw new Error('Frame image MIME type is invalid.');
-      }      if (shouldApply && !shouldApply()) {
+      if (shouldApply && !shouldApply()) {
+        if (typeof next === 'string') URL.revokeObjectURL(next);
         setLoading(false);
         return 'stale';
       }
-      const nextUrl = blobUrl(previewBytes, previewMimeType);
-      replaceFrameUrl(nextUrl);
+      replaceDisplay(next);
       setFrameRasterBounds(nextRasterBounds);
       frameIndexRef.current = requestedIndex;
       setFrameIndex(requestedIndex);
@@ -889,7 +885,7 @@ export function AnimationPreview({
       return 'loaded';
     } catch (loadError) {
       if (requestId !== loadRequestRef.current) return 'stale';
-      replaceFrameUrl(null);
+      replaceDisplay(null);
       setFrameRasterBounds(null);
       setLoading(false);
       setError(
@@ -899,7 +895,7 @@ export function AnimationPreview({
       );
       return 'error';
     }
-  }, [animation, project, projectRoot, replaceFrameUrl, playback, stillFrame, configured]);
+  }, [animation, project, projectRoot, replaceDisplay, playback, stillFrame, configured]);
 
   useEffect(() => {
     playingRef.current = false;
@@ -908,7 +904,12 @@ export function AnimationPreview({
     frameIndexRef.current = 0;
     setFrameIndex(0);
     setPlaying(false);
-    replaceFrameUrl(null);
+    replaceDisplay(null);
+    const stop = window.pandaStage?.assets?.onCanvasImageSourceChanges?.(changes => {
+      if (graphicImages.current?.invalidate(projectRoot, changes) && activeRef.current) {
+        void loadFrame(frameIndexRef.current, () => activeRef.current);
+      }
+    });
     if (activeRef.current) {
       void loadFrame(0, () => activeRef.current);
     } else {
@@ -923,16 +924,19 @@ export function AnimationPreview({
         window.cancelAnimationFrame(animationFrameRef.current);
         animationFrameRef.current = null;
       }
-      if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
-      frameUrlRef.current = null;
+      stop?.();
+      graphicImages.current?.dispose();
+      graphicImages.current = null;
+      if (typeof displayRef.current === 'string') URL.revokeObjectURL(displayRef.current);
+      displayRef.current = null;
     };
-  }, [loadFrame, replaceFrameUrl]);
+  }, [loadFrame, replaceDisplay, projectRoot]);
 
   useEffect(() => {
     if (active) {
       const becameActive = !wasActiveRef.current;
       wasActiveRef.current = true;
-      if (becameActive && !frameUrlRef.current) {
+      if (becameActive && (!displayRef.current || graphicImages.current)) {
         void loadFrame(frameIndexRef.current, () => activeRef.current);
       }
       return;
@@ -998,14 +1002,16 @@ export function AnimationPreview({
       pendingFrameIndexRef.current = null;
       setPlaying(false);
     };
-    const tick = (now: number): void => {
+    const tick = (): void => {
       if (disposed || !playingRef.current || !activeRef.current) return;
       const timeline = playbackTimelineRef.current;
       if (!timeline) {
         stop();
         return;
       }
-      const sample = sampleAnimationPlaybackTimeline(timeline, now);
+      // A queued RAF timestamp may precede this callback by several frames.
+      // Choose the pose with the same clock used to accept the finished frame.
+      const sample = sampleAnimationPlaybackTimeline(timeline, performance.now());
       const nextIndex = repeats
         ? sampleLoopingAnimationFrameIndex(sample.elapsedMs, timeline.sourceFps, timeline.frameCount)
         : sample.frameIndex;
@@ -1046,10 +1052,10 @@ export function AnimationPreview({
 
   useEffect(() => {
     const timeline = playbackTimelineRef.current;
-    if (playing && frameUrl && timeline) {
+    if (playing && display && timeline) {
       markAnimationPlaybackFrameVisible(timeline, frameIndex, performance.now());
     }
-  }, [frameIndex, frameUrl, playing]);
+  }, [frameIndex, display, playing]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
@@ -1134,7 +1140,7 @@ export function AnimationPreview({
         data-frame-index={displayedSourceFrame}
         data-testid="animation-preview-stage"
       >
-        {frameUrl ? (
+        {display ? (
           <div
             className="animation-preview-canvas"
             data-fit-mode={sessionViewport.mode}
@@ -1145,11 +1151,19 @@ export function AnimationPreview({
               height: `${displaySize.height}px`,
             }}
           >
-            <img
+            {typeof display === 'string' ? <img
               alt={`${animation.name}，第 ${displayedSourceFrame + 1} 帧`}
-              src={frameUrl}
+              src={display}
               style={framePlacement}
-            />
+            /> : <div
+              role="img"
+              aria-label={`${animation.name}，第 ${displayedSourceFrame + 1} 帧`}
+              className="animation-preview-raster"
+              style={framePlacement}
+              ref={container => {
+                if (container && container.firstChild !== display) container.replaceChildren(display);
+              }}
+            />}
           </div>
         ) : loading ? (
           <span>正在读取第 {displayedSourceFrame + 1} 帧…</span>
@@ -1162,7 +1176,7 @@ export function AnimationPreview({
         <button
           aria-label={playing ? '暂停动画' : '播放动画'}
           data-testid="animation-preview-play"
-          disabled={(loading && !frameUrl) || animation.frames.length === 0 || Boolean(error)}
+          disabled={(loading && !display) || animation.frames.length === 0 || Boolean(error)}
           onClick={() => {
             if (playing) {
               pausePlayback();
@@ -1178,7 +1192,7 @@ export function AnimationPreview({
         <button
           aria-label="从头重播动画"
           data-testid="animation-preview-replay"
-          disabled={loading && !frameUrl}
+          disabled={loading && !display}
           onClick={replay}
           type="button"
         >
