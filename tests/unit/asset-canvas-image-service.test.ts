@@ -137,6 +137,32 @@ afterEach(async () => {
 });
 
 describe('AssetCanvasImageService', () => {
+  it('looks up the live validated project on each part read without reparsing it or trusting old files', async () => {
+    const input = await createPngProject();
+    let current: Project | null = input.project;
+    const service = new AssetCanvasImageService({
+      borrowValidatedProject: root => root === input.projectRoot ? current : null,
+    });
+    const parse = vi.spyOn(ProjectSchema, 'parse');
+    try {
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: true });
+      expect(parse).not.toHaveBeenCalled();
+      current = { ...input.project, assets: input.project.assets.map(asset =>
+        asset.id === input.assetId ? { ...asset, sha256: 'f'.repeat(64) } : asset) };
+      await expect(service.read(request(input))).resolves.toMatchObject({
+        error: { code: 'ASSET_CANVAS_IMAGE_HASH_MISMATCH' },
+      });
+      current = input.project;
+      await rm(input.sourcePath);
+      await expect(service.read(request(input))).resolves.toMatchObject({ ok: false });
+      current = null;
+      await expect(service.read(request(input))).resolves.toMatchObject({
+        error: { code: 'ASSET_CANVAS_IMAGE_PROJECT_NOT_TRACKED' },
+      });
+    } finally { parse.mockRestore(); }
+  });
+
   it('revalidates a watched original after an external file replacement without trusting new bytes', async () => {
     const input = await createPngProject();
     const onSourceChanges = vi.fn();

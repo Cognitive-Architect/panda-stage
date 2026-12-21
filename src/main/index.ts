@@ -947,8 +947,8 @@ async function initialize(): Promise<void> {
           catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
         }
       },
-      getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
         flaImportService,
         projectService,
