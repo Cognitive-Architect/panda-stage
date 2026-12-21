@@ -85,7 +85,7 @@ type Set = {
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
-  repair?: { scope: RepairScope; started: number; attempts: number; curveBasis?: string; observedCurves: Map<string, true>;
+  repair?: { scope: RepairScope; started: number; attempts: number; curveBases?: readonly [normalized: string, legacy: string]; observedCurves: Map<string, true>;
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
@@ -665,10 +665,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (budget && context.layer.source.kind === 'character') {
         const actorId = context.layer.source.characterId;
         const actor = set.base.characters.find(row => row.id === actorId);
-        // Bind the compact evidence to the authored Shot and actor, not the
-        // temporary candidate IDs, whole Project revision, or retry limit.
-        set.repair!.curveBasis = bytesToHex(sha256(stableReceiptJson([context.shot, actor, action.scope.sourceEventId,
-          action.scope.footBoneId, set.base.fps, set.base.width, set.base.height])));
+        const scopeClock = [action.scope.sourceEventId, action.scope.footBoneId, set.base.fps, set.base.width, set.base.height];
+        const basis = (shot: unknown, character: unknown) =>
+          bytesToHex(sha256(stableReceiptJson([shot, character, ...scopeClock])));
+        // Names on the Shot and character are labels, not pose evidence.
+        // Keep all concrete inputs and retain exact matches to older receipts
+        // when their originally recorded (name-sensitive) basis still exists.
+        set.repair!.curveBases = [basis({ ...context.shot, name: undefined }, actor ? { ...actor, name: undefined } : actor),
+          basis(context.shot, actor)];
       }
       const original = makeCandidate(set, '原版 · 不改动', set.base, []);
       sets.set(set.id, set);
@@ -1595,11 +1599,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }] });
           const native = repairNativeDelta(set.base, candidate.project, repair.scope);
           const signature = JSON.stringify(native);
-          const curveFingerprint = tracked && repair.curveBasis
-            ? 'v1:' + bytesToHex(sha256(stableReceiptJson([repair.curveBasis, native]))) : undefined;
+          const fingerprints = tracked ? repair.curveBases?.map(basis =>
+            'v1:' + bytesToHex(sha256(stableReceiptJson([basis, native])))) : undefined;
+          const curveFingerprint = fingerprints?.[0];
           // A durable reservation contains only settled attempts; an uncertain
           // response still costs one try but cannot prove repeated motion.
-          const repeated = tracked ? !!curveFingerprint && permit?.kind === 'reserved' && permit.curveFingerprints.includes(curveFingerprint)
+          const repeated = tracked ? permit?.kind === 'reserved' &&
+            fingerprints?.some(fingerprint => permit.curveFingerprints.includes(fingerprint))
             : repair.observedCurves.has(signature);
           if (repeated || Date.now() - repair.started >= repair.scope.maxElapsedMs) {
             repair.stopped = repeated ? 'oscillation' : 'time-cap';

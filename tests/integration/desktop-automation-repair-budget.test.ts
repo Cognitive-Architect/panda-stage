@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { characterEndEffectorLayerStageMatrix, evaluateShotAtTime, ProjectSchema } from '../../src/domain';
+import { characterEndEffectorLayerStageMatrix, evaluateShotAtTime, ProjectSchema, ShotService } from '../../src/domain';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -61,7 +61,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     const authored = ProjectSchema.parse({ ...base, shots: base.shots.map(row => row === shot ? { ...row, timelineMarkers: marks } : row) });
     await projects.save(projectPath, authored);
     const projectFile = path.join(projectPath, 'project.json');
-    const originalBytes = await readFile(projectFile);
+    let savedBytes = await readFile(projectFile);
     const copy = path.join(dir, 'same-id-copy.pandastage');
     await cp(projectPath, copy, { recursive: true });
     const scope: RepairScope = { shotId: shot.id, layerId: fixture.layerId, markerId: marks[0]!.id, sourceEventId: source.id,
@@ -161,6 +161,10 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     const repeatCandidate = await derive(third, repeated.setId);
     expect(repeatCandidate).toMatchObject({ status: 'repair-candidate' });
     expect(repeatCandidate).not.toHaveProperty('curveFingerprint');
+    expect(await readFile(projectFile)).toEqual(savedBytes);
+    const renamed = new ShotService().rename(authored, shot.id, '同一动作，镜头改名');
+    await projects.save(projectPath, renamed);
+    savedBytes = await readFile(projectFile);
     third = await connect();
     const sameSuspicion = await start(third, scopeAt(3));
     expect(sameSuspicion.setId).not.toBe(repeated.setId);
@@ -268,7 +272,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     const { data: current } = await fourth.socket('query', { target: { kind: 'project' } });
     await expect(fourth.socket('rehearsal', { session: current.session, action: { kind: 'repair-derive',
       setId: sameRoot.setId, attempt, expectedRevision: current.revision } })).rejects.toThrow('重新明确授权');
-    expect(await readFile(projectFile)).toEqual(originalBytes);
+    expect(await readFile(projectFile)).toEqual(savedBytes);
   } finally {
     stop?.();
     editor.clear();
