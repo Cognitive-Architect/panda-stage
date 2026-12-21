@@ -1,3 +1,4 @@
+import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
@@ -869,7 +870,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           ...shot.dialogues.slice(0, 50).map(row => ({ kind: 'dialogue' as const, id: row.id, label: '对白 · ' + row.text.slice(0, 45) })),
           ...shot.audioClips.slice(0, 50).map(row => ({ kind: 'audio-clip' as const, id: row.id, label: '音轨 · ' + row.name })),
           ...shot.timelineEvents.slice(0, 50).map(row => ({ kind: 'timeline-event' as const, id: row.id,
-            label: row.type + ' · ' + (shot.layers.find(layer => layer.id === row.layerId)?.name ?? '') + ' · ' + row.startMs + ' ms' })),
+            label: ANY_EVENT_TYPE_LABEL[row.type] + ' · ' + (shot.layers.find(layer => layer.id === row.layerId)?.name ?? '') + ' · ' + row.startMs + ' ms' })),
           ...(shot.timelineMarkers ?? []).slice(0, 50).map(row => ({ kind: 'marker' as const, id: row.id, label: '标记 · ' + row.name })),
         ]}
         jumpToAudit={jumpToAudit}

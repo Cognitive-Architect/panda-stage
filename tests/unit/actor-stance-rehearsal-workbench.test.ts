@@ -18,7 +18,11 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   const sourceActor = fixture.project.characters.find(row => row.id === fixture.characterId)!;
   if (sourceActor.mode !== 'adaptive-parts') throw new Error('Expected native adaptive actor fixture.');
   const actionId = randomUUID(), sequenceId = randomUUID();
-  const authored = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+  const eventId = randomUUID();
+  const authored = ProjectSchema.parse({ ...fixture.project, shots: fixture.project.shots.map(shot => shot.id !== fixture.shotId
+    ? shot : { ...shot, timelineEvents: [...shot.timelineEvents, {
+      id: eventId, type: 'visibility', layerId: fixture.layerId, startMs: 0, endMs: 0, visible: true,
+    }] }), activeEditorialSequenceId: sequenceId, editorialSequences: [{
     id: sequenceId, name: '试排作品', occurrences: [{ id: randomUUID(), shotId: fixture.shotId, sourceInMs: 0, sourceOutMs: 1000 }],
   }], characters: fixture.project.characters.map(row => row.id === sourceActor.id ? { ...row, actions: [{
     id: actionId, name: '已保存的摆臂', kind: 'layered', tracks: [{ partId: sourceActor.parts[0]!.partId, property: 'transform.rotationDeg',
@@ -164,6 +168,9 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     expect(observationButton.getAttribute('aria-pressed')).toBe('false');
     await click('观察双人候选');
     expect(observationButton.getAttribute('aria-pressed')).toBe('true');
+    const nativeTarget = [...node.querySelectorAll('option')].find(option =>
+      !option.closest('[hidden]') && option.value === 'timeline-event:' + eventId);
+    expect(nativeTarget?.textContent).toMatch(/^显示 · /u);
     await click('连续对照');
     const firstCandidateId = requests.find(row => row.kind === 'preview')?.candidateId;
     expect(requests.at(-1)).toMatchObject({ kind: 'observe', setId: firstStanceSet,
