@@ -7,6 +7,7 @@ import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMi
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { inspectSrt } from '../../src/domain/services/EditorialPresentationService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { inspectAudioOnset } from '../../src/renderer/shell/desktopAutomationAudioOnset';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -42,6 +43,33 @@ function open(project: Project, shotId: string) {
 }
 
 afterEach(() => { editorProjectStore.clear(); });
+
+it('maps the first audible sample after a source trim without editing the clip or following a later pause', async () => {
+  const base = fixture();
+  const clip = { id: crypto.randomUUID(), assetId, name: '摔', role: 'sfx', volume: 1,
+    startMs: 430, endMs: 1430, offsetMs: 350 };
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map(asset =>
+    asset.id === assetId ? { ...asset, sha256: 'a'.repeat(64) } : asset),
+    shots: base.shots.map(shot => ({ ...shot, audioClips: [...shot.audioClips, clip] })) });
+  open(project, IDS.shot);
+  const before = editorProjectStore.getSnapshot()!;
+  const state = run({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const request = DesktopAutomationRendererRequestSchema.parse({ requestId, sessionId, appVersion: '0.1.0',
+    deadlineMs: Date.now() + 5000, command: { name: 'audio.onset', session: state.data.session,
+      expectedRevision: before.revision, shotId: IDS.shot, clipId: clip.id } });
+  if (request.command.name !== 'audio.onset') throw new Error('unexpected command');
+  const command = request.command;
+  const check = (pauses: [number, number][], allowed = true) => inspectAudioOnset(request, command,
+    { analyzeDialogueSilence: async () => pauses }, () => allowed);
+  await expect(check([[0, 600], [800, 970]])).resolves.toMatchObject({
+    ok: true, data: { sourceTimeMs: 600, shotTimeMs: 680, leadingSilenceMs: 250 },
+  });
+  await expect(check([[0, 340], [800, 970]])).resolves.toMatchObject({ ok: true, data: { shotTimeMs: 430 } });
+  await expect(check([[0, 1600]])).resolves.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  await expect(check([], false)).resolves.toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});
 
 it('places, moves, trims and adjusts the native standalone clip in the addressed Shot, with real Undo/Redo', () => {
   const project = new ShotService().create(fixture(), { name: '目标', durationMs: 3000 });

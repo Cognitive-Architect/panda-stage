@@ -1,5 +1,6 @@
 import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
+import { readClipOnset } from './clipOnset';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
@@ -401,9 +402,27 @@ export function DialogueInspector({
   );
 
   const subtitleWindow = dialogue.subtitleWindow ?? dialogue;
+  const alignSubtitleStart = async (button: HTMLButtonElement) => {
+    if (!snapshot || !audioClip || !audioAsset || readOnly) return;
+    const point = await readClipOnset(snapshot.projectRoot, audioAsset, audioClip, window.pandaStage.assets)
+      .catch(() => undefined);
+    if (!button.isConnected || button.disabled || button.closest('[inert], [hidden]') ||
+      editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance ||
+      shotStore.getCurrentShotId() !== shot.id) return;
+    report('style', () => {
+      if (!point) throw new Error('没找到开口位置，可手动设置字幕开始时间。');
+      if (point.shotTimeMs >= subtitleWindow.endMs) throw new Error('开口晚于字幕结束，请先延长字幕。');
+      if (point.shotTimeMs !== subtitleWindow.startMs) dialogueStore.update(dialogue.id, {
+        subtitleWindow: { startMs: point.shotTimeMs, endMs: subtitleWindow.endMs },
+      });
+    }, '无法对齐字幕。');
+  };
   const subtitleTimingControl = dialogue.endMs > dialogue.startMs ? (
     <details className="dialogue-subtitle-window" key={`${dialogue.id}:${subtitleWindow.startMs}:${subtitleWindow.endMs}`}>
       <summary>字幕时间</summary>
+      {!readOnly && !dialogue.voiceSplice && audioAsset?.sha256 && audioClip && !audioClip.muted && audioClip.volume > 0 &&
+        <button type="button" className="dialogue-secondary-action"
+          onClick={event => void alignSubtitleStart(event.currentTarget)}>开口时出字幕</button>}
       {(['startMs', 'endMs'] as const).map((edge) => (
         <label className="dialogue-field" key={edge}>
           <span>{edge === 'startMs' ? '开始（秒）' : '结束（秒）'}</span>

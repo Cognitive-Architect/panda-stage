@@ -1188,6 +1188,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.sound.import'), ...Scene, expectedRevision: TimeMsSchema,
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
   audioPlaceStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('audio.onset'), ...GuardedScene, clipId: z.uuid() }),
   z.strictObject({ name: z.literal('audio.batch.plan'), ...AudioBatchShape }),
   z.strictObject({ name: z.literal('audio.batch.apply'), ...AudioBatchShape, allowClamped: z.boolean().optional() }),
   audioEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
