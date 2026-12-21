@@ -126,6 +126,7 @@ import {
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { CanvasToolbar } from './CanvasToolbar';
+import { ReviewInk } from './ReviewInk';
 import { ShotCameraControls } from './ShotCameraControls';
 import {
   resolveActiveShotCameraCurveDraft,
@@ -458,6 +459,7 @@ export function CanvasStage({
   onCharacterPartSelected,
 }: CanvasStageProps = {}): React.JSX.Element {
   const [compositionError, setCompositionError] = useState('');
+  const [reviewScope, setReviewScope] = useState<string | null>(null);
   const reportCompositionError = (error: unknown) => setCompositionError(error instanceof Error ? error.message : String(error));
   const compositionStage = editorProjectStore.getCompositionDefinition();
   const stageWidth = compositionStage?.width ?? PROJECT_WIDTH;
@@ -2752,6 +2754,10 @@ export function CanvasStage({
 
   const creativeWorkbench = useActionWorkbench();
   const creativePick = !playbackActive && !objectToolbarSuspended && !displayCamera ? creativeWorkbench?.stagePick : null;
+  const canReview = Boolean(editContextKey && !compositionStage && !playbackActive && !objectToolbarSuspended &&
+    !cameraTool && !creativePick && !activeScenePreview && !activeCharacterInstanceScope &&
+    !pickingParent && !flaGraphicEditActive && !armAssembly && !pinWarpToolActive);
+  const reviewOpen = canReview && reviewScope === editContextKey;
   const stageHitLayerId = (point: { x: number; y: number }): string | undefined => {
     const hit = konvaStageRef.current?.getIntersection(point) ?? null;
     const visual = hit?.findAncestor('.selectable-canvas-layer', true)?.id();
@@ -2856,7 +2862,7 @@ export function CanvasStage({
           <>
             <div hidden data-testid="canvas-selection-geometry" data-layer-id={selectionGeometry.target}
               data-bounds={JSON.stringify(selectionGeometry.bounds)} data-rotation-handle={JSON.stringify(selectionGeometry.rotationHandle)} />
-            {!objectToolbarSuspended && snapshot && shot && selectedStageLayer && !dropPreview &&
+            {!objectToolbarSuspended && !reviewOpen && snapshot && shot && selectedStageLayer && !dropPreview &&
               <CanvasObjectToolbar key={JSON.stringify([projectInstanceId, shot.id, selectionGeometry.target])}
                 geometry={selectionGeometry} viewport={toolbarTransform.container} fixedControls={fixedControls} snapshot={snapshot}
                 instanceId={projectInstanceId} shot={shot} layer={selectedStageLayer.layer} currentTimeMs={timelineUi.currentTimeMs} />}
@@ -2890,8 +2896,14 @@ export function CanvasStage({
               </div>
             ) : null}
             {compositionError ? <p role="alert">{compositionError}</p> : null}
+            {reviewOpen && snapshot && projectInstanceId !== null && shot && <ReviewInk key={editContextKey}
+              snapshot={snapshot} instanceId={projectInstanceId} shot={shot} timeMs={timelineUi.currentTimeMs}
+              transform={toolbarTransform} camera={cameraViewActive} hit={stageHitLayerId}
+              onCamera={setShowCameraView} onClose={() => setReviewScope(null)} />}
             {showToolbar || shot || selectedFlaGraphicTarget ? (
             <CanvasToolbar
+              review={canReview ? { open: reviewOpen, count: shot?.reviewMarks?.length ?? 0,
+                toggle: () => setReviewScope(reviewOpen ? null : editContextKey) } : undefined}
               parentControl={activeCharacterInstanceScope ? (
                 <div role="group" aria-label="角色实例舞台工具" data-testid="character-instance-stage-tools"
                   data-canvas-interactive-chrome="true" className="canvas-viewport-navigation">
@@ -3442,7 +3454,7 @@ export function CanvasStage({
                                   layerStore.applyMotionTransform(
                                     layerId,
                                     liveUi.currentTimeMs,
-                                    liveUi.layerMotionAutoKey,
+                                    reviewOpen || liveUi.layerMotionAutoKey,
                                     patch,
                                   );
                                 }
@@ -3551,7 +3563,7 @@ export function CanvasStage({
                                       layerStore.applyMotionTransform(
                                         layerId,
                                         liveUi.currentTimeMs,
-                                        liveUi.layerMotionAutoKey,
+                                        reviewOpen || liveUi.layerMotionAutoKey,
                                         patch,
                                       );
                                     }
@@ -3762,7 +3774,7 @@ export function CanvasStage({
                               layerStore.applyMotionTransform(
                                 selectedStageLayer.layer.id,
                                 live.currentTimeMs,
-                                live.layerMotionAutoKey,
+                                reviewOpen || live.layerMotionAutoKey,
                                 resolveCharacterActionRootPatch(selectedStageLayer.evaluated, patch),
                               );
                             } catch (error) {

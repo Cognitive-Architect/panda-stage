@@ -279,6 +279,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('assets'), ...QueryPage, assetKind: z.enum(['image', 'audio', 'video']).optional(),
     usage: z.union([ImageAssetUsageSchema, AudioAssetUsageSchema]).optional() }),
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
+  z.strictObject({ kind: z.literal('review-marks'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('layers'), shotId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
   z.strictObject({ kind: z.literal('asset-references'), assetId: z.uuid(), ...QueryPage }),

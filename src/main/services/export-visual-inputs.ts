@@ -102,7 +102,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     const spliced = new Set(shot.dialogues.flatMap(line => line.voiceSplice?.clips.map(clip => clip.id) ?? []));
     const audioClips = shot.audioClips.filter(clip => clip.role === 'dialogue' || referenced.has(clip.id) || spliced.has(clip.id));
     hasVoiceClips ||= audioClips.length > 0;
-    return { ...shot, name: '', layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
+    return { ...shot, name: '', reviewMarks: undefined, layers: shot.layers.map(layer => ({ ...layer, name: '', locked: false })),
       audioClips: audioClips.map(clip => ({ ...clip, assetId: voicePicture(clip.assetId),
         // Mixer gain is invisible except zero volume disables a spliced voice's visual performance.
         volume: spliced.has(clip.id) && clip.volume === 0 ? 0 : 1,

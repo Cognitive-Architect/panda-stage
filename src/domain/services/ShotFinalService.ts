@@ -11,6 +11,10 @@ const digest = (value: unknown) => bytesToHex(sha256(JSON.stringify(value)));
 const inputs = ['shot', 'assets', 'cast', 'dialogue', 'scene'] as const;
 export type ShotApproval = { status: 'approved' | 'review'; changed: (typeof inputs[number])[] };
 
+function withoutReviewInk(shot: Shot | undefined) {
+  return shot?.reviewMarks ? { ...shot, reviewMarks: undefined } : shot;
+}
+
 // Capture only the referenced catalogue, including media that cannot be
 // copied between projects. This is a record of authored inputs, not a file audit.
 function sign(project: Project, shot: Shot) {
@@ -28,7 +32,7 @@ function sign(project: Project, shot: Shot) {
   const scene = shot.sharedSceneLink?.sharedSceneId;
   return {
     shotId: shot.id,
-    shot: digest(nested.length ? [shot, nestedInputs] : shot),
+    shot: digest(nested.length ? [withoutReviewInk(shot), nestedInputs] : withoutReviewInk(shot)),
     assets: digest(assets),
     cast: digest([dependencies.characters.map(character => {
       if (!character.importProvenance?.library) return character;
@@ -88,10 +92,10 @@ export function guardFinalShots(previous: Project, next: Project): void {
     if (!before) continue;
     const takes = (project: Project) => project.shotTakes?.find(set => set.shotId === shotId);
     if (JSON.stringify(takes(previous)) !== JSON.stringify(takes(next))) assertShotEditable(previous, shotId);
-    if (before === after || JSON.stringify(before) === JSON.stringify(after)) continue;
+    if (before === after || JSON.stringify(withoutReviewInk(before)) === JSON.stringify(withoutReviewInk(after))) continue;
     const sceneId = before.sharedSceneLink?.sharedSceneId;
     const scene = sceneId && next.sharedScenes?.find(item => item.id === sceneId);
-    if (scene && JSON.stringify(materializeSharedSceneIntoShot(before, scene)) === JSON.stringify(after)) continue;
+    if (scene && JSON.stringify(withoutReviewInk(materializeSharedSceneIntoShot(before, scene))) === JSON.stringify(withoutReviewInk(after))) continue;
     assertShotEditable(previous, shotId);
   }
 }

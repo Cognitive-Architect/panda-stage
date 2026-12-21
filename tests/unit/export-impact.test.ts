@@ -40,6 +40,16 @@ async function plan(project: Project, changeAsset?: string, fonts = 'original', 
   return result!;
 }
 
+it('keeps the same encoded shots when a saved review drawing is added', async () => {
+  const project = sample();
+  const original = (await plan(project)).map(row => row.cacheKey);
+  const marked = ProjectSchema.parse({ ...project, shots: project.shots.map((shot, i) => i ? shot : {
+    ...shot, reviewMarks: [{ id: randomUUID(), timeMs: 125, tool: 'ellipse',
+      points: [{ x: 100, y: 160 }, { x: 210, y: 278 }], text: '落点往右一点' }],
+  }) });
+  expect((await plan(marked)).map(row => row.cacheKey)).toEqual(original);
+});
+
 it('shares pictures with a muted copy without ignoring speech timing, captions or output size', async () => {
   const project = sample();
   const shot = project.shots[0]!;
