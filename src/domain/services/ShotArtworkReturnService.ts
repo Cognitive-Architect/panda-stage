@@ -113,25 +113,21 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
     referenceCount: references?.length };
 }
 
-/** Both the library proof and the paused Player use this exact read-only plan.
- * A frozen action reference may follow its own replaced Part art, not its
- * tracks, geometry, other Parts, or independently authored appearance.
- */
-export function planReadOnlyShotArtworkComparison(project: Project, shotId: string,
-  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>): Project {
-  const result = planShotArtworkReturn(project, { ...artwork, targets: [target] }, shotId).project;
+/** The impact list and the actual comparison must prove the same single-Part delta. */
+export function shotArtworkComparisonProblem(project: Project, result: Project, shotId: string,
+  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>) {
   const shot = project.shots.find(row => row.id === shotId);
   const layer = shot?.layers.find(row => row.id === target.layerId);
   const after = result.shots.find(row => row.id === shotId)?.layers.find(row => row.id === target.layerId);
   const edit = after?.characterAppearance?.partImages?.[target.partId];
   if (!layer || edit?.kind !== 'image' || edit.assetId !== artwork.replacementAssetId) {
-    throw new Error('没有可独立试演的认可版画稿。');
+    return '没有可独立试演的认可版画稿。';
   }
   const character = resolveLayerCharacter(project, layer);
   const part = character?.mode === 'adaptive-parts' && character.parts.find(row => row.partId === target.partId);
   const original = part && resolveCharacterPartVisualSource(part);
   if (!original || original.kind !== 'image' || original.assetId !== artwork.originalAssetId) {
-    throw new Error('没有可独立试演的认可版画稿。');
+    return '没有可独立试演的认可版画稿。';
   }
   const motion = layer.shotMotion;
   const basis = motion?.adaptiveBasis;
@@ -147,7 +143,17 @@ export function planReadOnlyShotArtworkComparison(project: Project, shotId: stri
   const expected = { ...project, updatedAt: result.updatedAt, shots: project.shots.map(row => row !== shot ? row :
     { ...row, layers: row.layers.map(entry => entry === layer ? expectedLayer : entry) }) };
   if (stableReceiptJson(expected) !== stableReceiptJson(result)) {
-    throw new Error('该画稿会牵连动作或其他部件，不能单独试演。原镜保留。');
+    return '该画稿会牵连动作或其他部件，不能单独试演。原镜保留。';
   }
+}
+
+/** A frozen action reference may follow its own replaced Part art, not its
+ * tracks, geometry, other Parts, or independently authored appearance.
+ */
+export function planReadOnlyShotArtworkComparison(project: Project, shotId: string,
+  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>): Project {
+  const result = planShotArtworkReturn(project, { ...artwork, targets: [target] }, shotId).project;
+  const problem = shotArtworkComparisonProblem(project, result, shotId, target, artwork);
+  if (problem) throw new Error(problem);
   return result;
 }

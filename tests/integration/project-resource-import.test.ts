@@ -3640,7 +3640,8 @@ it('keeps a pending native character version out of default production until exp
 });
 
 it('reports exact approved-version reach on nominated old mirrors without offering a shared synchronization', async () => {
-  const [{ ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema }, { planShotArtworkReturn }] = await Promise.all([
+  const [{ ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema }, { planShotArtworkReturn,
+    planReadOnlyShotArtworkComparison }] = await Promise.all([
     import('../../src/shared/resource-library-api'), import('../../src/domain/services/ShotArtworkReturnService'),
   ]);
   const directory = await makeTempDir('panda-old-mirror-impact-');
@@ -3749,6 +3750,23 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     original: { id: candidate.artwork.originalAssetId, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
     replacement: { id: local.assetId, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
   });
+  // A local expression sharing the Part's original image would also be
+  // rewritten by the proposal. The impact list and paused comparison agree
+  // that this particular Part requires attention instead of offering a button.
+  const expressionId = randomUUID();
+  const sharedFace = ProjectSchema.parse({ ...local.project, characters: local.project.characters.map(row => row.id !== character.id ? row : {
+    ...row, faceBinding: { targetPartId: candidate.localPartId, anchorRect: { x: 0, y: 0, width: 1, height: 1 } },
+    expressions: [{ id: expressionId, name: '共享默认表情', assetId: candidate.artwork!.originalAssetId }],
+    defaultExpressionId: expressionId,
+  }) });
+  snapshot = { ...snapshot, project: sharedFace };
+  const problem = '该画稿会牵连动作或其他部件，不能单独试演。原镜保留。';
+  expect((await inspect(exactInstance))?.rows[0]?.parts[0]).toMatchObject({ status: 'blocked', reason: problem });
+  expect(() => planReadOnlyShotArtworkComparison(sharedFace, first.id,
+    { layerId: active.layer.id, partId: candidate.localPartId! }, candidate.artwork!)).toThrow(problem);
+  await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('没有经过认可版本核对');
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
+  snapshot = originalSnapshot;
   const localReplacement = local.project.assets.find(asset => asset.id === local.assetId)!;
   const localReplacementFile = path.join(host.projectRoot, localReplacement.relativePath);
   const replacementBytes = await readFile(localReplacementFile);

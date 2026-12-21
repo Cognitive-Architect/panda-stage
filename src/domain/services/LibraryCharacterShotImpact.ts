@@ -4,7 +4,7 @@ import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import type { LibraryPartChange } from './ResourceLibraryCharacterSync';
 import { scanAssetReferences } from '../validators/referenceScanner';
-import { artworkReturnShotBlock, inspectShotCharacterArtworkSlot } from './ShotArtworkReturnService';
+import { artworkReturnShotBlock, inspectShotCharacterArtworkSlot, shotArtworkComparisonProblem } from './ShotArtworkReturnService';
 
 export type LibraryCharacterShotScope = { kind: 'episode' } | { kind: 'shot'; shotId: string }
   | { kind: 'instance'; shotId: string; layerId: string }
@@ -106,8 +106,11 @@ export function previewLibraryCharacterShotImpact(project: Project, previous: Pr
       const artwork = { originalAssetId: live.image.id, replacementAssetId: copy.id };
       artworkPairs.add(artwork.originalAssetId + ':' + artwork.replacementAssetId);
       if (artworkPairs.size > MAX_ARTWORK_PAIRS) throw new Error(OLD_SHOT_IMPACT_SCOPE_LIMIT);
-      const { blocked } = inspectShotCharacterArtworkSlot(project, shot, layer, effective, effectivePart, copy.id);
-      if (blocked) return deny(blocked);
+      const { blocked, effect } = inspectShotCharacterArtworkSlot(project, shot, layer, effective, effectivePart, copy.id);
+      if (!effect) return deny(blocked);
+      const comparisonProblem = shotArtworkComparisonProblem(project, effect.project, shot.id,
+        { layerId: layer.id, partId: effectivePart.partId }, artwork);
+      if (comparisonProblem) return deny(comparisonProblem);
       let sharedOriginalReferences = originalReferences.get(artwork.originalAssetId);
       if (sharedOriginalReferences === undefined) {
         sharedOriginalReferences = scanAssetReferences(project, artwork.originalAssetId).length;
