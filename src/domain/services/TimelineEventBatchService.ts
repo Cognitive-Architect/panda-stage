@@ -1,5 +1,6 @@
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
-import { applyTargetKeyMoves, planTargetKeySpanDuration } from '../animation-track-ops';
+import { applyTargetKeyMoves, compositeKeyTimesForTarget, planTargetKeysRetime, planTargetKeySpanDuration } from '../animation-track-ops';
+import { animationTargetIdentity, type AnimationTargetRef } from '../models/animationCore';
 import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
   ProjectSchema,
@@ -32,6 +33,7 @@ import {
 import { LayerMotionService, layerCompositeKeyTimes } from './LayerMotionService';
 import { ShotService } from './ShotService';
 import { audioClipShiftBounds, shiftAudioClips } from '../audio-contract';
+import { CHARACTER_RETIME_POLICY } from './CharacterMotionService';
 
 /**
  * Official independently editable TimelineEvent interval types supported by
@@ -61,9 +63,8 @@ import { audioClipShiftBounds, shiftAudioClips } from '../audio-contract';
  *   `playbackStartMs + deltaMs >= 0`). Unify-duration pins `startMs` and
  *   `playbackStartMs` and sets `endMs = startMs + durationMs`.
  *
- * Instantaneous switch events (`expression`, `flip`, `visibility`, `mouth-cue`,
- * `graphic-frame`) and dialogue-bound `mouth-pose` events are reported locally
- * in `skipped` without blocking valid selected items.
+ * Instantaneous switches such as expression and flip can shift but have
+ * no duration. Unsupported selections are reported locally in `skipped`.
  *
  * Real keyframe-based motion spans (`layerMotionSpans`) are edited through
  * `LayerMotionService.retimeKeys` (shift) and
@@ -211,6 +212,8 @@ export type BatchTimelineEdit =
 export interface BatchLayerMotionSpanRef {
   readonly id: string;
   readonly layerId: string;
+  /** Shift the composite keys of one target. Defaults to the whole layer's root. */
+  readonly trackTarget?: AnimationTargetRef;
   readonly startMs: number;
   readonly endMs: number;
   /** Explicit selected key times; when omitted, all layer keys inside the range participate. */
@@ -250,6 +253,7 @@ export interface BatchLayerMotionSpanEntry {
   readonly kind: 'layer-motion-span';
   readonly spanId: string;
   readonly layerId: string;
+  readonly trackTarget?: AnimationTargetRef;
   readonly layerName: string;
   readonly startMs: number;
   readonly endMs: number;
@@ -820,7 +824,10 @@ export class TimelineEventBatchService {
         });
         continue;
       }
-      const allKeyTimes = layerCompositeKeyTimes(layer);
+      const target = span.trackTarget;
+      const allKeyTimes = target && target.kind !== 'layer'
+        ? compositeKeyTimesForTarget(layer.shotMotion?.tracks ?? [], target)
+        : layerCompositeKeyTimes(layer);
       const requestedKeyTimes = span.keyTimesMs
         ? [...new Set(span.keyTimesMs)].sort((left, right) => left - right)
         : allKeyTimes.filter(
@@ -831,6 +838,7 @@ export class TimelineEventBatchService {
       );
       const minimumKeyCount = edit.action === 'shift' ? 1 : 2;
       if (
+        (target && (target.layerId !== layer.id || (target.kind !== 'layer' && edit.action !== 'shift'))) ||
         span.endMs < span.startMs ||
         keyTimesMs.length !== requestedKeyTimes.length ||
         keyTimesMs.length < minimumKeyCount
@@ -993,17 +1001,16 @@ export class TimelineEventBatchService {
           const deltaFrames =
             resolvedDeltaFrames ?? deltaMsToFrames(effectiveEdit.deltaMs);
           try {
-            const retimePlan = this.layerMotionService.planKeysRetime(project, {
-              shotId: shot.id,
-              layerId: layer.id,
-              fromTimesMs: keyTimesMs,
-              deltaFrames,
-            });
+            const retime = { fromTimesMs: keyTimesMs, deltaFrames };
+            const retimePlan = span.trackTarget && span.trackTarget.kind !== 'layer'
+              ? planTargetKeysRetime(layer.shotMotion!.tracks, span.trackTarget, shot.durationMs, retime, CHARACTER_RETIME_POLICY)
+              : this.layerMotionService.planKeysRetime(project, { shotId: shot.id, layerId: layer.id, ...retime });
             const nextTimes = retimePlan.moves.map((move) => move.toTimeMs);
             return {
               kind: 'layer-motion-span',
               spanId: span.id,
               layerId: layer.id,
+              ...(span.trackTarget && { trackTarget: span.trackTarget }),
               layerName: layer.name,
               startMs: keyTimesMs[0]!,
               endMs: keyTimesMs[keyTimesMs.length - 1]!,
@@ -1112,7 +1119,7 @@ export class TimelineEventBatchService {
       if (span.nextStartMs === span.startMs && span.nextEndMs === span.endMs) continue;
       const layer = layers.get(span.layerId)!;
       const motion = layer.shotMotion!;
-      const target = { kind: 'layer' as const, layerId: layer.id };
+      const target = span.trackTarget ?? { kind: 'layer' as const, layerId: layer.id };
       // A prior duration edit on this Layer can change the keys next to this
       // span. Re-plan only in that case, using the accumulated candidate.
       const moves = plan.edit.action === 'unify-duration' && changedLayers.has(layer.id)
@@ -1257,7 +1264,8 @@ export class TimelineEventBatchService {
         const target = anchor.target;
         if (target.kind !== 'motion' || !movingDialogues.has(anchor.dialogueId)) continue;
         const selectedTimes = new Set(actionProbe.motionSpanEntries
-          .filter(entry => entry.layerId === target.layerId).flatMap(entry => entry.keyTimesMs));
+          .filter(entry => entry.layerId === target.layerId && (!entry.trackTarget || entry.trackTarget.kind === 'layer'))
+          .flatMap(entry => entry.keyTimesMs));
         const times = [...new Set(dialogueAnchorTargetTimes(shot, anchor))];
         if (!times.some(time => selectedTimes.has(time)) || times.every(time => selectedTimes.has(time))) continue;
         const layer = shot.layers.find(item => item.id === target.layerId);
@@ -1396,7 +1404,7 @@ export class TimelineEventBatchService {
         : target.kind === 'motion' && (() => {
           const times = dialogueAnchorTargetTimes(shot, anchor);
           const movedTimes = new Set(action?.motionSpanEntries
-            .filter(entry => entry.layerId === target.layerId).flatMap(entry =>
+            .filter(entry => entry.layerId === target.layerId && (!entry.trackTarget || entry.trackTarget.kind === 'layer')).flatMap(entry =>
               entry.keyMoves.filter(move => move.fromTimeMs !== move.toTimeMs).map(move => move.fromTimeMs)));
           return times.length > 0 && times.every(time => movedTimes.has(time));
         })();
@@ -2037,27 +2045,28 @@ export class TimelineEventBatchService {
     if (spans.length === 0) return { spans: [], skipped: [] };
 
     if (action === 'shift') {
-      const byLayer = new Map<
+      const byTarget = new Map<
         string,
         { span: BatchLayerMotionSpanRef; layer: Layer; keyTimes: Set<number> }
       >();
       const order: string[] = [];
       for (const entry of spans) {
-        const existing = byLayer.get(entry.layer.id);
+        const id = animationTargetIdentity(entry.span.trackTarget ?? { kind: 'layer', layerId: entry.layer.id });
+        const existing = byTarget.get(id);
         if (!existing) {
-          byLayer.set(entry.layer.id, {
+          byTarget.set(id, {
             span: entry.span,
             layer: entry.layer,
             keyTimes: new Set(entry.keyTimesMs),
           });
-          order.push(entry.layer.id);
+          order.push(id);
           continue;
         }
         for (const timeMs of entry.keyTimesMs) existing.keyTimes.add(timeMs);
       }
       return {
-        spans: order.map((layerId) => {
-          const merged = byLayer.get(layerId)!;
+        spans: order.map((id) => {
+          const merged = byTarget.get(id)!;
           const keyTimesMs = [...merged.keyTimes].sort(
             (left, right) => left - right,
           );

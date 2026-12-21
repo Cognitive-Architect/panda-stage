@@ -50,6 +50,8 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 
 - 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。
 - 混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans、audioClipIds 和 deltaMs。audioClipIds 只填要跟着动的独立音乐或音效，配音跟随对白。以 plan 的 deltaMs、audioMoves、共享音频 split/include 及 skipped 为准，剔除跳过项再提交。
+- 只挪转头时，layerMotionSpans 里填 `trackTarget: {kind:'character-node', layerId, nodeId:'face'}` 和选中的 keyTimesMs。要一起动的换表情点单列在 eventIds，身体走位留在原时间。
+- 在原脸位上加动作时，`character.face.keyframe` 的 upsert 指定 `space:'relative'`。位移 0、旋转 0、等比缩放 1 是原位，显式写入会定住起点。省略 space 则沿用五官在角色上的实际位置和尺寸。
 - 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
 - `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
 - 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice，嘴型集合图片按 mouth-pose 的 characterId 和 poseId 单独替换。具名角色皮肤也可用 asset.replacement.plan/apply：指定 characterId + skinId，按 kind 选择 skin-whole（整图）、skin-mouth（张嘴）、skin-part + partId、skin-expression + expressionId 或 skin-pose + poseId。直接复用计划返回的 target，不从扫描路径构造目标。它们是共享定义，不是单实例；整图保留取景框，等尺寸分件保留原映射，尺寸不同时若原映射已不匹配则使用全图裁切并提示检查对齐。

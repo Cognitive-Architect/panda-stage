@@ -556,6 +556,7 @@ const TimelineShiftShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z
   dialogueIds: z.array(z.uuid()).max(500).optional(), eventIds: z.array(z.uuid()).max(500).optional(),
   audioClipIds: z.array(z.uuid()).max(500).refine(ids => new Set(ids).size === ids.length, 'Provide each clip once.').optional(),
   layerMotionSpans: z.array(z.strictObject({ id: z.string().min(1).max(128), layerId: z.uuid(),
+    trackTarget: AnimationTargetRefSchema.optional(),
     startMs: TimeMsSchema, endMs: TimeMsSchema, keyTimesMs: z.array(TimeMsSchema).max(500).optional(),
   })).max(500).optional(), sharedClipPolicy: z.enum(['split', 'include']).optional(),
   boundaryMode: z.enum(['reject', 'clamp']).optional() };
@@ -838,6 +839,7 @@ const characterPartKeyframeStep = z.strictObject({ name: z.literal('character.pa
 const characterFaceKeyframeStep = z.strictObject({ name: z.literal('character.face.keyframe'), shotId: z.uuid(), layerId: z.uuid(),
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema,
+      space: z.enum(['relative', 'effective']).optional(),
       values: z.partialRecord(TransformAnimationPropertySchema, z.number()).refine(values => Object.keys(values).length > 0) }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),

@@ -31,7 +31,7 @@ export function editFaceMotion(project: Project, { shotId, layerId, edit }: Extr
   const node = new CharacterNodeMotionService();
   const target = { shotId, layerId, nodeId: 'face' as const };
   switch (edit.kind) {
-    case 'upsert': return node.apply(project, { ...target, autoKey: true, timeMs: edit.timeMs }, edit.values);
+    case 'upsert': return node.apply(project, { ...target, autoKey: true, timeMs: edit.timeMs, keySpace: edit.space }, edit.values);
     case 'delete': return node.deleteCompositeKey(project, { ...target, timeMs: edit.timeMs });
     case 'move': return node.retimeCompositeKey(project, { ...target, fromTimeMs: edit.fromTimeMs, toTimeMs: edit.toTimeMs });
     case 'copy': {

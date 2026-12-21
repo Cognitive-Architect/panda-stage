@@ -59,6 +59,8 @@ export interface CharacterNodeMotionInput {
   nodeId: CharacterNodeId;
   timeMs: number;
   autoKey: boolean;
+  /** Relative keys use the persisted node basis. Explicit neutral values pin a hold. */
+  keySpace?: 'relative' | 'effective';
 }
 
 export interface CharacterNodeMotionKeyTargetInput {
@@ -338,11 +340,12 @@ export class CharacterNodeMotionService {
     }
 
     const changes = normalizeUniformScaleChange(rawChanges);
+    const relative = input.autoKey && input.keySpace === 'relative';
     const current = characterNodeMotionValues(project, input);
     const edited = FACE_MOTION_PROPERTIES.filter(
       (property) => changes[property] !== undefined && changes[property] !== current[property],
     );
-    if (edited.length === 0) return project;
+    if (edited.length === 0 && !relative) return project;
 
     if (!input.autoKey) {
       const nextValues = { ...current, ...changes };
@@ -377,7 +380,7 @@ export class CharacterNodeMotionService {
       relCurrent,
       character.facePlacement.flipX,
     );
-    const relChanges = backSolveCharacterNodeRelativeMotion(
+    const relChanges = relative ? changes : backSolveCharacterNodeRelativeMotion(
       basis,
       character.facePlacement.flipX,
       relCurrent,
@@ -417,6 +420,7 @@ export class CharacterNodeMotionService {
       target,
       input.timeMs,
       validatedRelChanges,
+      { forceWrite: relative },
     );
     if (nextTracks === clip.tracks) return project;
     return replaceLayerAnimation(project, shot.id, layer.id, {
