@@ -38,6 +38,8 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
   const [history, setHistory] = useState<MuseHistorySelection[]>([]);
   const [loose, setLoose] = useState(false);
   const [result, setResult] = useState<MuseSearchResult>();
+  const presented = useRef(result);
+  useLayoutEffect(() => { presented.current = result; }, [result]);
   const [binding, setBinding] = useState<MuseSearchEditorBinding>();
   const [staleBasis, setStaleBasis] = useState(false);
   const [working, setWorking] = useState(false);
@@ -104,10 +106,10 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
     finally { setWorking(false); }
   }
 
-  async function openHistoric(locator: Extract<MuseSearchRow['locator'], { scope: 'history' }>) {
-    if (!locator.use.layerId || !locator.use.eventId || !binding || !current || working) return;
-    const generation = navigation.current;
-    const bound = () => panel.current?.isConnected && navigation.current === generation &&
+  async function openHistoric(rowKey: string, locator: Extract<MuseSearchRow['locator'], { scope: 'history' }>) {
+    if (!locator.use.layerId || !locator.use.eventId || !result || !binding || !current || working) return;
+    // Library navigation dismisses its own still, not a withdrawal from this search.
+    const bound = () => panel.current?.isConnected && presented.current === result &&
       matchesMuseSearchEditor(binding, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId());
     setWorking(true); setError('');
     try {
@@ -117,21 +119,25 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
       const range = { seriesId, resourceRecordId, shotId: use.shotId, layerId: locator.use.layerId, eventId: locator.use.eventId,
         startMs: use.startMs, endMs: use.endMs };
       const reply = await library({ kind: 'muse-open-history', libraryToken, scope: scope(),
-        range, frameMs: use.frameMs ?? use.startMs });
+        searchId: result.searchId, rowKey, frameMs: use.frameMs ?? use.startMs });
       if (!bound()) return;
-      if (reply.status === 'muse-history-stale') {
+      if (reply.status === 'muse-history-stale' || reply.status === 'muse-history-unavailable') {
         const matches = (other: MuseHistorySelection) => other.seriesId === range.seriesId &&
           other.resourceRecordId === range.resourceRecordId && other.shotId === range.shotId &&
           other.layerId === range.layerId && other.eventId === range.eventId &&
           other.startMs === range.startMs && other.endMs === range.endMs;
-        setHistory(previous => previous.filter(other => !matches(other)));
-        setResult(previous => previous && { ...previous,
-          rows: previous.rows.filter(row => row.locator.scope !== 'history' || !matches({
-            seriesId: row.locator.seriesId, resourceRecordId: row.locator.resourceRecordId,
-            ...row.locator.use, layerId: row.locator.use.layerId ?? '', eventId: row.locator.use.eventId ?? '',
-          })),
-          historyChoices: previous.historyChoices.filter(choice => !matches(choice.range)),
+        const inRange = (row: MuseSearchRow) => row.locator.scope === 'history' && matches({
+          seriesId: row.locator.seriesId, resourceRecordId: row.locator.resourceRecordId,
+          ...row.locator.use, layerId: row.locator.use.layerId ?? '', eventId: row.locator.use.eventId ?? '',
         });
+        if (reply.status === 'muse-history-stale') {
+          setHistory(previous => previous.filter(other => !matches(other)));
+          setResult({ ...result, rows: result.rows.filter(row => !inRange(row)),
+            historyChoices: result.historyChoices.filter(choice => !matches(choice.range)) });
+        } else {
+          setResult({ ...result, rows: result.rows.map(row => row.locator.scope === 'history' && inRange(row)
+            ? { ...row, locator: { ...row.locator, canOpenFrame: false } } : row) });
+        }
         setError(reply.message);
         return;
       }
@@ -251,9 +257,11 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
               {use.shotName} · {row.kind === 'interaction' && use.frameMs !== undefined && use.frameMs < use.startMs
                 ? `末帧 ${use.frameMs}` : `${use.startMs}–${use.endMs}`} ms · 查看库中片段原帧
             </Button>)}
-        {row.locator.scope === 'history' && <Button variant="secondary" disabled={working || !current} onClick={() => {
-          if (row.locator.scope === 'history') void openHistoric(row.locator);
-        }}>{row.locator.use.shotName} · {row.locator.use.startMs}–{row.locator.use.endMs} ms · 查看片段原帧</Button>}
+        {row.locator.scope === 'history' && (!row.locator.canOpenFrame
+          ? <span> {row.locator.use.shotName} · {row.locator.use.startMs}–{row.locator.use.endMs} ms · 仅可查阅表演</span>
+          : <Button variant="secondary" disabled={working || !current} onClick={() => {
+            if (row.locator.scope === 'history') void openHistoric(row.key, row.locator);
+          }}>{row.locator.use.shotName} · {row.locator.use.startMs}–{row.locator.use.endMs} ms · 查看片段原帧</Button>)}
         {row.locator.scope === 'folder' && <p>{row.locator.relativePath}</p>}
       </li>)}</ul>
     </>}

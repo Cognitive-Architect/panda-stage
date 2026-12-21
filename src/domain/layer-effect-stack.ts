@@ -34,3 +34,8 @@ export function effectEnabledAt(row: LayerEffectEntry, timeMs: number): boolean 
 export function isTemporalLayerEffect(settings: LayerEffectSettings): settings is Extract<LayerEffectSettings, { kind: 'afterimage' | 'trail' | 'motion-blur' }> {
   return settings.kind === 'afterimage' || settings.kind === 'trail' || settings.kind === 'motion-blur';
 }
+
+/** Grade and solid silhouette preserve the source image's footprint. */
+export function isSpatialLayerEffect({ settings }: Pick<LayerEffectEntry, 'settings'>) {
+  return settings.kind !== 'grade' && settings.kind !== 'silhouette';
+}

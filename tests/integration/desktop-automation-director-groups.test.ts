@@ -350,7 +350,7 @@ it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
     expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
   });
 
-it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'derived-overwrite'] as const)(
+it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'derived-overwrite', 'combined', 'combined-overwrite'] as const)(
   'withdraws exact native keys after reopening, preserving only proven move history (%s)', async mode => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-native-key-'));
   const root = path.join(directory, '同名演出.pandastage');
@@ -441,15 +441,19 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     const move = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
       edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } };
     let movingSetId: unknown, movingCandidateId: string;
-    if (mode === 'derived' || mode === 'derived-overwrite') {
+    const combined = mode === 'combined' || mode === 'combined-overwrite';
+    const overwrite = mode === 'derived-overwrite' || mode === 'combined-overwrite';
+    if (mode === 'derived' || mode === 'derived-overwrite' || combined) {
       const parent = rehearsal({ kind: 'start', ...plan, variants: [{ label: '先挪一次', operations: [
         { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.77 } } },
         { ...move, edit: { ...move.edit, toTimeMs: 625 } },
       ] }] });
       movingSetId = parent.setId;
-      const parentId = (parent.candidates as Array<{ id: string }>)[0]!.id;
+      const picked = (parent.candidates as Array<{ id: string; paths: unknown }>)[0]!;
+      const parentId = combined ? (rehearsal({ kind: 'combine', setId: movingSetId, label: '完整合版',
+        picks: [{ candidateId: picked.id, paths: picked.paths }] }).candidate as { id: string }).id : picked.id;
       const derived = rehearsal({ kind: 'derive', setId: movingSetId, candidateId: parentId, variant: { label: '挪动旧键', operations: [
-        ...mode === 'derived-overwrite' ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
+        ...overwrite ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
           edit: { kind: 'upsert', timeMs: 625, values: { 'transform.offsetX': value } } })) : [],
         { ...move, edit: { ...move.edit, fromTimeMs: 625 } },
       ] } });
@@ -480,7 +484,7 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     const movedCamera = editor.getSnapshot()!.project.shots[0]!.camera;
     if (mode !== 'ordinary') expect(movedCamera).not.toEqual(beforeMove.project.shots[0]!.camera);
     const movedReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(moved.directorReceipt)!;
-    expect(movedReceipt.title).toBe('排练采纳 · 挪动旧键');
+    expect(movedReceipt.title).toBe(combined ? '挪动旧键' : '排练采纳 · 挪动旧键');
     await reviewStore.save(project.id, root, movedReceipt);
     await projects.save(root, editor.getSnapshot()!.project);
     editor.clear();
@@ -488,8 +492,10 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     const persistedMove = await createDirectorReviewStore(directory).get(project.id, root, movedReceipt.id);
     expect(directorReviewLocators(persistedMove).filter(locator => locator.layerId === IDS.layerAsset)
       .map(locator => locator.timeMs).sort()).toEqual([500, 750]);
-    const picks = directorSelections(persistedMove);
-    if (mode === 'overwrite-then-restore' || mode === 'derived-overwrite') {
+    const selectionsAfterMove = directorSelections(persistedMove);
+    if (combined) expect(selectionsAfterMove.filter(item => !item.rootKeys)).toHaveLength(1); // 推镜仍可独立撤回
+    const picks = combined ? selectionsAfterMove.filter(item => item.rootKeys) : selectionsAfterMove;
+    if (mode === 'overwrite-then-restore' || overwrite) {
       expect(picks).toEqual([]);
       return;
     }

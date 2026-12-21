@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { ExportVideoOptionsSchema } from '../../shared/export-output-profile';
 import { IdSchema } from './common';
 
 const frame = z.int().nonnegative().max(100_000);
 const contact = z.strictObject({ layerId: IdSchema, markId: IdSchema });
 export const PropReboundInputSchema = z.strictObject({
   shotId: IdSchema,
-  outputFps: z.union([z.literal(24), z.literal(30), z.literal(60)]).optional(),
+  outputFps: ExportVideoOptionsSchema.shape.fps.optional(),
   layerId: IdSchema,
   startFrame: frame,
   releaseDelayFrames: z.int().min(0).max(288),

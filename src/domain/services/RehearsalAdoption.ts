@@ -141,22 +141,21 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
 
 
 /** Confirm the authored note addresses the current rehearsal scope. It supplies no media proof. */
-export function invalidRehearsalDeferredBeat(project: Project, shotIds: readonly string[], beats: readonly RehearsalDeferredBeat[]) {
-  return beats.find(({ shotId, startMs, endMs, location }) => {
-    const shot = shotIds.includes(shotId) && project.shots.find(row => row.id === shotId);
-    if (!shot || endMs > shot.durationMs) return true;
-    if (!location) return false;
-    if (!editorialSequence(project, location.sequenceId)) return true;
-    const view = editorialView(project, location.sequenceId);
-    const span = editorialClock(view).spans.find(row => row.occurrence?.id === location.occurrenceId);
-    return !span || span.occurrence?.exchange?.gap || span.shot.id !== shotId ||
-      startMs < span.sourceInMs || endMs > span.sourceOutMs;
-  });
+export function validRehearsalDeferredBeat(project: Project, shotIds: readonly string[], beat: RehearsalDeferredBeat) {
+  const { shotId, startMs, endMs, location } = beat;
+  const shot = shotIds.includes(shotId) && project.shots.find(row => row.id === shotId);
+  if (!shot || endMs > shot.durationMs) return false;
+  if (!location) return true;
+  if (!editorialSequence(project, location.sequenceId)) return false;
+  const view = editorialView(project, location.sequenceId);
+  const span = editorialClock(view).spans.find(row => row.occurrence?.id === location.occurrenceId);
+  return !!span && !span.occurrence?.exchange?.gap && span.shot.id === shotId &&
+    startMs >= span.sourceInMs && endMs <= span.sourceOutMs;
 }
 
 /** Navigate today's exact source / occurrence, not the historical picture or take. */
 export function locateRehearsalDeferredBeat(project: Project, beat: RehearsalDeferredBeat) {
-  if (invalidRehearsalDeferredBeat(project, [beat.shotId], [beat])) return;
+  if (!validRehearsalDeferredBeat(project, [beat.shotId], beat)) return;
   const { location, startMs, endMs, shotId } = beat;
   if (!location) return { kind: 'source' as const, timeMs: startMs };
   if (project.activeEditorialSequenceId !== location.sequenceId) return;

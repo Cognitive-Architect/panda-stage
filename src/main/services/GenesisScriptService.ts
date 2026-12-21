@@ -38,7 +38,7 @@ type Options = {
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
-  verifyContinuationRecordings?: true;
+  onContinuationRecordingConflict?: (ids: readonly string[]) => void;
 };
 
 /** Re-parsing a draft must not orphan the same speaker's manual duration
@@ -326,7 +326,8 @@ export class GenesisScriptService {
     const authored = candidate;
     const createdShots = authored.shots.filter(shot => shotIds.has(shot.id));
     const newRecordings = new Set<string>();
-    if (update && this.options.verifyContinuationRecordings) for (const shot of createdShots) {
+    const { onContinuationRecordingConflict } = this.options;
+    if (update && onContinuationRecordingConflict) for (const shot of createdShots) {
       const before = request.project.shots.find(row => row.id === shot.id);
       for (const line of shot.dialogues) {
         const clip = shot.audioClips.find(row => row.id === line.audioClipId);
@@ -363,10 +364,15 @@ export class GenesisScriptService {
           : createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
         imageHashes: new Set(art.map(item => item.asset.sha256!)), settleRecoveredSave: settle,
         async apply(project, imports) {
+          const changed: string[] = [];
           for (const id of newRecordings) {
             const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
             if (!recording || await inspectGenesisAsset(request.projectRoot, withExpectedVersion(recording)) !== 'ready')
-              throw new Error('所选补录文件在确认前已变化，未更改原对白。');
+              changed.push(id);
+          }
+          if (changed.length) {
+            onContinuationRecordingConflict?.(changed);
+            throw new Error('所选补录文件在确认前已变化，未更改原对白。');
           }
           if (missingRecording) {
             const original = project.assets.find(asset => asset.id === missingRecording.assetId);

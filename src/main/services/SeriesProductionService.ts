@@ -48,7 +48,9 @@ const Clock = z.string().min(1).max(80);
 const SettledOperation = z.strictObject({ state: z.enum(['partial', 'completed', 'failed']),
   projectUpdatedAt: Clock.optional(), sourceId: z.uuid().optional() });
 const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), input: SeriesScriptInputSchema,
-  expectedProjectUpdatedAt: Clock.optional() });
+  expectedProjectUpdatedAt: Clock.optional(),
+  legacyRecordings: z.record(z.uuid(), z.string().regex(/^[a-f0-9]{64}$/u)).optional(),
+  changedRecordings: z.array(z.uuid()).optional() });
 const Receipt = z.strictObject({
   ...SeriesEpisodeProductionInputSchema.shape,
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
@@ -227,10 +229,27 @@ function assertUnusedEpisodeReworkKey(project: Project, input: Receipt['input'],
     throw new Error('此续作编号已关联已保存的局部返工；请使用原批次操作编号核对重试，或用新编号提交本次修改。');
 }
 
+function selectedRecordingIds(input: Receipt['input']) {
+  return Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
+}
+
+async function pinLegacyRecordings(root: string, project: Project, input: Receipt['input']) {
+  if (!input.update) return;
+  const selected = new Set(selectedRecordingIds(input));
+  const versions: Record<string, string> = {};
+  for (const asset of project.assets) {
+    if (asset.kind !== 'audio' || asset.sha256 || !selected.has(asset.id)) continue;
+    const evidence = await inspectGenesisAssetVersion(root, asset, true);
+    if (evidence.health === 'ready' && evidence.sha256) versions[asset.id] = evidence.sha256;
+  }
+  return Object.keys(versions).length ? versions : undefined;
+}
+
 async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
   'project' | 'projectRoot' | 'baseRevision' | 'openInstanceId'>,
-  input: Receipt['input'], operationId: string) {
+  work: Omit<Receipt['attempt'], 'fingerprint'>, phase: 'preview' | 'worker') {
   const { project } = capture;
+  const { input, operationId } = work;
   assertUnusedEpisodeReworkKey(project, input, operationId);
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
@@ -253,14 +272,18 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
     audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], ...override };
   let missingRecording: MissingDialogueRecording | undefined;
   const scope = input.update?.scope;
-  const selectedRecordings = Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
-  const unavailableRecordings = new Set<string>();
-  const selectedLegacyVersions = new Map<string, string>();
-  if (input.update) for (const id of new Set(Object.values(audioByOrdinal).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []))) {
+  const selectedRecordings = selectedRecordingIds(input);
+  const unavailableRecordings = new Set(work.changedRecordings);
+  const selectedLegacyVersions = new Map(Object.entries(work.legacyRecordings ?? {}));
+  if (input.update) for (const id of new Set(selectedRecordings)) {
+    if (unavailableRecordings.has(id)) continue;
     const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
-    const evidence = recording && await inspectGenesisAssetVersion(capture.projectRoot, recording, true);
-    if (!evidence || evidence.health !== 'ready') unavailableRecordings.add(id);
-    else if (evidence.sha256 && !recording?.sha256) selectedLegacyVersions.set(id, evidence.sha256);
+    const expected = recording?.sha256 ?? selectedLegacyVersions.get(id);
+    // Preview may inspect today's bytes. A worker must have admission evidence,
+    // including after a restart or if an absent file has since reappeared.
+    if (!recording || (phase === 'worker' && !expected) ||
+      await inspectGenesisAsset(capture.projectRoot, { ...recording, sha256: expected }) !== 'ready')
+      unavailableRecordings.add(id);
   }
   if (source && scope?.shotIds?.length === 1 && scope.dialogueIds?.length === 1 && selectedRecordings.length === 1) {
     const shot = project.shots.find(row => row.id === scope.shotIds![0]);
@@ -533,7 +556,7 @@ export class SeriesProductionService {
       const scripts = new GenesisScriptService({ projects: this.projects, importer, getSnapshot: snapshot, getSavedProject: () => project,
         settleRecoveredSave: () => false });
       const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 },
-        value.input, value.operationId);
+        value, 'preview');
       const update = planned.update;
       if (!update) throw new Error('没有可预览的局部返工。');
       return { ...publicReceipt(journal), continuation: { episodeId: value.episodeId, savedAt: project.updatedAt,
@@ -572,7 +595,8 @@ export class SeriesProductionService {
         assertUnusedEpisodeReworkKey(project, value.input, value.operationId);
         row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint,
           result: SettledOperation.parse({ state: row.state, projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId }) });
-        row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt };
+        row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt,
+          legacyRecordings: await pinLegacyRecordings(row.projectRoot, project, value.input) };
         row.state = 'pending';
         row.pendingToken = undefined;
         row.uncertainty = undefined;
@@ -918,7 +942,7 @@ export class SeriesProductionService {
     return actual.project;
   }
 
-  private async perform(journal: Journal, row: Receipt) {
+  private async perform(journal: Journal, row: Receipt): Promise<void> {
     const priorPickups = row.voicePickups;
     const missingCatalog = new Set<string>();
     const checkedCatalogIds = new Set<string>();
@@ -946,7 +970,10 @@ export class SeriesProductionService {
       if (existing) {
         if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('目标不是安全的分集工程目录。');
         project = (await this.projects.openReadOnly(root)).project;
-        if (project.seriesTemplate?.episode?.operationId !== row.episode.operationId || (row.projectId && project.id !== row.projectId))
+        // Another batch can reuse this episode operation ID. Before the first
+        // receipt, only our exact pre-publication snapshot proves ownership.
+        const owned = row.projectId ? project.id === row.projectId : row.priorSignature === digest(project);
+        if (!owned || project.seriesTemplate?.episode?.operationId !== row.episode.operationId)
           throw new Error('同名目录属于另一份工程，未覆盖。');
       } else {
         if (needsProof || row.projectRoot || row.projectId)
@@ -967,7 +994,7 @@ export class SeriesProductionService {
                   missingCatalog.add(relativePath);
                   return true;
                 },
-                verifyCopy: async () => {
+                verifyCopy: async snapshot => {
                   try { await verifyCatalog(copiedRoot, pinnedAssets); }
                   catch (error) {
                     // The replacement may be a different version. Keep this
@@ -976,6 +1003,9 @@ export class SeriesProductionService {
                     retryPinnedInput = true;
                     throw error;
                   }
+                  // Covers a crash after project.json lands but before createAt returns.
+                  row.priorSignature = digest(snapshot);
+                  await this.write(journal);
                 },
               };
             },
@@ -1028,13 +1058,17 @@ export class SeriesProductionService {
         formal = saved; active = { ...active, project: saved, revision: revision ?? active.revision + 1 };
       } });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
+      const changedAtSave: string[] = [];
       const scripts = new GenesisScriptService({ projects: local, importer, getSnapshot: snapshot, getSavedProject: () => formal,
-        verifyContinuationRecordings: true,
+        onContinuationRecordingConflict: ids => changedAtSave.push(...ids),
         settleRecoveredSave: (_root, saved) => { formal = saved; active = { ...active, project: saved, revision: active.revision + 1 }; return true; },
       });
       const input = row.attempt.input;
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
-      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, input, row.attempt.operationId);
+      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, row.attempt, 'worker');
+      const changedRecordings = row.attempt.changedRecordings;
+      if (changedRecordings && !planned.update?.changed)
+        throw new Error('所选补录文件在确认前已变化，未更改原对白。');
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
@@ -1075,9 +1109,20 @@ export class SeriesProductionService {
           ? [] : [`第 ${pickup.ordinal} 句缺少“${pickup.label}”配音，保留工程待补录。`];
       });
       row.voicePickups = voicePickups.length ? voicePickups : undefined;
+      const savedLines: string[] = [];
+      const ordinals = changedRecordings && new Map(planned.plan.dialogues.map(draft => ['dialogue:' + draft.draftRowId, draft.ordinal]));
+      const updateNotices = planned.update?.rows.flatMap(item => {
+        const details = item.details ?? [];
+        const ordinal = ordinals?.get(item.key);
+        if (!ordinal) return details;
+        if (item.status === 'update' || item.status === 'add') savedLines.push(`第 ${ordinal} 句已保存。`);
+        const id = input.audioByOrdinal?.[String(ordinal)]?.audioAssetId;
+        return id && changedRecordings?.includes(id)
+          ? [`第 ${ordinal} 句补录文件在确认前已变化。${details.join('')}`] : details;
+      }) ?? [];
       row.notices = [...missingPickups,
         ...(missingCatalog.size ? [`已跳过 ${missingCatalog.size} 个缺失的目录素材（本集未使用）。`] : []),
-        ...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
+        ...updateNotices,
         ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));
@@ -1098,7 +1143,18 @@ export class SeriesProductionService {
       needsProof = true;
       const result = await scripts.commit({ ...capture, token: planned.token, allowPartialConfirm: input.allowPartial,
         updateSourceId: input.update?.sourceId });
-      if (!result.ok) { needsProof = result.uncertain === true; throw new Error(result.message); }
+      if (!result.ok) {
+        needsProof = result.uncertain === true;
+        // Only a declined pre-save recording check with confirmed rollback may
+        // replan once. Keep the accepted inputs and original revision guards.
+        if (!needsProof && input.update && input.allowPartial && !changedRecordings && changedAtSave.length) {
+          row.attempt.changedRecordings = changedAtSave;
+          row.pendingToken = undefined;
+          row.voicePickups = priorPickups;
+          return this.perform(journal, row);
+        }
+        throw new Error(result.message);
+      }
       project = (await this.projects.openReadOnly(root)).project;
       const formalSource = project.genesisScriptSources?.find(source => source.lastOperationId === planned.token || source.id === planned.token ||
         source.id === result.updateSourceId);
@@ -1108,7 +1164,10 @@ export class SeriesProductionService {
       row.resultingShotIds = formalSource?.shots.map(shot => shot.shotId) ?? result.createdShotIds;
       project = await this.seedEditorialCut(root, project, row.resultingShotIds);
       row.projectUpdatedAt = project.updatedAt;
-      if (sameFormalSave) row.savedManifest = digest(project);
+      if (sameFormalSave) {
+        row.savedManifest = digest(project);
+        row.notices = [...row.notices, ...savedLines].slice(0, 32);
+      }
       row.state = row.plannedComplete ? 'completed' : 'partial';
       await this.write(journal);
     } catch (error) {

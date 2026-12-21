@@ -209,7 +209,7 @@ export class ProjectService {
       isCurrent: (template: Project) => boolean;
       prepareCopy: (root: string, planned: ReturnType<typeof planSeriesEpisode>) => {
         allowMissingAsset: (relativePath: string) => boolean;
-        verifyCopy: () => Promise<void>;
+        verifyCopy: (snapshot: Project) => Promise<void>;
       };
     },
   ): Promise<ProjectDocument> {
@@ -391,7 +391,7 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: () => Promise<void>;
+    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
       allowMissingAsset?: (relativePath: string) => boolean }): Promise<ProjectDocument> {
     await this.fileSystem.createProjectTree(projectRoot);
     try {
@@ -400,7 +400,7 @@ export class ProjectService {
         await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath),
           options?.requireAllAssets, options?.allowMissingAsset);
       }
-      await options?.verifyCopy?.();
+      await options?.verifyCopy?.(project);
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
       return this.document(projectRoot, project);
     } catch (error) {

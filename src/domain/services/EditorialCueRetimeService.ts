@@ -1,9 +1,14 @@
+import { characterBoneProtectedPartIds, IDENTITY_CHARACTER_BONE_MATRIX } from '../character-bone-pose';
+import { resolveCharacterPartAttachmentAtTime, resolveCharacterPartInstanceBaseSource } from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { evaluateLayerPreTrackState, evaluatePreparedShotAtTime } from '../evaluate-shot-at-time';
 import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effectCue';
+import type { Layer } from '../models/layer';
+import type { TimelineEvent } from '../models/timeline-event';
 import { ProjectSchema, type Project } from '../models/project';
 import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch } from '../models/editorialCueRetimeBatch';
 import { prepareShot } from '../prepared-shot';
-import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
@@ -12,6 +17,7 @@ import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthori
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { shotTakeOverrides } from './RehearsalChanges';
+import { isBatchShiftablePointEvent, type BatchShiftablePointEvent } from './TimelineEventBatchService';
 
 type Input = { sequenceId: string; occurrenceId: string; cueId: string; deltaFrames: number; audioPolicy?: EffectRetimeAudioPolicy };
 
@@ -101,6 +107,20 @@ type BatchConflict = { step: number; occurrenceId: string; cueId: string;
   sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
 const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
 
+function partVisualAt(project: Project, layer: Layer, partId: string, events: readonly TimelineEvent[], timeMs: number) {
+  const source = layer.source;
+  if (source.kind !== 'character') return;
+  const raw = project.characters.find(row => row.id === source.characterId);
+  const character = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(raw, layer, events, timeMs));
+  if (character?.mode !== 'adaptive-parts' || characterBoneProtectedPartIds(character).has(partId)) return;
+  const key = resolveCharacterPartAttachmentAtTime(events, layer.id, partId, timeMs);
+  const { visual } = resolveCharacterPartInstanceVisualSelection(project, layer, character, partId, key);
+  // A reset, an absent key and an explicit replacement can select the same art.
+  return stableReceiptJson(visual ?? {
+    source: resolveCharacterPartInstanceBaseSource(layer, character, partId), alignment: IDENTITY_CHARACTER_BONE_MATRIX,
+  });
+}
+
 function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpan, protectedFrames: NonNullable<EditorialCueRetimeBatch['protectedFrames']>) {
   const fps = project.fps;
   const time = (localMs: number) => editorialTimeForSource(span, localMs);
@@ -147,19 +167,22 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
   ];
   const persistentSwitches: Sweep[] = [];
   if (protectedFrames.length) {
-    const movedSwitches = new Map<string, { layerId: string; id: string; type: 'visibility' | 'flip' | 'expression' }>();
+    const movedSwitches = new Map<string, BatchShiftablePointEvent>();
     const movedEventIds = new Set(moved.filter(row => row.kind === 'event').map(row => row.id));
     for (const event of span.shot.timelineEvents) {
-      if ((event.type === 'visibility' || event.type === 'flip' || event.type === 'expression') && movedEventIds.has(event.id)) {
-        const channel = event.layerId + ':' + event.type;
-        if (!movedSwitches.has(channel)) movedSwitches.set(channel, { layerId: event.layerId, id: event.id, type: event.type });
+      if (isBatchShiftablePointEvent(event) && movedEventIds.has(event.id)) {
+        const channel = event.layerId + ':' + event.type + (event.type === 'character-part-attachment' ? ':' + event.partId : '');
+        if (!movedSwitches.has(channel)) movedSwitches.set(channel, event);
       }
     }
-    for (const { layerId, id, type } of movedSwitches.values()) {
+    for (const event of movedSwitches.values()) {
+      const { layerId, id, type } = event;
       const layer = span.shot.layers.find(row => row.id === layerId);
       if (!layer) continue;
       const switches = (shot: EditorialSpan['shot']) =>
-        shot.timelineEvents.filter(row => row.type === type && row.layerId === layerId);
+        shot.timelineEvents.filter(row => row.layerId === layerId && (event.type === 'character-part-attachment'
+          ? row.type === 'character-skin' || row.type === 'character-part-attachment' && row.partId === event.partId
+          : row.type === type));
       const before = switches(span.shot), updated = switches(after.shot);
       const afterLayer = after.shot.layers.find(row => row.id === layerId) ?? layer;
       const character = type === 'expression' ? resolveLayerCharacter(project, layer) : undefined;
@@ -192,10 +215,12 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
         const startFrame = boundaries[index]!, endFrame = boundaries[index + 1]!;
         const time = editorialSourceTime(span, sample(startFrame));
         const graphicTime = resolveExportFrameAuthoringTime(time, span.shot.durationMs);
-        // Compare the rendered state: the current native layer evaluator exposes its flip via flipX.
-        const field = type === 'visibility' ? 'visible' : type === 'flip' ? 'flipX' : 'currentExpressionId';
-        if (evaluateLayerPreTrackState(span.shot, layer, time, project, before, graphicTime)[field] !==
-            evaluateLayerPreTrackState(after.shot, afterLayer, time, project, updated, graphicTime)[field]) {
+        const valueAt = (shot: EditorialSpan['shot'], target: Layer, keys: typeof before) => {
+          if (event.type === 'character-part-attachment') return partVisualAt(project, target, event.partId, keys, graphicTime);
+          const field = type === 'visibility' ? 'visible' : type === 'flip' ? 'flipX' : 'currentExpressionId';
+          return evaluateLayerPreTrackState(shot, target, time, project, keys, graphicTime)[field];
+        };
+        if (valueAt(span.shot, layer, before) !== valueAt(after.shot, afterLayer, updated)) {
           const previous = persistentSwitches.at(-1);
           if (previous?.id === id && previous.endFrame === startFrame) previous.endFrame = endFrame;
           else persistentSwitches.push({ kind: 'event', id, startFrame, endFrame });

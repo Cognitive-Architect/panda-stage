@@ -1,7 +1,7 @@
 import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
-import { invalidRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
+import { validRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
@@ -15,7 +15,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -445,7 +445,13 @@ function advanceDirectRootMoves(before: Project, after: Project, operation: Vari
   if (predecessor.length === 1) {
     const [id, bundle] = predecessor[0]!;
     bundles.set(id, [...bundle.filter(row => row.after === undefined),
-      ...step.filter(row => row.before === undefined).map(row => ({ ...row, retimeBundle: id }))]);
+      ...step.filter(row => row.before === undefined).map(row => {
+        // The pick identifies the original candidate slot, even after the
+        // destination moves again. Preserve that source per native track.
+        const track = directorRootKeyLocator(row.path)!.track;
+        const prior = bundle.find(item => item.before === undefined && directorRootKeyLocator(item.path)?.track === track);
+        return { ...row, retimeBundle: id, sources: prior?.sources };
+      })]);
   } else if (step.length) bundles.set(step[0]!.retimeBundle!, step);
   return [...bundles.values()].flatMap(bundle => bundle.every(row =>
     stableReceiptJson(readRehearsalValue(after, row.path).value) === stableReceiptJson(row.after)) ? bundle : []);
@@ -620,7 +626,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('一次排练变体只接受一项带声音决定的移拍。可从已有候选继续派生，再单独调整其他细节。');
     }
     const base = parent?.project ?? set.base;
-    const inheritedMoves = parent && !parent.combined ? survivingDirectRootMoves(parent.changes, parent.changes) : [];
+    const inheritedMoves = parent ? survivingDirectRootMoves(parent.changes, parent.changes) : [];
     const inheritedMoveIds = new Set(inheritedMoves.map(change => change.retimeBundle));
     let moves = inheritedMoves;
     const direct = variant.operations.reduce((next, operation, index) => {
@@ -666,8 +672,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         artworkVersions, compactId, batchArtwork, { shotId: explicitRetime.shotId, digest });
     }
     const exactMoves = moves.length ? survivingDirectRootMoves(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), moves) : [];
-    const origin = [...(parent?.changes ?? []).map(change => inheritedMoveIds.has(change.retimeBundle)
-      ? { ...change, retimeBundle: undefined } : change), ...exactMoves];
+    // Replace both ends together, including their pick attribution. A broken
+    // chain must not leave the old removal independently reversible.
+    const origin = [...(parent?.changes ?? []).filter(change => !inheritedMoveIds.has(change.retimeBundle)), ...exactMoves];
     if (project === direct && !parent?.followingPaths.length) {
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }
@@ -702,12 +709,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const scopeClock = [action.scope.sourceEventId, action.scope.footBoneId, set.base.fps, set.base.width, set.base.height];
         const basis = (shot: unknown, character: unknown) =>
           bytesToHex(sha256(stableReceiptJson([shot, character, ...scopeClock])));
-        // Display labels do not change the staged pose or support. Keep both
-        // exact legacy forms when their old recorded values still match.
+        // Names do not affect poses or support geometry. Only the first
+        // basis is written. Keep older exact forms for previous attempts.
         const shotWithoutName = { ...context.shot, name: undefined };
         const actorWithoutName = actor ? { ...actor, name: undefined } : undefined;
-        set.repair!.curveBases = [basis({ ...shotWithoutName, layers: context.shot.layers.map(layer => ({ ...layer, name: undefined })),
-          timelineMarkers: context.shot.timelineMarkers?.map(marker => ({ ...marker, name: undefined })) }, actorWithoutName),
+        const shotWithoutLabels = { ...shotWithoutName, layers: context.shot.layers.map(layer => ({ ...layer, name: undefined })),
+          timelineMarkers: context.shot.timelineMarkers?.map(marker => ({ ...marker, name: undefined })) };
+        const motionShot = { ...shotWithoutLabels, layers: shotWithoutLabels.layers.map(layer => ({ ...layer,
+          contactMarks: layer.contactMarks?.map(mark => ({ ...mark, name: undefined })) })) };
+        const motionActor = actorWithoutName?.mode === 'adaptive-parts' ? { ...actorWithoutName,
+          actions: actorWithoutName.actions?.map(action => ({ ...action, name: undefined })) } : actorWithoutName;
+        set.repair!.curveBases = [basis(motionShot, motionActor), basis(shotWithoutLabels, actorWithoutName),
           basis({ ...shotWithoutName, layers: context.shot.layers.map(layer =>
           layer.id === context.layer.id ? { ...layer, name: undefined } : layer) }, actorWithoutName),
           basis(shotWithoutName, actorWithoutName), basis(context.shot, actor)];
@@ -2232,12 +2244,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const adoption = action.adoption ?? (gate && retainedRequired
           ? { mode: 'produce' as const, required: retainedRequired, deferred: gate.deferred } : undefined);
         if (gate && adoption && (stableReceiptJson(adoption.required) !== stableReceiptJson(retainedRequired) ||
-            gate.deferred && stableReceiptJson(adoption.deferred ?? null) !== stableReceiptJson(gate.deferred))) {
+            !preservesDeferredBeats(adoption.deferred, gate.deferred))) {
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '留存候选的必要内容已固定；如需修改要求，请重新试演。' });
         }
         const deferred = adoption?.deferred;
-        const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
+        const validNotes = deferred?.filter(beat => validRehearsalDeferredBeat(rebased.project, set.shotIds, beat));
+        const invalidNote = deferred?.find(beat => !validNotes?.includes(beat));
         const adoptionTargets: RehearsalAdoptionTarget[] = [];
         const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required,
           (index, target) => { adoptionTargets[index] = target; });
@@ -2250,7 +2263,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const keepProductionGate = adoption?.mode === 'produce' &&
           adoption.required.every(row => set.shotIds.includes(row.shotId));
         if (keepProductionGate && !aggregate.conflict) candidate.adoptionGate = {
-          required: adoption.required, proof: aggregate.proof, deferred: gate?.deferred ?? (!invalidNote ? deferred : undefined),
+          required: adoption.required, proof: aggregate.proof,
+          deferred: validNotes?.length && preservesDeferredBeats(validNotes, gate?.deferred) ? validNotes : gate?.deferred,
         };
         const pendingAdoption = adoption?.mode === 'produce' && candidate.adoptionGate ? {
           pendingAdoption: { projectId: session.projectId, source: { candidateId: candidate.id, candidateVersion: candidate.version },
@@ -2286,8 +2300,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const title = namedReview ?? (!set.liveComicCue ? '排练采纳 · ' + candidate.label : undefined);
         const prepareReview = (reviewTitle: string) => {
           const preparedReceipt = prepareDirectorReview(current, rebased.project, set.shotIds, reviewTitle, set.scopeOptions);
-          const exactRootMoves = !candidate.combined
-            ? completeRootMoveOrigins(preparedReceipt.changes, candidate.changes) : new Set<string>();
+          const exactRootMoves = completeRootMoveOrigins(preparedReceipt.changes, candidate.changes);
+          const pickedRootMoves = candidate.combined ? completeRootMoveOrigins(candidate.changes, candidate.changes) : undefined;
           const receipt = recordDirectorSourceSelections({ ...preparedReceipt,
             ...(deferred && { deferredRehearsalBeats: deferred }),
             ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
@@ -2297,6 +2311,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               const key = directorRootKeyLocator(change.path);
               const field = change.path.at(-1);
               const fullMove = !!change.retimeBundle && exactRootMoves.has(change.retimeBundle);
+              if (!fullMove && change.retimeBundle && pickedRootMoves?.has(change.retimeBundle)) {
+                return { ...change, sources: undefined };
+              }
               if (candidate.combined || change.sources?.length || !key || !field || !fullMove && (!('field' in field) ||
                   field.field !== 'value' || typeof change.before !== 'number' || typeof change.after !== 'number' ||
                   candidate.changes.some(source => {

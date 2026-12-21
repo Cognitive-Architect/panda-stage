@@ -35,7 +35,7 @@ const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =
 function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string,
   view: { project: Project; shot: Shot; timeMs: number; outputFrame?: boolean }) {
   const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id) &&
-    (row.id === expectedId || !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame)));
+    !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame));
   if (visible.length !== 1 || visible[0]?.id !== expectedId)
     throw new Error(where + '必须只有一个可见的道具实例。');
 }

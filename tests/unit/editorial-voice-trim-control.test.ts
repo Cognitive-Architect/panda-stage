@@ -173,6 +173,7 @@ it('reports every lost voice in the desktop command and asks before trimming a d
     const apply = () => act(async () => [...node.querySelectorAll('button')].find(row => row.textContent === '保留原声并改切')!.click());
     await apply();
     expect(document.querySelector('[data-testid="confirm-dialog"]')?.textContent).toMatch(/也须提示的第二句.*1500–1750 ms/u);
+    expect(document.querySelector('[data-testid="confirm-dialog-confirm"]')?.getAttribute('data-ui-variant')).toBe('danger');
     await click('[data-testid="confirm-dialog-cancel"]');
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);

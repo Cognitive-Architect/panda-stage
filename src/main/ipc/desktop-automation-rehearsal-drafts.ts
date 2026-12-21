@@ -8,7 +8,7 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import type { Asset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -324,13 +324,12 @@ export function createRehearsalDraftStore(userData: string) {
         if (prior && (prior.projectId !== projectId || !isDeepStrictEqual(prior.source, value.source) ||
             !isDeepStrictEqual(prior.shotIds, value.shotIds) ||
             !isDeepStrictEqual(retainedAdoptionRequirements(prior.adoptionGate), retainedAdoptionRequirements(value.adoptionGate)) ||
-            prior.adoptionGate.deferred && value.adoptionGate.deferred &&
-              !isDeepStrictEqual(prior.adoptionGate.deferred, value.adoptionGate.deferred))) {
+            value.adoptionGate.deferred && !preservesDeferredBeats(value.adoptionGate.deferred, prior.adoptionGate.deferred))) {
           throw new Error('Pending rehearsal requirements no longer match this candidate.');
         }
         const aggregate = extendRehearsalAdoptionProof(prior?.adoptionGate, value.adoptionGate.proof);
         if (aggregate.conflict) throw new Error('Previously verified rehearsal audio or action no longer matches.');
-        const gate = { ...value.adoptionGate, proof: aggregate.proof, deferred: prior?.adoptionGate.deferred ?? value.adoptionGate.deferred };
+        const gate = { ...value.adoptionGate, proof: aggregate.proof, deferred: value.adoptionGate.deferred ?? prior?.adoptionGate.deferred };
         const settled = RehearsalPendingAdoptionSchema.parse({ ...value, adoptionGate: gate });
         if (isDeepStrictEqual(prior, settled)) return;
         const payload = JSON.stringify(settled);
@@ -365,13 +364,15 @@ export function createRehearsalDraftStore(userData: string) {
         for (const other of [pending?.adoptionGate, canonical?.retainedForConfirmation && exact(canonical) ? canonical.adoptionGate : undefined]) {
           if (!other) continue;
           if (!gate) { gate = other; continue; }
+          const [deferred, earlier] = (gate.deferred?.length ?? 0) > (other.deferred?.length ?? 0)
+            ? [gate.deferred, other.deferred] : [other.deferred, gate.deferred];
           if (!isDeepStrictEqual(retainedAdoptionRequirements(gate), retainedAdoptionRequirements(other)) ||
-              gate.deferred && other.deferred && !isDeepStrictEqual(gate.deferred, other.deferred)) {
+              !preservesDeferredBeats(deferred, earlier)) {
             throw new Error('Retained rehearsal requirements no longer match this candidate.');
           }
           const aggregate = extendRehearsalAdoptionProof(gate, other.proof);
           if (aggregate.conflict) throw new Error('Previously verified rehearsal audio or action no longer matches.');
-          gate = { required: gate.required ?? other.required, proof: aggregate.proof, deferred: gate.deferred ?? other.deferred };
+          gate = { required: gate.required ?? other.required, proof: aggregate.proof, deferred };
         }
         return gate === draft.adoptionGate ? draft : RehearsalDraftSchema.parse({ ...draft, adoptionGate: gate });
       });

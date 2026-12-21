@@ -6,8 +6,9 @@ const statuses = { verified: '可核对', stale: '来源内容已变化', unavai
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
 
-export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch }: {
+export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch, onSourceInvalidated }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; permissionEpoch: number;
+  onSourceInvalidated(): void;
 }) {
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
@@ -34,6 +35,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
         if (command.action === 'observe-performance' &&
             (response.code === 'REVISION_CONFLICT' || response.code === 'STALE_SESSION' || response.code === 'NOT_FOUND')) {
           setResult(undefined);
+          onSourceInvalidated();
         }
         setError(response.message);
         return;

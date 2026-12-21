@@ -7,6 +7,7 @@ export interface StageVisualFrame<TModel = StageRenderModel> {
   caption: string | null;
   captionStyle?: SubtitleStyle;
   captions?: readonly ActiveSubtitleCaption[];
+  overlayCaptions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
 }
 

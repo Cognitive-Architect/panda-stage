@@ -3,8 +3,13 @@ import type { EditorialSequence, EditorialVoiceGuard } from '../../../domain/mod
 import type { editorialClock } from '../../../domain/selectors/editorialClock';
 import { replaceEditorialOccurrences } from '../../../domain/services/EditorialSequenceService';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../../domain/services/EditorialVoiceGuard';
-import { useConfirmDialog } from '../../ui';
+import { useConfirmDialog, type ConfirmDialogOptions } from '../../ui';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+
+export function voiceTrimConfirmation(title: string, message: string): ConfirmDialogOptions {
+  return { title, description: <span style={{ whiteSpace: 'pre-line' }}>{message}</span>,
+    confirmLabel: '接受裁切', cancelLabel: '保留原剪法', danger: true };
+}
 
 type Trim = {
   snapshot: EditorProjectSnapshot;
@@ -70,9 +75,7 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
       assertEditorialVoicePreserved(before, proposed, sequence.id, selection);
       const impact = crosscutVoiceTrimImpact(before, proposed, sequence.id);
       if (impact && !impact.canAccept) { setError(impact.message); return; }
-      if (impact && !await requestConfirm({
-        title: '裁切其他跨镜原声？', description: <span style={{ whiteSpace: 'pre-line' }}>{impact.message}</span>, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
-      })) return;
+      if (impact && !await requestConfirm(voiceTrimConfirmation('裁切其他跨镜原声？', impact.message))) return;
       editorProjectStore.editProject(() => proposed, {
         label: '保护原声改切',
         guard: { snapshot: draft.snapshot, projectInstanceId: draft.instanceId, onStale: () => new Error('工程已变化；请重新选择本次改切。') },

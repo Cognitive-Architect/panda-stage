@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import type { createDesktopAutomationSeries } from './desktop-automation-series';
+import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
+import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { OLD_SHOT_IMPACT_SCOPE_LIMIT, previewLibraryCharacterShotImpact } from '../../domain/services/LibraryCharacterShotImpact';
 import { planReadOnlyShotArtworkComparison } from '../../domain/services/ShotArtworkReturnService';
 import { sealReviewedLibraryMedia } from '../services/resource-library-review-seal';
@@ -18,13 +22,93 @@ export interface ResourceLibraryAccess {
   library: LocalResourceLibraryService;
   resources: Pick<ProjectResourceImportService, 'selectSourceProject'> & Partial<Pick<ProjectResourceImportService, 'hasActiveLibrarySelection'>>;
   readLibraryProject?: (projectRoot: string) => Promise<AssetImportRevisionSnapshot['project']>;
-  openMuseHistory?(input: Extract<ResourceLibraryOperation, { kind: 'muse-open-history' }>,
-    snapshot: AssetImportRevisionSnapshot & { projectRoot: string }): Promise<void | { staleReason: string }>;
+  historyPreview?: {
+    series: ReturnType<typeof createDesktopAutomationSeries>;
+    jobs: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'whenSettled' | 'inspectAuthorized'>;
+    openPath(file: string): Promise<string>;
+  };
   readMuseLibraryUse?(input: { project: AssetImportRevisionSnapshot['project']; root: string; sourceVersion: string;
     shotId: string; timeMs: number }, assertCurrent: () => Promise<void>): Promise<string>;
   museSearch?: ReturnType<typeof createMuseResourceSearch>;
   onPublished?: () => void;
   readSnapshot: (projectRoot: string) => (AssetImportRevisionSnapshot & { projectRoot: string }) | null;
+}
+
+// The native panel keeps its retry button for errors. Only a scope change
+// should disable the frame action or remove the search result.
+class HistoryFrameUnavailable extends Error {}
+
+export async function runDesktopLibraryOperation(resourceLibrary: ResourceLibraryAccess, root: string,
+  command: Extract<DesktopAutomationRendererRequest['command'], { name: 'resource.library' }>): Promise<DesktopAutomationResult> {
+  const target = resourceLibrary.readSnapshot(root);
+  if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
+      target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
+  try {
+    const data = await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
+      projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
+    });
+    if ('museHistoryStale' in data && data.museHistoryStale)
+      return { ok: false, code: 'REVISION_CONFLICT', message: data.museHistoryStale };
+    if ('museHistoryUnavailable' in data && data.museHistoryUnavailable)
+      return { ok: false, code: 'UNAVAILABLE', message: data.museHistoryUnavailable };
+    // The installed automation bridge caps each reply at 512 KiB.
+    // Never stream a native-size frame or return an alternate path.
+    if ('museFrame' in data && data.museFrame && data.museFrame.length > 384 * 1024)
+      return { ok: false, code: 'UNAVAILABLE', message: '此原帧超过自动化回传上限，请在素材库面板查看。' };
+    return { ok: true, data };
+  } catch (error) {
+    if (error instanceof HistoryFrameUnavailable) return { ok: false, code: 'UNAVAILABLE', message: error.message.slice(0, 1000) };
+    return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
+  }
+}
+
+async function openMuseHistory(access: ResourceLibraryAccess, directory: string,
+  operation: Extract<ResourceLibraryOperation, { kind: 'muse-open-history' }>,
+  snapshot: NonNullable<ReturnType<ResourceLibraryAccess['readSnapshot']>>): Promise<'stale' | 'unavailable' | 'opened'> {
+  if (!access.historyPreview) throw new HistoryFrameUnavailable('正式帧观察不可用。');
+  const { series, jobs, openPath } = access.historyPreview;
+  const findUse = () => access.museSearch?.findHistoryUse(directory, snapshot, operation);
+  const found = findUse();
+  if (!found) return 'stale';
+  const { range, occurrence, episodeId, saved } = found;
+  const { frameMs } = operation;
+  if (frameMs < range.startMs || frameMs >= range.endMs) throw new Error('所选帧不在获准区段。');
+  const currentSearch = () => {
+    const active = access.readSnapshot(snapshot.projectRoot);
+    return active?.revision === snapshot.revision && active.openInstanceId === snapshot.openInstanceId &&
+      active.project.id === snapshot.project.id && findUse() === found;
+  };
+  const unavailable = async (): Promise<'stale' | 'unavailable'> => {
+    const current = await series.searchApprovedRange(range, snapshot.project, snapshot.projectRoot);
+    if (!current || !saved || current.root !== saved.root || current.presentation.saved?.version !== saved.version ||
+        current.presentation.work.episodeId !== episodeId || JSON.stringify(current.labels) !== JSON.stringify(found.labels) ||
+        !currentSearch()) return 'stale';
+    return 'unavailable';
+  };
+  if (!occurrence || await series.searchFrameProof(range, snapshot.project, snapshot.projectRoot) !== occurrence.token)
+    return unavailable();
+  if (!currentSearch()) return 'stale';
+  // Use the token captured at search, including when authorization changes
+  // between this call and the observation queue's own media checks.
+  const jobId = randomUUID();
+  const pending = await series({ name: 'series.continuity', action: 'observe-performance',
+    seriesId: range.seriesId, episodeId, occurrence, timeMs: frameMs, jobId });
+  if (!pending.ok) {
+    if (pending.code === 'REVISION_CONFLICT' || pending.code === 'STALE_SESSION' || pending.code === 'NOT_FOUND')
+      return unavailable();
+    if (pending.code === 'UNAVAILABLE') throw new HistoryFrameUnavailable(pending.message);
+    throw new Error(pending.message);
+  }
+  await jobs.whenSettled(jobId);
+  const proof = await series.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
+  if (proof !== occurrence.token) return unavailable();
+  const ready = await jobs.inspectAuthorized({ name: 'job.status', jobId });
+  if (!currentSearch()) return 'stale';
+  if (!ready.ok && (ready.code === 'REVISION_CONFLICT' || ready.code === 'STALE_SESSION')) return unavailable();
+  const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
+  if (typeof source !== 'string' || !source || await openPath(source).catch(() => true))
+    throw new HistoryFrameUnavailable('旧作原帧暂不可用，请重试。');
+  return 'opened';
 }
 
 export async function runLibraryOperation(access: ResourceLibraryAccess, directory: string, operation: ResourceLibraryOperation,
@@ -47,9 +131,9 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     return { entry };
   }
   if (operation.kind === 'muse-open-history') {
-    if (!access.openMuseHistory) throw new Error('当前环境不可查看旧作原帧。');
-    const reply = await access.openMuseHistory(operation, snapshot);
-    if (reply) return { museHistoryStale: reply.staleReason };
+    const result = await openMuseHistory(access, directory, operation, snapshot);
+    if (result === 'stale') return { museHistoryStale: '旧作定位已失效，请重新联查。' };
+    if (result === 'unavailable') return { museHistoryUnavailable: '仍可查阅表演，整镜原帧暂不可用。' };
     return { museOpened: true };
   }
   if (operation.kind === 'muse-open-library-use') {

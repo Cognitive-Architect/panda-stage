@@ -90,6 +90,8 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if ('museHistoryStale' in result && result.museHistoryStale)
           return contract.response.parse({ status: 'muse-history-stale', message: result.museHistoryStale });
+        if ('museHistoryUnavailable' in result && result.museHistoryUnavailable)
+          return contract.response.parse({ status: 'muse-history-unavailable', message: result.museHistoryUnavailable });
         if ('museOpened' in result && result.museOpened) return contract.response.parse({ status: 'muse-opened' });
         if ('museSearch' in result && result.museSearch) return contract.response.parse({ status: 'muse-search', museSearch: result.museSearch });
         if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });

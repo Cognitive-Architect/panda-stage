@@ -164,7 +164,7 @@ describe('local prop handoff', () => {
     const duplicate = randomUUID();
     const withVisibleWindow = (startMs: number, endMs: number) => ProjectSchema.parse({
       ...project, shots: project.shots.map(row => row !== source ? row : {
-        ...row, layers: [...row.layers, { ...prop, id: duplicate, visible: false }],
+        ...row, layers: [...row.layers, { ...prop, id: duplicate, x: prop.x + 230, visible: false }],
         timelineEvents: [
           ...row.timelineEvents,
           { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs, endMs: startMs, visible: true },
@@ -195,6 +195,22 @@ describe('local prop handoff', () => {
     expect(planPropHandoff({ ...split, shots: project.shots }, shotId, input).changes).toHaveLength(3);
     expect(() => planPropHandoff(split, shotId, input)).toThrow('成片第 9 帧必须只有一个可见的道具实例');
 
+    const spike = withVisibleWindow(532, 534);
+    const lead = { ...source, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null,
+      timelineEvents: [], audioClips: [], dialogues: [] };
+    const faster = ProjectSchema.parse({ ...spike, shots: [lead, ...spike.shots], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '松手后加速', occurrences: [
+        { id: randomUUID(), shotId: lead.id, sourceInMs: 0, sourceOutMs: lead.durationMs },
+        { id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs: 417 },
+        { id: randomUUID(), shotId, sourceInMs: 417, sourceOutMs: source.durationMs, rate: 2 },
+      ] }],
+    });
+    const next = mapProjectTime(faster, exportFrameTimeMs(24, faster.fps));
+    expect(next.shotLocalTimeMs).toBe(533);
+    expect(evaluateFormalExportFrame(faster, next.shot!, next.shotLocalTimeMs, []).evaluatedShot.layers
+      .filter(row => row.id === prop.id || row.id === duplicate)).toHaveLength(2);
+    expect(() => planPropHandoff(faster, shotId, input)).toThrow('成片第 24 帧必须只有一个可见的道具实例');
+
     const betweenNativeFrames = withVisibleWindow(199, 201);
     expect(planPropHandoff(betweenNativeFrames, shotId, input).changes).toHaveLength(3);
     for (const outputFps of [30, 60] as const) {
@@ -220,6 +236,9 @@ describe('local prop handoff', () => {
     const grade = { effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.grade }] };
     expect(planPropHandoff(withSpare(4000, undefined, grade), shotId, input).changes).toHaveLength(3);
     expect(() => planPropHandoff(withSpare(prop.x, undefined, grade), shotId, input)).toThrow('只有一个可见的道具');
+    const silhouette = { effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.silhouette }] };
+    expect(planPropHandoff(withSpare(4000, undefined, silhouette), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(1100, undefined, silhouette), shotId, input)).toThrow('只有一个可见的道具');
     const rotated = { y: 2000, rotationDeg: -45 };
     expect(planPropHandoff(withSpare(2800, undefined, rotated), shotId, input).changes).toHaveLength(3);
     expect(() => planPropHandoff(withSpare(project.width, undefined, { ...rotated, y: project.height }), shotId, input))
@@ -234,6 +253,9 @@ describe('local prop handoff', () => {
     expect(planPropHandoff(withSpare(1850, camera), shotId, input).changes).toHaveLength(3);
     expect(() => planPropHandoff(withSpare(1850, { ...camera, keys: [{ ...key, centerX: 1500 }] }), shotId, input))
       .toThrow('只有一个可见的道具');
+    const outside = { ...camera, keys: [{ ...key, centerX: 2400 }] };
+    expect(() => planPropHandoff(withSpare(4000, outside, grade), shotId, input)).toThrow('只有一个可见的道具');
+    expect(() => planPropHandoff(withSpare(2400, outside, grade), shotId, input)).toThrow('只有一个可见的道具');
   });
 
   it('uses a custom bone name only when the rig explicitly and uniquely maps that leaf to a hand', () => {

@@ -98,6 +98,14 @@ export function retainedAdoptionRequirements(gate: RehearsalAdoptionGate | undef
   return gate?.required ?? gate?.proof?.map(row => row.required);
 }
 
+/** A corrected location can be added without replacing any previously
+ * valid pickup. Each retained location, time and reason stays intact. */
+export function preservesDeferredBeats(next?: RehearsalDeferredBeat[], prior?: RehearsalDeferredBeat[]) {
+  if (!prior?.length) return true;
+  const entries = new Set(next?.map(stableReceiptJson));
+  return prior.every(beat => entries.has(stableReceiptJson(beat)));
+}
+
 /** A blocked request may still prove some of its cues. Compare only those
  * from the earlier verified subset, and never erase them on a later failure. */
 export function extendRehearsalAdoptionProof(gate: RehearsalAdoptionGate | undefined, verified?: RehearsalAdoptionProof) {

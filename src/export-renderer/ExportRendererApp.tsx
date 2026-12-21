@@ -197,10 +197,15 @@ export function ExportRendererApp(): React.JSX.Element {
       : { ...projectShot, durationMs: probeDurationMs },
     [formalRequest, probeDurationMs, projectShot],
   );
+  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
+    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
+  const outgoingEditorialCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'outgoing') : undefined;
+  const overlayCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'overlay') : undefined;
+  const hasEditorialText = !!(editorialCaptions?.length || outgoingEditorialCaptions?.length || overlayCaptions?.length);
   const directOutput = useMemo(
-    () => new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
+    () => !hasEditorialText && new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
       ? resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode) : undefined,
-    [formalRequest, shot],
+    [formalRequest, shot, hasEditorialText],
   );
   const shotLocalTimeMs = formalRequest
     ? formalPosition?.shotLocalTimeMs ?? 0
@@ -268,9 +273,6 @@ export function ExportRendererApp(): React.JSX.Element {
   const captionStyle = formalRequest
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
-  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
-    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
-  const outgoingEditorialCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'outgoing') : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
     resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
   [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
@@ -588,7 +590,7 @@ export function ExportRendererApp(): React.JSX.Element {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
       const priorCanvas = transition && outgoingStage.current ? captureExportStageCanvas(outgoingStage.current).canvas : null;
       if (transition && !priorCanvas) throw new Error('缺少过渡前镜头画面。');
-      const visible = transition && priorCanvas ? compositeEditorialCanvases(priorCanvas, canvas, transition) : canvas;
+      const visible = transition && priorCanvas ? compositeEditorialCanvases(priorCanvas, canvas, transition, stageCapture.subtitleCanvas) : canvas;
       outputCanvas = composeCapturedExportOutput(visible, surfaces, {
         authorWidth: formalRequest?.stageSize?.width ?? project.width,
         authorHeight: formalRequest?.stageSize?.height ?? project.height,
@@ -723,6 +725,7 @@ export function ExportRendererApp(): React.JSX.Element {
         camera={camera}
         captionStyle={captionStyle}
         captions={editorialCaptions ?? captions}
+        overlayCaptions={overlayCaptions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         stageSize={formalRequest?.stageSize}

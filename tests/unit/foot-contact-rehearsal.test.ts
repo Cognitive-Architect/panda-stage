@@ -396,10 +396,14 @@ it('stops only the selected item for no gain, disagreement, repeated curves, ela
 });
 
 it('keeps durable repeated-motion evidence after display renames while retaining actual motion inputs', async () => {
-  const { base, input, actorId } = fixture();
+  const { base: original, input, actorId } = fixture();
+  const toe = original.shots.find(row => row.id === input.shotId)!.timelineMarkers![0]!.footContact!.forefoot!;
+  const base = editLayerContactMark(original, input.shotId, IDS.layerBg, { kind: 'contact.mark', timeMs: times(5),
+    mark: { kind: 'ground', name: '平台地面', start: { x: toe.x - 10, y: toe.y }, end: { x: toe.x + 30, y: toe.y } } });
   const shot = base.shots.find(row => row.id === input.shotId)!;
+  const ground = { layerId: IDS.layerBg, markId: shot.layers.find(row => row.id === IDS.layerBg)!.contactMarks![0]!.id };
   const layerId = shot.timelineMarkers!.find(row => row.id === input.markerId)!.footContact!.layerId;
-  const scope: RepairScope = { shotId: input.shotId, layerId, markerId: input.markerId, sourceEventId: input.sourceEventId,
+  const scope: RepairScope = { ground, shotId: input.shotId, layerId, markerId: input.markerId, sourceEventId: input.sourceEventId,
     footBoneId: input.footBoneId, range: { startFrame: 5, endFrame: 15 }, tier: 'continuous',
     maxAttempts: 3, maxElapsedMs: 60_000, maxCostMinor: 0, durableLocalBudget: true };
   const attempt = { cause: 'ground', heelLiftDeg: input.heelLiftDeg, delayFrames: input.delayFrames };
@@ -436,7 +440,13 @@ it('keeps durable repeated-motion evidence after display renames while retaining
     const renameMarkers = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
       ...row, timelineMarkers: row.timelineMarkers?.map(marker => ({ ...marker, name: '支撑标签改名' })),
     }) };
-    for (const variant of [base, renameShot, renameActor, renameLayer, renameBackground, renameMarkers]) {
+    const renameGround = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== ground.layerId ? layer : { ...layer,
+        contactMarks: layer.contactMarks?.map(mark => ({ ...mark, name: '同一平台改名' })) }),
+    }) };
+    const renameAction = { ...base, characters: base.characters.map(actor => actor.id === actorId && actor.mode === 'adaptive-parts'
+      ? { ...actor, actions: actor.actions?.map(action => ({ ...action, name: '同一动作改名' })) } : actor) };
+    for (const variant of [base, renameShot, renameActor, renameLayer, renameBackground, renameMarkers, renameGround, renameAction]) {
       expect(run(await saveAndReopenProject(variant), fingerprint)).toMatchObject({
         status: 'repair-stopped', reason: 'oscillation', attempts: 2,
       });
@@ -446,7 +456,9 @@ it('keeps durable repeated-motion evidence after display renames while retaining
     const digest = (value: unknown) => createHash('sha256').update(stableReceiptJson(value)).digest('hex');
     const legacyBasis = digest([shot, base.characters.find(actor => actor.id === actorId),
       scope.sourceEventId, scope.footBoneId, base.fps, base.width, base.height]);
-    const legacyNative = repairNativeDelta(base, rehearseFootContact(base, input), scope);
+    const legacyNative = repairNativeDelta(base, rehearseFootContact(base, {
+      ...input, supportLayerId: ground.layerId, supportMarkId: ground.markId,
+    }), scope);
     expect(run(base, 'v1:' + digest([legacyBasis, legacyNative]))).toMatchObject({ status: 'repair-stopped', reason: 'oscillation' });
   } finally { editorProjectStore.clear(); }
 });

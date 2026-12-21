@@ -30,7 +30,11 @@ function tone(sample: number, tail = sample) {
   return wave;
 }
 
-it('checks without history or retention, and never accepts missing required live recording even with a retained copy', async () => {
+it.each([
+  { scenario: 'checks without history or retention, and never accepts missing required live recording even with a retained copy', mixed: false },
+  { scenario: 'keeps valid pickup notes on both drafts when another note names the wrong appearance', mixed: true },
+  { scenario: 'accepts the corrected pickup alongside the retained note on the same take', mixed: true, correct: true },
+])('$scenario', async ({ mixed: mixedNotes, correct }) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-required-adoption-'));
   const root = path.join(directory, 'series.pandastage');
   const projects = new ProjectService();
@@ -106,6 +110,34 @@ it('checks without history or retention, and never accepts missing required live
     const candidateId = staged.candidates[0].id;
     const required = [{ kind: 'dialogue', shotId: first.id, id: lineId }, { kind: 'sound', shotId: secondId, id: sfxClipId }];
     const confirm = { kind: 'confirm', setId: staged.setId, candidateId, expectedRevision: revision };
+    if (mixedNotes) {
+      const retain = () => rehearsal({ ...confirm, kind: 'retain' });
+      const early = await retain();
+      const wrong = { ...deferred[0]!, label: '错位装饰', startMs: 151, endMs: 173,
+        location: { sequenceId, occurrenceId: otherOccurrenceId } };
+      expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required, deferred: [...deferred, wrong] } }))
+        .toMatchObject({ status: 'adoption-blocked', invalidDeferredBeat: wrong });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      const late = await retain();
+      expect(early.draftId).not.toBe(late.draftId);
+      const expected = correct ? [...deferred, { ...wrong, location: deferred[0]!.location }] : deferred;
+      if (correct) {
+        expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required, deferred: expected } }))
+          .toMatchObject({ status: 'confirmed', changed: true, deferredRehearsalBeats: expected });
+      }
+      for (const { draftId } of [early, late]) {
+        editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+        const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+        const send = async (action: object) => (await run('rehearsal', { session, action: { expectedRevision, ...action } })).data;
+        const resumed = await send({ kind: 'resume', draftId });
+        const adopted = await send({ kind: 'confirm', setId: resumed.setId, candidateId: resumed.candidate.id });
+        expect(adopted).toMatchObject({ status: 'confirmed', changed: true, deferredRehearsalBeats: expected });
+        const detail = (await run('director.review', { session, expectedRevision: adopted.revision,
+          action: { kind: 'detail', reviewId: adopted.directorReviewId } })).data;
+        expect(detail.receipt.deferredRehearsalBeats).toEqual(expected);
+      }
+      return;
+    }
     const dry = await rehearsal({ ...confirm, adoption: { mode: 'check', required, deferred } });
     expect(dry).toMatchObject({ status: 'adoption-checked', changed: false, wouldChange: true,
       requirements: [{ required: required[0], startMs: 100, endMs: 200 }, { required: required[1], startMs: 200, endMs: 300 }],

@@ -1246,6 +1246,26 @@ it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
     await restarted.command({ kind: 'submit', value });
     await restarted.settled(batchId);
     expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(offline);
+    if (format === 'legacy-wrong') {
+      // Changing only the batch ID in the workbench retains the per-episode IDs.
+      const otherBatch = randomUUID();
+      await restarted.command({ kind: 'submit', value: { ...value, batchId: otherBatch, episodes: [{
+        ...episodes[1]!, input: { script: '镜头：另一个批次的镜头\n时长：2s', allowPartial: true },
+      }] } });
+      await restarted.settled(otherBatch);
+      const [other] = (await restarted.command({ kind: 'status', batchId: otherBatch })).episodes;
+      expect(other?.state).toBe('completed');
+      const otherRoot = other!.projectRoot!, otherFile = path.join(otherRoot, 'project.json');
+      const before = await readFile(otherFile);
+      await restarted.command({ kind: 'recover', batchId });
+      await restarted.settled(batchId);
+      expect((await projects.openReadOnly(otherRoot)).project.shots.map(shot => shot.name)).toEqual(['另一个批次的镜头']);
+      expect(await readFile(otherFile)).toEqual(before);
+      const blocked = (await restarted.command({ kind: 'status', batchId })).episodes[1]!;
+      expect(blocked).toMatchObject({ state: 'failed', notices: [expect.stringContaining('同名目录')] });
+      expect(blocked.projectId).toBeUndefined();
+      await rename(otherRoot, otherRoot + '.moved');
+    }
     const recreated = vi.spyOn(projects, 'createAt');
     try {
       await restarted.command({ kind: 'recover', batchId });

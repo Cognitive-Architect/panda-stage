@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { ExportVideoOptionsSchema } from '../../shared/export-output-profile';
 import { IdSchema } from './common';
 
 const Frame = z.int().min(0).max(86_400);
 const Grip = z.strictObject({ actorId: IdSchema, handId: IdSchema, markId: IdSchema, graspFrame: Frame, releaseFrame: Frame });
 export const PropHandoffSchema = z.strictObject({
   propId: IdSchema,
-  outputFps: z.union([z.literal(24), z.literal(30), z.literal(60)]).optional(),
+  outputFps: ExportVideoOptionsSchema.shape.fps.optional(),
   first: Grip, second: Grip,
   leadSwitchFrame: Frame.optional(),
   flightEndFrame: Frame,

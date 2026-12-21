@@ -18,10 +18,17 @@ const speechShots = new WeakMap<readonly Shift[], WeakMap<Shot, Shot>>();
 export function editorialCrosscutVoice(project: Project) {
   const known = voiceClock.get(project);
   if (known) return known;
-  const timings = new Map<string, Timing>();
+  const tracked = new Set(editorialClock(project).spans.flatMap(({ occurrence }) => occurrence?.dialogueOffsetMs ? [occurrence.id] : []));
+  const timings = resolveEditorialVoices(project, tracked);
   voiceClock.set(project, timings);
+  return timings;
+}
+
+/** Re-evaluate the same occurrences after a recut, even if their offsets were reset. */
+export function resolveEditorialVoices(project: Project, tracked: ReadonlySet<string>) {
+  const timings = new Map<string, Timing>();
+  if (!tracked.size) return timings;
   const { spans, durationMs } = editorialClock(project);
-  if (!spans.some(span => span.occurrence?.dialogueOffsetMs)) return timings;
 
   const mix = resolveEditorialAudioMix(project);
   const mixed = new Map<string, EditorialMixClip[]>();
@@ -35,10 +42,10 @@ export function editorialCrosscutVoice(project: Project) {
   const muted = new Set(mix?.mutedNativeClipIds);
   for (const span of spans) {
     const occurrence = span.occurrence;
-    if (!occurrence?.dialogueOffsetMs || span.rate !== 1 || span.reverse || occurrence.exchange?.gap) continue;
+    if (!occurrence || !tracked.has(occurrence.id) || span.rate !== 1 || span.reverse || occurrence.exchange?.gap) continue;
     const local = new Map(editorialAudioForSpan(project, span).map(clip => [clip.id, clip]));
     const rawClips = new Map(span.shot.audioClips.map(clip => [clip.id, clip]));
-    const shift = span.startMs + occurrence.dialogueOffsetMs;
+    const shift = span.startMs + (occurrence.dialogueOffsetMs ?? 0);
     for (const line of span.shot.dialogues) {
       if (!line.audioClipId || line.voiceSplice || span.shot.dialogues.some(other => other !== line &&
           (other.audioClipId === line.audioClipId || other.voiceSplice?.clips.some(clip => clip.id === line.audioClipId)))) continue;

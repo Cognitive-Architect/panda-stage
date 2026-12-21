@@ -1,4 +1,5 @@
 import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import { isSpatialLayerEffect } from '../layer-effect-stack';
 import { evaluatedLayerWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
 import { resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
@@ -31,7 +32,7 @@ function disjointFromViewport(matrix: AffineMatrix2D, width: number, height: num
   });
 }
 
-/** Only remove a plain copy from the proof when its entire drawn rectangle is
+/** Only remove a prop from the proof when its entire drawn rectangle is
  * outside the formal viewport. Unknown/deformed or expanding effect bounds
  * still count. Project camera overrides, parents, rotation and depth matter. */
 export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: number, row: EvaluatedLayer, outputFrame?: boolean) {
@@ -41,8 +42,8 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
   if (layer?.source.kind !== 'asset' || asset?.kind !== 'image' || layer.particleEmitter ||
     row.parentSpaceUnavailable || row.parentAttachmentFallback || row.pinWarp ||
     (legacy && (legacy.blur > 0 || legacy.glow.radius > 0 || legacy.outline.radius > 0 || legacy.feather > 0)) ||
-    row.effectStack?.some(effect => effect.settings.kind !== 'grade') ||
-    row.adjustments?.some(pass => pass.effects.some(effect => effect.settings.kind !== 'grade'))) return false;
+    row.effectStack?.some(isSpatialLayerEffect) ||
+    row.adjustments?.some(pass => pass.effects.some(isSpatialLayerEffect))) return false;
   const cameraTime = outputFrame && (shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid')
     ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs;
   // Without an authored mode, the genuine export setting can request either

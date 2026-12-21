@@ -1,4 +1,4 @@
-import { MuseHistorySelectionSchema, MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
+import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
 import { ResourceLibraryResourceKindSchema, ResourceLibraryModeSchema, NativeResourceLibraryKindSchema } from '../domain/models/importProvenance';
@@ -26,10 +26,10 @@ export const ResourceLibraryFiltersSchema = z.strictObject({
 export const ResourceLibraryPatchSchema = ResourceLibraryEntrySchema.pick({
   name: true, category: true, tags: true, favorite: true, retired: true,
 }).partial();
-const MuseOpenHistory = z.strictObject({ kind: z.literal('muse-open-history'), range: MuseHistorySelectionSchema,
-  frameMs: z.int().nonnegative() }).refine(row => row.frameMs >= row.range.startMs && row.frameMs < row.range.endMs);
+const MuseRow = { searchId: z.uuid(), rowKey: z.string().min(1).max(4096) };
+const MuseOpenHistory = z.strictObject({ kind: z.literal('muse-open-history'), ...MuseRow, frameMs: z.int().nonnegative() });
 const MuseOpenLibraryUse = z.strictObject({
-  kind: z.literal('muse-open-library-use'), searchId: z.uuid(), rowKey: z.string().min(1).max(4096),
+  kind: z.literal('muse-open-library-use'), ...MuseRow,
   useIndex: z.int().min(0).max(9),
 });
 const MuseSearch = z.strictObject({ kind: z.literal('muse-search'), search: MuseSearchRequestSchema });
@@ -101,7 +101,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('resume') }),
   Browse.extend(NativeScope),
   MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
-  MuseOpenHistory.safeExtend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  MuseOpenHistory.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenLibraryUse.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PublishResource.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
@@ -122,6 +122,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
+  z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)
     .regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u) }),
   z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),

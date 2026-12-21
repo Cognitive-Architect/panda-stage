@@ -1,5 +1,5 @@
 import type { Project, Shot } from '../models';
-import { editorialSourceTime } from './editorialTiming';
+import { editorialSourceTime, editorialTimeForSource } from './editorialTiming';
 import type { EditorialTransition } from '../models/editorialSequence';
 import { editorialClock, type EditorialSpan } from './editorialClock';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
@@ -134,15 +134,15 @@ export function* shotOutputSamples(project: Project, shotId: string,
     const b = atOrAfter(head.reverse ? -range.startMs + 1 : range.endMs);
     for (let frame = a; frame < b; frame++) frames.add(frame);
     for (const timeMs of contactEdges) {
-      const low = head.reverse ? tail.sourceInMs : head.sourceInMs;
-      const high = head.reverse ? head.sourceOutMs : tail.sourceOutMs;
-      if (timeMs < low || timeMs >= high) continue;
-      const after = atOrAfter(order * timeMs);
-      // Keep the delivered frame closest to the authored edge, including
-      // floor-vs-round 1 ms differences and samples beside a native split.
+      const span = run.find(row => timeMs >= row.sourceInMs && timeMs < row.sourceOutMs);
+      if (!span) continue;
+      // Across a rate change the nearest source sample can be a different
+      // frame from the nearest delivered sample. Compare on the output clock.
+      const edge = editorialTimeForSource(span, timeMs);
+      const after = exportFrameIndexAtOrAfter(edge, fps);
       const previous = after - 1;
       const at = after > last || (previous >= first &&
-        Math.abs(sample(previous).timeMs - timeMs) < Math.abs(sample(after).timeMs - timeMs)) ? previous : after;
+        edge - timeAt(previous) < timeAt(after) - edge) ? previous : after;
       for (let frame = Math.max(first, at - 1); frame <= Math.min(last, at + 1); frame++) frames.add(frame);
     }
     for (const frame of [...frames].sort((a, b) => a - b)) yield sample(frame);

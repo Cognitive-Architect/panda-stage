@@ -136,44 +136,56 @@ export function writeSrt(cues: readonly EditorialSubtitle[]) {
     omittedStyleCount: cues.filter(cue => cue.styleId || cue.anchorY !== undefined).length };
 }
 
-export function sequenceSubtitleCaptions(project: Project, timeMs: number, side: 'incoming' | 'outgoing' = 'incoming') {
+export function sequenceSubtitleCaptions(project: Project, timeMs: number, side: 'incoming' | 'outgoing' | 'overlay' = 'incoming') {
   const explicit = editorialSequence(project)?.subtitleCues;
-  if (explicit) return side === 'outgoing' ? [] : explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
-    id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
-  }));
-  const projected = crosscutCaptions(project);
-  if (!projected) return undefined;
+  const projected = explicit ? undefined : crosscutCaptions(project);
+  if (!explicit && !projected) return undefined;
   const position = mapProjectTime(project, timeMs);
   const transition = position.transition;
-  if (side === 'outgoing' && !transition) return undefined;
-  const localTime = side === 'outgoing' ? transition!.outgoingTimeMs : position.shotLocalTimeMs;
+  // Wipes clip the picture and fades can hide both sides. Explicit
+  // sequence cues also stay above a dissolve from its first frame.
+  const overlay = transition && transition.kind !== 'cut' && (explicit !== undefined || transition.kind !== 'dissolve');
+  if (side === 'overlay' && !overlay) return undefined;
+  if (explicit) return side !== (overlay ? 'overlay' : 'incoming') ? [] : explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
+    id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
+  }));
+  if (!projected || side === 'outgoing' && !transition) return undefined;
   const occurrence = side === 'outgoing' ? transition!.outgoingOccurrenceId : position.occurrenceId;
-  const native = (cue: ProjectedCaption) => cue.occurrenceId === occurrence &&
-    cue.sourceCue.startMs <= localTime && localTime < cue.sourceCue.endMs;
-  // Keep unrelated cues on their original fade surfaces. An audible
-  // crosscut caption belongs to the sequence, not the fading speaker:
-  // show it once on the foreground side (never a zero-opacity stage).
-  const visibleSide = transition && transition.progress < 0.5 ? 'outgoing' : 'incoming';
-  const moved = projected.filter(cue => cue.followsVoice && visibleSide === side &&
-    cue.row.startMs <= timeMs && timeMs < cue.row.endMs);
+  const localTime = (id: string) => transition && id === transition.outgoingOccurrenceId
+    ? transition.outgoingTimeMs : position.shotLocalTimeMs;
+  const native = (cue: ProjectedCaption, owner: string | undefined) => {
+    if (cue.occurrenceId !== owner) return false;
+    const time = localTime(cue.occurrenceId);
+    return cue.sourceCue.startMs <= time && time < cue.sourceCue.endMs;
+  };
+  // A timing-preserving cut immediately shows the incoming shot.
+  const visibleSide = overlay ? 'overlay'
+    : transition?.kind === 'dissolve' && transition.progress < 0.5 ? 'outgoing' : 'incoming';
+  const active = projected.filter(cue => cue.followsVoice && cue.row.startMs <= timeMs && timeMs < cue.row.endMs);
+  // While a voice is above the transition, lay out both pictures' replies
+  // in that same stack. Otherwise their individual bottom rows collide.
+  if (overlay && active.length && side !== 'overlay') return [];
+  const moved = visibleSide === side ? active : [];
   // Override only where a moved cue must be shown or its old native display
   // suppressed. Other frames retain the renderer's exact per-shot behavior.
-  if (!moved.length && !projected.some(cue => cue.followsVoice && native(cue))) return undefined;
+  if (!moved.length && (side === 'overlay' || !projected.some(cue => cue.followsVoice && native(cue, occurrence)))) return undefined;
   // The native stack belongs to the current picture and keeps its source
   // priority, even in reverse. Moved cues compete by their new absolute
   // times, including against unmoved captions from their original shot.
-  const nativeStack = projected.filter(cue => !cue.followsVoice && native(cue)).sort((a, b) =>
-    compareSubtitleCuePriority(a.sourceCue, b.sourceCue)).reverse();
   const stacks = moved.map(cue => [cue]);
-  if (nativeStack.length) stacks.push(nativeStack);
+  for (const owner of side === 'overlay' ? [occurrence, transition?.outgoingOccurrenceId] : [occurrence]) {
+    const nativeStack = projected.filter(cue => !cue.followsVoice && native(cue, owner)).sort((a, b) =>
+      compareSubtitleCuePriority(a.sourceCue, b.sourceCue)).reverse();
+    if (nativeStack.length) stacks.push(nativeStack);
+  }
   const ordered: ProjectedCaption[] = [];
   while (stacks.length) {
     stacks.sort((a, b) => compareSubtitleCuePriority(a.at(-1)!.priorityClock, b.at(-1)!.priorityClock));
     ordered.push(stacks[0]!.pop()!);
     if (!stacks[0]!.length) stacks.shift();
   }
-  return ordered.map(({ row, textClock, followsVoice, style }) => ({ id: row.id, anchorY: row.anchorY,
-    text: subtitleTextAtTime(textClock, followsVoice ? timeMs : localTime), style }));
+  return ordered.map(({ row, textClock, followsVoice, style, occurrenceId }) => ({ id: row.id, anchorY: row.anchorY,
+    text: subtitleTextAtTime(textClock, followsVoice ? timeMs : localTime(occurrenceId)), style }));
 }
 
 export function saveSequenceSubtitles(project: Project, sequenceId: string, value: EditorialSubtitle[]) {

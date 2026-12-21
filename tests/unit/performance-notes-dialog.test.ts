@@ -110,9 +110,11 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(share()).toBeUndefined();
     await select('用途', 'example');
     expect(share()?.checked).toBe(false);
+    await setText('剧情用途（选填）', '开门表演');
     await press('认可本段');
     const approved = calls.mock.calls.map(([request]) => request.command).find(command => command.action === 'approve-resource');
-    expect(approved).toMatchObject({ approval: { scope: { kind: 'series' } } });
+    expect(approved).toMatchObject({ approval: { scope: { kind: 'series' },
+      performance: { purpose: '开门表演', conditions: '本场有效' } } });
     expect(approved).not.toHaveProperty('expectedSceneContextHash');
     await render('action-a', 3);
     expect(host.textContent).toContain('保留 A 的场记');
@@ -234,6 +236,62 @@ it('loads the next retained-method page without showing stale page content in a 
     expect(bridge.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
       action: 'query', recommendationStyle: '新风格', retainedOffset: 0,
     }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('refreshes recommendations after an expired frame lookup and keeps the query and retained text', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const occurrence = { sourceEpisodeId: 'e1', resourceRecordId: 'door', shotId: IDS.shot, layerId: IDS.layerChar,
+    eventId: 'open', startMs: 100, endMs: 300, token: 'a'.repeat(64) };
+  let withdrawn = false;
+  const invoke = async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e2', label: '第二集' }] } };
+    if (command.action === 'query') return { ok: true, data: {
+      resources: [], counterexamples: [], excludedRecommendations: [],
+      recommendations: withdrawn ? [] : [{ resourceRecordId: 'door', approval: { note: '稳住上身', director: '导演' } }],
+      retainedMethods: [{ resourceRecordId: 'other', sourceEpisodeId: 'e1', scope: { kind: 'series' },
+        text: '可保留的文字', sourceEvidence: 'verified' }],
+    } };
+    if (command.action === 'search-performances') return { ok: true, data: { rows: withdrawn ? [] : [{
+      sourceEpisodeId: 'e1', resourceRecordId: 'door', episodeLabel: '第一集', scope: 'series', status: 'verified',
+      purpose: '开门表演', reason: '稳住上身', conditions: '日常戏',
+      source: { actorName: '演员', layerName: '角色', shotName: '旧镜', actionName: '开门', identities: [],
+        expressionEventCount: 0, startMs: 100, endMs: 300, context: { manualCameraAtStart: { zoom: 1 }, authoredAudio: [], occurrence } },
+    }], nextOffset: null, sourceOffset: 0, nextSourceOffset: null } };
+    if (command.action === 'observe-performance') return { ok: false, code: 'REVISION_CONFLICT', message: '认可已失效，请重新查找。' };
+    return { ok: true, data: {} };
+  };
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: invoke } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    expect(host.querySelector('[aria-label="可借演法"]')?.textContent).toContain('稳住上身');
+    const input = host.querySelector<HTMLInputElement>('input[placeholder="如：五湖，见蛇"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '开门');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const click = (name: string) => act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === name)!.click());
+    await click('查找获准旧作');
+    withdrawn = true;
+    await click('回看这次出镜首帧');
+    expect(host.textContent).toContain('认可已失效，请重新查找。');
+    expect(host.textContent).not.toContain('稳住上身');
+    expect(host.textContent).toContain('可保留的文字');
+    expect(input.value).toBe('开门');
+    await click('查找获准旧作');
+    expect(host.textContent).toContain('没有找到可显示的记录');
+    expect(host.textContent).not.toContain('稳住上身');
   } finally {
     await act(async () => root.unmount());
     host.remove();

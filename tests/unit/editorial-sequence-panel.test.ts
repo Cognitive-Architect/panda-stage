@@ -31,6 +31,7 @@ it('restores the saved transition duration after keeping the original cut, with 
     await act(async () => root.render(createElement(Harness)));
     const input = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('过渡时长'))!.querySelector('input')!;
     await act(async () => { input.value = '100'; input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })); });
+    expect(document.querySelector('[data-testid="confirm-dialog-confirm"]')?.getAttribute('data-ui-variant')).toBe('danger');
     expect(button()).toBeDefined();
     await act(async () => button()!.click());
     expect(input.value).toBe('20');

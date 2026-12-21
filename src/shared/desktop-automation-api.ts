@@ -1298,7 +1298,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       preview: z.enum(['original', 'proposal']).optional() }),
     z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
-      reverse: z.literal(true).optional(), preview: z.literal(true).optional() }),
+      reverse: z.literal(true).optional(), preview: z.literal(true).optional(), allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('select'), expectedRevision: TimeMsSchema, sequenceId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('save'), expectedRevision: TimeMsSchema, sequence: EditorialSequenceSchema,

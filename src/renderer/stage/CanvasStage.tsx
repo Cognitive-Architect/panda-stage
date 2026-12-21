@@ -22,6 +22,7 @@ interface CanvasStageProps {
   caption: string | null;
   captionStyle?: SubtitleStyle;
   captions?: readonly ActiveSubtitleCaption[];
+  overlayCaptions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
   onReady?: (stage: Konva.Stage) => void;
   onDisplayReady?: () => void;

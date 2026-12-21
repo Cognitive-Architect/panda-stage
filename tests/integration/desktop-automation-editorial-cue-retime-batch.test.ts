@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { DialogueService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { DialogueService, ProjectSchema, ShotService, resolveLayerVisualParts, type Project } from '../../src/domain';
 import type { EditorialCueRetimeBatch } from '../../src/domain/models/editorialCueRetimeBatch';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { exportFrameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -14,6 +14,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 it('rehearses two native moves together, locates conflict in a following sound and adopts only the complete safe version', async () => {
@@ -220,28 +221,39 @@ it.each([
   }
 });
 
-it.each(['visibility', 'flip', 'expression', 'expression-baked'] as const)('protects later exported %s after moving a switch past its restoring key', variant => {
+it.each(['visibility', 'flip', 'expression', 'expression-baked', 'character-part-attachment'] as const)(
+  'protects later exported %s after moving a switch past its restoring key', variant => {
   const bake = variant === 'expression-baked' ? randomUUID() : undefined;
   const type = variant === 'expression-baked' ? 'expression' : variant;
+  const parts = type === 'character-part-attachment' ? characterPartAnimationFixture() : undefined;
+  const layerId = parts?.layerId ?? IDS.layerChar;
+  const startMs = parts ? 125 : 100, restoreMs = parts ? 167 : 180;
   const firstRestoredFrame = bake ? 15 : 18;
   const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const firstMove = randomUUID(), secondMove = randomUUID(), hide = randomUUID(), shake = randomUUID();
-  const switchValue = (normal: boolean) => type === 'visibility' ? { type, visible: normal }
+  const switchValue = (normal: boolean) => parts ? { type, partId: parts.imagePartId,
+    attachment: normal ? { kind: 'inherit' } : { kind: 'source', visual: {
+      source: { kind: 'image', assetId: IDS.assetChar2, imageMapping: {
+        crop: { x: 0, y: 0, width: 640, height: 640 }, sourceWidth: 640, sourceHeight: 640, exportScale: 1,
+      } }, alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    } },
+  } : type === 'visibility' ? { type, visible: normal }
     : type === 'flip' ? { type, axis: 'horizontal' as const, flipped: !normal }
       : { type, expressionId: normal ? IDS.expressionNormal : IDS.expressionAngry };
-  const base = buildProject();
+  const base = parts?.project ?? buildProject();
   const seed = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
     shots: base.shots.map(shot => ({ ...shot, ...(bake && { layers: shot.layers.map(layer => layer.id === IDS.layerChar
       ? { ...layer, controllerUnboundRanges: [{ controllerId: bake, startMs: 0, endMs: 620 }] } : layer) }), timelineEvents: [
-      { id: firstMove, type: 'move', layerId: IDS.layerChar, startMs: 100, endMs: 200,
+      { id: firstMove, type: 'move', layerId: IDS.layerChar, startMs, endMs: 200,
         from: { x: 0, y: 0 }, to: { x: 20, y: 0 } },
       { id: secondMove, type: 'move', layerId: IDS.layerChar, startMs: 950, endMs: 1000,
         from: { x: 20, y: 0 }, to: { x: 30, y: 0 } },
       { id: shake, type: 'shake', layerId: IDS.layerAsset, startMs: 960, endMs: 1000,
         amplitudeX: 20, amplitudeY: 0, frequencyHz: 5 },
-      { id: hide, layerId: IDS.layerChar, startMs: 100, endMs: 100, ...switchValue(false), ...(bake && { localControllerBakeId: bake }) },
-      { id: randomUUID(), layerId: IDS.layerChar, startMs: 180, endMs: 180, ...switchValue(true) },
-      { id: randomUUID(), layerId: IDS.layerChar, startMs: 750, endMs: 750, ...switchValue(true), ...(type === 'visibility' && { switchClock: 'frame' }) },
+      { id: hide, layerId, startMs, endMs: startMs, ...switchValue(false), ...(bake && { localControllerBakeId: bake }) },
+      { id: randomUUID(), layerId, startMs: restoreMs, endMs: restoreMs, ...switchValue(true) },
+      { id: randomUUID(), layerId, startMs: 750, endMs: 750, ...switchValue(true), ...(type === 'visibility' && { switchClock: 'frame' }) },
+      ...(parts ? [{ id: randomUUID(), layerId, startMs: 250, endMs: 250, ...switchValue(true), partId: parts.graphicPartId }] : []),
     ] })),
     editorialSequences: [{ id: sequenceId, name: '显隐保护', occurrences: [
       { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1500 },
@@ -258,11 +270,17 @@ it.each(['visibility', 'flip', 'expression', 'expression-baked'] as const)('prot
     const scoped = (frame: number): EditorialCueRetimeBatch => ({ sequenceId, steps: [
       { occurrenceId, cueId: first.cue.id, deltaFrames: 2 }, { occurrenceId, cueId: second.cue.id, deltaFrames: 1 },
     ], protectedFrames: [{ startFrame: frame, endFrame: frame + 1, reason: 'manual-edit' }] });
-    const visibleAt = (project: Project, frame: number) => {
+    const checkFrame = (project: Project, frame: number, original: boolean) => {
       const shot = editorialClock(project).spans[0]!.shot;
-      const layer = evaluateFormalExportFrame(project, shot, exportFrameTimeMs(frame, project.fps), [])
-        .evaluatedShot.layers.find(layer => layer.id === IDS.layerChar);
-      return type === 'visibility' ? !!layer : type === 'flip' ? layer?.flipX === false : layer?.currentExpressionId === IDS.expressionNormal;
+      const timeMs = exportFrameTimeMs(frame, project.fps);
+      const layer = evaluateFormalExportFrame(project, shot, timeMs, []).evaluatedShot.layers.find(row => row.id === layerId);
+      if (parts) {
+        const image = resolveLayerVisualParts(project, shot, layer!, timeMs).parts
+          .find(row => row.partId.endsWith(':' + parts.imagePartId));
+        expect(image?.assetId).toBe(original ? IDS.assetChar : IDS.assetChar2);
+      } else if (type === 'visibility') expect(!!layer).toBe(original);
+      else if (type === 'flip') expect(layer?.flipX).toBe(!original);
+      else expect(layer?.currentExpressionId).toBe(original ? IDS.expressionNormal : IDS.expressionAngry);
     };
     let previewProject: Project | undefined;
     const call = (kind: 'plan' | 'apply', frame: number) =>
@@ -272,7 +290,8 @@ it.each(['visibility', 'flip', 'expression', 'expression-baked'] as const)('prot
           ...(kind === 'plan' && { preview: 'candidate' }),
           session: { sessionId, projectId: second.project.id, instanceId: editor.getProjectInstanceId() } },
       }), project => { previewProject = project; return true; });
-    expect(visibleAt(before.project, 12)).toBe(true);
+    checkFrame(before.project, 12, true);
+    if (parts) expect(call('plan', 4)).toMatchObject({ ok: true, data: { status: 'blocked', changed: false } });
     expect(call('plan', 12)).toMatchObject({ ok: true, data: {
       status: 'blocked', previewed: false, changed: false,
       conflict: { kind: 'protected-frame', step: 1, sweep: { kind: 'event', id: hide, endFrame: firstRestoredFrame },
@@ -284,8 +303,9 @@ it.each(['visibility', 'flip', 'expression', 'expression-baked'] as const)('prot
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
     expect(call('plan', firstRestoredFrame)).toMatchObject({ ok: true, data: { status: 'ready', previewed: 'candidate' } });
-    expect(visibleAt(previewProject!, 12)).toBe(false);
-    expect(visibleAt(previewProject!, firstRestoredFrame)).toBe(true);
+    checkFrame(previewProject!, 12, false);
+    checkFrame(previewProject!, firstRestoredFrame, true);
+    if (parts) expect(editorialClock(previewProject!).spans[0]!.shot.timelineEvents.find(row => row.id === hide)?.startMs).toBe(208);
     expect(call('apply', firstRestoredFrame)).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {

@@ -4,6 +4,7 @@ import { observationRegionFits, type ExportObservationRegion } from '../shared/d
 
 export interface ExportSceneLayerCanvas {
   getNativeCanvasElement(): HTMLCanvasElement;
+  name?(): string;
 }
 
 export interface ExportSceneStageCanvas {
@@ -134,10 +135,16 @@ export function cropExportObservationCanvas(source: HTMLCanvasElement, region: E
 /** Reuses the already drawn output canvas when possible; multi-layer Stages are composited. */
 export function captureExportStageCanvas(
   stage: ExportSceneStageCanvas,
-): { canvas: HTMLCanvasElement; strategy: ExportStageCaptureStrategy } {
+): { canvas: HTMLCanvasElement; subtitleCanvas?: HTMLCanvasElement; strategy: ExportStageCaptureStrategy } {
   const layers = stage.getLayers();
   if (layers.length === 0) {
     throw new Error('The export Stage has no output scene layers.');
+  }
+  // The transition owns the picture only. Keep its subtitle layer out
+  // of the stage composite until both pictures have been blended.
+  if (layers.length === 2 && layers[1]!.name?.() === 'sequence-subtitles') {
+    return { canvas: layers[0]!.getNativeCanvasElement(), subtitleCanvas: layers[1]!.getNativeCanvasElement(),
+      strategy: 'drawn-output-layer' };
   }
   if (layers.length === 1) {
     return {

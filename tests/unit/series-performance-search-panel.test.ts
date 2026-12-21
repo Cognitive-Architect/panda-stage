@@ -18,7 +18,7 @@ it('keeps search text while invalidating displayed and unfinished observations o
   const root = createRoot(container);
   const props = {
     editor: { projectRoot: '/example.pandastage', projectId: 'project', revision: 0, openInstanceId: 7, episodeId: 'target' },
-    seriesId: 'series', episodeId: 'target',
+    seriesId: 'series', episodeId: 'target', onSourceInvalidated: vi.fn(),
   };
   const mount = (permissionEpoch: number) =>
     act(async () => root.render(createElement(SeriesPerformanceSearchPanel, { ...props, permissionEpoch })));

@@ -108,7 +108,7 @@ const performanceSelection = z.strictObject({
 });
 const performanceRange = performanceSelection.refine(item => item.startMs < item.endMs, 'Expected a nonempty selected range.');
 const performanceContext = performanceSelection.extend({
-  reasonAuthor: label, conditions: label, usage: z.enum(['example', 'counterexample']),
+  reasonAuthor: label, purpose: label.optional(), conditions: label, usage: z.enum(['example', 'counterexample']),
   styleChoice: z.strictObject({
     purpose: label.optional(), motive: z.enum(['intentional', 'constraint']), exception: label.optional(),
   }).optional(),

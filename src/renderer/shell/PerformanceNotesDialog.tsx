@@ -87,6 +87,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [director, setDirector] = useState('');
   const [reason, setReason] = useState('');
   const [reasonAuthor, setReasonAuthor] = useState('');
+  const [purpose, setPurpose] = useState('');
   const [conditions, setConditions] = useState('');
   const [comparisonId, setComparisonId] = useState('');
   const [shareScene, setShareScene] = useState(false);
@@ -253,6 +254,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               ? { retainMethodText: true as const } : {}),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
             performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
+              ...(scope !== 'style' && purpose.trim() ? { purpose: purpose.trim() } : {}),
               ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
                 ...(stylePurpose.trim() ? { purpose: stylePurpose.trim() } : {}),
                 ...(styleException.trim() ? { exception: styleException.trim() } : {}) } } : {}) },
@@ -309,7 +311,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
       <SeriesPerformanceSearchPanel key={JSON.stringify(['search', seriesId, episodeId, projectId, openInstanceId, revision])}
-        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={permissionEpoch} />
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={permissionEpoch}
+        onSourceInvalidated={() => refreshRecords(value => value + 1)} />
       <SeriesAssemblyPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision, shotId])}
         project={snapshot.project} shotId={shotId} editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesIdentityPanel key={JSON.stringify(['identity', seriesId, episodeId, projectId, openInstanceId, revision])}
@@ -343,6 +346,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); }}/></label>
             <label>理由来源 <input maxLength={256} placeholder="留空为记录人" value={reasonAuthor} onChange={e => setReasonAuthor(e.target.value)}/></label>
             <label>对照引用备注（不保存画面）<input maxLength={128} value={comparisonId} onChange={e => setComparisonId(e.target.value)}/></label>
+            {scope !== 'style' && <label>剧情用途（选填）<input maxLength={256} value={purpose} onChange={e => setPurpose(e.target.value)}/></label>}
             <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); }}/></label>
             <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>

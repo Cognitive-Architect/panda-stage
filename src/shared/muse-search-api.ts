@@ -33,7 +33,7 @@ export const MuseSearchRowSchema = z.strictObject({
     z.strictObject({ scope: z.literal('project'), projectId: z.uuid(), objectId: z.string(), uses: z.array(timed) }),
     z.strictObject({ scope: z.literal('library'), entryId: z.uuid(), versionId: z.uuid(), definitionId: z.uuid(), subObjectId: z.string().optional(), uses: z.array(timed) }),
     z.strictObject({ scope: z.literal('history'), seriesId: recordId, resourceRecordId: recordId, episodeId: recordId,
-      projectId: z.uuid(), use: timed }),
+      projectId: z.uuid(), use: timed, canOpenFrame: z.boolean() }),
     z.strictObject({ scope: z.literal('folder'), relativePath: z.string(), sourceVersion: z.string() }),
   ]),
   appearance: z.strictObject({ mode: z.enum(['same-file-version', 'color-layout', 'not-measured']), score: z.number().optional(), reason: z.string() }),

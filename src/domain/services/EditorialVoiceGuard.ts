@@ -9,7 +9,7 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { editorialMixClips } from '../selectors/editorialMix';
-import { editorialCrosscutVoice } from '../selectors/editorialSpeech';
+import { resolveEditorialVoices } from '../selectors/editorialSpeech';
 import { crosscutCaptionVisualInputs } from './EditorialPresentationService';
 import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
 
@@ -63,8 +63,8 @@ function inspect(project: Project, sequenceId: string, selection: EditorialVoice
     cue = sequence.subtitleCues?.find(row => row.id === cueId);
     if (cue) {
       const { startMs, endMs } = cue;
-      // Sequence captions keep global time but the primary stage still
-      // composites through transitions, including in another occurrence.
+      // A named lock requires exclusive picture coverage even when the
+      // sequence caption itself can render above the transition.
       const overlapping = spans.find(row => row.transitionMs > 0 && startMs < row.startMs + row.transitionMs && row.startMs < endMs);
       if (overlapping) throw new Error(`指定字幕 ${interval(startMs, endMs)} 与转场 ${interval(overlapping.startMs,
         overlapping.startMs + overlapping.transitionMs)} 重叠；原剪法未改。`);
@@ -117,42 +117,60 @@ function inspect(project: Project, sequenceId: string, selection: EditorialVoice
   };
 }
 
+type Window = { startMs: number; endMs: number };
+
+function uncovered({ startMs, endMs }: Window, sorted: readonly Window[]) {
+  const result: Window[] = [];
+  for (const range of sorted) {
+    if (range.endMs <= startMs) continue;
+    if (range.startMs >= endMs) break;
+    if (range.startMs > startMs) result.push({ startMs, endMs: range.startMs });
+    startMs = range.endMs;
+    if (startMs >= endMs) break;
+  }
+  if (startMs < endMs) result.push({ startMs, endMs });
+  return result;
+}
+
 /** Ordinary recuts must surface newly lost source samples from a still
  * selected native crosscut voice. Changing a take or removing the entire
  * occurrence is a separate, already explicit decision. */
 export function crosscutVoiceTrimImpact(before: Project, after: Project, sequenceId: string) {
   const oldSequence = editorialSequence(before, sequenceId), nextSequence = editorialSequence(after, sequenceId);
-  if (!oldSequence || !nextSequence || !oldSequence.occurrences.some(row => row.dialogueOffsetMs)) return;
+  if (!oldSequence || !nextSequence) return;
+  // Compare the same recordings when either adding or resetting an offset.
+  const tracked = new Set([...oldSequence.occurrences, ...nextSequence.occurrences]
+    .filter(row => row.dialogueOffsetMs).map(row => row.id));
+  if (!tracked.size) return;
   const nextById = new Map(nextSequence.occurrences.map(row => [row.id, row]));
   const oldView = editorialView(before, sequenceId);
-  const old = editorialCrosscutVoice(oldView);
+  const old = resolveEditorialVoices(oldView, tracked);
   if (!old.size) return;
-  const current = editorialCrosscutVoice(editorialView(after, sequenceId));
+  const current = resolveEditorialVoices(editorialView(after, sequenceId), tracked);
   const details: string[] = [];
   let canAccept = true;
   for (const { occurrence, shot, index } of editorialClock(oldView).spans) {
-    if (!occurrence?.dialogueOffsetMs) continue;
+    if (!occurrence || !tracked.has(occurrence.id)) continue;
     const next = nextById.get(occurrence.id);
-    // Clearing the crosscut offset explicitly restores the native Shot
-    // clock; like changing the selected Take it is not a picture-only trim.
-    if (next?.shotId !== occurrence.shotId || next.takeId !== occurrence.takeId || !next.dialogueOffsetMs) continue;
+    if (next?.shotId !== occurrence.shotId || next.takeId !== occurrence.takeId) continue;
     for (const line of shot.dialogues) {
       if (!line.audioClipId) continue;
       const id = occurrenceId(occurrence.id, [], line.audioClipId);
       const a = old.get(id), b = current.get(id);
-      if (!a || a.sourceEndMs <= a.sourceStartMs) continue;
+      if (!a) continue;
+      const audible = uncovered(a, a.silent);
+      if (!audible.length) continue;
       const label = `「${shot.name}」第 ${index + 1} 次出镜 · ${line.text}`;
       if (!b || a.assetId !== b.assetId) {
         canAccept = false;
         details.push(`${label}：无法核对改切后的原声（原作品时间 ${interval(a.startMs, a.endMs)}）`);
         continue;
       }
-      const lostStart = Math.min(a.sourceEndMs, b.sourceStartMs);
-      const lostEnd = Math.max(a.sourceStartMs, b.sourceEndMs);
-      const missing = lostStart >= lostEnd ? [interval(a.startMs, a.endMs)] : [
-        ...(a.sourceStartMs < lostStart ? [interval(a.startMs, a.startMs + lostStart - a.sourceStartMs)] : []),
-        ...(lostEnd < a.sourceEndMs ? [interval(a.endMs - (a.sourceEndMs - lostEnd), a.endMs)] : []),
-      ];
+      // Align the same source samples on the old work clock. A gain
+      // envelope can remove just the middle, even with unchanged endpoints.
+      const shift = (a.startMs - a.sourceStartMs) - (b.startMs - b.sourceStartMs);
+      const kept = uncovered(b, b.silent).map(({ startMs, endMs }) => ({ startMs: startMs + shift, endMs: endMs + shift }));
+      const missing = audible.flatMap(range => uncovered(range, kept)).map(range => interval(range.startMs, range.endMs));
       if (missing.length) details.push(`${label}：裁掉原作品时间 ${missing.join('、')}`);
     }
   }

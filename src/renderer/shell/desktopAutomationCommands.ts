@@ -120,6 +120,11 @@ const dialogue = new DialogueService();
 const shots = new ShotService();
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
+function voiceTrimRefusal(impact: ReturnType<typeof crosscutVoiceTrimImpact>, accepted?: boolean) {
+  if (impact && (!impact.canAccept || !accepted))
+    return fail('INVALID_REQUEST', impact.message + (impact.canAccept ? ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。' : ' 未能核对的原声不能确认裁切。'));
+}
+
 function outcome(beforeRevision: number, data: Record<string, unknown>): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot()!;
   const changed = snapshot.revision !== beforeRevision;
@@ -1113,12 +1118,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'transition.plan' || action.kind === 'transition.apply') {
         const plan = action.kind === 'transition.plan' ? planEditorialTransitionChoice(project, action.input)
           : { choice: action.choice, ...applyEditorialTransitionChoice(project, action.choice, action.reverse === true) };
-        if (action.kind === 'transition.apply' && !action.preview)
+        const impact = crosscutVoiceTrimImpact(project, plan.project, plan.choice.sequenceId);
+        if (action.kind === 'transition.apply' && !action.preview) {
+          const refusal = voiceTrimRefusal(impact, action.allowCrosscutVoiceTrim);
+          if (refusal) return refusal;
           editorProjectStore.editProject(() => plan.project, action.reverse ? '撤回跨镜转场与声音' : '采用跨镜转场与声音');
+        }
         const play = action.kind === 'transition.plan' && action.play;
         const view = play && editorialView(plan.project, plan.choice.sequenceId);
         const first = view && editorialClock(view).spans[0];
         return outcome(current.revision, { choice: plan.choice, timing: plan.timing,
+          ...(impact && (action.kind === 'transition.plan' || action.preview) && { crosscutVoiceTrim: impact }),
           ...(view && first ? { previewed: previewDraft(view, first.shot.id, 'project',
             { width: view.width, height: view.height, fit: 'contain', startTimeMs: Math.max(0, plan.timing.startMs - 600) }) } : {}) });
       }
@@ -1142,8 +1152,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
       if (action.kind !== 'select') {
         const impact = crosscutVoiceTrimImpact(project, next, action.kind === 'save' ? action.sequence.id : action.sequenceId);
-        if (impact && (!impact.canAccept || !action.allowCrosscutVoiceTrim))
-          return fail('INVALID_REQUEST', impact.message + (impact.canAccept ? ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。' : ' 未能核对的原声不能确认裁切。'));
+        const refusal = voiceTrimRefusal(impact, action.allowCrosscutVoiceTrim);
+        if (refusal) return refusal;
       }
       editorProjectStore.editProject(() => next, '编辑作品序列');
       return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });

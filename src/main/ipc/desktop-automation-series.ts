@@ -339,6 +339,10 @@ export type PerformancePresentation = {
   seriesId: string; work: Episode; episode: Episode; resource: Resource;
   saved?: { root: string; version: string };
 };
+export type ApprovedHistoryRange = {
+  root: string; project: Project; episodeId: string; resourceId: string; labels: string[]; presentation: PerformancePresentation;
+  occurrence?: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>['occurrence'];
+};
 type HistoricalSearchChoice = { label: string; range: MuseHistorySelection; presentation: PerformancePresentation };
 type HistoricalActionPin = {
   seriesId: string; resourceRecordId: string; sourceProjectId: string; sourceRoot: string; sourceProjectUpdatedAt: string;
@@ -359,11 +363,10 @@ function samePerformance(left: Resource['selection'], right: Resource['selection
   return left?.shotId === right?.shotId && left?.layerId === right?.layerId && left?.eventId === right?.eventId &&
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
 }
-/** The draft's loose description belongs to its exact reviewed selection, not every range on the Action. */
 // Suitability on the resource is a mutable review draft. Only the wording
 // captured in this exact approval may travel with its saved performance.
 function reviewedSuitability(approval: Approval) {
-  return approval.performance?.conditions ?? '';
+  return approval.performance?.purpose ?? approval.performance?.conditions ?? '';
 }
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
@@ -426,16 +429,12 @@ export function createDesktopAutomationSeries(options: {
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
 }): ((command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
-  observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, project: Project, currentRoot: string): Promise<DesktopAutomationResult>;
   searchFrameProof(selection: MuseHistorySelection, project: Project, currentRoot: string): Promise<string | undefined>;
   authorizeHistoricalAction(request: HistoricalActionPin, selectedActionId: string,
     target: { projectId: string; root: string }): Promise<boolean>;
-  listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
   prepareSearchRanges(project: Project, currentRoot: string): Promise<HistoricalSearchChoice[]>;
   currentPresentations(records: readonly PerformancePresentation[]): Promise<Set<PerformancePresentation>>;
-  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
-    root: string; project: Project; episodeId: string; resourceId: string; labels: string[]; presentation: PerformancePresentation;
-  } | null>;
+  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<ApprovedHistoryRange | null>;
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
@@ -493,13 +492,7 @@ export function createDesktopAutomationSeries(options: {
       ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to update series continuity records.' }));
     tail = run;
     return run;
-  }, { searchApprovedRange, listSearchRanges, prepareSearchRanges, currentPresentations, observeSearchFrame, searchFrameProof, authorizeHistoricalAction });
-
-  async function listSearchRanges(current: Project, currentRoot: string) {
-    const choices = await prepareSearchRanges(current, currentRoot);
-    const allowed = await currentPresentations(choices.map(row => row.presentation));
-    return choices.filter(row => allowed.has(row.presentation)).map(({ label, range }) => ({ label, range }));
-  }
+  }, { searchApprovedRange, prepareSearchRanges, currentPresentations, searchFrameProof, authorizeHistoricalAction });
 
   async function prepareSearchRanges(current: Project, currentRoot: string) {
     await tail;
@@ -539,29 +532,14 @@ export function createDesktopAutomationSeries(options: {
     return choices;
   }
 
-  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string): Promise<DesktopAutomationResult> {
-    if (frameMs < selection.startMs || frameMs >= selection.endMs) return reject('所选帧不在获准区段。');
-    const allowed = await searchApprovedRange(selection, current, currentRoot, true);
-    if (!allowed) return { ok: false, code: 'REVISION_CONFLICT', message: '旧作认可或保存位置已变化，请重新查找。' };
-    const range = allowed.confirmed.range;
-    const { shotId, layerId, eventId, startMs, endMs } = range;
-    return observePerformance(allowed.series, { name: 'series.continuity', action: 'observe-performance',
-      seriesId: allowed.series.id, episodeId: allowed.work.episodeId, timeMs: frameMs, jobId,
-      occurrence: { sourceEpisodeId: allowed.episode.episodeId, resourceRecordId: allowed.resource.id,
-        shotId, layerId, eventId, startMs, endMs, token: savedPerformanceToken(allowed.series, allowed.work,
-          allowed.episode, allowed.resource, allowed.confirmed, allowed.version) } });
-  }
-
   async function searchFrameProof(selection: MuseHistorySelection, current: Project, currentRoot: string) {
     const allowed = await searchApprovedRange(selection, current, currentRoot, true);
     if (!allowed || !await verifySavedAssemblyMedia(allowed.project, allowed.root, selection.shotId)) return undefined;
     const again = await searchApprovedRange(selection, current, currentRoot, true);
-    const token = savedPerformanceToken(allowed.series, allowed.work, allowed.episode, allowed.resource, allowed.confirmed, allowed.version);
-    return again && token === savedPerformanceToken(again.series, again.work, again.episode, again.resource, again.confirmed, again.version)
-      ? token : undefined;
+    return again?.occurrence?.token === allowed.occurrence?.token ? allowed.occurrence?.token : undefined;
   }
 
-  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false) {
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false): Promise<ApprovedHistoryRange | null> {
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return null;
     const series = await latestPerformanceSeries(request.seriesId);
@@ -578,18 +556,23 @@ export function createDesktopAutomationSeries(options: {
     const checked = await pinnedPerformanceEpisode(episode);
     if (checked.status !== 'verified' || resourceEvidence(checked.project, resource).status !== 'verified') return null;
     const shot = checked.project.shots.find(row => row.id === request.shotId);
-    const confirmed = approved.find(row => performanceEvidence(checked.project, resource, row.range) === row.hash &&
-      (!wholeScene || shot && row.approval.sceneContextHash === approvedSceneEvidence(checked.project, shot, checked.version)));
+    const sceneHash = shot && approved.some(row => row.approval.sceneContextHash)
+      ? approvedSceneEvidence(checked.project, shot, checked.version) : undefined;
+    const matches = (row: SearchableApproval) => performanceEvidence(checked.project, resource, row.range) === row.hash;
+    const scene = sceneHash ? approved.find(row => row.approval.sceneContextHash === sceneHash && matches(row)) : undefined;
+    const confirmed = scene ?? (wholeScene ? undefined : approved.find(matches));
     if (!confirmed) return null;
     const latest = await latestPerformanceSeries(request.seriesId,
       async () => checked.version === await projectFileVersion(checked.root).catch(() => undefined));
     if (!latest || !historicalScopeUnchanged(latest, work, episode, resource) ||
         !searchableApprovals(latest.resources.find(row => row.id === resource.id)!, work.episodeId)
           .some(row => fingerprint(row.approval) === fingerprint(confirmed.approval))) return null;
-    return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
-      series, work, version: checked.version,
+    const { shotId, layerId, eventId, startMs, endMs } = confirmed.range;
+    return { root: checked.root, project: checked.project, episodeId: episode.episodeId,
+      occurrence: scene && { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+        token: savedPerformanceToken(series, work, episode, resource, scene, checked.version) },
       presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
-      resourceId: resource.resourceId, labels: [confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
+      resourceId: resource.resourceId, labels: [confirmed.range.purpose ?? '', confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
   }
 
   function historicalScopeUnchanged(series: Series, work: Episode, source: Episode, resource: Resource) {
@@ -1364,7 +1347,7 @@ export function createDesktopAutomationSeries(options: {
         }
         // A failed occurrence may only contribute the explicitly retained
         // method text, never the old source's purpose, conditions or locators.
-        const purpose = status === 'verified' ? reviewedSuitability(approval) : '';
+        const purpose = status === 'verified' ? range.purpose ?? '' : '';
         const conditions = status === 'verified' ? range.conditions : '';
         const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
         if (status !== 'verified' && !reason) continue;
@@ -1639,7 +1622,9 @@ export function createDesktopAutomationSeries(options: {
         const verifiedApproval = (row: Approval, pinned: Resource) => verified.status === 'verified' &&
           resourceEvidence(verified.project, pinned).status === 'verified' && (!row.performance ||
             row.performanceHash && performanceEvidence(verified.project, pinned, row.performance) === row.performanceHash);
-        const activeApprovals = resource.kind === 'character-action'
+        const performanceResource = resource.kind === 'character-action';
+        const receiving = performanceResource && current && current.episodeId !== resource.episodeId;
+        const activeApprovals = performanceResource
           ? approvalsOf(resource).filter(row => matchesRecommendationScope(row.scope, command) && verifiedApproval(row, resource)) : [];
         const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
           if (pinned.kind !== 'character-action') return row;
@@ -1653,28 +1638,44 @@ export function createDesktopAutomationSeries(options: {
               samePerformance(active.performance, range) && active.performance?.usage === range?.usage &&
               active.performanceHash === row.performanceHash) && verifiedApproval(row, pinned);
           if (inScope && reviewable) return row;
+          const allowedText = inScope && retainablePerformanceNote(row);
+          // The receiving episode can see the outcome and any explicitly
+          // retained text. Names and the original review belong to the source.
+          if (receiving) return {
+            ...('outcome' in row && { outcome: row.outcome }),
+            ...(allowedText && { note: allowedText, scope: row.scope }),
+          };
           const { note, ...record } = row;
           void note;
           if (!range) return record;
-          const { comparisonId, styleChoice, ...review } = range;
-          void comparisonId;
-          const allowedText = inScope && retainablePerformanceNote(row);
+          const { comparisonId, purpose, styleChoice, ...review } = range;
+          void comparisonId; void purpose;
           return { ...record, ...(allowedText && { note: allowedText }), performance: { ...review, conditions: '',
             ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
         };
-        const performanceResource = resource.kind === 'character-action';
         if (performanceResource) visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
         const { comparisonId: _draftComparison, ...position } = resource.selection ?? {};
         void _draftComparison;
         const selectedApprovals = activeApprovals.filter(row => samePerformance(row.performance, resource.selection));
         const published = selectedApprovals.find(row => row.scope.kind === 'work') ?? selectedApprovals[0];
-        const approval = published ?? activeApprovals[0] ?? resource.approval ?? resource.scopedApprovals?.[0];
+        const scopedApprovals = receiving ? resource.scopedApprovals?.filter(row => activeApprovals.includes(row) ||
+          (matchesRecommendationScope(row.scope, command) && retainablePerformanceNote(row))) : resource.scopedApprovals;
+        const approval = published ?? activeApprovals[0] ?? (receiving ? undefined : resource.approval) ?? scopedApprovals?.[0];
         const comparisonId = published?.performance?.comparisonId;
-        resources.push({ ...resource,
+        const { id, episodeId, resourceId, kind, sourcePin } = resource;
+        // A withdrawn range remains auditable only for its original audience.
+        // Saving a different selection must not publish even its source position.
+        const visibleSelection = resource.selection && (!receiving || published || resource.approvalHistory?.some(row =>
+          matchesRecommendationScope(row.scope, command) && samePerformance(row.performance, resource.selection) &&
+          fingerprint(row.sourcePin) === fingerprint(sourcePin ?? null))) ? resource.selection : undefined;
+        const pin = sourcePin?.location && (!visibleSelection || sourcePin.location.shotId !== visibleSelection.shotId ||
+          sourcePin.location.timeMs < visibleSelection.startMs || sourcePin.location.timeMs >= visibleSelection.endMs)
+          ? { projectId: sourcePin.projectId, projectUpdatedAt: sourcePin.projectUpdatedAt, definitionHash: sourcePin.definitionHash } : sourcePin;
+        resources.push({ ...(receiving ? { id, episodeId, resourceId, kind, sourcePin: pin } : resource),
           ...(performanceResource && { suitability: published ? reviewedSuitability(published) : '',
-            ...(resource.selection && { selection: { ...position, ...(comparisonId && { comparisonId }) } }) }),
+            ...(visibleSelection && { selection: { ...position, ...(comparisonId && { comparisonId }) } }) }),
           approval: approval && displayApproval(approval),
-          ...(resource.scopedApprovals && { scopedApprovals: resource.scopedApprovals.map(row => displayApproval(row)) }),
+          ...(scopedApprovals && { scopedApprovals: scopedApprovals.map(row => displayApproval(row)) }),
           ...(resource.approvalHistory && { approvalHistory: resource.approvalHistory.map(row =>
             displayApproval(row, { ...resource, sourcePin: row.sourcePin })) }),
           status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,

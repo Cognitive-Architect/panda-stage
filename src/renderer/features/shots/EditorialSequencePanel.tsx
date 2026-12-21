@@ -3,7 +3,7 @@ import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
-import { EditorialVoiceTrimControl } from './EditorialVoiceTrimControl';
+import { EditorialVoiceTrimControl, voiceTrimConfirmation } from './EditorialVoiceTrimControl';
 import { crosscutVoiceTrimImpact } from '../../../domain/services/EditorialVoiceGuard';
 import { useConfirmDialog } from '../../ui';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
@@ -43,9 +43,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
       const proposed = action(project);
       const impact = crosscutVoiceTrimImpact(project, proposed, active.id);
       if (impact && !impact.canAccept) { setError(impact.message); return; }
-      if (impact && !await requestConfirm({
-        title: '裁切跨镜原声？', description: <span style={{ whiteSpace: 'pre-line' }}>{impact.message}</span>, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
-      })) return;
+      if (impact && !await requestConfirm(voiceTrimConfirmation('裁切跨镜原声？', impact.message))) return;
       // The confirmation commits only the originally inspected proposal.
       catchEdit(() => proposed, label);
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }

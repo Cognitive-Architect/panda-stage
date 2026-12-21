@@ -9,6 +9,17 @@ import type { ProjectTemplateSummary } from '../../shared/project-api';
 import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
 import type { SeriesBatchAction, SeriesBatchReceipt, SeriesEpisodeEditing, SeriesEpisodeTakeover, SeriesCutGap, SeriesContinuePreview, SeriesProductionPlan } from '../../shared/series-production-api';
 
+type EpisodeDraft = {
+  receiptAt?: string; editing: SeriesEpisodeEditing;
+  script: string; shotId: string; dialogueId: string; recording: string;
+  continuation?: { value: Extract<SeriesBatchAction, { kind: 'continue' }>['value'];
+    result: SeriesContinuePreview; draftKey: string };
+};
+
+function episodeDraftKey(batchId: string, row: SeriesBatchReceipt['episodes'][number]) {
+  return JSON.stringify([batchId, row.episodeId, row.projectId, row.projectRoot]);
+}
+
 export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpenScene }: {
   template: ProjectTemplateSummary; directory: string;
   defaults: Pick<SeriesEpisodeOptions, 'resourceMode' | 'bindings' | 'storyNote'>;
@@ -27,9 +38,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [savedPlan, setSavedPlan] = useState<SeriesProductionPlan>();
   const setRows = (next: typeof rows) => { storeRows(next); setPreviewPlan(undefined); };
   const [reviewSaved, setReviewSaved] = useState(false);
-  const [savedBrief, setSavedBrief] = useState(blankSeriesBrief);
+  const [savedBriefs, setSavedBriefs] = useState<Record<string, ReturnType<typeof blankSeriesBrief>>>({});
   const visible = rows.slice(0, count);
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
+  const savedBrief = (receipt && savedBriefs[receipt.batchId]) ?? blankSeriesBrief();
   const receiptRef = useRef(receipt);
   const receiptClock = useRef({ issued: 0, applied: 0 });
   function applyReceipt(value: SeriesBatchReceipt, order: number) {
@@ -42,26 +54,45 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const handoffRequest = useRef(0);
   const explicitBatchLookup = useRef<number | undefined>(undefined);
   const [handoff, setHandoff] = useState<{ stamp: string; value: SeriesEpisodeTakeover }>();
-  const [editing, setEditing] = useState<SeriesEpisodeEditing>();
-  const [script, setScript] = useState('');
-  const [shotId, setShotId] = useState('');
-  const [dialogueId, setDialogueId] = useState('');
-  const [recording, setRecording] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, EpisodeDraft>>({});
+  const [activeEpisodes, setActiveEpisodes] = useState<Record<string, string>>({});
+  const selectedEpisode = receipt?.episodes.find(row => row.episodeId === activeEpisodes[receipt.batchId]);
+  const draftId = receipt && selectedEpisode && episodeDraftKey(receipt.batchId, selectedEpisode);
+  const stored = draftId ? drafts[draftId] : undefined;
+  const draft = stored?.receiptAt === selectedEpisode?.projectUpdatedAt ? stored : undefined;
+  const { editing, script = '', shotId = '', dialogueId = '', recording = '', continuation } = draft ?? {};
+  function updateDraft(patch: Partial<EpisodeDraft>) {
+    if (!draftId || !draft) return;
+    setDrafts(current => current[draftId]?.editing === draft.editing
+      ? { ...current, [draftId]: { ...current[draftId]!, ...patch } } : current);
+  }
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
+  const [statusIssue, setStatusIssue] = useState('');
   const draftPlanInput = JSON.stringify([count, visible, brief, directory, defaults, template.templateRoot, template.series?.spec.versionId]);
-  const [continuation, setContinuation] = useState<{ value: Extract<SeriesBatchAction, { kind: 'continue' }>['value'];
-    result: SeriesContinuePreview; draftKey: string }>();
   async function invoke(action: SeriesBatchAction, background = false) {
     if (background && (action.kind !== 'status' || explicitBatchLookup.current !== undefined ||
       receiptRef.current?.batchId !== action.batchId)) return;
     const order = ++receiptClock.current.issued;
-    if (action.kind === 'status' && !background) {
+    const lookup = action.kind === 'status' || action.kind === 'recover';
+    if (lookup && !background) {
       explicitBatchLookup.current = order;
       receiptClock.current.applied = order;
       handoffRequest.current += 1;
+      if (receiptRef.current && receiptRef.current.batchId.toLowerCase() !== action.batchId.toLowerCase()) {
+        // The new lookup owns the screen, including while pending or failed.
+        receiptRef.current = undefined;
+        setReceipt(undefined);
+        setHandoff(undefined);
+        setPreviewPlan(undefined);
+        setSavedPlan(undefined);
+      }
     }
-    if (!background) { setBusy(true); setIssue(''); }
+    if (!background) { setBusy(true); setIssue(''); setStatusIssue(''); }
+    const reportIssue = (message: string) => {
+      if (action.kind !== 'status') setIssue(message);
+      else if (order >= receiptClock.current.applied) setStatusIssue(message);
+    };
     if (action.kind === 'continue' || action.kind === 'recover' || action.kind === 'submit') {
       handoffRequest.current += 1;
       setHandoff(undefined);
@@ -120,36 +151,42 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           }
         }
         else {
-          if (action.kind === 'status' && (response.value.batchId.toLowerCase() !== action.batchId.toLowerCase() ||
+          if (lookup && (response.value.batchId.toLowerCase() !== action.batchId.toLowerCase() ||
             background && receiptRef.current?.batchId !== action.batchId)) return;
           const previousBatchId = receiptRef.current?.batchId;
           if (!applyReceipt(response.value, order)) return;
-          if (action.kind === 'submit' || action.kind === 'status' && previousBatchId !== action.batchId) {
+          if (action.kind === 'status') setStatusIssue('');
+          if (action.kind === 'submit' || previousBatchId !== response.value.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
           }
         }
         return response.value;
       }
-      if (!background || order >= receiptClock.current.applied) setIssue(response.message);
+      reportIssue(response.message);
     } catch (error) {
-      if (!background || order >= receiptClock.current.applied) setIssue(error instanceof Error ? error.message : String(error));
+      reportIssue(error instanceof Error ? error.message : String(error));
     } finally {
       if (explicitBatchLookup.current === order) explicitBatchLookup.current = undefined;
       if (!background) setBusy(false);
     }
   }
   const running = receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending');
+  const pollingBatch = running && expanded && !busy ? receipt?.batchId : undefined;
   useEffect(() => {
-    if (!running || !receipt || !expanded || busy) return;
-    const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }, true), 900);
-    return () => window.clearTimeout(poll);
-  }, [receipt, running, expanded, busy]);
+    if (!pollingBatch) return;
+    let active = true;
+    const poll = async () => {
+      await invoke({ kind: 'status', batchId: pollingBatch }, true);
+      if (active) timer = window.setTimeout(poll, 900);
+    };
+    let timer = window.setTimeout(poll, 900);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [pollingBatch]);
   const handoffValue = handoff && handoff.stamp === seriesHandoffStamp(receipt, handoff.value.episodeId)
     ? handoff.value : undefined;
   useEffect(() => {
     if (handoff && !handoffValue) setHandoff(undefined);
   }, [handoff, handoffValue]);
-  const selectedEpisode = receipt?.episodes.find(row => row.episodeId === editing?.episodeId);
   const selectedShot = editing?.shots.find(row => row.id === shotId);
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
   const currentPlan = visibleSeriesPlan({ draftPlanInput, savedPlan, receipt });
@@ -159,15 +196,23 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
     currentPlan.episodes.findIndex(row => row.episodeId === b.episodeId)) : receipt?.episodes;
   const draftKey = JSON.stringify([receipt?.batchId, editing?.savedAt, editing?.episodeId, shotId, dialogueId, recording, script]);
   async function selectEpisode(episodeId: string, gap?: SeriesCutGap) {
-    if (!receipt) return;
-    setEditing(undefined);
-    const model = (await invoke({ kind: 'inspect-episode', batchId: receipt.batchId, episodeId }))?.editing;
-    if (!model || model.episodeId !== episodeId) return;
-    const focus = seriesPlanFocus(currentPlan, receipt.episodes.find(row => row.episodeId === episodeId));
-    const shot = model.shots.find(item => item.id === (gap?.shotId ?? focus?.shotId));
-    const line = shot?.dialogues.find(item => item.id === gap?.dialogueId);
-    setEditing(model); setContinuation(undefined); setShotId(shot?.id ?? ''); setDialogueId(line?.id ?? '');
-    setRecording(''); setScript('');
+    const target = receipt?.episodes.find(row => row.episodeId === episodeId);
+    if (!receipt || !target?.projectId || !target.projectRoot) return;
+    const { projectId, projectRoot } = target;
+    const response = await invoke({ kind: 'inspect-episode', batchId: receipt.batchId, episodeId });
+    const model = response?.editing;
+    const confirmed = response?.episodes.find(row => row.episodeId === episodeId && row.projectId === projectId && row.projectRoot === projectRoot);
+    if (!model || model.episodeId !== episodeId || response?.batchId !== receipt.batchId || !confirmed) return;
+    const id = episodeDraftKey(receipt.batchId, confirmed);
+    const prior = drafts[id];
+    const restore = !gap && prior?.editing.sourceId === model.sourceId ? prior : undefined;
+    const focus = seriesPlanFocus(currentPlan, target);
+    const shot = model.shots.find(item => item.id === (gap?.shotId ?? restore?.shotId ?? focus?.shotId));
+    const line = shot?.dialogues.find(item => item.id === (gap?.dialogueId ?? restore?.dialogueId));
+    const audio = line && !line.hasRecording && model.recordings.find(item => item.id === restore?.recording);
+    setActiveEpisodes(current => ({ ...current, [receipt.batchId]: episodeId }));
+    setDrafts(current => ({ ...current, [id]: { receiptAt: confirmed.projectUpdatedAt, editing: model,
+      shotId: shot?.id ?? '', dialogueId: line?.id ?? '', recording: audio ? audio.id : '', script: prior?.script ?? '' } }));
   }
   const request = (preview: boolean) => {
     const versionId = template.series?.spec.versionId;
@@ -242,8 +287,8 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       </fieldset>
       {receipt?.episodes.some(row => row.projectId) && <details onToggle={event => setReviewSaved(event.currentTarget.open)}>
         <summary>基于已保存分集重排计划</summary>
-        {reviewSaved && <SeriesProductionBrief value={savedBrief} episodes={receipt.episodes} saved
-          change={next => { setSavedBrief(next); setSavedPlan(undefined); }} />}
+        {reviewSaved && <SeriesProductionBrief key={receipt.batchId} value={savedBrief} episodes={receipt.episodes} saved
+          change={next => { setSavedBriefs(current => ({ ...current, [receipt.batchId]: next })); setSavedPlan(undefined); }} />}
         <button type="button" disabled={busy || !!running || !savedBrief.goal.trim()}
           onClick={() => void invoke({ kind: 'plan-existing', batchId: receipt.batchId,
             brief: { ...savedBrief, source: 'saved-episodes' } })}>核对现有粗剪与续作顺序</button>
@@ -317,25 +362,25 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         <legend>续作 {selectedEpisode.name}</legend>
         {editing.sourceId && <>
           <label>镜头<select value={shotId} onChange={event => {
-            setShotId(event.target.value); setDialogueId(''); setRecording('');
+            updateDraft({ shotId: event.target.value, dialogueId: '', recording: '' });
           }}>
             <option value="">选择本次修改的镜头</option>
             {editing.shots.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
           </select></label>
           {selectedShot && <label>对白<select value={dialogueId} onChange={event => {
-            setDialogueId(event.target.value); setRecording('');
+            updateDraft({ dialogueId: event.target.value, recording: '' });
           }}>
             <option value="">选择本次修改的一句对白</option>
             {selectedShot.dialogues.map(line => <option key={line.id} value={line.id}>{line.text}</option>)}
           </select></label>}
           {selectedDialogue?.recordingIssue && <p>{selectedDialogue.recordingIssue}</p>}
           {selectedDialogue && !selectedDialogue.hasRecording && <label>补录音频<select value={recording}
-            onChange={event => setRecording(event.target.value)}>
+            onChange={event => updateDraft({ recording: event.target.value })}>
             <option value="">不附录音</option>
             {editing.recordings.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
           </select></label>}
         </>}
-        <label>补充剧本<textarea rows={4} value={script} onChange={event => setScript(event.target.value)} /></label>
+        <label>补充剧本<textarea rows={4} value={script} onChange={event => updateDraft({ script: event.target.value })} /></label>
         <button type="button" disabled={!script.trim() || !!editing.sourceId && !selectedDialogue} onClick={() => {
           const operationId = crypto.randomUUID();
           const update = editing.sourceId && selectedShot && selectedDialogue ? { sourceId: editing.sourceId,
@@ -345,10 +390,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           const value = { batchId: receipt!.batchId, episodeId: selectedEpisode.episodeId,
             operationId, expectedProjectUpdatedAt: editing.savedAt, input: { script, update, allowPartial: false,
               ...(recording ? { audioByOrdinal: { '1': { audioAssetId: recording } } } : {}) } };
-          setContinuation(undefined);
+          updateDraft({ continuation: undefined });
           if (!update) { void invoke({ kind: 'continue', value }); return; }
           void invoke({ kind: 'preview-continue', value }).then(result => {
-            if (result?.continuation) setContinuation({ value, result: result.continuation, draftKey });
+            if (result?.continuation) updateDraft({ continuation: { value, result: result.continuation, draftKey } });
           });
         }}>{editing.sourceId ? '预览这句局部回填' : '只续作这一集'}</button>
         {continuation?.draftKey === draftKey && <>
@@ -358,14 +403,14 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           {continuation.result.hasConflicts && <p>原手调内容已保留。先处理冲突，再重新预览。</p>}
           <button type="button" disabled={!continuation.result.changed || continuation.result.hasConflicts} onClick={() => {
             const value = continuation.value;
-            setContinuation(undefined);
+            updateDraft({ continuation: undefined });
             void invoke({ kind: 'continue', value });
           }}>保存本次回填</button>
         </>}
       </fieldset>}
-      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel
+      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel key={'delivery-' + receipt.batchId}
         roots={receipt.episodes.flatMap(row => row.state === 'completed' && row.projectRoot ? [row.projectRoot] : [])} />}
-      {issue && <p role="alert">{issue}</p>}
+      {(statusIssue || issue) && <p role="alert">{statusIssue || issue}</p>}
     </>}
   </details>;
 }
