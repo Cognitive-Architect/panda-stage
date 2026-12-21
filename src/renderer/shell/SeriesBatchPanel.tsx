@@ -40,6 +40,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
     return true;
   }
   const handoffRequest = useRef(0);
+  const explicitBatchLookup = useRef<number | undefined>(undefined);
   const [handoff, setHandoff] = useState<{ stamp: string; value: SeriesEpisodeTakeover }>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
   const [script, setScript] = useState('');
@@ -52,7 +53,14 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [continuation, setContinuation] = useState<{ value: Extract<SeriesBatchAction, { kind: 'continue' }>['value'];
     result: SeriesContinuePreview; draftKey: string }>();
   async function invoke(action: SeriesBatchAction, background = false) {
+    if (background && (action.kind !== 'status' || explicitBatchLookup.current !== undefined ||
+      receiptRef.current?.batchId !== action.batchId)) return;
     const order = ++receiptClock.current.issued;
+    if (action.kind === 'status' && !background) {
+      explicitBatchLookup.current = order;
+      receiptClock.current.applied = order;
+      handoffRequest.current += 1;
+    }
     if (!background) { setBusy(true); setIssue(''); }
     if (action.kind === 'continue' || action.kind === 'recover' || action.kind === 'submit') {
       handoffRequest.current += 1;
@@ -112,6 +120,8 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           }
         }
         else {
+          if (action.kind === 'status' && (response.value.batchId.toLowerCase() !== action.batchId.toLowerCase() ||
+            background && receiptRef.current?.batchId !== action.batchId)) return;
           const previousBatchId = receiptRef.current?.batchId;
           if (!applyReceipt(response.value, order)) return;
           if (action.kind === 'submit' || action.kind === 'status' && previousBatchId !== action.batchId) {
@@ -123,14 +133,17 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       if (!background || order >= receiptClock.current.applied) setIssue(response.message);
     } catch (error) {
       if (!background || order >= receiptClock.current.applied) setIssue(error instanceof Error ? error.message : String(error));
-    } finally { if (!background) setBusy(false); }
+    } finally {
+      if (explicitBatchLookup.current === order) explicitBatchLookup.current = undefined;
+      if (!background) setBusy(false);
+    }
   }
   const running = receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending');
   useEffect(() => {
-    if (!running || !receipt || !expanded) return;
+    if (!running || !receipt || !expanded || busy) return;
     const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }, true), 900);
     return () => window.clearTimeout(poll);
-  }, [receipt, running, expanded]);
+  }, [receipt, running, expanded, busy]);
   const handoffValue = handoff && handoff.stamp === seriesHandoffStamp(receipt, handoff.value.episodeId)
     ? handoff.value : undefined;
   useEffect(() => {
