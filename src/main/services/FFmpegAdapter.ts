@@ -364,7 +364,7 @@ export class FFmpegAdapter {
     if (!path.isAbsolute(this.ffmpegPath)) return undefined;
     const executable = await stat(this.ffmpegPath, { bigint: true }).catch(() => undefined);
     if (!executable?.isFile()) return undefined;
-    return JSON.stringify(['software-encoder-v1', this.ffmpegPath, executable.dev.toString(),
+    return JSON.stringify(['software-encoder-v2', this.ffmpegPath, executable.dev.toString(),
       executable.ino.toString(), executable.size.toString(), executable.mtimeNs.toString(), executable.ctimeNs.toString()]);
   }
 
@@ -1863,6 +1863,8 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
+      ...(request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined
+        ? ['-preset', 'faster'] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),

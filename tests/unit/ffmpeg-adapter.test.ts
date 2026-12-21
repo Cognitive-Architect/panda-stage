@@ -8,6 +8,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FFmpegAdapter,
@@ -87,6 +88,23 @@ describe('FFmpegAdapter', () => {
 
   afterEach(async () => {
     await rm(temporaryRoot, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['standard', 4800, 'faster'], ['standard', undefined, undefined], ['high', 4800, undefined],
+  ] as const)('selects the measured fixed bitrate preset for %s at %s kbps', async (quality, videoBitrateKbps, preset) => {
+    const outputPath = path.join(temporaryRoot, 'segment-000.mp4');
+    const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT, async () => {
+      await writeFile(outputPath, 'encoded segment');
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    }]);
+    const adapter = new FFmpegAdapter({ runner });
+    await adapter.encodeIndependentMp4Segment({ outputPath, fps: 24, frameCount: 48, quality, videoBitrateKbps,
+      reordered: true, rawVideo: { width: 1280, height: 720 } }, Readable.from([]), new AbortController().signal);
+    const args = runner.calls.at(-1)!.args;
+    expect(args).toEqual(expect.arrayContaining(['libx264', 'yuv420p', 'open-gop=0:scenecut=0',
+      videoBitrateKbps ? '4800k' : '-crf']));
+    expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
   });
 
   it('opens a portable relative concat list in its owned working directory', async () => {
