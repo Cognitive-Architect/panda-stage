@@ -128,6 +128,12 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await suggestions()).toMatchObject({ recommendations: [],
       retainedMethods: [{ text: approval.note, sourceEvidence: 'withdrawn' }],
     });
+    expect(await data({ action: 'query', episodeId: 'e1', resourceRecordId: resource.id })).toMatchObject({
+      resources: [{ approvalHistory: [expect.objectContaining({ outcome: 'withdrawn', note: approval.note,
+        performance: expect.objectContaining({ conditions: '' }) })] }],
+    });
+    const archivedInAnotherEpisode = await data({ action: 'query', episodeId: 'e2', resourceRecordId: resource.id });
+    expect(JSON.stringify(archivedInAnotherEpisode.resources)).not.toContain(approval.note);
     expect(await series.searchApprovedRange(exact, staged, root)).toBeNull();
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...tokens, approval: styledApproval });
     await data({ action: 'save-resource', resource: { ...resource, selection: { ...selection, comparisonId: 'updated-reference-note' } } });
@@ -261,6 +267,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     await rename(moved, unavailableRoot);
     try {
       expect(await series({ ...mainSearch, terms: ['稳住上身'] }, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });
+      expect(await series.listSearchRanges(otherProject, otherRoot)).toEqual([]);
       const currentRecord = await data({ action: 'query', resourceRecordId: resource.id });
       const [row] = currentRecord.resources as { approval: { note?: string; performance: { conditions: string } }; evidenceStatus: string }[];
       expect(row).toMatchObject({ evidenceStatus: 'unavailable', approval: { performance: { conditions: '' } } });
@@ -599,7 +606,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
         approval: { director: 'Director', scope: { kind: 'series' }, note } });
     }
     const legacyRecord = async () => ((await data({ action: 'query', resourceRecordId: legacyId })).resources as
-      { approval: object; approvalHistory?: object[] }[])[0]!;
+      { approval?: object; approvalHistory?: object[] }[])[0]!;
     expect(await legacyRecord()).toMatchObject({ approval: { note: '当前审阅理由' },
       approvalHistory: [{ note: '旧审阅理由', outcome: 'superseded' }] });
     await rename(moved, unavailableRoot);
@@ -612,6 +619,14 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     } finally {
       await rename(unavailableRoot, moved);
     }
+    await data({ action: 'withdraw-approval', resourceRecordId: legacyId });
+    const inactiveHistory = await legacyRecord();
+    expect(inactiveHistory.approvalHistory).toEqual([
+      expect.objectContaining({ outcome: 'superseded' }),
+      expect.objectContaining({ outcome: 'withdrawn', director: 'Director' }),
+    ]);
+    expect(inactiveHistory.approvalHistory?.[0]).not.toHaveProperty('note');
+    expect(inactiveHistory.approvalHistory?.[1]).not.toHaveProperty('note');
 
   } finally {
     await rm(folder, { recursive: true, force: true });

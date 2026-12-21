@@ -486,23 +486,47 @@ export function createDesktopAutomationSeries(options: {
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return [];
     const { series } = await read();
-    return series.flatMap(row => {
-      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
-      if (!work) return [];
-      const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work.episodeId;
-      return row.resources.flatMap(resource => {
-        if (!resource.sourcePin || resource.recommendationExclusions?.some(scoped)) return [];
-        const episode = row.episodes.find(episode => episode.episodeId === resource.episodeId);
+    const choices: { label: string; range: MuseHistorySelection }[] = [];
+    let remaining = 24;
+    for (const entry of series) {
+      const work = entry.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
+      if (!work) continue;
+      const sources = new Map(entry.episodes.map(episode => [episode.episodeId, episode]));
+      const candidates = entry.resources.flatMap(resource => {
+        const episode = sources.get(resource.episodeId);
         if (!episode || episode.projectId === current.id) return [];
-        return approvalsOf(resource).flatMap(approval => {
-          const range = approval.performance;
-          if (!range || !approval.performanceHash || !scoped(approval.scope) || range.usage !== 'example') return [];
-          return [{ label: episode.label + ' · ' + (resource.suitability || approval.note || '已认可表演'),
-            range: { seriesId: row.id, resourceRecordId: resource.id, shotId: range.shotId, layerId: range.layerId,
-              eventId: range.eventId, startMs: range.startMs, endMs: range.endMs } }];
-        });
-      });
-    }).slice(0, 24);
+        return searchableApprovals(resource, work.episodeId).map(approved => ({ episode, resource, approved }));
+      }).slice(0, remaining);
+      remaining -= candidates.length;
+      const reads = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+      const checked = await Promise.all(candidates.map(async candidate => {
+        const { episode, resource, approved } = candidate;
+        let pending = reads.get(episode.episodeId);
+        if (!pending) reads.set(episode.episodeId, pending = pinnedPerformanceEpisode(episode));
+        const pinned = await pending;
+        if (pinned.status !== 'verified' || resourceEvidence(pinned.project, resource).status !== 'verified' ||
+            performanceEvidence(pinned.project, resource, approved.range) !== approved.hash) return [];
+        return [{ ...candidate, root: pinned.root, version: pinned.version }];
+      }));
+      const verified = checked.flat();
+      if (verified.length) {
+        const evidence = new Map(verified.map(({ root, version }) => [root, version]));
+        const latest = await latestPerformanceSeries(entry.id, async () => (await Promise.all([...evidence].map(
+          async ([root, version]) => version === await projectFileVersion(root).catch(() => undefined),
+        ))).every(Boolean));
+        for (const { episode, resource, approved } of verified) {
+          if (!latest || !historicalScopeUnchanged(latest, work, episode, resource)) continue;
+          const record = latest.resources.find(item => item.id === resource.id)!;
+          if (record.suitability !== resource.suitability || !searchableApprovals(record, work.episodeId)
+            .some(item => fingerprint(item.approval) === fingerprint(approved.approval))) continue;
+          const { shotId, layerId, eventId, startMs, endMs } = approved.range;
+          choices.push({ label: episode.label + ' · ' + (resource.suitability || approved.approval.note || '已认可表演'),
+            range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs } });
+        }
+      }
+      if (!remaining) break;
+    }
+    return choices;
   }
 
   async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string) {
@@ -1542,6 +1566,7 @@ export function createDesktopAutomationSeries(options: {
         peerComparisonTruncated: peers.length > 24, projectId: episode.projectId });
     }
     const resources = [];
+    const visiblePerformanceRecords = new Set<string>();
     let resourceNextOffset: number | null = null;
     if (command.resourceStatus || command.resourceRecordId) {
       const relevantResources = series.resources.filter(item =>
@@ -1568,21 +1593,32 @@ export function createDesktopAutomationSeries(options: {
           actualUses.push({ ...use, evidenceStatus: target?.status !== 'verified' ? target?.status ?? 'unavailable' :
             verified.status !== 'verified' ? verified.status : actual && actual.definitionHash === use.definitionHash ? 'verified' : 'stale' });
         }
+        const verifiedApproval = (row: Approval, pinned: Resource) => verified.status === 'verified' &&
+          resourceEvidence(verified.project, pinned).status === 'verified' && (!row.performance ||
+            row.performanceHash && performanceEvidence(verified.project, pinned, row.performance) === row.performanceHash);
+        const activeApprovals = resource.kind === 'character-action'
+          ? approvalsOf(resource).filter(row => matchesRecommendationScope(row.scope, command) && verifiedApproval(row, resource)) : [];
         const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
           if (pinned.kind !== 'character-action') return row;
           const range = row.performance;
-          if (verified.status === 'verified' && resourceEvidence(verified.project, pinned).status === 'verified' &&
-              (!range || row.performanceHash && performanceEvidence(verified.project, pinned, range) === row.performanceHash)) return row;
+          const inScope = matchesRecommendationScope(row.scope, command);
+          // A superseded version still belongs to the live review only while
+          // the same scope and use have a verified current approval.
+          const reviewable = !('outcome' in row) ? activeApprovals.includes(row) : row.outcome === 'superseded' &&
+            activeApprovals.some(active => sameScope(active.scope, row.scope) && active.performance?.usage === range?.usage) &&
+            verifiedApproval(row, pinned);
+          if (inScope && reviewable) return row;
           const { note, ...record } = row;
           void note;
           if (!range) return record;
           const { comparisonId, styleChoice, ...review } = range;
           void comparisonId;
-          const allowedText = matchesRecommendationScope(row.scope, command) && retainablePerformanceNote(row);
+          const allowedText = inScope && retainablePerformanceNote(row);
           return { ...record, ...(allowedText && { note: allowedText }), performance: { ...review, conditions: '',
             ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
         };
         const approval = resource.approval ?? resource.scopedApprovals?.[0];
+        if (resource.kind === 'character-action') visiblePerformanceRecords.add(resource.id);
         resources.push({ ...resource,
           ...(evidenceStatus !== 'verified' && resource.kind === 'character-action' && { suitability: '' }),
           approval: approval && displayApproval(approval),
@@ -1767,11 +1803,13 @@ export function createDesktopAutomationSeries(options: {
     // A style rejection reconstructs its witness inside the write queue.
     // Read clients must confirm the permissions behind every delivered row
     // after all source reads, even when there were no retained methods.
-    if (!rejectionCandidates && current) {
+    if (!rejectionCandidates) {
       const deliveredIds = new Set([
-        ...recommendations, ...counterexamples, ...excludedRecommendations, ...retainedMethods,
-        ...styleSuggestions.flatMap(row => [...row.examples, ...row.counterexamples, ...row.constraints]),
-      ].map(row => row.resourceRecordId));
+        ...visiblePerformanceRecords,
+        ...[...recommendations, ...counterexamples, ...excludedRecommendations, ...retainedMethods,
+          ...styleSuggestions.flatMap(row => [...row.examples, ...row.counterexamples, ...row.constraints]),
+        ].map(row => row.resourceRecordId),
+      ]);
       if (deliveredIds.size) {
         const latest = await latestPerformanceSeries(series.id);
         const original = new Map(series.resources.map(row => [row.id, row]));
@@ -1779,7 +1817,7 @@ export function createDesktopAutomationSeries(options: {
         if (!latest || ![...deliveredIds].every(id => {
           const resource = original.get(id);
           const episode = resource && byEpisode.get(resource.episodeId);
-          return resource && episode && historicalScopeUnchanged(latest, current, episode, resource) &&
+          return resource && episode && historicalScopeUnchanged(latest, current ?? episode, episode, resource) &&
             fingerprint(delivered.get(id)) === fingerprint(resource);
         })) return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保留说明已变化，请重新查找。' };
       }
