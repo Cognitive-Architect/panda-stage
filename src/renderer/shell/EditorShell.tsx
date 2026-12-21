@@ -4338,10 +4338,12 @@ export function EditorShell(): React.JSX.Element {
                         aria-hidden={Boolean(characterFloatMode) || assemblyActive}
                         data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
                         inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
-                        <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
-                        <ParticleEmitterControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
-                        <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
-                        <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        <div className="canvas-workspace-tools">
+                          <CompositionWorkspaceControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                          <ParticleEmitterControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                          <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                          <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
+                        </div>
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}
