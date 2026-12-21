@@ -2584,7 +2584,12 @@ export class ExportService {
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
       for (const [frame, nextFrame] of activeVideoSupply || checkHelper ? pairNextFrame(frames) : plainExportFrames(frames)) {
-        await waitForWriteSlot();
+        // Only a frame inside the current fresh segment may overlap the
+        // preceding write. A boundary, cache hit or handoff still drains first.
+        const drawWhileWriting = !writeFailure && !this.foregroundRequest && pendingWrites.size === 1 &&
+          schedule?.needsFrame?.(frame.frameIndex);
+        if (drawWhileWriting) this.throwIfCancelled(active);
+        else await waitForWriteSlot();
         // Cached and skipped frames still consume time. An idle job must
         // yield even if the rest of its range needs no more real captures.
         const idleTurn = active.idleProgress ? schedule?.beforeCapture?.() : undefined;
@@ -2754,6 +2759,7 @@ export class ExportService {
           checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
         }
 
+        if (drawWhileWriting) await waitForWriteSlot();
         totalBytes += frameBytes.byteLength;
         const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes, frame.frameIndex)
           : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);

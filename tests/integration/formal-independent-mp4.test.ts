@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, LayerMotionService, ProjectSchema } from '../../src/domain';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import * as encoder from '../../src/main/services/export-encoder-write';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -319,7 +320,19 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       }
       const estimate = await service.estimateReuse(input.candidate);
       expect(captures).toEqual([]);
-      const result = await service.startFormalExport(input, async () => {}).completion;
+      const hold = mode === 'retime-with-audio' && name === 'cold';
+      const write = encoder.writeEncoderFrame;
+      let duringWrite: number[] = [];
+      const blocked = hold ? vi.spyOn(encoder, 'writeEncoderFrame').mockImplementationOnce(async (...args) => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        duringWrite = captures.slice();
+        return write(...args);
+      }) : undefined;
+      const result = await service.startFormalExport(input, async () => {}).completion.finally(() => blocked?.mockRestore());
+      if (hold) {
+        expect(duringWrite).toEqual([0, 1]);
+        expect(result.render.peakPendingWrites).toBe(1);
+      }
       if (mode === 'value-only' && captures.length > 24) {
         expect(prepared.secondary.renderFrame).toHaveBeenCalled();
         expect(prepared.secondary.releaseJob).toHaveBeenCalledTimes(1);
