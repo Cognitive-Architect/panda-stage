@@ -5,12 +5,13 @@ import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layer
 import { LayerService } from './LayerService';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
+import { shotOutputSamples } from '../selectors/projectTime';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { sampleCubicBezierBySteps, type Point } from '../geometry';
 import { PropReboundInputSchema, type PropReboundInput } from '../models/propRebound';
 import type { Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
-import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
@@ -189,6 +190,17 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
   }
   const nextFrameMs = frameTimeMs(input.landingFrame + 1);
   if (miss && nextFrameMs < authoredShot.durationMs) checkMissVisibility(nextFrameMs, propAt(nextFrameMs));
+  if (miss) {
+    const releaseMs = frameTimeMs(releaseFrame), landingMs = frameTimeMs(input.landingFrame);
+    for (const sample of shotOutputSamples(next, shot.id, { startMs: releaseMs, endMs: landingMs + 1 }, [releaseMs, landingMs])) {
+      const evaluated = projectShotDialogueVisual(next, sample.shot, evaluateShotAtTime(sample.shot, sample.timeMs, next,
+        { graphicFrameTimeMs: resolveExportFrameAuthoringTime(sample.timeMs, sample.shot.durationMs) }));
+      const object = evaluated.layers.find(row => row.id === prop.id);
+      if (!object?.visible || object.opacity <= minimumMissOpacity || object.parentSpaceUnavailable) {
+        throw new Error(`成片第 ${sample.frame} 帧道具不可见，无法证明漏接后的连续飞行和落点；保留原版。`);
+      }
+    }
+  }
   // Contact targets are evaluated on the same candidate as the prop. A
   // target can be its descendant or change parent during the authored span.
   const achieved = (ref: Reference, frame: number, line: boolean) => {

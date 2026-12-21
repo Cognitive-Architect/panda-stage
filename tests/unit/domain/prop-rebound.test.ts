@@ -12,7 +12,9 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import { LayerService } from '../../../src/domain/services/LayerService';
 import { ProjectSchema, type Project } from '../../../src/domain/models/project';
 import { planPropRebound } from '../../../src/domain/services/PropReboundService';
-import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
+import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { propReboundFixture as fixture, propReboundDraft as draft } from '../../helpers/propReboundFixture';
 
 function point(project: ReturnType<typeof fixture>, frame: number) {
@@ -296,6 +298,37 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     expect(() => planPropRebound(afterLanding, command)).toThrow('第 21 帧道具不可见');
     expect(afterLanding.shots.find(row => row.id === command.shotId)!.layers
       .find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+  });
+
+  it('rejects a missing output frame just before landing or after a shifted cut-to-shot grid', () => {
+    const { initial, command } = setup();
+    const authored = initial.shots.find(row => row.id === command.shotId)!;
+    const hide = (model: Project, from: number, to: number) => ProjectSchema.parse({ ...model,
+      shots: model.shots.map(shot => shot.id !== command.shotId ? shot : {
+        ...shot, timelineEvents: [...shot.timelineEvents,
+          { id: randomUUID(), layerId: command.layerId, type: 'visibility', startMs: from, endMs: from, visible: false },
+          { id: randomUUID(), layerId: command.layerId, type: 'visibility', startMs: to, endMs: to, visible: true },
+        ],
+      }),
+    });
+    const assertMissing = (project: Project, frame: number, localMs: number) => {
+      const at = mapProjectTime(project, exportFrameTimeMs(frame, project.fps));
+      expect(at.shotLocalTimeMs).toBe(localMs);
+      const sample = evaluateFormalExportFrame(project, at.shot!, at.shotLocalTimeMs, []).evaluatedShot;
+      expect(sample.layers.some(row => row.id === command.layerId && row.visible)).toBe(false);
+      const snapshot = JSON.stringify(project);
+      expect(() => planPropRebound(project, command)).toThrow(`成片第 ${frame} 帧道具不可见`);
+      expect(JSON.stringify(project)).toBe(snapshot);
+    };
+    const full = ProjectSchema.parse({ ...initial, shots: [authored] });
+    expect(command.landingFrame).toBe(20);
+    expect(frameTimeMs(19)).toBe(792);
+    assertMissing(hide(full, 760, 792), 19, 791);
+    const leader = { ...authored, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null,
+      timelineEvents: [], audioClips: [], dialogues: [] };
+    const shifted = ProjectSchema.parse({ ...full, shots: [leader, authored] });
+    expect(planPropRebound(shifted, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    assertMissing(hide(shifted, 848, 852), 33, 850);
   });
 
   it('uses the same exact miss proof in formal preview and applies as one undoable edit', () => {
