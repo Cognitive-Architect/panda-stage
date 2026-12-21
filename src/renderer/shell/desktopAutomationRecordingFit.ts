@@ -155,6 +155,8 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
   const occurrences = project.editorialSequences?.flatMap(sequence => sequence.occurrences.filter(
     occurrence => occurrence.shotId === shotId,
   )) ?? [];
+  const activeTake = project.shotTakes?.find(set => set.shotId === shotId)?.activeId;
+  const editedOccurrences = occurrences.filter(occurrence => !occurrence.takeId || occurrence.takeId === activeTake);
   const matches = matchDialogueAudioRows(project, requests, { shotId }).rows;
   const service = new DialogueService();
   const staged: Window[] = [];
@@ -209,7 +211,7 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
         (after.endMs !== line.endMs && (anchors.some(anchor => anchor.edge === 'end') || cues.length > 0))) {
       return review('本句或相关镜头已有锁定、手修、待用录音或受影响的动作/声音锚点；保留原版。');
     }
-    const crossesCut = occurrences.some(occurrence => [occurrence.sourceInMs, occurrence.sourceOutMs].some(
+    const crossesCut = editedOccurrences.some(occurrence => [occurrence.sourceInMs, occurrence.sourceOutMs].some(
       cut => cut > line.startMs && Math.min(after.endMs, line.endMs) <= cut && cut < Math.max(after.endMs, line.endMs),
     ));
     if (after.endMs > original.durationMs || crossesCut ||

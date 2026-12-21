@@ -694,7 +694,7 @@ it.each(['owned', 'spliced', 'mixed-muted'] as const)(
   },
 );
 
-it.each(['audible', 'muted', 'music', 'gap'] as const)(
+it.each(['audible', 'muted', 'music', 'gap', 'independent-trim'] as const)(
   'checks separately placed alternate-take dialogue against the actual sequence mix (%s)', mode => {
     const service = new DialogueService();
     const base = new ShotService().setDuration(fixture(), IDS.shot, 1200);
@@ -720,8 +720,11 @@ it.each(['audible', 'muted', 'music', 'gap'] as const)(
     const sequenceId = '14100000-0000-4000-8000-000000000020';
     const selected = { id: '14100000-0000-4000-8000-000000000021', shotId: IDS.shot,
       sourceInMs: mode === 'gap' ? 200 : 500, sourceOutMs: mode === 'gap' ? 500 : 1100, takeId: a.id };
+    const selectedB = { ...selected, id: '14100000-0000-4000-8000-000000000022',
+      sourceInMs: 0, sourceOutMs: 1200, takeId: takes.activeId };
     const view = ProjectSchema.parse({ ...b, activeEditorialSequenceId: sequenceId,
-      editorialSequences: [{ id: sequenceId, name: '错开正片', occurrences: [selected] }] });
+      editorialSequences: [{ id: sequenceId, name: '错开正片',
+        occurrences: mode === 'independent-trim' ? [selected, selectedB] : [selected] }] });
     const command = open(view, IDS.shot);
     const nativeId = occurrenceId(selected.id, [], line.audioClipId!);
     const mix = mode === 'music' ? { mutedNativeClipIds: [nativeId],
@@ -735,11 +738,11 @@ it.each(['audible', 'muted', 'music', 'gap'] as const)(
     const history = editorProjectStore.history.getSnapshot().undoCount;
     const initialMix = resolveEditorialAudioMix(before.project)!.clips;
     expect(initialMix.map(({ role, startMs, endMs, offsetMs }) => ({ role, startMs, endMs, offsetMs }))).toEqual(
-      mode === 'audible' || mode === 'music' ? [{ role: mode === 'music' ? 'bgm' : 'dialogue', startMs: 0, endMs: 600, offsetMs: 1000 }] : [],
+      mode === 'audible' || mode === 'music' || mode === 'independent-trim' ? [{ role: mode === 'music' ? 'bgm' : 'dialogue', startMs: 0, endMs: 600, offsetMs: 1000 }] : [],
     );
     const params = { recordingFit: 'existing-gaps', startMs: 0, rows: [{
       ordinal: 1, text: '台词与录音错开', speakerName: 'Narrator', speakerType: 'narrator',
-      existingDialogueId: dialogueId, manualAudioAssetId: assetId, sourceStartMs: 50, sourceEndMs: 450,
+      existingDialogueId: dialogueId, manualAudioAssetId: assetId, sourceStartMs: 50, sourceEndMs: mode === 'independent-trim' ? 650 : 450,
     }] };
     const blocked = mode === 'muted' || mode === 'music';
     expect(command({ name: 'dialogue.schedule.plan', ...params })).toMatchObject({ ok: true, data: {
@@ -748,6 +751,15 @@ it.each(['audible', 'muted', 'music', 'gap'] as const)(
         : { status: 'fits' }],
     } });
     expect(command({ name: 'dialogue.schedule.apply', ...params })).toMatchObject({ ok: !blocked });
+    if (mode === 'independent-trim') {
+      const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+      expect(resolveEditorialAudioMix(saved)?.clips).toMatchObject([
+        { id: nativeId, startMs: 0, endMs: 600, offsetMs: 1000 },
+        { assetId, startMs: 700, endMs: 1300, offsetMs: 50 },
+      ]);
+      expect(editorialClock(saved).spans[0]!.shot.audioClips[0]).toMatchObject({ startMs: 500, endMs: 1100 });
+      return;
+    }
     if (blocked) {
       expect(editorProjectStore.getSnapshot()).toBe(before);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history);
