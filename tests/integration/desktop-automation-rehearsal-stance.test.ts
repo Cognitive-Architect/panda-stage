@@ -40,9 +40,10 @@ it.each([false, true])('binds exact actors in a native rehearsal, reusing an exi
     edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': x } } });
   const wrist = (value: number) => ({ name: 'character.bone.keyframe', shotId, layerId: fixture.layerId, boneId,
     edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': value } } });
-  const first = bind(kick, fixture.layerId, fixture.characterId);
+  const first = { ...bind(kick, fixture.layerId, fixture.characterId), pivot: { x: 410, y: 930 } };
   const second = bind(dodge, IDS.layerChar, IDS.character);
-  const operations = [first, ...(reuse ? [] : [second]), move(kick, 40), move(dodge, -30), wrist(25)];
+  const operations = [first, { ...first, reuseExisting: true }, { ...second, reuseExisting: true },
+    move(kick, 40), move(dodge, -30), wrist(25)];
   const start = (steps: unknown[]) => ({ kind: 'start', expectedRevision: initial.revision, goal: '出脚和闪躲',
     shotIds: [shotId], variants: [{ label: '试排', operations: steps }] });
   const failed = run({ name: 'rehearsal', action: start([first, bind(randomUUID(), IDS.layerChar, fixture.characterId)]) });
@@ -59,6 +60,7 @@ it.each([false, true])('binds exact actors in a native rehearsal, reusing an exi
   rehearsal({ kind: 'preview', ...staged, shotId });
   expect(preview!.shots[0]!.layers.filter(layer => layer.source.kind === 'control').map(layer => layer.id).sort()).toEqual([kick, dodge].sort());
   expect(preview!.shots[0]!.layers.find(layer => layer.id === fixture.layerId)?.parentLayerId).toBe(kick);
+  expect(preview!.shots[0]!.layers.find(layer => layer.id === kick)).toMatchObject(first.pivot);
   expect(preview!.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)?.parentLayerId).toBe(dodge);
   const xAt = (current: typeof project, layerId: string) => {
     const layer = evaluateShotAtTime(current.shots[0]!, 500, current).layers.find(row => row.id === layerId)!;

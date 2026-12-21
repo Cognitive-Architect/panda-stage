@@ -467,6 +467,13 @@ export class AutosaveService {
     };
   }
 
+  /** Main-only read. Updates replace this validated value, so concurrent part reads
+   * can borrow it without cloning all of the project's drawings per request. */
+  borrowProjectForCanvas(projectRoot: string): Project | null {
+    const session = this.sessions.get(path.resolve(projectRoot));
+    return session && !session.discarding ? session.project : null;
+  }
+
   /** Main-only immutable borrow to save the identical already validated payload. */
   borrowTrackedProjectForSave(request: ProjectTrackedSaveRequest): Project | null {
     const session = this.sessions.get(path.resolve(request.projectRoot));

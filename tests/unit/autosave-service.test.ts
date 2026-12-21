@@ -26,6 +26,20 @@ describe('AutosaveService', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it('borrows the same validated canvas snapshot until the next edit', () => {
+    const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
+    const disk = project('First');
+    const base = { projectRoot: PROJECT_ROOT, project: disk, dirty: false, revision: 0 };
+    service.track(base);
+    const first = service.borrowProjectForCanvas(PROJECT_ROOT);
+    expect(first).not.toBe(disk);
+    expect(service.borrowProjectForCanvas(PROJECT_ROOT)).toBe(first);
+    service.update({ ...base, project: project('Edited'), dirty: true, revision: 1 });
+    expect(first?.name).toBe('First');
+    expect(service.borrowProjectForCanvas(PROJECT_ROOT)?.name).toBe('Edited');
+    expect(service.borrowProjectForCanvas(PROJECT_ROOT + '-other')).toBeNull();
+  });
+
   it('restores dirty work after a coordinated failed save and keeps recovery active (#1105)', async () => {
     const writeRecovery = vi.fn().mockResolvedValue({});
     const service = new AutosaveService({ recoveryService: recoveryService(writeRecovery) });

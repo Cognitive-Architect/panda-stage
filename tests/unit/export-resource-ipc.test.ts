@@ -24,7 +24,7 @@ it('controls the same idle job from both clients and rejects stale, untrusted or
   const getCurrentProjectSnapshot = (root: string) => root === context.projectRoot
     ? { project, openInstanceId: 5, revision: 3, dirty: false } : null;
   const idle = new IdleRenderService(vi.fn(), () => false);
-  const exporter = { manageExportCache: vi.fn() };
+  const exporter = { manageExportCache: vi.fn(), setDrawingMode: vi.fn(() => true) };
   const service = new ExportPreparationService({ getCurrentProjectSnapshot });
   const remove = registerExportPreparationIpcHandlers({
     service, getMainWindow: () => ({ isDestroyed: () => false, webContents: { id: 5 } }) as unknown as BrowserWindow,
@@ -33,6 +33,12 @@ it('controls the same idle job from both clients and rejects stale, untrusted or
   try {
     const invoke = handlers.get(IPC_CHANNELS.EXPORT_RESOURCE_CONTROL)!;
     const event = { sender: { id: 5 } } as IpcMainInvokeEvent;
+    const draw = { operation: 'drawing', jobId: crypto.randomUUID(), mode: 'balanced' };
+    await expect(invoke({ sender: { id: 7 } } as IpcMainInvokeEvent, draw)).rejects.toThrow();
+    await expect(invoke(event, { ...draw, mode: 'bad' })).rejects.toThrow();
+    expect(exporter.setDrawingMode).not.toHaveBeenCalled();
+    await expect(invoke(event, draw)).resolves.toEqual({ kind: 'drawing', accepted: true });
+    expect(exporter.setDrawingMode).toHaveBeenCalledWith(draw.jobId, 'balanced');
     const clear = { operation: 'cache', context, action: { kind: 'clear', scope: 'all', confirm: true } };
     await expect(invoke({ sender: { id: 7 } } as IpcMainInvokeEvent, clear)).rejects.toThrow();
     await expect(invoke(event, { ...clear, action: { ...clear.action, confirm: false } })).rejects.toThrow();

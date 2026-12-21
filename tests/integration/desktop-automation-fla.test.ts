@@ -5,6 +5,7 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
 import { executeDesktopFlaVideo } from '../../src/renderer/shell/desktopAutomationFlaVideo';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { FLA_PART_PREVIEW_LIMITS } from '../../src/shared/fla-part-preview-api';
 import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { FlaFrameSequenceCommitService } from '../../src/main/services/FlaFrameSequenceCommitService';
@@ -228,8 +229,10 @@ it('discovers the real FLA render target, polls its preview and commits only the
   });
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData: dir, cliFile: cli,
-    appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(fla, snapshots, parts) });
+  const jobs = createDesktopFlaInspectionJobs(fla, snapshots, parts);
+  let window: BrowserWindow | null = null;
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => window, userData: dir, cliFile: cli,
+    appVersion: '0.1.0', flaInspection: jobs });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = async (command: string, params: Record<string, unknown>) => {
@@ -288,6 +291,31 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(await readDesktopAssetImage(imageRequest, imageRequest.command, { readCanvasImage: value => imageService.read(value) }))
       .toMatchObject({ ok: true, data: { assetId: asset.id, width: 16, height: 12, bytesBase64: png.toString('base64') } });
     expect(store.getSnapshot()).toBe(beforeRead);
+    // The PNG was released on import. Only the previously displayed metadata
+    // can authorize a fresh render, and a changed raster must not be accepted.
+    expect(jobs.snapshotSession(jobId, previewId)).toBeNull();
+    const retry = { ...request.command, refreshExpired: true, expectedRevision: beforeRead!.revision };
+    expect(await jobs.refreshSnapshot({ ...retry, previewId: randomUUID() })).toBeUndefined();
+    expect(await jobs.refreshSnapshot({ ...retry, inspectionSessionId: randomUUID() })).toBeUndefined();
+    expect(await jobs.refreshSnapshot({ ...retry, snapshot: { ...retry.snapshot,
+      target: { ...retry.snapshot.target, userLabel: 'Changed' } } })).toBeUndefined();
+    expect(await jobs.refreshSnapshot(request.command)).toBeUndefined();
+    expect(rasterize).toHaveBeenCalledTimes(1);
+    rasterize.mockResolvedValueOnce({ pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 12,
+      data: Buffer.alloc(16 * 12 * 4, 255) })), width: 16, height: 12, pixelCount: 192 });
+    expect(await jobs.refreshSnapshot(retry)).toBeUndefined();
+    const fresh = await jobs.refreshSnapshot(retry);
+    expect(fresh).toBeTruthy();
+    expect(fresh).not.toBe(previewId);
+    expect(jobs.snapshotSession(jobId, fresh!)).toBe(done.sessionId);
+    expect(await jobs.refreshSnapshot({ ...retry, previewId: fresh! })).toBe(fresh);
+    expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(snapshots.getConfirmedPreviewCount(done.sessionId)).toBe(1);
+    const refreshed = DesktopAutomationRendererRequestSchema.parse({ ...request, command: { ...retry, previewId: fresh } });
+    if (refreshed.command.name !== 'fla.snapshot.import') throw new Error('Unexpected command');
+    const reuse = await executeDesktopFlaSnapshot(refreshed, refreshed.command, { staticSnapshotCommit: value => commit.commit(value) },
+      async () => undefined, () => true);
+    expect(reuse).toMatchObject({ ok: true, data: { assetId: asset.id, changed: false } });
     const partStart = await run('fla.inspect.parts', { jobId, purpose: 'graphic-instance', candidateId: scene.target.renderTargetId });
     expect(partStart).toMatchObject({ ok: true, data: { status: 'running' } });
     const { previewId: partId } = partStart.data;
@@ -304,9 +332,22 @@ it('discovers the real FLA render target, polls its preview and commits only the
     if (graphicRequest.command.name !== 'fla.graphic.import') throw new Error('Unexpected command');
     const graphics = new FlaGraphicInstanceCommitService({ projectService: projects, partPreviewService: parts,
       getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
-    const graphicResult = await executeDesktopFlaGraphic(graphicRequest, graphicRequest.command,
-      { commitGraphicInstance: value => graphics.commit(value) }, async () => undefined, () => true);
+    let graphicBudget = 0;
+    const senderFrame = { routingId: 2 };
+    const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: async (_channel: string, raw: unknown) => {
+      const received = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (received.command.name !== 'fla.graphic.import') throw new Error('Unexpected command');
+      graphicBudget = received.deadlineMs - Date.now();
+      const result = await executeDesktopFlaGraphic(received, received.command,
+        { commitGraphicInstance: value => graphics.commit(value) }, async () => undefined, () => true);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: received.requestId, result });
+    } };
+    window = { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow;
+    const { name, ...params } = graphicRequest.command;
+    const graphicResult = await run(name, params);
+    window = null;
     expect(graphicResult).toMatchObject({ ok: true, data: { changed: true, animationId: expect.any(String), editorSynced: true } });
+    expect(graphicBudget).toBeGreaterThan(FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs);
     const native = await projects.open(target.projectRoot);
     expect(native.project.animations).toContainEqual(expect.objectContaining({ id: graphicResult.ok && graphicResult.data.animationId }));
     const nativeParts = await run('fla.inspect.parts', { jobId, purpose: 'parts', candidateId: scene.target.renderTargetId, frameIndex: 0 });

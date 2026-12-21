@@ -49,6 +49,7 @@ import { captureExportStageCanvas, composeCapturedExportOutput, ExportOutputSurf
 import { resolveDirectExportViewport } from '../shared/stage/direct-export-viewport';
 import { FormalImageUrls } from './formal-image-urls';
 import { WorkerPngEncoder } from './worker-png-encoder';
+import { canEncodePngSnapshot } from './png-encode-core';
 import { storeExportVideoFrame, touchExportVideoFrame } from '../shared/export-video-frame-cache';
 
 const exportStageDrawMode = parseExportDrawMode(
@@ -203,8 +204,8 @@ export function ExportRendererApp(): React.JSX.Element {
   const overlayCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'overlay') : undefined;
   const hasEditorialText = !!(editorialCaptions?.length || outgoingEditorialCaptions?.length || overlayCaptions?.length);
   const directOutput = useMemo(
-    () => !hasEditorialText && new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
-      ? resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode) : undefined,
+    () => hasEditorialText ? undefined : resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode,
+      new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM)),
     [formalRequest, shot, hasEditorialText],
   );
   const shotLocalTimeMs = formalRequest
@@ -605,14 +606,13 @@ export function ExportRendererApp(): React.JSX.Element {
     }
     const pngEncodingStartedAt = performance.now();
     const outputCompositionMs = pngEncodingStartedAt - outputCompositionStartedAt;
-    const activePngMode = activeFrame.rgbaAttemptId ? null : formalRequest ? exportPngMode : 'legacy-blob';
-    const pngEncoder =
-      activePngMode === 'worker-png' ? workerPngEncoderRef.current : null;
-    if (activePngMode === 'worker-png' && !pngEncoder) {
-      failFrame(activeFrame, new Error('PNG Worker encoder was not initialized for this formal Job.'));
-      return;
-    }
     const rgbaAttemptId = activeFrame.rgbaAttemptId;
+    const pngEncoder = !rgbaAttemptId && canEncodePngSnapshot(outputCanvas.width, outputCanvas.height)
+      ? workerPngEncoderRef.current : null;
+    let activePngMode = rgbaAttemptId ? null : pngEncoder ? 'worker-png' : 'legacy-blob';
+    const legacyPng = () => canvasToPngBytes(outputCanvas).then(pngBytes => ({
+      payload: { pngBytes }, timing: null, readbackMs: null,
+    }));
     const encoding = rgbaAttemptId
       ? Promise.resolve().then(() => {
           const readStartedAt = performance.now();
@@ -635,8 +635,19 @@ export function ExportRendererApp(): React.JSX.Element {
             timing: null, readbackMs: performance.now() - readStartedAt };
         })
       : pngEncoder
-        ? pngEncoder.encode(outputCanvas, activeFrame).then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing, readbackMs: null }))
-        : canvasToPngBytes(outputCanvas).then((pngBytes) => ({ payload: { pngBytes }, timing: null, readbackMs: null }));
+        ? pngEncoder.encode(outputCanvas, activeFrame)
+          .then((result) => ({ payload: { pngBytes: result.pngBytes }, timing: result.timing, readbackMs: null }))
+          .catch(error => {
+            // One capture owns the canvas until its response. A failed Worker
+            // can retry those same pixels without changing the draw clock.
+            if (workerPngEncoderRef.current !== pngEncoder || activeFrameRef.current !== activeFrame ||
+                cancelledJobIdsRef.current.has(activeFrame.jobId)) throw error;
+            workerPngEncoderRef.current = null;
+            pngEncoder.close();
+            activePngMode = 'legacy-blob';
+            return legacyPng();
+          })
+        : legacyPng();
     void encoding
       .then(({ payload, timing, readbackMs }) => {
         if (

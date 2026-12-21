@@ -21,13 +21,14 @@ vi.mock('../../src/renderer/shell/productPreviewAudio', async original => {
   } };
 });
 
-it('switches three lenses in the same mounted native preview without changing source position, audio project or seek generation', async () => {
+it.each([false, true])('switches lenses without changing position, audio or seek generation (separate prop: %s)', async withProp => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
     measureText: () => ({ width: 0 }),
     getImageData: () => ({ data: new Uint8ClampedArray(4) }),
   }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as unknown as typeof HTMLCanvasElement.prototype.getContext);
-  const { base, input } = sceneCameraCutFixture();
+  const { base, input } = sceneCameraCutFixture(withProp);
+  const angle = withProp ? 'prop' : 'hand';
   const fixture = { ...base, shots: base.shots.map(shot => ({ ...shot, layers: [], backgroundLayerId: null })) };
   const comparison = planSceneCuts(fixture, input);
   const store = new EditorProjectStore();
@@ -63,18 +64,19 @@ it('switches three lenses in the same mounted native preview without changing so
     const grid = mount.querySelector('[aria-label="同一画格的可用机位"]')!;
     expect(grid.parentElement?.getAttribute('data-angle-comparison')).toBe('true');
     expect([...grid.querySelectorAll('section')].map(section => section.getAttribute('aria-label')))
-      .toEqual(['全景', '反应', '手部特写']);
-    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(3);
+      .toEqual(['全景', '反应', '手部特写', ...(withProp ? ['道具特写'] : [])]);
+    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(input.angles.length);
     expect(observed.value).toBe(original);
     expect(original.readMasterSnapshot(performance.now())).toMatchObject({ projectTimeMs: 1675, clockGeneration: clock.clockGeneration });
-    await act(async () => [...grid.querySelectorAll('button')].find(button => button.textContent === '切到手部特写')!.click());
+    await act(async () => [...grid.querySelectorAll('button')].find(button =>
+      button.textContent === (withProp ? '切到道具特写' : '切到手部特写'))!.click());
     expect(onSceneCut).toHaveBeenLastCalledWith({ sequenceId: comparison.sequenceIds[0],
-      occurrenceId: comparison.occurrenceId, atMs: 1675, angle: 'hand' });
+      occurrenceId: comparison.occurrenceId, atMs: 1675, angle });
     expect(loadSceneCutComparison(store.getSnapshot()!.project, comparison.sequenceIds[0]).variants[0]!.cuts)
-      .toContainEqual({ sourceTimeMs: 1083, atMs: 1683, angle: 'hand' });
+      .toContainEqual({ sourceTimeMs: 1083, atMs: 1683, angle });
     await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="后一帧"]')!.click());
     expect(mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time')).not.toBe(shotTime);
-    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(3);
+    expect(grid.querySelectorAll('[data-testid="stage-viewport"]')).toHaveLength(input.angles.length);
     expect(observed.value?.project).toBe(original.project);
     await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="首帧"]')!.click());
     expect(mount.querySelector('[aria-label="同一画格的可用机位"]')).toBeNull();

@@ -319,6 +319,7 @@ type Batch = {
   mode: 'same-time' | 'independent-beats' | 'continuous';
   fps?: number;
   editorialSequenceId?: string;
+  projectTimeline?: true;
   editorialReview?: EditorialReviewClue;
   playback?: { owner: Job; path: string; audible: ReadonlyMap<string, Soundtrack> };
   frozenRequest?: string;
@@ -836,6 +837,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     mode: batch.mode, ...(progress && { progress }),
     ...(batch.continuousRows && { fps: batch.fps, frameIndexes: batch.continuousFrames,
       ...(batch.editorialSequenceId && { editorialSequenceId: batch.editorialSequenceId }),
+      ...(batch.projectTimeline && { projectTimeline: true }),
       ...(batch.editorialReview && { editorialReview: batch.editorialReview }),
       playbackAvailable: Boolean(playback),
       ...(!gui && playback && { playbackPath: playback }),
@@ -859,7 +861,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (prior?.endFrame === frameIndex - 1) prior.endFrame = frameIndex;
             else missing.push({ startFrame: frameIndex, endFrame: frameIndex });
           }
-          return { frameIndex, shotTimeMs: batch.editorialSequenceId ? null : frameTimeMs(frameIndex, batch.fps!), path: null,
+          return { frameIndex, shotTimeMs: batch.editorialSequenceId || batch.projectTimeline ? null : frameTimeMs(frameIndex, batch.fps!), path: null,
             ...(frame && { path: frame.frame.path, shotTimeMs: frame.frame.shotTimeMs,
               width: frame.frame.width, height: frame.frame.height, ...(frame.frame.editorial && { editorial: frame.frame.editorial }) }),
             region: continuous.regions[offset] ?? null };
@@ -1085,6 +1087,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // One batch gets a turn between completed frames (or at the encode
       // tail), never a second renderer or an in-flight capture.
       let releaseRenderer: (() => void) | void = undefined;
+      let finishReview: (() => void) | undefined;
       let completed: Awaited<ReturnType<RendererOwner['startPngSequenceExport']>['completion']>;
       try {
         // Claim even a free Main turn. Testing for availability alone would
@@ -1104,13 +1107,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           throw new Error('The Project identity changed while waiting for the renderer.');
         }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
+        // Candidate batches already hold their own reuse scope. Standalone
+        // frame requests commonly follow one another as the director edits.
+        if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames ? readVisualEpoch?.() : undefined;
         const native = exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
         completed = await native.completion;
         if (epoch && epoch === readVisualEpoch?.()) job.flatRendererEpoch = epoch;
-      } finally { releaseRenderer?.(); }
+      } finally { finishReview?.(); releaseRenderer?.(); }
       if (completed.outputPath !== outputPath ||
           !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');
@@ -1342,7 +1348,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const editorialSequenceId = action.continuous?.editorialSequenceId;
     const editorialReview = action.continuous?.editorialReview;
-    if (editorialSequenceId) {
+    const projectTimeline = action.continuous?.projectTimeline;
+    const acrossShots = projectTimeline || !!editorialSequenceId;
+    const sampleTime = acrossShots ? exportFrameTimeMs : frameTimeMs;
+    if (acrossShots) {
       try {
         const { startFrame, endFrame } = action.continuous!;
         const { audition, range } = rehearsalEditorialObservation(baseline.project, editorialSequenceId, startFrame, endFrame);
@@ -1350,7 +1359,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (editorialReview) assertEditorialReviewRange(audition, action.shotId, editorialReview, startFrame, endFrame);
       } catch (error) { return fail('INVALID_REQUEST', error instanceof Error ? error.message : '作品选段不可用。'); }
     }
-    const renderSettings = editorialSequenceId ? { ...renderSettingsFor(action.output), fps: baseline.project.fps }
+    const renderSettings = acrossShots ? { ...renderSettingsFor(action.output), fps: baseline.project.fps }
       : renderSettingsFor(action.output);
     const methodTrial = action.continuous?.methodTrial;
     if (methodTrial && action.continuous) {
@@ -1395,11 +1404,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const frameIndexes = action.continuous && Array.from({
       length: action.continuous.endFrame - action.continuous.startFrame + 1,
     }, (_, i) => action.continuous!.startFrame + i);
-    if (!editorialSequenceId && frameIndexes && (frameIndexes.length > 2 * MAX_OBSERVATION_SAMPLES || frameIndexes.some(frame => {
+    if (!acrossShots && frameIndexes && (frameIndexes.length > 2 * MAX_OBSERVATION_SAMPLES || frameIndexes.some(frame => {
       const time = frameTimeMs(frame, baseline.project.fps);
       return !Number.isSafeInteger(time) || time >= shot.durationMs;
     }))) return fail('INVALID_REQUEST', 'Continuous frames must lie inside the baseline Shot.');
-    if (frameIndexes) common = frameIndexes.map(frame => (editorialSequenceId ? exportFrameTimeMs : frameTimeMs)(frame, baseline.project.fps));
+    if (frameIndexes) common = frameIndexes.map(frame => sampleTime(frame, baseline.project.fps));
     const delivery = action.region ?? renderSettings;
     let remainingPixels = 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES;
     if (!geometryOnly && common && delivery.width * delivery.height * common.length * variants.length > remainingPixels) {
@@ -1410,7 +1419,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     // replacement and future options stay on their own authorized lineage.
     const continuous = action.continuous;
     const plain = frameIndexes && !geometryOnly && !silhouette && !!continuous &&
-      Object.keys(continuous).every(field => ['startFrame', 'endFrame', 'priorityFrames', 'previewInitialPlayback'].includes(field));
+      Object.keys(continuous).every(field => ['projectTimeline', 'startFrame', 'endFrame', 'priorityFrames', 'previewInitialPlayback'].includes(field));
     const sharedKey = plain ? createHash('sha256').update(JSON.stringify([
       { ...action, jobId: undefined, output: renderSettings }, projectRoot, session, baseline.dirty, baseline.project.fps, variants,
     ])).digest('hex') : undefined;
@@ -1423,7 +1432,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok(describeConsumer(inFlight, action.jobId));
     }
     const batch: Batch = { editorialSequenceId, editorialReview, mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
-      assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
+      projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
       silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
     };
     if (action.continuous?.alignFootContactLayerId) {
@@ -1467,7 +1476,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const previousId = action.continuous.retryOf ?? action.continuous.reuseOf;
       previousBatch = previousId ? accessibleBatch(previousId) : undefined;
       const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-      if (!silhouette && !batch.audit && !batch.alignment && !action.continuous.follow && (action.cameraMode ?? 'static') === 'static') {
+      if (!acrossShots && !silhouette && !batch.audit && !batch.alignment && !action.continuous.follow && (action.cameraMode ?? 'static') === 'static') {
         batch.flatScope = hash([session.sessionId, session.projectId, session.instanceId, projectRoot, action.shotId,
           renderSettings, action.layerIds]);
         batch.flatLanes = new Map();
@@ -1553,7 +1562,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
         preview = ProjectSchema.parse(candidate.project);
       }
-      const editorial: EditorialObservation | undefined = editorialSequenceId
+      const editorial: EditorialObservation | undefined = acrossShots
         ? rehearsalEditorialObservation(preview, editorialSequenceId, action.continuous!.startFrame, action.continuous!.endFrame)
         : undefined;
       if (editorial) preview = editorial.audition;
@@ -1625,7 +1634,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }, replacementPosition);
 
     async function runCandidates(frozenBaseline: Snapshot) {
-      const priority = new Set(batch.priorityFrames?.map(frame => frameTimeMs(frame, frozenBaseline.project.fps)));
+      const priority = new Set(batch.priorityFrames?.map(frame => sampleTime(frame, frozenBaseline.project.fps)));
       const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
         common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(0, MAX_OBSERVATION_SAMPLES)) : undefined;
       // Split one silent remainder into two common rounds, keeping the same
@@ -1794,7 +1803,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
-        const workspace = makePreparation(budget, batch.frozenMedia, undefined, editorialSequenceId ? true : undefined);
+        const workspace = makePreparation(budget, batch.frozenMedia, undefined, acrossShots || undefined);
         batch.cancelPreparation = id => { workspace.cancel(id); };
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
@@ -1839,7 +1848,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 // Even an opening with no WAV can have audio later. Ask the
                 // same full-range mix planner, not the prefix artifact.
                 try {
-                  if (!continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!)) silentLanes.add(variant.id);
+                  if (editorial ? !selectExportAudioGroups(editorial.audition, editorial.range).some(group => group.clips.length)
+                    : !continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!)) silentLanes.add(variant.id);
                 } catch { /* An unavailable mix plan is not proof of silence. */ }
               }
               if (!priorityOnly && batch.audit) {
@@ -1909,8 +1919,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 try {
                   // Bound audio on disk, not just with the player's RAF. A
                   // backgrounded window must not play into unrendered frames.
-                  const mix = editorial
-                    ? selectExportAudioGroups(editorial.audition, editorial.range).some(group => group.clips.length) ? editorial : undefined
+                  const audible = editorial && initial
+                    ? rehearsalEditorialObservation(preview, editorialSequenceId, audibleFrames[0]!, audibleFrames.at(-1)!) : editorial;
+                  const mix = audible
+                    ? selectExportAudioGroups(audible.audition, audible.range).some(group => group.clips.length) ? audible : undefined
                     : continuousSoundtrack(preview, target, times[0]!, audibleFrames.at(-1)!);
                   if (!mix) continue;
                   const retained = retainedContinuousFrames(batch, variant.id);
@@ -2337,7 +2349,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
       const batch = accessibleBatch(jobId);
-      if (!batch?.continuousFrames?.length || batch.editorialSequenceId || !matchesObservationScope(batch, root, session, expectedRevision) ||
+      if (!batch?.continuousFrames?.length || batch.editorialSequenceId || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
           batch.scope.shotId !== shotId) {
         return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
       }

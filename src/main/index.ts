@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { availableParallelism, freemem } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
 import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
@@ -42,6 +43,8 @@ import { resolveMediaToolPaths } from './services/production-resources';
 import { runPackagedGateA } from './gate-a-runner';
 import { registerProjectIpcHandlers } from './ipc/register-project-ipc-handlers';
 import { ProjectService } from './services/ProjectService';
+import { createDirectorReviewStore } from './ipc/desktop-automation-director';
+import { savedPerformances } from './services/saved-performances';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
@@ -116,6 +119,12 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
+// These managers stay windowless until a fresh movie segment needs them.
+// IPC still checks the exact live window and its main frame.
+const drawingHelpers = [new HiddenWindowManager(), new HiddenWindowManager()];
+const hiddenForSender = (senderId: number) => drawingHelpers.find(
+  helper => helper.getWindow()?.webContents.id === senderId,
+) ?? hiddenWindowManager;
 let exportService: ExportService | null = null;
 let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
@@ -253,6 +262,7 @@ async function createApplicationWindows(): Promise<void> {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
       hiddenWindowManager.invalidateVisualCache();
+      for (const helper of drawingHelpers) helper.invalidateVisualCache();
       idleRendering?.rendererInvalidated();
     });
   }
@@ -313,9 +323,10 @@ async function createApplicationWindows(): Promise<void> {
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
     hiddenWindowManager.close();
+    for (const helper of drawingHelpers) helper.close();
   });
 
-  await hiddenWindowManager.create();
+  await hiddenWindowManager.prewarmFormal();
 }
 
 async function initialize(): Promise<void> {
@@ -377,6 +388,7 @@ async function initialize(): Promise<void> {
     if (details.type !== 'GPU') return;
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
+    for (const helper of drawingHelpers) helper.invalidateVisualCache();
     visualIntermediate?.disable();
     idleRendering?.rendererInvalidated();
   });
@@ -384,7 +396,14 @@ async function initialize(): Promise<void> {
   // bounded, proven raster cache, never either service's job/output state.
   const publishedVisuals = new ExportVisualCache();
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
-    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals);
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
+      const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
+      if (limit <= slot || availableParallelism() < 4 * slot) return;
+      const decoded = project.assets.reduce((sum, asset) =>
+        asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
+      // Allow for each media set, its upload and the window itself.
+      return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
+    });
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
@@ -464,16 +483,16 @@ async function initialize(): Promise<void> {
   }
   removeIpcHandlers = registerIpcHandlers({
     getMainWindow: () => mainWindow,
-    getHiddenWindow: () => hiddenWindowManager.getWindow(),
-    markHiddenReady: (senderId) => hiddenWindowManager.markReady(senderId),
+    getHiddenWindow: senderId => hiddenForSender(senderId).getWindow(),
+    markHiddenReady: (senderId) => hiddenForSender(senderId).markReady(senderId),
     markProbeLoaded: (senderId, payload) =>
-      hiddenWindowManager.markProbeLoaded(senderId, payload),
+      hiddenForSender(senderId).markProbeLoaded(senderId, payload),
     markFormalLoaded: (senderId, payload) =>
-      hiddenWindowManager.markFormalLoaded(senderId, payload),
+      hiddenForSender(senderId).markFormalLoaded(senderId, payload),
     markFrameReady: (senderId, payload) =>
-      hiddenWindowManager.markFrameReady(senderId, payload),
+      hiddenForSender(senderId).markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
-      hiddenWindowManager.markFrameFailed(senderId, payload),
+      hiddenForSender(senderId).markFrameFailed(senderId, payload),
     startFormalExport,
     cancelExport: (jobId) => {
       const accepted = exportService!.cancelJob(jobId);
@@ -521,6 +540,7 @@ async function initialize(): Promise<void> {
       }
     },
   });
+  const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
     coordinator: projectOperationCoordinator,
     pathService,
@@ -563,6 +583,12 @@ async function initialize(): Promise<void> {
             project,
             revision,
           );
+        }
+      }
+      if (context?.source === 'explicit-save' && context.previous) {
+        for (const saved of savedPerformances(context.previous, project, Date.now())) {
+          await performances.save(project.id, projectRoot, saved).catch(error =>
+            console.error('Could not save the performance history entry.', error));
         }
       }
     },
@@ -932,8 +958,8 @@ async function initialize(): Promise<void> {
           catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
         }
       },
-      getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
         flaImportService,
         projectService,
@@ -1397,6 +1423,7 @@ app.on('will-quit', () => {
   unsavedCloseController = null;
   unsavedCloseGuard = null;
   hiddenWindowManager.close();
+  for (const helper of drawingHelpers) helper.close();
   disposeProjectVideoResources();
   assetCanvasImageService = null;
   flaEmbeddedVideoService = null;

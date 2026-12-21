@@ -8,6 +8,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FFmpegAdapter,
@@ -89,6 +90,67 @@ describe('FFmpegAdapter', () => {
     await rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  it.each([
+    ['standard', 4800, 'faster'], ['standard', undefined, undefined], ['high', 4800, undefined],
+  ] as const)('selects the measured fixed bitrate preset for %s at %s kbps', async (quality, videoBitrateKbps, preset) => {
+    const outputPath = path.join(temporaryRoot, 'segment-000.mp4');
+    const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT, async () => {
+      await writeFile(outputPath, 'encoded segment');
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    }]);
+    const adapter = new FFmpegAdapter({ runner });
+    await adapter.encodeIndependentMp4Segment({ outputPath, fps: 24, frameCount: 48, quality, videoBitrateKbps,
+      reordered: true, rawVideo: { width: 1280, height: 720 } }, Readable.from([]), new AbortController().signal);
+    const args = runner.calls.at(-1)!.args;
+    expect(args).toEqual(expect.arrayContaining(['libx264', 'yuv420p', 'open-gop=0:scenecut=0',
+      videoBitrateKbps ? '4800k' : '-crf']));
+    expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
+  });
+
+  it('decodes the entire changed group and falls back on wrong seeks, missing frames, changed cuts or aborts', async () => {
+    const rows = Array.from({ length: 8 }, (_, i) =>
+      'packet|' + i * 1000 + '|' + (i - 2) * 1000 + '|1000|592|' + (i % 2 ? '___' : 'K__') + '|CRC32:a08fb1ee');
+    rows.push('stream|h264|avc1|1/24000|CRC32:c59384f7');
+    const starts = [0, 2, 4, 6];
+    const signal = new AbortController().signal;
+    const table = rows.map((row, i) => i === 3 ? row.replace('a08fb1ee', 'e0cd1234') : row).join('\n');
+    const check = async (times: number[], cuts = starts, stream = table) => {
+      const frames = times.map((t, i) => ({ key_frame: i === 0 ? 1 : 0, best_effort_timestamp: t * 1000 }));
+      const runner = new FakeRunner([stream, JSON.stringify({ frames })].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+      const result = await new FFmpegAdapter({ runner }).checkMp4Revision('out.mp4', 8, 24, cuts, { rows, starts }, signal);
+      return { ...result, calls: runner.calls };
+    };
+    const verified = await check([2, 3]);
+    expect(verified.decoded).toBe(true);
+    expect(verified.calls[1]?.args).toContain('0.093750%+#2');
+    expect((await check([0, 1])).decoded).toBe(false);
+    expect((await check([2])).decoded).toBe(false);
+    expect((await check([2, 3], [0, 4, 6])).decoded).toBe(false);
+    expect((await check([2, 3], starts, table.replace('c59384f7', '275a3cd1'))).decoded).toBe(false);
+    expect((await check([2, 3], starts, table.replace('packet|2000|0|1000|592|K', 'packet|2000|0|1000|_'))).decoded).toBe(false);
+    const abort = new AbortController();
+    abort.abort(new Error('Stopped'));
+    await expect(new FFmpegAdapter({ runner: new FakeRunner([]) })
+      .checkMp4Revision('out.mp4', 8, 24, starts, { rows, starts }, abort.signal)).rejects.toThrow('Stopped');
+  });
+
+  it('compares copied H.264 packets including timing and decoding parameters before reusing a count', async () => {
+    const source = 'packet|0|-2000|1000|251992|K__|CRC32:6be04667\n' +
+      'packet|1000|-1000|1000|51292|___|CRC32:a08fb1ee\nstream|h264|avc1|1/24000|CRC32:c59384f7\n';
+    const match = async (output: string, frames = 2, input = source) => {
+      const runner = new FakeRunner([input, output].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+      const adapter = new FFmpegAdapter({ runner });
+      return adapter.matchesMp4Picture('silent.mp4', 'with-audio.mp4', frames, new AbortController().signal);
+    };
+    expect(await match(source)).toBe(true);
+    expect(await match(source.replace('6be04667', '8be04667'))).toBe(false);
+    expect(await match(source.replace('-2000', '-1000'))).toBe(false);
+    expect(await match(source.replace('c59384f7', '759384f7'))).toBe(false);
+    expect(await match(source, 3)).toBe(false);
+    const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
+    expect(await match(incomplete, 2, incomplete)).toBe(false);
+  });
+
   it('opens a portable relative concat list in its owned working directory', async () => {
     const directory = path.join(temporaryRoot, 'staging with spaces');
     await mkdir(directory);
@@ -114,6 +176,20 @@ describe('FFmpegAdapter', () => {
     ]);
   });
 
+  it('checks stream and packet timestamps for a short joined review in one probe', async () => {
+    const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 120000, extradata_hash: 'SHA256:' + 'b'.repeat(64) };
+    const packets = Array.from({ length: 120 }, (_, i) => ({
+      pts: i * 1000, dts: i * 1000, duration: 1000, flags: i % 48 ? '___' : 'K__',
+    }));
+    const runner = new FakeRunner([{ code: 0, signal: null, stdout: JSON.stringify({ streams: [stream], packets }), stderr: '' }]);
+    await new FFmpegAdapter({ runner }).inspectIndependentMp4('review.mp4', {
+      fps: 24, width: 16, height: 16, frameCount: 120, keyFrames: [0, 48, 96],
+    }, new AbortController().signal);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.args.join(' ')).toContain('packet=pts,dts,duration,flags');
+  });
+
   it.each([
     ['duplicate presentation slot', [0, 2, 2, 3, 5, 4], -2],
     ['cross-cut reorder', [0, 4, 1, 3, 5, 2], -2],
@@ -121,9 +197,10 @@ describe('FFmpegAdapter', () => {
   ] as const)('rejects an independent track with %s', async (_name, slots, delay) => {
     const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
       width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 6000, extradata_hash: 'SHA256:' + 'a'.repeat(64) };
-    const csv = slots.map((pts, i) => [pts * 1000, (i + delay) * 1000, 1000, i % 3 ? '___' : 'K__'].join(',')).join('\n');
-    const runner = new FakeRunner([JSON.stringify({ streams: [stream] }), csv].map(stdout =>
-      ({ stdout, stderr: '', code: 0, signal: null })));
+    const packets = slots.map((pts, i) => ({
+      pts: pts * 1000, dts: (i + delay) * 1000, duration: 1000, flags: i % 3 ? '___' : 'K__',
+    }));
+    const runner = new FakeRunner([{ stdout: JSON.stringify({ streams: [stream], packets }), stderr: '', code: 0, signal: null }]);
     await expect(new FFmpegAdapter({ runner }).inspectIndependentMp4('joined.mp4', {
       fps: 24, width: 16, height: 16, frameCount: 6, keyFrames: [0, 3], reordered: true,
     }, new AbortController().signal)).rejects.toThrow('packet clock');
@@ -746,6 +823,19 @@ describe('FFmpegAdapter', () => {
       code: 'PROCESS_FAILED',
       diagnostics: { signal: 'SIGSEGV' },
     });
+  });
+
+  it('checks packet counts for an already decoded MP4 and decodes again when the clocks disagree', async () => {
+    const reply = (stream: Record<string, string>) => ({ code: 0, signal: null, stderr: '',
+      stdout: JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', nb_frames: '72', ...stream }] }) });
+    const runner = new FakeRunner([reply({ nb_read_packets: '72' }), reply({ nb_read_packets: '71' }),
+      reply({ nb_read_frames: '71' })]);
+    const adapter = new FFmpegAdapter({ runner });
+    const file = path.join(temporaryRoot, 'intact.mp4');
+    expect((await adapter.probeVideo(file, undefined, 72)).frameCount).toBe(72);
+    expect(runner.calls[0]?.args).toContain('-count_packets');
+    expect((await adapter.probeVideo(file, undefined, 72)).frameCount).toBe(71);
+    expect(runner.calls[2]?.args).toContain('-count_frames');
   });
 
   it('parses ffprobe output and rejects media parameter mismatches', async () => {

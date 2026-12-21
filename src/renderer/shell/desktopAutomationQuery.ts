@@ -5,7 +5,8 @@ import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
-import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { reviewPosition } from '../../domain/services/ReviewMarkService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -427,6 +428,14 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'bone-motion':
       try { return ok(readNodeMotion(project, target)); }
       catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Node unavailable.' }; }
+    case 'review-marks': {
+      const shot = project.shots.find(row => row.id === target.shotId);
+      if (!shot) return { ok: false, code: 'NOT_FOUND', message: '找不到批注所属镜头。' };
+      const marks = (shot.reviewMarks ?? []).filter(mark => (!target.layerId || mark.target?.layerId === target.layerId) &&
+        intersects(mark.range ?? { startMs: mark.timeMs, endMs: mark.timeMs }, target));
+      return ok({ shotId: shot.id, ...projectPage(marks, target, mark => [mark.target?.name, mark.text].join(' '),
+        mark => ({ ...mark, frame: frameIndexForTimeMs(mark.timeMs), ...reviewPosition(project, shot, mark) })) });
+    }
     case 'part-motion':
       try { return ok(readPartMotion(project, target)); }
       catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Part unavailable.' }; }

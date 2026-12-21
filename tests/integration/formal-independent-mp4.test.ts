@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, LayerMotionService, ProjectSchema } from '../../src/domain';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import * as encoder from '../../src/main/services/export-encoder-write';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -32,6 +33,7 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
     const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
     const segmentEncoder = vi.spyOn(adapter, 'encodeIndependentMp4Segment');
+    const probeVideo = vi.spyOn(adapter, 'probeVideo');
     const mediaRoot = path.join(root, 'owned-cache');
     const fs = new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
@@ -94,9 +96,11 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       },
       cancelJob: () => true,
     };
-    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target = videoBitrateKbps) => {
+    const startSession = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
+    const firstSession = startSession();
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target = videoBitrateKbps,
+      service = startSession()) => {
       const outputPath = path.join(root, name + '.mp4');
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
       captures = [];
       const frozen = replaceTexture ? media.map(item => item.assetId === exclusiveId
         ? { ...item, bytes: pixelFrame(1, true) } : item) : media;
@@ -109,7 +113,7 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       } } as unknown as FrozenExportInput, async () => {}).completion;
       return { result, outputPath, captures: [...captures] };
     };
-    const initial = await deliver('first', project);
+    const initial = await deliver('first', project, false, videoBitrateKbps, firstSession);
     expect(initial.result.deliveryWarnings ?? [], initial.result.diagnostics?.join('；')).toEqual([]);
     expect(initial.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
     expect(initial.captures).toHaveLength(108);
@@ -117,7 +121,13 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     expect(segmentEncoder.mock.calls.map(([request]) => request.videoBitrateKbps)).toEqual(
       Array.from({ length: 3 }, () => videoBitrateKbps),
     );
-    const revised = await deliver('revised', edited);
+    expect(probeVideo.mock.calls.at(-1)?.[2]).toBeUndefined();
+    probeVideo.mockClear();
+    const sameSession = videoBitrateKbps !== undefined;
+    const revised = await deliver('revised', edited, false, videoBitrateKbps, sameSession ? firstSession : startSession());
+    // A complete packet walk plus the changed closed interval replaces only
+    // the second full decode. The decoded pixels are still checked below.
+    expect(probeVideo.mock.calls.at(-1)?.[2]).toBe(sameSession ? 108 : undefined);
     expect(revised.result).toMatchObject({ render: { encodedSegmentsReused: 2, encodedFramesReused: 60 },
       probe: { hasAudio: true, frameCount: 108, fps } });
     expect(revised.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
@@ -279,7 +289,9 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
         },
         cancelJob: () => true,
       };
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'));
+      const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
+        undefined, undefined, mode === 'value-only' ? () => secondary : undefined);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
@@ -287,7 +299,7 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
-      return { captures, input, project, service, targetPath };
+      return { captures, input, project, service, targetPath, secondary };
     };
     const warmUp = async (prepared: ReturnType<typeof fixture>, reused: number, signal = new AbortController().signal) => {
       const { input, service, targetPath } = prepared;
@@ -317,7 +329,23 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       }
       const estimate = await service.estimateReuse(input.candidate);
       expect(captures).toEqual([]);
-      const result = await service.startFormalExport(input, async () => {}).completion;
+      const hold = mode === 'retime-with-audio' && name === 'cold';
+      const write = encoder.writeEncoderFrame;
+      let duringWrite: number[] = [];
+      const blocked = hold ? vi.spyOn(encoder, 'writeEncoderFrame').mockImplementationOnce(async (...args) => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        duringWrite = captures.slice();
+        return write(...args);
+      }) : undefined;
+      const result = await service.startFormalExport(input, async () => {}).completion.finally(() => blocked?.mockRestore());
+      if (hold) {
+        expect(duringWrite).toEqual([0, 1]);
+        expect(result.render.peakPendingWrites).toBe(1);
+      }
+      if (mode === 'value-only' && captures.length > 24) {
+        expect(prepared.secondary.renderFrame).toHaveBeenCalled();
+        expect(prepared.secondary.releaseJob).toHaveBeenCalledTimes(1);
+      }
       const decoded = (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'])).stdout;
       const audio = retime ? (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:a:0', '-f', 'framemd5', '-'])).stdout : undefined;
       return { captures, result, decoded, estimate, audio, project };

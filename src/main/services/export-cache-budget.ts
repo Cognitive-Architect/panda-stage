@@ -4,7 +4,7 @@ import path from 'node:path';
 import {
   exportCacheLimits, ExportCachePolicySchema, type ExportCacheAction, type ExportCachePolicy,
 } from '../../shared/export-cache';
-import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { ENCODED_TRACK_BYTES, EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { checkpointFileName } from './export-frame-checkpoint';
 
 /** Two-second closed segments, with room for a ten-minute film and cuts
@@ -14,8 +14,7 @@ export const SEGMENT_CACHE_BYTES = 2 * 1024 * 1024;
 
 const MiB = 1024 * 1024;
 const reserve = 256 * MiB;
-// Frame payloads, silent track, mixed edition and metadata.
-const fixedCaches = (64 + 64 + 64 + 8) * MiB;
+const framesAndMetadata = (64 + 8) * MiB;
 const defaultPolicy: ExportCachePolicy = { profile: 'balanced' };
 
 export function cacheOwner(root: string, projectId: string) {
@@ -24,9 +23,13 @@ export function cacheOwner(root: string, projectId: string) {
 
 export function planCacheWrites(policy: ExportCachePolicy, freeBytes: number) {
   const { segmentMiB, memoryMiB } = exportCacheLimits(policy);
-  const remaining = freeBytes - reserve - fixedCaches;
+  // Let the two single-file slots grow together only when space permits.
+  // A small volume can still retain a shorter episode and read older files.
+  const available = Math.max(0, freeBytes - reserve - framesAndMetadata);
+  const trackWriteBytes = Math.min(ENCODED_TRACK_BYTES, Math.floor(available / 2));
+  const remaining = available - 2 * trackWriteBytes;
   return { memoryBytes: memoryMiB * MiB, slotLimit: segmentMiB / 2,
-    writable: remaining >= 0, writes: Math.max(0, Math.floor(remaining / SEGMENT_CACHE_BYTES)) };
+    writable: trackWriteBytes >= 64 * MiB, trackWriteBytes, writes: Math.floor(remaining / SEGMENT_CACHE_BYTES) };
 }
 
 export async function existingCacheFolder(directory: string) {

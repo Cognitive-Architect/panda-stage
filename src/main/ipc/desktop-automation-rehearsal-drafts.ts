@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { constants } from 'node:fs';
 import { link, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -256,7 +257,8 @@ export function createRehearsalDraftStore(userData: string) {
     async retain(projectId: string, root: string, value: RehearsalDraft): Promise<'stored' | 'existing' | 'collision'> {
       let draft = RehearsalDraftSchema.parse(value);
       if (draft.projectId !== projectId) throw new Error('Draft does not belong to this Project.');
-      if (Buffer.byteLength(JSON.stringify(draft)) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
+      const serialized = serializeRehearsalRecord(draft, MAX_REHEARSAL_DRAFT_BYTES);
+      if (Buffer.byteLength(serialized) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
       const file = await filename(projectId, root, draft.id);
       return writes.runExclusive(path.dirname(file), async () => {
         const versionContent = (value: RehearsalDraft) => JSON.parse(JSON.stringify({ ...value, missingImageIds: undefined, missingAudioIds: undefined }));
@@ -272,7 +274,8 @@ export function createRehearsalDraftStore(userData: string) {
           draft = { ...draft, missingImageIds: draft.images?.filter(asset => missing.has(asset.id)).map(asset => asset.id),
             missingAudioIds: draft.audio?.filter(asset => missing.has(asset.id)).map(asset => asset.id) };
         }
-        const payload = JSON.stringify(draft);
+        const payload = draft.images?.length || draft.audio?.length
+          ? serializeRehearsalRecord(draft, MAX_REHEARSAL_DRAFT_BYTES) : serialized;
         if (Buffer.byteLength(payload) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         const temp = file + '.' + randomUUID() + '.tmp';
@@ -286,7 +289,7 @@ export function createRehearsalDraftStore(userData: string) {
           } catch (error) {
             if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
             const previous = await store.get(projectId, root, draft.id);
-            return same(previous, RehearsalDraftSchema.parse(JSON.parse(payload))) ? 'existing' : 'collision';
+            return same(previous, RehearsalDraftSchema.parse(parseRehearsalRecord(payload))) ? 'existing' : 'collision';
           }
         } finally {
           await unlink(temp).catch(() => undefined);
@@ -307,7 +310,7 @@ export function createRehearsalDraftStore(userData: string) {
           read += result.bytesRead;
         }
         if (read !== stat.size) throw new Error('The draft changed during read.');
-        const draft = RehearsalDraftSchema.parse(JSON.parse(bytes.subarray(0, read).toString('utf8')));
+        const draft = RehearsalDraftSchema.parse(parseRehearsalRecord(bytes.subarray(0, read).toString('utf8')));
         if (draft.id !== draftId || draft.projectId !== projectId) throw new Error('Draft identity changed.');
         return draft;
       } finally { await handle.close(); }

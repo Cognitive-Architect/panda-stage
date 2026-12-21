@@ -38,6 +38,8 @@ export const DirectorReceiptSchema = z.strictObject({
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
   confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
+  savedPerformance: z.strictObject({ savedAt: z.int().nonnegative(), layerId: z.uuid(),
+    kind: z.enum(['motion', 'expression']), timeMs: z.int().nonnegative().optional() }).optional(),
   deferredRehearsalBeats: RehearsalDeferredBeatsSchema.optional(),
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
@@ -71,7 +73,8 @@ const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), insta
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),
   action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
+    z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(),
+      savedShotId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('confirmation'), selection: ConfirmedRehearsalSchema,
       afterReviewId: z.uuid().optional(), limit: z.int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),

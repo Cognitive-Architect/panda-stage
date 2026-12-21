@@ -8,7 +8,13 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
-function call(port, request, timeout = 23_000) {
+// Keep three seconds past Main's deadline for the final receipt. A retained
+// Graphic also gets its existing two-minute FLA drawing budget.
+function commandTimeoutMs(name) {
+  return name === 'fla.graphic.import' ? 120_000 + 23_000 : 23_000;
+}
+
+function call(port, request, timeout = commandTimeoutMs(request.command.name)) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port });
     socket.setEncoding('utf8');
@@ -86,7 +92,7 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), 23_000);
+        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), commandTimeoutMs(command.name));
         active = { id, resolve, reject, timer, started, connected, timings };
         link.write(frame + '\n');
       });

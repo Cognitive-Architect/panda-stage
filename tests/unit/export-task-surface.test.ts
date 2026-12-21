@@ -4,6 +4,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExportTaskSurface } from '../../src/renderer/shell/ExportTaskSurface';
 
 describe('ExportTaskSurface', () => {
+  it('offers live drawing speed only on an active movie with helper support', () => {
+    const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
+      onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),
+      onRevealOutput: vi.fn(), onStartNewExport: vi.fn(), open: true,
+      task: { status: 'running', jobId: crypto.randomUUID(), phase: 'rendering', completedFrames: 22, totalFrames: 96,
+        issues: [], drawing: { mode: 'balanced', workers: 2, drawn: 22, fps: 12.5, remainingSeconds: 6 } },
+    }));
+    expect(markup).toContain('aria-label="导出速度"');
+    expect(markup).toContain('安静');
+    expect(markup).toContain('均衡');
+    expect(markup).toContain('全速');
+    expect(markup).toContain('画面约剩 6 秒');
+    expect(markup).toContain('12.5 帧/秒');
+  });
+
   it('offers start only after preparation and presents advice alongside the actual reuse estimate', () => {
     const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
       onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),

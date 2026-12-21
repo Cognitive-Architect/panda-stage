@@ -9,6 +9,30 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 const run = promisify(execFile);
 
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('places a late effect at the exact sample, preserves overlap and ends in silence', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-chapter-mix-'));
+  try {
+    const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const sourcePath = path.join(directory, 'constant.wav'), output = path.join(directory, 'chapter.wav');
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'aevalsrc=0.125:s=48000:d=1', sourcePath]);
+    const assetId = randomUUID();
+    const clips = [0, 54207, 250, 1000, 2000, 3000, 4000, 5000, 6000].map(startMs => ({
+      clipId: randomUUID(), assetId, role: 'sfx' as const, sourcePath,
+      startMs, endMs: startMs + 500, offsetMs: 0, volume: 1,
+    }));
+    const plan = buildFormalExportAudioMixPlan(55000, clips);
+    await adapter.renderObservationSoundtrack(plan, output, new AbortController().signal);
+    const { stdout } = await run(ffmpegPath, ['-v', 'error', '-i', output, '-f', 's16le', '-'],
+      { encoding: 'buffer', maxBuffer: 6_000_000 });
+    const at = (ms: number, shift = 0) => stdout.readInt16LE((ms * 48 + shift) * 2);
+    expect(stdout.byteLength).toBe(55000 * 48 * 2);
+    expect([at(200), at(300), at(600), at(800)]).toEqual([4096, 8192, 4096, 0]);
+    expect([at(54207, -1), at(54207), at(54707, -1), at(54707)]).toEqual([0, 4096, 4096, 0]);
+    expect(at(55000, -1)).toBe(0);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);
+
 it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders ducking and recovery into the formal FFmpeg soundtrack', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-editorial-mix-'));
   try {

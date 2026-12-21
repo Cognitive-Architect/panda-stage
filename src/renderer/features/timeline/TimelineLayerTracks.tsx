@@ -25,6 +25,7 @@ import * as ContextMenu from '@radix-ui/react-context-menu';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   discretePropertyKeyId,
+  evaluateLayerPreTrackState,
   frameIndexForTimeMs,
   frameTimeMs,
   layerCompositeKeyTimes,
@@ -702,6 +703,18 @@ export function TimelineLayerTracks({
         const open = expandable && expandedSet.has(layer.id);
         const frame = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
         const menuOpen = menu === layer.id;
+        const loop = menuOpen ? timelineUiStore.getSnapshot().playbackLoopRange : null;
+        const holdFrom = loop?.enabled ? loop.startMs : frame;
+        const holdTo = loop?.enabled ? resolveTimelineFrameTime(loop.endMs, shot.durationMs)
+          : frameTimeMs(frameIndexForTimeMs(frame) + 4);
+        const offerHold = menuOpen && !characterScope && !positionDraft && !background && holdTo > holdFrom &&
+          holdTo <= shot.durationMs && layer.shotMotion?.tracks.some(track =>
+            track.target.kind === 'layer' && track.keys.at(-1)!.timeMs > holdFrom);
+        const showVisibility = menuOpen && !characterScope && !positionDraft && !background &&
+          layer.source.kind !== 'control' && frame < shot.durationMs;
+        const visibleHere = showVisibility && evaluateLayerPreTrackState(shot, layer, frame, snapshot.project).visible;
+        const visibilityKey = showVisibility && shot.timelineEvents.find(row => row.type === 'visibility' &&
+          row.layerId === layer.id && row.startMs === frame);
         const canAddKey = menuOpen && !characterScope && !positionDraft && canInsertLayerMotionKeyAtTime(
           snapshot.project,
           shot.id,
@@ -897,6 +910,24 @@ export function TimelineLayerTracks({
                         )}
                         {layer.visible ? '隐藏图层' : '显示图层'}
                       </Menu.Item>
+                      {showVisibility && (
+                        <Menu.Item disabled={layer.locked || playbackActive}
+                          onSelect={() => execute(() => layerStore.setVisibleAtTime(layer.id, frame, !visibleHere))}>
+                          {visibleHere ? '从此帧隐藏' : '从此帧显示'}
+                        </Menu.Item>
+                      )}
+                      {visibilityKey && (
+                        <Menu.Item disabled={layer.locked || playbackActive}
+                          onSelect={() => execute(() => layerStore.removeVisibilityEvent(layer.id, visibilityKey.id))}>
+                          删除此帧显隐
+                        </Menu.Item>
+                      )}
+                      {offerHold && (
+                        <Menu.Item disabled={layer.locked || playbackActive}
+                          onSelect={() => execute(() => layerStore.holdMotion(layer.id, holdFrom, holdTo))}>
+                          {loop?.enabled ? `在循环区间停 ${frameIndexForTimeMs(holdTo) - frameIndexForTimeMs(holdFrom)} 帧` : '从此帧停 4 帧'}
+                        </Menu.Item>
+                      )}
                       <Menu.Item
                         disabled={background}
                         onSelect={() =>

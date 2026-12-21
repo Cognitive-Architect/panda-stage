@@ -1,4 +1,7 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
+import { trackDrawingProgress } from './drawing-progress';
+import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -24,7 +27,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import type { FFmpegAdapter } from './FFmpegAdapter';
+import type { DecodedMp4Segments, FFmpegAdapter } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -126,6 +129,7 @@ export interface FullProbeMediaAdapter {
   encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
   joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
   inspectIndependentMp4?: FFmpegAdapter['inspectIndependentMp4'];
+  checkMp4Revision?: FFmpegAdapter['checkMp4Revision'];
   probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
@@ -140,19 +144,22 @@ export interface FullProbeMediaAdapter {
   probeAudioFile?(
     audioPath: string,
     signal?: AbortSignal,
+    purpose?: 'mix',
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
+  matchesMp4Picture?(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean>;
   renderFormalMp4Soundtrack?(plan: ExportAudioMixPlan, output: string, signal: AbortSignal): Promise<void>;
   muxAudioMix?(
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  probeVideo(videoPath: string, signal?: AbortSignal): Promise<VideoProbeResult>;
+  probeVideo(videoPath: string, signal?: AbortSignal, previouslyDecodedFrames?: number): Promise<VideoProbeResult>;
   getActiveProcessCount?(): number;
 }
 
 export interface ExportJobRecord {
   jobId: string;
+  drawing?: ExportJobUpdate['drawing'];
   attemptId?: string;
   snapshotId?: string;
   status: ExportJobStatus;
@@ -298,6 +305,9 @@ export class ExportService {
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
+  private lastMp4?: { frames: number; edition?: string; picture?: string };
+  private readonly verifiedSegments = new Map<string, string>();
+  private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
 
 
@@ -308,6 +318,7 @@ export class ExportService {
     private readonly visualIntermediate?: ExportVisualIntermediate,
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
     private readonly publishedVisuals = new ExportVisualCache(),
+    private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -534,6 +545,17 @@ export class ExportService {
     return () => this.listeners.delete(listener);
   }
 
+  setDrawingMode(jobId: string, mode: NonNullable<ExportJobUpdate['drawing']>['mode']): boolean {
+    const record = this.jobs.get(jobId);
+    if (this.activeJob?.jobId !== jobId || !record?.drawing || record.status !== 'running' ||
+        record.completedFrames >= record.totalFrames) return false;
+    if (mode !== record.drawing.mode) {
+      record.drawing = { mode, workers: record.drawing.workers, drawn: record.drawing.drawn };
+      this.emit(record);
+    }
+    return true;
+  }
+
   cancelJob(jobId: string): boolean {
     const active = this.activeJob;
     if (!active || active.jobId !== jobId) {
@@ -698,7 +720,9 @@ export class ExportService {
       const { scope, project } = input.candidate;
       const times = [...observationTimesMs];
       const singleShot = scope?.kind === 'shot' && scope.shotId === settings.shotId;
-      const editorial = scope?.kind === 'range' && project.activeEditorialSequenceId;
+      // A range uses absolute frame times on the native cut or the
+      // selected editorial sequence. Single-shot requests stay local.
+      const editorial = scope?.kind === 'range';
       if ((!singleShot && !editorial) || !scope || settings.spriteSheet || settings.layerId ||
           times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES) {
         throw new Error('Frame observation requires a valid scope and at most twelve samples.');
@@ -1534,10 +1558,13 @@ export class ExportService {
     let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
     let rendererPrepared = false;
+    let startingHelpers: ExportFrameLookahead | undefined;
     let pipe: PassThrough | undefined;
     let pipeCompletion: Promise<void> | undefined;
     let pipeError: unknown;
     let rgbaAttemptId: string | undefined;
+    let mixing: Promise<string | undefined> | undefined;
+    const stopMixing = new AbortController();
     const trace = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1';
     let lastMark = startedAt;
     const intervals: Record<string, number> = {};
@@ -1691,10 +1718,24 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
-      const probeDelivery = (file: string) => measure('probeMs', async () => {
-        const result = await adapter.probeVideo(file, signal);
+      const probeMp4 = (file: string, digest?: string) => {
+        const known = this.lastMp4;
+        return digest && known && (known.picture === digest || known.edition === digest)
+          ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
+      };
+      let checkedSilentPicture: string | undefined;
+      let closedStarts: number[] | undefined;
+      let inspectedSegments: DecodedMp4Segments | undefined;
+      const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
+        const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
+          checkedSilentPicture, file, record.totalFrames, signal);
+        const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
+          closedStarts, this.lastDecodedSegments, signal);
+        const result = copied || revision?.decoded
+          ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest);
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
+        inspectedSegments = revision?.candidate;
         return result;
       });
       const fallbacks: string[] = [];
@@ -1705,14 +1746,14 @@ export class ExportService {
         ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
       const edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
-          picture.attemptIdentity, mix, owner, cachePlan?.writable === true) : undefined;
+          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
       let restoredEdition = false;
       let reusedSoundtrack = false;
       if (audioMixPlan && await currentEdition()?.restore(finalOutputStagingPath, signal)) {
         try {
           mark('restoreEditionMs');
-          const probe = await probeDelivery(finalOutputStagingPath);
+          const probe = await probeDelivery(finalOutputStagingPath, edition?.verifiedDigest);
           if (!currentEdition()) throw new Error('Picture environment changed during restore.');
           restoredProbe = probe;
           restoredVideo = restoredEdition = reusedSoundtrack = true;
@@ -1724,14 +1765,29 @@ export class ExportService {
           fallbacks.push('edition-verification');
         }
       }
-      if (!restoredVideo && await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
+      // The mix reads only frozen audio, independent of picture restore,
+      // rendering and fallback. Do not overwrite a reusable edition here.
+      const soundtrackSource = path.join(mediaDirectory, 'verified-soundtrack.mp4');
+      const hasSoundtrack = !!(audioMixPlan && !restoredEdition && adapter.attachVerifiedSoundtrack &&
+        await currentEdition()?.restoreSoundtrack(soundtrackSource, signal));
+      if (!restoredEdition && !hasSoundtrack && audioMixPlan && currentEdition() && cachePlan?.writable &&
+          adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
+        const mixed = path.join(mediaDirectory, 'independent-soundtrack.m4a');
+        const mixSignal = AbortSignal.any([signal, stopMixing.signal]);
+        const mixStarted = performance.now();
+        mixing = adapter.renderFormalMp4Soundtrack(audioMixPlan, mixed, mixSignal)
+          .then(() => mixed, () => undefined)
+          .finally(() => { intervals.mixSoundtrackMs = Math.round(performance.now() - mixStarted); });
+      }
+      const retainedTrack = restoredVideo ? undefined : getEncodedCheckpoint();
+      if (retainedTrack && await retainedTrack.restore(silentVideoPath, signal, publishesPicture)) {
         try {
           let silentProbe: VideoProbeResult;
           if (publishesPicture) {
             mark('restoreEncodedVideoMs');
-            silentProbe = await probeDelivery(silentVideoPath);
+            silentProbe = await probeDelivery(silentVideoPath, retainedTrack.verifiedDigest);
           } else {
-            silentProbe = await adapter.probeVideo(silentVideoPath, signal);
+            silentProbe = await probeMp4(silentVideoPath, retainedTrack.verifiedDigest);
             this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
             mark('restoreEncodedVideoMs');
           }
@@ -1740,6 +1796,7 @@ export class ExportService {
           }
           restoredVideo = true;
           if (publishesPicture) restoredProbe = silentProbe;
+          else checkedSilentPicture = silentVideoPath;
           record.completedFrames = record.totalFrames;
           record.diagnostics = [...(record.diagnostics ?? []), audioMixPlan ? '已复用画轨，按本次音频重新混音。' : '已复用画轨。'];
         } catch {
@@ -1748,6 +1805,26 @@ export class ExportService {
         }
       }
       this.throwIfCancelled(active);
+      const loadDrawing = (renderer = this.renderer) =>
+        renderer.loadFormal!({
+          jobId: active.jobId, project,
+          ...(range ? { initialSourceTimeMs: range.startMs } : {}),
+          ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
+          cameraMode: input.candidate.cameraMode,
+          renderSettings: input.candidate.renderSettings,
+          ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
+          ...(solidClear ? { solidClear: true } : {}),
+          ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
+          media: ExportService.formalImageMedia(input.media),
+        });
+      if (!restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+          this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
+          process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 !== '0' && adapter.encodeIndependentMp4Segment) {
+        startingHelpers = startFrameHelpers({
+          primary: this.renderer, signal, jobId: active.jobId, fps: settings.fps, remaining: record.totalFrames,
+          acquire: slot => this.drawingHelper?.(project, slot), load: loadDrawing,
+        });
+      }
       if (!restoredVideo && !rendererPrepared) {
         await this.renderer.prepareJob?.('formal');
         rendererPrepared = true;
@@ -1816,6 +1893,7 @@ export class ExportService {
       };
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
+        needsFrame: (index: number) => boolean;
         write: (index: number, bytes: Uint8Array) => Promise<void>;
       }, frames: () => Iterable<ProjectFrameScheduleEntry> = frameSchedule) => this.renderFrames(
         active,
@@ -1825,23 +1903,18 @@ export class ExportService {
           ...input.candidate.renderSettings,
         },
         renderDirectory,
-        () =>
-          this.renderer.loadFormal!({
-            jobId: active.jobId,
-            project: input.candidate.project,
-            ...(range ? { initialSourceTimeMs: range.startMs } : {}),
-            ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
-            cameraMode: input.candidate.cameraMode,
-            renderSettings: input.candidate.renderSettings,
-            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
-            ...(solidClear ? { solidClear: true } : {}),
-            ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
-            media: ExportService.formalImageMedia(input.media),
-          }),
+        loadDrawing,
         project,
         {
           frames: frames(),
+          startingHelpers: segments ? startingHelpers : undefined,
           skipFrame: segments?.skip,
+          // Straight cuts have no per-frame reuse. The helper loads the same
+          // frozen sequence and resolves the occurrence at the new source time.
+          needsFrame: !idle && rgbaAttemptId && !videoSupply && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES
+            ? segments?.needsFrame ?? (pipe && (!checkpoint || checkpoint.trackOnly) && hasSimpleEditorialCuts(project)
+              ? () => true : undefined)
+            : undefined,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
           // first. Never queue more raw payload than the single-HD-frame budget.
@@ -1892,7 +1965,8 @@ export class ExportService {
           try {
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
-              layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath,
+              verifiedSegments: this.verifiedSegments,
+              layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba' },
               adapter: {
@@ -1904,6 +1978,7 @@ export class ExportService {
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
             const first = schedule.layout[0];
+            closedStarts = schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b);
             if (idle && first?.shotId) firstSegment = { shotId: first.shotId, timeMs: first.localStartMs ?? 0 };
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
               encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames };
@@ -1927,6 +2002,8 @@ export class ExportService {
           }
         }
       }
+      startingHelpers?.close();
+      startingHelpers = undefined;
       if (!restoredVideo && !segmented && !idleFrameResume && idleShotPrefix && checkpoint?.trackOnly && !h264Encoder) {
         idleFrameResume = idleShotPrefix;
         checkpoint = await openCheckpoint();
@@ -2040,7 +2117,7 @@ export class ExportService {
       if (!restoredVideo) {
         if (!segmented && !pipe) mark('encodeMs');
         if (!publishesPicture && this.visualIntermediate?.active && cachePlan?.writable !== false) {
-          await encodedToRetain?.retain(silentVideoPath, signal);
+          await encodedToRetain?.retain(silentVideoPath, signal, false, cachePlan?.trackWriteBytes);
         }
         this.throwIfCancelled(active);
       }
@@ -2061,11 +2138,9 @@ export class ExportService {
       if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
         this.emit(record);
-        const source = path.join(jobDirectory, 'verified-soundtrack.mp4');
-        let retainedSoundtrackRejected = false;
-        if (adapter.attachVerifiedSoundtrack && await currentEdition()?.restoreSoundtrack(source, signal)) {
+        if (hasSoundtrack && adapter.attachVerifiedSoundtrack && currentEdition()) {
           try {
-            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, source, deliveryPath, signal));
+            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrackSource, deliveryPath, signal));
             intervals.attachSoundtrackMs = intervals.muxMs!;
             restoredProbe = await probeDelivery(deliveryPath);
             reusedSoundtrack = true;
@@ -2073,30 +2148,18 @@ export class ExportService {
             this.throwIfCancelled(active);
             await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
             fallbacks.push('soundtrack');
-            retainedSoundtrackRejected = true;
           }
         }
         if (!reusedSoundtrack) {
-          let preparedSoundtrack: string | undefined;
-          const recovery = currentEdition();
-          if (!retainedSoundtrackRejected && recovery && cachePlan?.writable &&
-              adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
-            const mixed = path.join(jobDirectory, 'independent-soundtrack.m4a');
-            try {
-              await measure('mixSoundtrackMs', () => adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, signal));
-              if (recovery === currentEdition() && await recovery.retainSoundtrack(mixed, signal)) {
-                preparedSoundtrack = mixed;
-              }
-              this.throwIfCancelled(active);
-            } catch {
-              this.throwIfCancelled(active);
-              fallbacks.push('independent-soundtrack');
-            }
-          }
+          let preparedSoundtrack = await mixing;
+          this.throwIfCancelled(active);
+          if (mixing && !preparedSoundtrack) fallbacks.push('independent-soundtrack');
           if (preparedSoundtrack && adapter.attachVerifiedSoundtrack) {
             // A packaging failure leaves the verified mix and picture in their
             // private cache locations. No user output is touched before final probe.
             const soundtrack = preparedSoundtrack;
+            await currentEdition()?.retainSoundtrack(soundtrack, signal);
+            this.throwIfCancelled(active);
             await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrack, deliveryPath, signal));
             try {
               restoredProbe = await probeDelivery(deliveryPath);
@@ -2124,7 +2187,7 @@ export class ExportService {
         mark('retainEditionMs');
       }
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
-        await encodedToRetain?.retain(silentVideoPath, signal, true);
+        await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }
 
       await this.cleanupDirectory(record, jobDirectory);
@@ -2143,6 +2206,13 @@ export class ExportService {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
       finalOutputStagingPath = null;
+      // The output was decoded and published. MP4 mux copies the silent
+      // H.264 stream. Remember just the last delivery, never persist trust.
+      if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
+        if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
+        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest,
+          picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
+      }
       mark('cleanupAndPublishMs');
       const publishedMs = Math.round(performance.now() - startedAt);
       await visualReuse?.publish();
@@ -2183,8 +2253,9 @@ export class ExportService {
         render,
       };
     } catch (error) {
+      stopMixing.abort();
       pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
-      await pipeCompletion;
+      await Promise.all([pipeCompletion, mixing]);
       if (error instanceof ExportReplacementRecoveryError) record.recoveryPath = error.recoveryPath;
       let failure = error;
       if (finalOutputStagingPath) {
@@ -2209,6 +2280,7 @@ export class ExportService {
       );
     } finally {
       try {
+        startingHelpers?.close();
         if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       } finally {
         this.clearActiveJob(active);
@@ -2396,6 +2468,7 @@ export class ExportService {
           const probe = await adapter.probeAudioFile(
             sourcePath,
             signal,
+            'mix',
           );
           signal.throwIfAborted();
           if (
@@ -2457,7 +2530,7 @@ export class ExportService {
     record: ExportJobRecord,
     config: { durationMs: number; fps: ExportOutputFps; width?: number; height?: number },
     jobDirectory: string,
-    loadProject: () => Promise<unknown>,
+    loadProject: (renderer?: FrameRenderer) => Promise<unknown>,
     project?: FrozenExportInput['candidate']['project'],
     schedule?: { frames: Iterable<ProjectFrameScheduleEntry>; totalFrames: number; maxPendingWrites: number;
       skipLoad?: boolean;
@@ -2472,6 +2545,8 @@ export class ExportService {
       trace?: boolean;
       idleFrameResume?: number;
       skipFrame?: (frameIndex: number) => Promise<boolean>;
+      needsFrame?: (frameIndex: number) => boolean;
+      startingHelpers?: ExportFrameLookahead;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -2506,11 +2581,17 @@ export class ExportService {
     const pendingWrites = new Set<Promise<void>>();
     let lastFrameUpdate = -Infinity;
     let announcedBackpressure = false;
+    const pace = trackDrawingProgress(record.totalFrames);
+    let drawn = 0;
     const frameUpdate = (force = false) => {
       if (!schedule?.coalesceFrameUpdates) { this.emit(record); return; }
       const now = performance.now();
       if (!force && now - lastFrameUpdate < 100) return;
       lastFrameUpdate = now;
+      if (record.drawing) {
+        const { workers, mode } = record.drawing;
+        record.drawing = { workers, mode, drawn, ...pace(now, record.completedFrames, drawn, workers) };
+      }
       this.emit(record);
     };
 
@@ -2532,6 +2613,13 @@ export class ExportService {
     };
 
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
+    const helperFor = (slot: 1 | 2) => project && schedule?.needsFrame && this.drawingHelper
+      ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
+    let checkHelper = helperFor(1);
+    let checkExtra = helperFor(2);
+    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = 'full';
+    if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
+    let lookahead = schedule?.startingHelpers;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
@@ -2552,8 +2640,14 @@ export class ExportService {
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
-      for (const [frame, nextFrame] of activeVideoSupply ? pairNextFrame(frames) : plainExportFrames(frames)) {
-        await waitForWriteSlot();
+      for (const [frame, nextFrame, following] of activeVideoSupply || checkHelper
+        ? pairNextFrame(frames, !!checkHelper) : plainExportFrames(frames)) {
+        // Only a frame inside the current fresh segment may overlap the
+        // preceding write. A boundary, cache hit or handoff still drains first.
+        const drawWhileWriting = !writeFailure && !this.foregroundRequest && pendingWrites.size === 1 &&
+          schedule?.needsFrame?.(frame.frameIndex);
+        if (drawWhileWriting) this.throwIfCancelled(active);
+        else await waitForWriteSlot();
         // Cached and skipped frames still consume time. An idle job must
         // yield even if the rest of its range needs no more real captures.
         const idleTurn = active.idleProgress ? schedule?.beforeCapture?.() : undefined;
@@ -2648,15 +2742,52 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
-          const turn = activeVideoSupply || active.idleProgress ? undefined : schedule?.beforeCapture?.();
+          // Finish queued frames before changing the window count. The
+          // current segment, writer, progress and frozen input stay intact.
+          if (record.drawing && record.drawing.mode !== mode && !lookahead?.hasPending) {
+            lookahead?.close();
+            await lookahead?.drainPrimary();
+            lookahead = undefined;
+            mode = record.drawing.mode;
+            checkHelper = mode === 'quiet' ? undefined : helperFor(1);
+            checkExtra = mode === 'full' ? helperFor(2) : undefined;
+          }
+          const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
+          if (!lookahead && checkHelper) {
+            const remaining = record.totalFrames - record.completedFrames;
+            const helper = checkHelper(remaining);
+            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+          }
+          if (lookahead && checkExtra && mode === record.drawing?.mode) {
+            const extra = checkExtra(record.totalFrames - record.completedFrames);
+            if (extra) {
+              lookahead.addHelper(extra);
+              checkExtra = undefined;
+            }
+          }
+          const workers = lookahead?.workers ?? 1;
+          if (record.drawing && record.drawing.workers !== workers) record.drawing = { ...record.drawing, workers };
           if (!rendererLoaded) {
             await ensureRendererLoaded();
             record.phase = 'rendering';
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          const capturing = this.renderer.renderFrame(request);
+          const predict = (future: typeof nextFrame): ExportRenderFrameRequest | undefined => {
+            if (!future || !('shotId' in future) || future.shotId !== request.shotId ||
+                !schedule?.needsFrame?.(future.frameIndex) || this.foregroundRequest) return;
+            const next = future as ProjectFrameScheduleEntry;
+            const key = schedule.visualReuse?.keyFor(next.shotId, next.shotLocalTimeMs);
+            // Durable images, holds and warm poses use their usual cache lookup.
+            if (!key || (key.startsWith('local:') && key !== heldKey && !schedule.visualReuse?.read(key))) {
+              return { ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
+                shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs };
+            }
+          };
+          const prediction = lookahead && (!record.drawing || mode === record.drawing.mode) ? predict(nextFrame) : undefined;
+          const capturing = lookahead ? lookahead.capture(request, this.renderer, prediction,
+            prediction && lookahead.canDrawTwoAhead ? predict(following) : undefined) : this.renderer.renderFrame(request);
           if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
               'shotLocalTimeMs' in nextFrame && typeof nextFrame.shotLocalTimeMs === 'number') {
             const nextShot = videoShots?.get(nextFrame.shotId);
@@ -2665,6 +2796,7 @@ export class ExportService {
             );
           }
           const rendered = await capturing;
+          drawn++;
           schedule?.captureCompleted?.(request.shotId);
           if (timing) timing.renderRoundTripMs += performance.now() - before;
           this.throwIfCancelled(active);
@@ -2708,6 +2840,7 @@ export class ExportService {
           checkpointWrite = frameCheckpoint.retain(frame.frameIndex, frameBytes);
         }
 
+        if (drawWhileWriting) await waitForWriteSlot();
         totalBytes += frameBytes.byteLength;
         const sinkWrite = schedule ? schedule.write(frame.fileName, frameBytes, frame.frameIndex)
           : this.fileSystem.writeFrame(jobDirectory, frame.fileName, frameBytes);
@@ -2760,6 +2893,9 @@ export class ExportService {
       }
       throw error;
     } finally {
+      delete record.drawing;
+      lookahead?.close();
+      await lookahead?.drainPrimary();
       await activeVideoSupply?.stopReadAhead();
     }
 
@@ -2930,6 +3066,7 @@ export class ExportService {
     }
     const update: ExportJobUpdate = {
       jobId: record.jobId,
+      ...(record.drawing && { drawing: record.drawing }),
       ...(record.attemptId ? { attemptId: record.attemptId } : {}),
       ...(record.snapshotId ? { snapshotId: record.snapshotId } : {}),
       status: record.status,
@@ -2967,21 +3104,23 @@ function assertExportPngSize(bytes: Uint8Array, width: number, height: number): 
   }
 }
 
-function* plainExportFrames<T>(frames: Iterable<T>): Iterable<[T, undefined]> {
+function* plainExportFrames<T>(frames: Iterable<T>): Iterable<[T, undefined, undefined?]> {
   for (const frame of frames) yield [frame, undefined];
 }
 
-function* pairNextFrame<T>(frames: Iterable<T>): Iterable<[T, T | undefined]> {
+function* pairNextFrame<T>(frames: Iterable<T>, twoAhead = false): Iterable<[T, T | undefined, T | undefined]> {
   const iterator = frames[Symbol.iterator]();
-  let next = iterator.next();
+  let current = iterator.next();
   try {
-    while (!next.done) {
-      const value = next.value;
-      next = iterator.next();
-      yield [value, next.done ? undefined : next.value];
+    let next = current.done ? current : iterator.next();
+    while (!current.done) {
+      const following = twoAhead && !next.done ? iterator.next() : undefined;
+      yield [current.value, next.done ? undefined : next.value, following?.done ? undefined : following?.value];
+      current = next;
+      if (!current.done) next = following ?? iterator.next();
     }
   } finally {
-    if (!next.done) iterator.return?.();
+    if (!current.done) iterator.return?.();
   }
 }
 

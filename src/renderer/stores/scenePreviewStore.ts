@@ -15,6 +15,7 @@ export interface ScenePreviewSnapshot {
   readonly previewProject: Project;
   readonly previewShotId: string;
   readonly previewShotName: string;
+  readonly followPlayhead?: boolean;
   readonly shotIndex: number;
   readonly shotCount: number;
   readonly placeLayer?: (layerId: string, x: number, y: number) => void;
@@ -54,6 +55,7 @@ export class ScenePreviewStore {
     readonly previewProject: Project;
     readonly previewShotId: string;
     readonly previewShotName: string;
+    readonly followPlayhead?: boolean;
     readonly shotIndex: number;
     readonly shotCount: number;
     readonly placeLayer?: (layerId: string, x: number, y: number) => void;
@@ -80,6 +82,7 @@ export class ScenePreviewStore {
       previewProject: input.previewProject,
       previewShotId: input.previewShotId,
       previewShotName: input.previewShotName,
+      followPlayhead: input.followPlayhead,
       shotIndex: input.shotIndex,
       shotCount: input.shotCount,
       placeLayer: input.placeLayer,

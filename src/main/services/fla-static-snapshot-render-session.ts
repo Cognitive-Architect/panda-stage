@@ -28,6 +28,7 @@
  */
 
 import crypto from 'node:crypto';
+import { freemem } from 'node:os';
 import type { FlaInspectionIR } from '../../shared/fla-import-api';
 import type {
   FlaStaticTextGraphicFraming,
@@ -182,8 +183,10 @@ interface ActiveCatalogOperation {
   cancelled: boolean;
 }
 
-const MAX_CACHED_DISPLAY_SOURCE_BYTES = 8 * 1024 * 1024;
-const MAX_CACHED_DISPLAY_SOURCE_XML_BYTES = 24 * 1024 * 1024;
+// The inspection already holds the archive. Only one prepared display source
+// survives, so budget the extra space against its expanded content as well.
+const MAX_CACHED_DISPLAY_SOURCE_BYTES = 16 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_SOURCE_XML_BYTES = 48 * 1024 * 1024;
 
 export class FlaStaticSnapshotRenderSession {
   private readonly rasterizer: FlaStaticSnapshotRasterizer | null;
@@ -298,7 +301,8 @@ export class FlaStaticSnapshotRenderSession {
     }
     const currentSource = this.sourceLookup?.getSource(sessionId) ?? null;
     const withinCacheBudget = source.bytes.byteLength <= MAX_CACHED_DISPLAY_SOURCE_BYTES &&
-      prepared.xmlByteLength <= MAX_CACHED_DISPLAY_SOURCE_XML_BYTES;
+      prepared.xmlByteLength <= MAX_CACHED_DISPLAY_SOURCE_XML_BYTES &&
+      (prepared.xmlByteLength <= 24 * 1024 * 1024 || freemem() > 512 * 1024 * 1024);
     const cacheStillCurrent = this.preparedDisplaySourceEpoch === epochAtStart &&
       currentSource?.bytes === source.bytes && currentSource.sha256 === source.sha256;
     const cachedResult = allowCache && withinCacheBudget && cacheStillCurrent;

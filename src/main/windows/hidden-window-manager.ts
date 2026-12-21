@@ -54,7 +54,8 @@ type PendingFormalLoad = PendingRequest<HiddenExportLoadFormalRequest, ExportFor
 
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
-  readonly directTargetOutput = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET === '1';
+  private readonly targetPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET;
+  readonly directTargetOutput = this.targetPreference === '1';
   private rawFrameBase: Extract<ExportFrameReady, { rgbaBytes: Uint8Array }> | undefined;
   private visualCacheGeneration = '0';
   private readonly dirtyRects = process.env.PANDA_STAGE_EXPORT_DIRTY_RECTS === '1';
@@ -127,7 +128,8 @@ export class HiddenWindowManager {
   get visualCacheIdentity(): string {
     const draw = this.jobModeLock?.drawMode ?? this.nextFormalDrawMode;
     const png = this.jobModeLock?.pngMode ?? this.nextFormalPngMode;
-    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '') + ':' + this.visualCacheGeneration;
+    return draw + ':' + png + (this.dirtyRects ? ':dirty-rects' : '') +
+      (this.targetPreference === '0' ? ':author' : '') + ':' + this.visualCacheGeneration;
   }
 
   invalidateVisualCache(): void {
@@ -140,8 +142,14 @@ export class HiddenWindowManager {
     if (!this.jobModeLock && this.formalReuseIdle) this.close();
   }
 
+  /** Use the existing startup window for the first real capture. No project
+   * is loaded and no renderer lease is taken here. */
+  prewarmFormal(): Promise<BrowserWindow> {
+    return this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
+  }
+
   /** One existing renderer, no extra reservation. Each formal job still owns
-   * its normal lease; keep a healthy idle process only between batch turns. */
+   * its normal lease; releaseJob starts the short idle timer for a replay. */
   beginBoundedFormalReuse(): () => void {
     this.formalReuseScopes++;
     let released = false;
@@ -149,9 +157,6 @@ export class HiddenWindowManager {
       if (released) return;
       released = true;
       this.formalReuseScopes--;
-      // Background render may already own the same Window again. Do not
-      // dispose an active owner as part of the foreground batch cleanup.
-      if (this.formalReuseScopes === 0 && !this.jobModeLock && this.formalReuseIdle) this.close();
     };
   }
 
@@ -245,6 +250,9 @@ export class HiddenWindowManager {
       skipTaskbar: true,
       webPreferences: {
         preload: path.join(__dirname, '../../preload/hidden.js'),
+        // This window exists to produce frames while hidden. Chromium's
+        // background clock can otherwise delay every canvas blob by a second.
+        backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -276,7 +284,7 @@ export class HiddenWindowManager {
         const hiddenUrl = new URL('hidden.html', developmentUrl);
         hiddenUrl.searchParams.set(EXPORT_DRAW_MODE_QUERY_PARAM, drawMode);
         hiddenUrl.searchParams.set(EXPORT_PNG_MODE_QUERY_PARAM, pngMode);
-        if (this.directTargetOutput) hiddenUrl.searchParams.set(EXPORT_DIRECT_TARGET_QUERY_PARAM, '1');
+        if (this.targetPreference) hiddenUrl.searchParams.set(EXPORT_DIRECT_TARGET_QUERY_PARAM, this.targetPreference);
         if (this.dirtyRects) hiddenUrl.searchParams.set(EXPORT_DIRTY_RECTS_QUERY_PARAM, 'true');
         if (this.frameTiming) {
           hiddenUrl.searchParams.set(EXPORT_FRAME_TIMING_QUERY_PARAM, 'true');
@@ -286,7 +294,7 @@ export class HiddenWindowManager {
         const query = {
           [EXPORT_DRAW_MODE_QUERY_PARAM]: drawMode,
           [EXPORT_PNG_MODE_QUERY_PARAM]: pngMode,
-          ...(this.directTargetOutput ? { [EXPORT_DIRECT_TARGET_QUERY_PARAM]: '1' } : {}),
+          ...(this.targetPreference ? { [EXPORT_DIRECT_TARGET_QUERY_PARAM]: this.targetPreference } : {}),
           ...(this.dirtyRects ? { [EXPORT_DIRTY_RECTS_QUERY_PARAM]: 'true' } : {}),
           ...(this.frameTiming
             ? { [EXPORT_FRAME_TIMING_QUERY_PARAM]: 'true' }

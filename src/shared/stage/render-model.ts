@@ -392,7 +392,10 @@ function buildFormalStageRenderModel(
             part,
             visual.ownerTransform.visible && part.visible !== false,
           );
-      if (!part.assetId && (part.flaGraphic || part.particleBatch)) {
+      // Standalone native symbols carry the structured drawing on the layer.
+      // Its single part supplies geometry only, with no baked frame to look up.
+      const structuredLayer = part.slot === 'single' && visual.flaGraphic?.structureFrame;
+      if (!part.assetId && (part.flaGraphic || part.particleBatch || structuredLayer)) {
         return {
           id: part.partId,
           slot: part.slot,

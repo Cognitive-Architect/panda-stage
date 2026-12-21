@@ -116,6 +116,32 @@ it('moves, copies, and removes authored composite root keys without altering nei
   expect(times).toEqual({ 'transform.offsetX': [0, 125, 167], 'transform.offsetY': [0, 167] });
 });
 
+it('holds four frames of a moving layer, preserving the curved approach, release and later cues in one undo', () => {
+  const view = workspace();
+  const hold = { kind: 'hold', fromTimeMs: frameTimeMs(9), toTimeMs: frameTimeMs(13) };
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.keyframe({ kind: 'upsert-many', keys: [
+    { timeMs: 500, values: { 'transform.offsetX': 72 } },
+    { timeMs: 1000, values: { 'transform.offsetX': 190, 'transform.rotationDeg': 26 } },
+  ] }).ok).toBe(true);
+  expect(view.keyframe({ kind: 'easing', timeMs: 0, property: 'transform.rotationDeg',
+    curve: { kind: 'bezier', bezier: { x1: 0.2, y1: 0.6, x2: 0.4, y2: 1 } } }).ok).toBe(true);
+  const pose = (frame: number) => evaluateShotAtTime(view.shot(), frameTimeMs(frame), view.snapshot().project).layers
+    .find(l => l.id === view.layerId)!;
+  const before = view.shot();
+  const samples = Array.from({ length: 25 }, (_, i) => pose(i));
+  expect(view.keyframe({ ...hold, toTimeMs: hold.fromTimeMs }).ok).toBe(false);
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: true, action: 'hold' } });
+  samples.forEach((sample, frame) => {
+    const expected = frame >= 9 && frame < 13 ? samples[9]! : sample;
+    expect(pose(frame).x).toBeCloseTo(expected.x, 5);
+    expect(pose(frame).rotationDeg).toBeCloseTo(expected.rotationDeg, 5);
+  });
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.shot()).toEqual(before);
+});
+
 it('edits the outgoing native property curve and keeps custom easing on later value edits', () => {
   const view = workspace();
   const property = 'transform.offsetX';
@@ -182,6 +208,7 @@ it('preserves dialogue ownership across value edits and refuses to silently spli
   const before = view.snapshot();
   for (const edit of [
     { kind: 'move', fromTimeMs: 125, toTimeMs: 167 },
+    { kind: 'hold', fromTimeMs: 42, toTimeMs: 167 },
     { kind: 'delete', timeMs: 125 },
     { kind: 'upsert', timeMs: 125, values: { 'transform.offsetY': 5 } },
   ]) expect(view.keyframe(edit)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('dialogue') });
@@ -208,6 +235,59 @@ it('creates a native root clip on a placed FLA Graphic without editing the share
     .toMatchObject({ x: 490, y: 300 });
   expect(view.snapshot().project.animations).toEqual(placed.project.animations);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('retimes a face turn independently of same-frame body keys and handles mixed selections', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, characters: [{ ...base.characters[0], mode: 'composite',
+    bodyAssetId: IDS.assetBg, facePlacement: { offsetX: 0, offsetY: -35, scale: 1 } }] });
+  const ctx = workspace(project);
+  const turn = { kind: 'upsert', timeMs: 125, values: { 'transform.rotationDeg': 14 } };
+  expect(ctx.keyframe(turn).ok).toBe(true);
+  expect(execute({ name: 'character.face.keyframe', session: ctx.session, expectedRevision: ctx.snapshot().revision,
+    shotId: ctx.shotId, layerId: IDS.layerChar, edit: turn })).toMatchObject({ ok: true });
+  const before = ctx.snapshot();
+  const trackTarget = { kind: 'character-node', layerId: IDS.layerChar, nodeId: 'face' };
+  const body = { id: 'body', layerId: ctx.layerId, startMs: 125, endMs: 125, keyTimesMs: [125] };
+  const face = { ...body, id: 'look', layerId: IDS.layerChar, trackTarget };
+  const shift = { name: 'timeline.shift.plan', session: ctx.session, expectedRevision: before.revision,
+    shotId: ctx.shotId, deltaMs: 500, layerMotionSpans: [face] };
+  expect(execute({ ...shift, layerMotionSpans: [body, face] })).toMatchObject({ ok: true, data: {
+    changedCount: 2, actionPlan: { motionSpanEntries: [{ spanId: 'body' }, { spanId: 'look', trackTarget }] },
+  } });
+  expect(execute({ ...shift, name: 'timeline.shift.apply' })).toMatchObject({ ok: true, data: { changed: true } });
+  const times = (kind: string) => ctx.shot().layers.flatMap(layer => layer.shotMotion?.tracks ?? []).find(t => t.target.kind === kind &&
+    t.property === 'transform.rotationDeg')!.keys.map(k => k.timeMs);
+  expect(times('layer')).toContain(125);
+  expect(times('character-node')).toContain(625);
+  expect(times('character-node')).not.toContain(125);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(ctx.snapshot().project).toEqual(before.project);
+  expect(execute({ name: 'character.face.keyframe', session: ctx.session, expectedRevision: ctx.snapshot().revision,
+    shotId: ctx.shotId, layerId: IDS.layerChar, edit: { ...turn, timeMs: 375, values: { 'transform.rotationDeg': -1 } } }).ok).toBe(true);
+  expect(execute({ ...shift, expectedRevision: ctx.snapshot().revision }).ok).toBe(false);
+  expect(times('character-node')).toEqual([0, 125, 375]);
+});
+
+it('pins neutral facial keys and offsets them from the original placement without a jump', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, characters: [{ ...base.characters[0], mode: 'composite',
+    bodyAssetId: IDS.assetBg, facePlacement: { offsetX: -56, offsetY: -288, scale: 0.81 } }] });
+  const ctx = workspace(project, { shotId: IDS.shot, layerId: IDS.layerChar });
+  const record = (timeMs: number, dx: number) => execute({ name: 'character.face.keyframe',
+    session: ctx.session, expectedRevision: ctx.snapshot().revision, shotId: ctx.shotId, layerId: ctx.layerId,
+    edit: { kind: 'upsert', space: 'relative', timeMs, values: {
+      'transform.offsetX': dx, 'transform.offsetY': 0, 'transform.scaleX': 1,
+    } } });
+  expect(record(125, 0)).toMatchObject({ ok: true });
+  expect(record(250, 5)).toMatchObject({ ok: true });
+  const tracks = ctx.layer().shotMotion!.tracks;
+  const keys = (property: string) => tracks.find(t => t.property === property)!.keys.map(k => [k.timeMs, k.value]);
+  expect(keys('transform.offsetX')).toEqual([[0, 0], [125, 0], [250, 5]]);
+  expect(keys('transform.offsetY')).toEqual([[0, 0], [125, 0], [250, 0]]);
+  expect(keys('transform.scaleY')).toEqual([[0, 1], [125, 1], [250, 1]]);
+  expect(ctx.layer().shotMotion!.nodeBases![0]!.baseTransform).toMatchObject({ x: -56, y: -288, scaleX: 0.81 });
+  expect(record(250, 5)).toMatchObject({ ok: true, data: { changed: false } });
 });
 
 it('shifts explicit authored keys through the mixed timeline planner and undoes together', () => {

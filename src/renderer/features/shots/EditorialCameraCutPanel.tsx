@@ -16,6 +16,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
   const [occurrenceId, setOccurrence] = useState('');
   const [reaction, setReaction] = useState('');
   const [hand, setHand] = useState('');
+  const [prop, setProp] = useState('');
   const [sound, setSound] = useState<'hold' | 'sound-first' | 'picture-first'>('hold');
   const [soundReference, setSoundReference] = useState('');
   const [notice, setNotice] = useState('');
@@ -34,11 +35,13 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
       { width: model.width, height: model.height, fit: 'contain', ...(editSavedVersion && { sceneCutEdits: 'saved-version' as const }), startTimeMs: fromMs === undefined ? item.startMs : Math.max(item.startMs, Math.round(fromMs - 550)) })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
   };
   const soundReferences = chosen ? editorialCameraSoundReferences(project, sequence.id, occurrenceId) : [];
-  const selectedSound = (reaction || hand) ? soundReferences.find(row => String(row.atMs) === soundReference) : undefined;
+  const selectedSound = (reaction || hand || prop) ? soundReferences.find(row => String(row.atMs) === soundReference) : undefined;
   const start = () => guard(() => {
     if (!chosen?.occurrence) return;
     const angles: SceneCutRequest['angles'] = [{ angle: 'wide', takeId: chosen.occurrence.takeId },
-      ...(reaction ? [{ angle: 'reaction' as const, takeId: reaction }] : []), ...(hand ? [{ angle: 'hand' as const, takeId: hand }] : [])];
+      ...(reaction ? [{ angle: 'reaction' as const, takeId: reaction }] : []),
+      ...(hand ? [{ angle: 'hand' as const, takeId: hand }] : []),
+      ...(prop ? [{ angle: 'prop' as const, takeId: prop }] : [])];
     const cut = (fraction: number, angle: SceneAngle) => {
       const sourceTimeMs = selectedSound
         ? cameraCutRelativeToSound(selectedSound.atMs, project.fps, chosen, sound)
@@ -53,10 +56,11 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
       note: sound === 'sound-first' ? '只延后画面，声音按原版先入' : sound === 'picture-first' ? '先给画面，录音时钟照旧' : '原录音与对白时钟不动' }];
     const candidate = planSceneCuts(project, { sourceSequenceId: sequence.id, occurrenceId, name: sequence.name.slice(0, 90), angles,
       variants: [{ mood: 'comedy', firstAngle: 'wide', cuts: reaction ? cut(.66, 'reaction') : [], soundNotes },
-        { mood: 'suspense', firstAngle: 'wide', cuts: hand ? cut(.75, 'hand') : [], soundNotes },
-        { mood: 'action', firstAngle: hand ? 'hand' : 'wide', cuts: hand ? cut(.35, 'wide') : reaction ? cut(.42, 'reaction') : [], soundNotes }],
+        { mood: 'suspense', firstAngle: 'wide', cuts: prop ? cut(.75, 'prop') : hand ? cut(.75, 'hand') : [], soundNotes },
+        { mood: 'action', firstAngle: hand ? 'hand' : prop ? 'prop' : 'wide',
+          cuts: hand || prop ? cut(.35, 'wide') : reaction ? cut(.42, 'reaction') : [], soundNotes }],
     });
-    const auditionId = selectedSound && !reaction && hand ? candidate.sequenceIds[1] : candidate.sequenceIds[0];
+    const auditionId = selectedSound && !reaction && (hand || prop) ? candidate.sequenceIds[1] : candidate.sequenceIds[0];
     preview(candidate.project, auditionId, selectedSound?.atMs);
     setPlan({ source: snapshot, candidate });
   });
@@ -120,18 +124,21 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
         </> : <p>源演法、时长或引用变化，不能在同一个播放头跳版。</p>}
       </> : <>
         <label>锁定原出镜<select value={occurrenceId} onChange={event => {
-          setOccurrence(event.target.value); setReaction(''); setHand(''); setSoundReference(''); setPlan(undefined);
+          setOccurrence(event.target.value); setReaction(''); setHand(''); setProp(''); setSoundReference(''); setPlan(undefined);
         }}><option value="">选择同一次出镜</option>{sequence.occurrences.map(row => <option key={row.id} value={row.id}>
           {project.shots.find(shot => shot.id === row.shotId)?.name} · {row.sourceInMs}–{row.sourceOutMs} ms
         </option>)}</select></label>
         {chosen && <>
           <label>反应机位<select value={reaction} onChange={event => { setReaction(event.target.value); setPlan(undefined); }}>
-            <option value="">未有，保留全景或补拍</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
+            <option value="">未选</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
           </select></label>
           <label>手部机位<select value={hand} onChange={event => { setHand(event.target.value); setPlan(undefined); }}>
-            <option value="">未有，保留全景或补拍</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
+            <option value="">未选</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
           </select></label>
-          <label>声音参照<select value={soundReference} disabled={!reaction && !hand} onChange={event => {
+          <label>道具机位<select value={prop} onChange={event => { setProp(event.target.value); setPlan(undefined); }}>
+            <option value="">未选</option>{takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
+          </select></label>
+          <label>声音参照<select value={soundReference} disabled={!reaction && !hand && !prop} onChange={event => {
             setSoundReference(event.target.value); setPlan(undefined);
           }}>
             <option value="">不绑定（默认画面切点）</option>

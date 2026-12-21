@@ -135,6 +135,10 @@ describe('AssetPreviewAudioService', () => {
     expect(first).toHaveLength(1);
     expect(first?.[0]?.[0]).toBeCloseTo(450, -1);
     expect(first?.[0]?.[1]).toBeCloseTo(900, -1);
+    const onsets = await service.analyzeDialogueSilence({ ...request(input), purpose: 'onset' });
+    expect(onsets).toHaveLength(2);
+    expect(onsets?.[0]?.[0]).toBeCloseTo(160, -1);
+    expect(onsets?.[0]?.[1]).toBeCloseTo(260, -1);
     expect(analyzeAudioTiming).toHaveBeenCalledTimes(1);
 
     const failed = new AssetPreviewAudioService({
@@ -142,6 +146,19 @@ describe('AssetPreviewAudioService', () => {
       audioTiming: { analyzeAudioTiming: vi.fn().mockRejectedValue(new Error('analysis unavailable')) },
     });
     await expect(failed.analyzeDialogueSilence(request(input))).resolves.toBeNull();
+  });
+
+  it('keeps a short impact between pauses for onset positioning while dialogue still bridges the gap', async () => {
+    const input = await createAudioProject({ durationMs: 900, bytes: createWav(900) });
+    const analyzeAudioTiming = vi.fn().mockResolvedValue({
+      silenceStartsSeconds: [0, .2], silenceEndsSeconds: [.175, .9],
+    });
+    const service = new AssetPreviewAudioService({
+      getCurrentProjectSnapshot: () => ({ project: input.project }), audioTiming: { analyzeAudioTiming },
+    });
+    await expect(service.analyzeDialogueSilence({ ...request(input), purpose: 'onset' })).resolves.toEqual([[0, 175], [200, 900]]);
+    await expect(service.analyzeDialogueSilence(request(input))).resolves.toEqual([[0, 900]]);
+    expect(analyzeAudioTiming).toHaveBeenCalledTimes(1);
   });
 
   it('rejects malformed, untracked, unknown, non-audio, and hash-mismatched requests', async () => {

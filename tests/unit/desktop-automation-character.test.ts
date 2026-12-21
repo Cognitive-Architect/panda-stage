@@ -488,6 +488,39 @@ it('captures authored part tracks and places the returned shared action as a rea
   expect(apply({ kind: 'remove', eventId: placed.data.eventId })).toMatchObject({ ok: true, data: { changed: true } });
 });
 
+it('brings a hand in front of the face in one edit, shifting its neighbors and undoing together', () => {
+  const { project, characterId } = buildBoneFixture(4);
+  const session = open(project);
+  const parts = () => adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).parts;
+  const original = parts();
+  const move = (drawOrder: number) => run({ name: 'character.definition.edit', session, characterId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    edit: { kind: 'part.edit', partId: original[1]!.partId, changes: { drawOrder, displayName: '手' } } });
+  expect(move(3)).toMatchObject({ ok: true });
+  expect(parts().map(p => p.partId)).toEqual([0, 2, 3, 1].map(i => original[i]!.partId));
+  expect(parts().map(p => p.drawOrder)).toEqual([0, 1, 2, 3]);
+  expect(parts().at(-1)?.displayName).toBe('手');
+  expect(move(4)).toMatchObject({ ok: false });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(parts()).toEqual(original);
+});
+
+it('uses a source-local elbow for one actor without changing the library or silently moving animated keys', () => {
+  const { project, shotId, layerId, partIds } = buildBoneFixture(2);
+  const session = open(project);
+  const target = { shotId, layerId, partId: partIds[0]! };
+  const apply = (edit: unknown) => run({ name: 'character.part.keyframe', session, ...target,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
+  const pivot = { space: 'target-local', x: 162, y: 403 };
+  const read = () => run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs: 0 } });
+  expect(apply({ kind: 'pivot', pivot })).toMatchObject({ ok: true });
+  expect(read()).toMatchObject({ ok: true, data: { pivot } });
+  expect(apply({ kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 79 } })).toMatchObject({ ok: true });
+  expect(apply({ kind: 'pivot', pivot: { ...pivot, x: 130 } })).toMatchObject({ ok: false });
+  expect(read()).toMatchObject({ ok: true, data: { pivot } });
+  expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(project.characters);
+});
+
 it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
   const fixture = buildBoneFixture(2);
   const { shotId, layerId } = fixture;

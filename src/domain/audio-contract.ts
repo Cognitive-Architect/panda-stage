@@ -6,6 +6,16 @@ export function audioClipDurationMs(
   return clip.endMs - clip.startMs;
 }
 
+export function audioClipShiftBounds(clip: Pick<AudioClip, 'startMs' | 'endMs'>, shotDurationMs: number) {
+  return { minDeltaMs: -clip.startMs, maxDeltaMs: shotDurationMs - clip.endMs };
+}
+
+/** Apply one already bounded group delta, preserving the source trim and fades. */
+export function shiftAudioClips(clips: readonly AudioClip[], ids: ReadonlySet<string>, deltaMs: number): AudioClip[] {
+  return clips.map(clip => ids.has(clip.id)
+    ? { ...clip, startMs: clip.startMs + deltaMs, endMs: clip.endMs + deltaMs } : clip);
+}
+
 export function isAudioClipActiveAtTime(
   clip: Pick<AudioClip, 'startMs' | 'endMs'>,
   timeMs: number,

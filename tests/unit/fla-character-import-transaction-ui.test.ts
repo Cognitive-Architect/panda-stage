@@ -3,12 +3,24 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { FlaCharacterImportPartsControl } from '../../src/renderer/features/fla-import/FlaCharacterImportPartsControl';
+import { posePixel } from '../../src/renderer/features/fla-import/pose-pixel';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
 describe('F1-04 import transaction UI safeguards', () => {
+  it('maps clicks through a centered, contained image without picking the letterbox', () => {
+    const rect = { left: 10, top: 30, width: 480, height: 320 };
+    const portrait = { width: 400, height: 800 };
+    expect(posePixel(rect, portrait, 190, 170)).toEqual({ x: 50, y: 350 });
+    expect(posePixel(rect, portrait, 169, 170)).toBeUndefined();
+    expect(posePixel(rect, portrait, 330, 170)).toBeUndefined();
+    const wide = { width: 960, height: 480 };
+    expect(posePixel(rect, wide, 250, 190)).toEqual({ x: 480, y: 240 });
+    expect(posePixel(rect, wide, 250, 69)).toBeUndefined();
+  });
+
   it('renders one collapsed canvas control or one expanded sidebar header', () => {
     const renderControl = (expanded: boolean): string => renderToStaticMarkup(
       createElement(FlaCharacterImportPartsControl, {

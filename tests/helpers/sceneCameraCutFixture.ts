@@ -6,7 +6,8 @@ import type { SceneCutRequest } from '../../src/domain/models/editorialCameraCut
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
-export function sceneCameraCutFixture() {
+export function sceneCameraCutFixture(withProp = false) {
+  const prop = randomUUID();
   const original = new ShotService().create(buildProject(), { name: '末端独立镜头', durationMs: 1800 });
   const id = randomUUID(), baseTakeId = randomUUID(), reaction = randomUUID(), hand = randomUUID();
   const performance = { ...original.shots[0]!, name: '同一录音的表演', durationMs: 3600,
@@ -19,6 +20,7 @@ export function sceneCameraCutFixture() {
     shotTakes: [{ shotId: IDS.shot, activeId: baseTakeId, takes: [{ id: baseTakeId, name: '全景', overrides: [] },
       { id: reaction, name: '反应机位', overrides: shotTakeOverrides(performance, asCamera(940, 1.2)) },
       { id: hand, name: '手部机位', overrides: shotTakeOverrides(performance, asCamera(1100, 1.65)) },
+      ...(withProp ? [{ id: prop, name: '门板', overrides: shotTakeOverrides(performance, asCamera(1350, 1.7)) }] : []),
     ] }],
   });
   const sequenceId = randomUUID(), previousId = randomUUID(), targetId = randomUUID();
@@ -30,7 +32,8 @@ export function sceneCameraCutFixture() {
   ], subtitleCues: [{ id: randomUUID(), text: '保留原字幕', startMs: 1400, endMs: 2100 }],
   audioMix: { buses: { dialogue: { gain: .9 }, effects: { gain: .6 } } } });
   const input: SceneCutRequest = { sourceSequenceId: sequenceId, occurrenceId: targetId, name: '同表演',
-    angles: [{ angle: 'wide' }, { angle: 'reaction', takeId: reaction }, { angle: 'hand', takeId: hand }],
+    angles: [{ angle: 'wide' }, { angle: 'reaction', takeId: reaction }, { angle: 'hand', takeId: hand },
+      ...(withProp ? [{ angle: 'prop' as const, takeId: prop }] : [])],
     variants: [
       { mood: 'comedy', firstAngle: 'wide', cuts: [{ sourceTimeMs: frameTimeMs(24), angle: 'reaction' },
         { sourceTimeMs: frameTimeMs(36), angle: 'wide' }], soundNotes: [{ kind: 'sound-first', sourceTimeMs: frameTimeMs(25), note: '观众先听到，不重触发原声' }] },

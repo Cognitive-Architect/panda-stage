@@ -834,6 +834,32 @@ export class LayerMotionService {
     );
   }
 
+  /** Hold a layer's pose on [from, to). Both surrounding pieces keep their original timing and easing. */
+  holdMotion(project: Project, input: LayerRetimeKeyInput): Project {
+    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId);
+    const { fromTimeMs: from, toTimeMs: to } = input;
+    assertValidFrame(shot, from);
+    assertValidFrame(shot, to);
+    if (from >= to) throw new Error('停顿结束帧需要晚于起始帧。');
+    const clip = layerRootMotionClip(layer);
+    if (!clip) return project;
+    const tracks = clip.tracks.map(track => {
+      if (track.target.kind !== 'layer' || track.target.layerId !== layer.id) return track;
+      if (track.keys.some(k => k.dialogueAnchorId && k.timeMs >= from && k.timeMs < to)) {
+        throw new Error('停顿会覆盖跟随台词的关键帧，请缩短停顿或调整台词锚点。');
+      }
+      const right = track.keys.findIndex(k => k.timeMs > from);
+      const left = track.keys[right - 1];
+      if (!left || (left.interpolationToNext === 'step' && !left.curveToNext && track.keys[right]!.timeMs >= to)) return track;
+      const sampled = insertAnimationTrackSample(insertAnimationTrackSample(track.keys, from), to);
+      return { ...track, keys: sampled.filter(k => k.timeMs <= from || k.timeMs >= to)
+        .map((k): AnimationKey => k.timeMs === from
+          ? { timeMs: from, value: k.value, interpolationToNext: 'step' } : k) };
+    });
+    if (tracks.every((track, i) => track === clip.tracks[i])) return project;
+    return this.commitLayerClip(project, shot.id, layer.id, { ...clip, tracks });
+  }
+
   deleteKey(project: Project, input: LayerKeyTimeInput): Project {
     const { shot, layer } = assertMutableLayerContext(
       project,

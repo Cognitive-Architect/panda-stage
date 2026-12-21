@@ -449,6 +449,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'audio.onset') return fail('UNAVAILABLE', '起音分析需要读取本地录音。');
   if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
   if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
     return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
@@ -532,6 +533,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             conflicts: result.conflicts };
         });
         return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
+          ...(saved.savedPerformance && reversed.project !== current.project && !reversed.conflicts.length &&
+            { savedTake: saved }),
           ...(selection && { selection }), selections: directorSelections(saved, current.project),
           ...(action.kind === 'reverse' && reversed.conflicts.length && {
             keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts),
@@ -632,8 +635,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
                 throw new Error(`绑定的角色实例不匹配：${layerId}。`);
               }
             }
-            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs,
-              childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs, pivot: operation.pivot,
+              reuseExisting: operation.reuseExisting, childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
           }
           case 'layer.edit':
             return applyDesktopStagingEdit(project, { ...scope, ...operation }, checkAsset).project;

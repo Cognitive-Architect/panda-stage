@@ -308,6 +308,7 @@ export class AssetImportService {
               ),
             );
             const results: AssetImportResult[] = [];
+            const repaired = new Map<string, Asset>();
 
             let audioProbeSignal: AbortSignal | undefined;
             for (const [index, candidate] of request.candidates.entries()) {
@@ -418,6 +419,16 @@ export class AssetImportService {
               const duplicate = duplicates.get(duplicateKey);
               if (duplicate && !restoreTarget && !(completion?.freshImageIds && inspected.kind === 'image')) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
+                // Earlier large batches could run out of probe time. Reuse
+                // the verified project copy, keeping its ID and every clip.
+                if (!completion && duplicate.kind === 'audio' && duplicate.durationMs === undefined &&
+                    duplicate.sha256 === sha256 && inspected.pcmDurationMs && !repaired.has(duplicate.id)) {
+                  const owned = await this.inspectionService.inspect(path.join(transaction.projectRoot, duplicate.relativePath),
+                    duplicate.mimeType).catch(() => undefined);
+                  if (owned?.pcmDurationMs === inspected.pcmDurationMs) {
+                    repaired.set(duplicate.id, { ...duplicate, durationMs: owned.pcmDurationMs });
+                  }
+                }
                 results.push({
                   sourceName,
                   status: 'duplicate',
@@ -532,8 +543,8 @@ export class AssetImportService {
 
               // Probe only owned, verified copies. Duration analysis must not turn an
               // otherwise valid import into a failure when the media tool is unavailable.
-              let durationMs: number | undefined;
-              if (copiedMedia.kind === 'audio' && this.audioProbe) {
+              let durationMs = copiedMedia.pcmDurationMs;
+              if (copiedMedia.kind === 'audio' && durationMs === undefined && this.audioProbe) {
                 audioProbeSignal ??= AbortSignal.timeout(IMPORT_AUDIO_PROBE_BUDGET_MS);
                 if (!audioProbeSignal.aborted) {
                   try {
@@ -574,7 +585,7 @@ export class AssetImportService {
             }
 
             assertActive();
-            if (pendingFiles.length === 0 && !completion) {
+            if (pendingFiles.length === 0 && !completion && !repaired.size) {
               return {
                 project: baseProject,
                 baseRevision: request.baseRevision,
@@ -595,7 +606,7 @@ export class AssetImportService {
             });
             const withAssets = ProjectSchema.parse({
               ...baseProject,
-              assets: [...baseProject.assets, ...importedAssets],
+              assets: [...baseProject.assets.map(asset => repaired.get(asset.id) ?? asset), ...importedAssets],
               updatedAt: this.now().toISOString(),
             });
             const nextProject = completion
@@ -610,6 +621,13 @@ export class AssetImportService {
                 expectedInstance !== undefined ? assertActive : undefined,
               );
               pendingFiles.length = 0;
+              for (const result of results) {
+                const asset = result.duplicateOfAssetId && repaired.get(result.duplicateOfAssetId);
+                if (asset) {
+                  result.asset = asset;
+                  result.message = `已复用“${asset.name}”并补回时长。`;
+                }
+              }
               return {
                 project: savedDocument.project,
                 baseRevision: request.baseRevision,

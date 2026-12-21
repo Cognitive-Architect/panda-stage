@@ -4,6 +4,7 @@ import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack'
 import { ParticleSprites } from './ParticleSprites';
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
+  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -47,6 +48,7 @@ import {
 import { SubtitleRenderer, SubtitleStack } from '../features/subtitles/SubtitleRenderer';
 import {
   createStageCompositeCacheSignature,
+  needsCompositeRaster,
   shouldReuseStageCompositeCache,
 } from './compositeCacheSignature';
 import {
@@ -1068,6 +1070,16 @@ export function StageRenderer({
     timeMs: displayModel?.timeMs ?? -1,
   });
 
+  // Only the delivery viewport is shared. Camera transforms belong to the world.
+  const outputSpace = directOutput ? {
+    x: directOutput.x,
+    y: directOutput.y,
+    scaleX: directOutput.scale,
+    scaleY: directOutput.scale,
+    clipWidth: displayModel!.width,
+    clipHeight: displayModel!.height,
+  } : {};
+  const SubtitleSpace = directOutput ? Group : Fragment;
   return (
     <div
       className="stage-renderer"
@@ -1143,14 +1155,7 @@ export function StageRenderer({
           <Group
             name="camera-world"
             listening={false}
-            {...(directOutput ? {
-              x: directOutput.x,
-              y: directOutput.y,
-              scaleX: directOutput.scale,
-              scaleY: directOutput.scale,
-              clipWidth: displayModel!.width,
-              clipHeight: displayModel!.height,
-            } : {})}
+            {...outputSpace}
           >
           {directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           {displayModel!.layers.map((layer) => {
@@ -1219,11 +1224,7 @@ export function StageRenderer({
                 y={render.y}
               >
                 <PersistentStageParts
-                  composite={
-                    layer.visual.kind === 'composite-character' ||
-                    layer.visual.kind === 'adaptive-parts-character' ||
-                    layer.visual.kind === 'composition'
-                  }
+                  composite={needsCompositeRaster(layer.visual.kind, render.opacity, directOutput)}
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
                   effectStack={layer.visual.adjustedEffects ?? layer.effectStack}
@@ -1246,9 +1247,11 @@ export function StageRenderer({
             );
           })}
           </Group>
-          {displayCaptions
-            ? <SubtitleStack captions={displayCaptions} />
-            : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
+          <SubtitleSpace {...outputSpace}>
+            {displayCaptions
+              ? <SubtitleStack captions={displayCaptions} />
+              : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
+          </SubtitleSpace>
           <Text
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"

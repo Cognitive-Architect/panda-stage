@@ -9,6 +9,7 @@ import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
+import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
@@ -29,7 +30,7 @@ import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'e
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
-  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
+  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
@@ -185,6 +186,31 @@ const projectLifecycleNames = new Set(['project.create', 'project.open', 'projec
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
 );
+const batchEnvelope = DesktopAutomationSocketRequestSchema.extend({
+  command: z.object({ name: z.enum(['batch', 'edit.submit']), operations: z.array(z.unknown()) }),
+});
+
+// Report the first failing instruction without echoing a path, a script or an ID.
+function batchProblem(value: unknown, issue: z.core.$ZodIssue | undefined, secret: Buffer): string | undefined {
+  if (!issue || issue.path[0] !== 'command' || issue.path[1] !== 'operations') return;
+  const request = batchEnvelope.safeParse(value);
+  if (!request.success || !timingSafeEqual(Buffer.from(request.data.credential, 'hex'), secret)) return;
+  const { operations } = request.data.command;
+  const step = issue.path[2];
+  if (step === undefined && issue.code === 'too_big') {
+    return `一次最多提交 ${issue.maximum} 步，这次有 ${operations.length} 步。请按可以独立撤销的修改分组提交。`;
+  }
+  if (typeof step !== 'number') return;
+  const prefix = `第 ${step + 1} 步`;
+  if (issue.path[3] === 'name') {
+    return DesktopRehearsalOperationSchema.safeParse(operations[step]).success
+      ? `${prefix}不支持批量提交，可用 rehearsal 试排后采纳。`
+      : `${prefix}的操作名不支持批量提交，请用 help 核对。`;
+  }
+  const field = issue.path.slice(3, 5).filter(key => typeof key === 'string' && /^[a-z][a-zA-Z]{0,34}$/.test(key)).join('.');
+  return `${prefix}${field ? ' 的 ' + field + ' ' : ''}参数有误，请用 help 核对。`;
+}
+
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
@@ -1278,7 +1304,8 @@ export async function startDesktopAutomation(options: {
       try { value = JSON.parse(line.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
       const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
       if (!parsed.success || line.subarray(end + 1).toString('utf8').trim()) {
-        const result = failure('INVALID_REQUEST', 'Unknown command or invalid parameters.');
+        const hint = !parsed.success ? batchProblem(value, parsed.error.issues[0], secret) : undefined;
+        const result = failure('INVALID_REQUEST', hint ?? 'Unknown command or invalid parameters.');
         const stream = DesktopAutomationStreamSchema.safeParse(value && typeof value === 'object' && 'stream' in value ? value.stream : undefined);
         socket.end(`${JSON.stringify(stream.success ? { id: stream.data.id, result } : result)}\n`);
         return;
@@ -1311,6 +1338,7 @@ export async function startDesktopAutomation(options: {
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
+        if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
@@ -1427,7 +1455,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'fla.inspect.parts' || command.name === 'fla.inspect.parts.status' || command.name === 'fla.inspect.parts.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
-        else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex));
+        else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex, command.pick));
         else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId));
         else reply(jobs.cancelParts(command.jobId, command.previewId));
         return;
@@ -2161,7 +2189,8 @@ export async function startDesktopAutomation(options: {
           root => jobs.cache(command.action, root, command.session.projectId));
         return;
       }
-      if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'observe.clip' || command.name === 'project.save-as') {
+      if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||
+        command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
@@ -2278,7 +2307,20 @@ export async function startDesktopAutomation(options: {
           return;
         }
         if (options.flaInspection.snapshotSession(command.jobId, command.previewId) !== command.inspectionSessionId) {
-          reply(failure('NOT_FOUND', 'The retained FLA snapshot preview expired. Discover and preview it again.'));
+          const expired = failure('NOT_FOUND', 'The retained FLA snapshot preview expired. Preview the selected frame again.');
+          if (!command.refreshExpired) { reply(expired); return; }
+          if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+          const inspections = options.flaInspection;
+          readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            if (socket.destroyed) return;
+            void inspections.refreshSnapshot(command).then(previewId => {
+              if (socket.destroyed) return;
+              if (!previewId) { reply(expired); return; }
+              dispatch(readyWindow, { ...command, previewId }, DESKTOP_AUTOMATION_TIMEOUT_MS, result =>
+                result.ok ? { ...result, data: { ...result.data, previewRefreshed: true } } : result);
+            }, () => { if (!socket.destroyed) reply(expired); });
+          });
           return;
         }
       }
@@ -2415,7 +2457,7 @@ export async function startDesktopAutomation(options: {
             return;
           }
           if (action.kind === 'list') {
-            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit).then(
+            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId).then(
               data => reply({ ok: true, data }), () => reply(failure('COMMAND_FAILED', 'The Project review list is unavailable.')),
             );
             return;
@@ -3054,6 +3096,14 @@ export async function startDesktopAutomation(options: {
               ? { edit: { ...edit, expectedAssetSha256: matchingSound.assetSha256 } } : {}),
           });
         }, error => reply(queueFailure(error)));
+        return;
+      }
+      // A retained symbol can need a full render batch before the editor
+      // commits its drawings. Keep the same connection for the save receipt.
+      if (command.name === 'fla.graphic.import') {
+        const budget = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
+        socket.setTimeout(budget + 1_000);
+        dispatch(readyWindow, command, budget);
         return;
       }
       dispatch(readyWindow, command);

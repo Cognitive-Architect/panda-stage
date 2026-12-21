@@ -1,4 +1,5 @@
 import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
+import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { validRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
@@ -1720,7 +1721,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!set.shotIds.includes(action.shotId) && !adjacentOriginal) {
           return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
         }
-        if (action.continuous?.editorialSequenceId) {
+        if (action.continuous?.editorialSequenceId || action.continuous?.projectTimeline) {
           const { editorialSequenceId, editorialReview, startFrame, endFrame } = action.continuous;
           const { audition, range } = rehearsalEditorialObservation(set.base, editorialSequenceId, startFrame, endFrame);
           if (editorialReview) {
@@ -2326,7 +2327,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
                 label: candidate.label, path: change.path }] };
             }) }, current, rebased.project, candidate.followingPaths);
-          if (new TextEncoder().encode(JSON.stringify(receipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
+          if (new TextEncoder().encode(serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
             throw new Error('Split the combined review into smaller selections before confirming.');
           }
           return receipt;

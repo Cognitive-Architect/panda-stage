@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, L
 import {
   assessFlaGraphicSubtreeCandidate,
   buildAdaptivePartsFromFlaGraphicSubtrees,
+  canCopyGraphicStructure,
   describeNativeGraphicNodeSource,
   doFlaGraphicSubtreeSelectionsOverlap,
   flaGraphicNodePathsEqual,
@@ -484,6 +485,7 @@ export function FlaGraphicStructureTree({
   const hasInvalidStaged = stagedAssessments.some((entry) => !entry.assessment.extractable);
   const canCreateAdaptiveCharacter = stagedSubtrees.length >= 2 && !hasInvalidStaged;
   const isNativeDefinition = isNativeFlaGraphicDefinition(target.animation);
+  const canCopyInstance = canCopyGraphicStructure(target.animation);
   const stagedHasRegionSelection = stagedSubtrees.some(
     (item) => item.regionRef !== undefined || item.regionVector !== undefined,
   );
@@ -562,7 +564,7 @@ export function FlaGraphicStructureTree({
     setExtractError(null);
     setNativeNotice(null);
     setNativePickerError(null);
-    if (!isNativeDefinition) return;
+    if (!canCopyInstance) return;
     let copied: { animationId: string; name: string };
     try {
       copied = layerStore.duplicateNativeGraphicDefinitionForInstance({
@@ -1038,7 +1040,7 @@ export function FlaGraphicStructureTree({
         {allRows.find(row => row.key === JSON.stringify(ancestor))?.label ?? '组'}</button></span>; })}
     </nav> : null}
     <div role="tree" aria-label="元件结构" className="fla-structure-tree" ref={treeRef}>{rows.map(row => renderRow(row, 0))}</div>
-    {isNativeDefinition ? (
+    {isNativeDefinition || (canCopyInstance && !isDefinitionEditing) ? (
       isDefinitionEditing ? (
         <div className="native-content-authoring" data-testid="native-content-authoring">
           <div className="native-content-authoring-head">
@@ -1098,11 +1100,11 @@ export function FlaGraphicStructureTree({
         </div>
       ) : (
         <div className="native-content-enter-shared" data-testid="native-content-instance-note">
-          <p className="fla-subtree-note">
+          {isNativeDefinition && <p className="fla-subtree-note">
             当前为实例编辑。结构修改会同步到所有共享实例，请先进入共享编辑。
-          </p>
+          </p>}
           <div className="fla-subtree-action-row">
-            <button
+            {isNativeDefinition && <button
               className="fla-subtree-stage-button"
               data-testid="native-enter-shared-edit"
               onClick={enterSharedDefinitionEditing}
@@ -1110,7 +1112,7 @@ export function FlaGraphicStructureTree({
             >
               <Link2 aria-hidden="true" size={14} />
               进入共享编辑
-            </button>
+            </button>}
             <button
               className="fla-subtree-stage-button"
               data-testid="native-definition-copy-for-instance"
@@ -1125,7 +1127,7 @@ export function FlaGraphicStructureTree({
               type="button"
             >
               <Copy aria-hidden="true" size={14} />
-              为此实例建立独立副本
+              {isNativeDefinition ? '为此实例建立独立副本' : '建立可编辑副本'}
             </button>
           </div>
           {confirmingCopy && <div className="fla-subtree-note" role="group" aria-label="确认建立独立副本">

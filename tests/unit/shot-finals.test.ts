@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { migrateProject, ShotService, type Project } from '../../src/domain';
 import { editShotApproval, approvedShotIds, shotApproval } from '../../src/domain/services/ShotFinalService';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { editReviewMarks } from '../../src/domain/services/ReviewMarkService';
 import { extractSharedSceneFromShot, updateSharedSceneMember } from '../../src/domain/services/SharedSceneService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -15,6 +16,19 @@ function open(project: Project = buildProject()) {
 }
 
 describe('approved shots', () => {
+  it('allows review ink on approved frames but still protects the approved performance', () => {
+    const { store, read } = open();
+    const draw = (p: Project) => editReviewMarks(p, IDS.shot, { action: 'add', timeMs: 125,
+      layerId: IDS.layerAsset, tool: 'arrow', points: [{ x: 50, y: 50 }, { x: 150, y: 170 }] });
+    store.editProject(draw);
+    expect(read().shots[0]!.reviewMarks).toHaveLength(1);
+    expect(shotApproval(read(), IDS.shot)).toMatchObject({ status: 'approved', changed: [] });
+    expect(() => store.editProject(p => ({ ...p, shots: draw(p).shots.map(s => ({ ...s,
+      layers: s.layers.map(l => l.id === IDS.layerAsset ? { ...l, x: 100 } : l) })) }))).toThrow(/解除定稿/);
+    expect(store.undo()).toBe(true);
+    expect(read().shots[0]!.reviewMarks).toBeUndefined();
+  });
+
   it('preserves a V64 approval when upgrading to the combined project format', () => {
     const { read } = open();
     const restored = migrateProject({ ...read(), schemaVersion: 64 });

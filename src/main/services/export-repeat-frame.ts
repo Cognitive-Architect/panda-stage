@@ -5,6 +5,7 @@ import { prepareShotCamera, resolveExportFrameAuthoringTime, resolveLayerCameraT
 import { evaluateFormalExportFrame } from '../../export-renderer/evaluateExportShotAtTime';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 import { buildStageRenderModel } from '../../shared/stage/render-model';
+import { supportsBitmapProjection } from '../../shared/stage/direct-export-viewport';
 import type { FrozenExportInput } from './ExportPreparationService';
 
 /** Use the formal bitmap draw instructions after resolving the camera,
@@ -24,6 +25,7 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
   const captionShot = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
   const cues = buildDialogueSubtitleCues(captionShot.dialogues);
   const cameraAt = prepareShotCamera(project, shot, candidate.cameraMode);
+  const projected = supportsBitmapProjection(project, shot);
   const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
   let last: { time: number; key: string } | undefined;
   return (time: number) => {
@@ -53,7 +55,7 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
       text, anchorY, style: style && { ...style, name: undefined, id: undefined },
     }));
     const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([
-      camera, layers, text, captions.length ? fontEnvironment : null,
+      projected, camera, layers, text, captions.length ? fontEnvironment : null,
     ])).digest('hex');
     last = { time, key };
     return key;

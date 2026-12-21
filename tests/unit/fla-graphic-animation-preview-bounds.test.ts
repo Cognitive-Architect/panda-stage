@@ -5,11 +5,49 @@ import { describe, expect, it, vi } from 'vitest';
 import * as previewGeometry from '../../src/renderer/features/assets/animationPreviewGeometry';
 import { AnimationPreview } from '../../src/renderer/features/assets/AnimationLibraryPanel';
 import * as flaRaster from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
+import { evaluateFlaGraphicVisual, isFlaGraphicDefinition } from '../../src/domain';
+import { GraphicPlaybackImages } from '../../src/renderer/features/assets/flaGraphicFramePreview';
+import { buildNativeBitmapOnlyProject } from '../helpers/nativeGraphicProject';
 import { containers, makeMultiFrameTextGraphic, registerRegressionCleanup, roots } from './fla-graphic-animation-preview-fixtures';
 
 registerRegressionCleanup();
 
 describe("FLA animation preview geometry and structured raster reuse", () => {
+  it('shares decoded parts across poses and reloads a changed original without crossing project roots', async () => {
+    const { project } = buildNativeBitmapOnlyProject();
+    const definition = project.animations[0]!;
+    if (!isFlaGraphicDefinition(definition)) throw new Error('Missing Graphic');
+    const visual = evaluateFlaGraphicVisual({ definition, mode: 'definition', frameOrdinal: 0 })!;
+    const assetId = visual.resourceAssetIds[0]!;
+    const sha256 = project.assets.find(asset => asset.id === assetId)!.sha256!;
+    const projectRoot = 'D:/walk.pandastage';
+    const readCanvasImage = vi.fn(async () => ({ ok: true, status: 'ready',
+      mimeType: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) }));
+    vi.stubGlobal('pandaStage', { assets: { readCanvasImage } });
+    vi.stubGlobal('Image', class {
+      onload?: () => void;
+      set src(value: string) { if (value) queueMicrotask(() => this.onload?.()); }
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:walk');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const rect = { x: 0, y: 0, width: 40, height: 30 };
+    const draw = vi.spyOn(flaRaster, 'renderFlaGraphicCanvas').mockImplementation(() => ({
+      canvas: document.createElement('canvas'), rect, visibleRect: rect,
+    }));
+    const player = new GraphicPlaybackImages();
+    await player.draw(visual, project, projectRoot);
+    await player.draw(visual, project, projectRoot);
+    expect(readCanvasImage).toHaveBeenCalledTimes(1);
+    expect(draw.mock.calls[0]![1].get(assetId)).toBeDefined();
+    expect(player.invalidate('D:/another', [{ projectRoot, assetId, sha256 }])).toBe(false);
+    expect(player.invalidate(projectRoot, [{ projectRoot, assetId, sha256 }])).toBe(true);
+    await player.draw(visual, project, projectRoot);
+    expect(readCanvasImage).toHaveBeenCalledTimes(2);
+    expect(draw.mock.calls[2]![1].get(assetId)).not.toBe(draw.mock.calls[0]![1].get(assetId));
+    player.dispose();
+    expect(revoke).toHaveBeenCalledTimes(2);
+  });
+
   it('R04: measures multi-frame staticText exceeding canvas and prevents clipping in unmeasured fallback', () => {
     const { project, animation } = makeMultiFrameTextGraphic();
     const fakeMeasurer = (text: string, run: { size: number }) => ({
@@ -56,13 +94,12 @@ describe("FLA animation preview geometry and structured raster reuse", () => {
       { x: -30, y: 10, width: 120, height: 40 },
       { x: 220, y: 80, width: 140, height: 40 },
     ];
-    const rasterCanvas = document.createElement('canvas');
-    vi.spyOn(rasterCanvas, 'toBlob').mockImplementation((callback) => {
-      callback(new Blob(['frame'], { type: 'image/png' }));
-    });
+    const canvases = frameRects.map(() => document.createElement('canvas'));
+    const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(callback =>
+      callback(new Blob(['frame'], { type: 'image/png' })));
     const raster = vi.spyOn(flaRaster, 'renderFlaGraphicCanvas').mockImplementation((visual) => {
       const rect = frameRects[visual.frameOrdinal]!;
-      return { canvas: rasterCanvas, rect, visibleRect: rect };
+      return { canvas: canvases[visual.frameOrdinal]!, rect, visibleRect: rect };
     });
     let urlIndex = 0;
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:frame-${++urlIndex}`);
@@ -95,10 +132,11 @@ describe("FLA animation preview geometry and structured raster reuse", () => {
       }));
     });
     const stage = container.querySelector<HTMLElement>('[data-testid="animation-preview-stage"]')!;
+    expect(encode).not.toHaveBeenCalled();
     const canvas = stage.querySelector<HTMLElement>('[data-testid="animation-preview-canvas"]')!;
     const readFrame = () => {
-      const image = canvas.querySelector('img')!;
-      return { frame: stage.dataset.frameIndex, src: image.src, left: image.style.left };
+      const image = canvas.querySelector('canvas')!;
+      return { frame: stage.dataset.frameIndex, surface: image, left: image.parentElement!.style.left };
     };
     const first = readFrame();
     const initialViewport = [canvas.style.width, canvas.style.height, canvas.style.aspectRatio];
@@ -117,12 +155,14 @@ describe("FLA animation preview geometry and structured raster reuse", () => {
     await seekTo('1');
     const second = readFrame();
     expect(second.frame).toBe('1');
-    expect(second.src).not.toBe(first.src);
+    expect(first.surface).toBe(canvases[0]);
+    expect(second.surface).toBe(canvases[1]);
     expect(Number.parseFloat(second.left)).toBeGreaterThan(Number.parseFloat(first.left));
     expect([canvas.style.width, canvas.style.height, canvas.style.aspectRatio]).toEqual(initialViewport);
 
     await seekTo('0');
     expect(readFrame()).toMatchObject({ frame: '0', left: first.left });
+    expect(encode).not.toHaveBeenCalled();
     expect(raster.mock.calls.map(([visual]) => visual.frameOrdinal)).toEqual([0, 1, 0]);
     expect(viewport).toHaveBeenCalledTimes(1);
   });

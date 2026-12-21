@@ -79,14 +79,18 @@ async function workspace() {
   const createRole = () => controller.start({ name: '移动角色', template: 'rig', color: 'jade', placeholder: true }, sync,
     request => commitGenesisActor(request, importer, projects, options.getSnapshot, options.getSavedProject, options.settleRecoveredSave),
     () => true);
-  return { directory, root, projects, editor, visual, completion, controller, shotId, capture, sync, plan, commit, createRole };
+  return { directory, root, projects, editor, autosave, visual, completion, controller, shotId, capture, sync, plan, commit, createRole };
 }
 
 it('creates real native and deliberately unfinished visuals with read-only preview, actual files, and one history entry', async () => {
-  const { root, projects, editor, visual, shotId, capture, plan, commit } = await workspace();
+  const { root, projects, editor, autosave, visual, shotId, capture, plan, commit } = await workspace();
   const input = capture().project;
   const preview = await plan({ kind: 'create', shotId, art: { style: 'solid', color: '#ee8800' }, placeholder: false });
   const candidate = preview.project.assets[0]!;
+  const lookup = vi.spyOn(autosave, 'getProjectSnapshot');
+  expect(visual.readCandidateImage({ projectRoot: root, assetId: randomUUID(), sha256: candidate.sha256! })).toBeUndefined();
+  expect(lookup).not.toHaveBeenCalled();
+  lookup.mockRestore();
   const decoded = visual.readCandidateImage({ projectRoot: root, assetId: candidate.id, sha256: candidate.sha256! });
   expect(decoded).toMatchObject({ ok: true, width: 480, height: 270 });
   expect(await readdir(path.join(root, 'assets'))).toEqual([]);

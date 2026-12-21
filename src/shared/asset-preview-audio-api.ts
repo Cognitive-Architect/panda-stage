@@ -27,7 +27,8 @@ export const AssetPreviewAudioReadRequestSchema = z
   })
   .strict();
 
-export const AssetDialogueSilenceRequestSchema = AssetPreviewAudioReadRequestSchema.omit({ expectedByteLength: true });
+export const AssetDialogueSilenceRequestSchema = AssetPreviewAudioReadRequestSchema.omit({ expectedByteLength: true })
+  .extend({ purpose: z.literal('onset').optional() });
 export type AssetDialogueSilenceRequest = z.infer<typeof AssetDialogueSilenceRequestSchema>;
 
 const AssetPreviewAudioReadyResponseSchema = z

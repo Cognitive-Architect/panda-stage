@@ -299,6 +299,23 @@ describe('FlaStaticSnapshotRenderSession', () => {
     session.close();
   });
 
+  it('keeps one complex character after reading the directory, releasing it when the folder closes', async () => {
+    const zip = await JSZip.loadAsync(await buildMinimalFla());
+    zip.file('bin/texture.dat', new Uint8Array(8 * 1024 * 1024));
+    const fla = await zip.generateAsync({ type: 'uint8array' });
+    const session = new FlaStaticSnapshotRenderSession({
+      rasterizer: resolvingRasterizer(), sourceLookup: sourceLookup(fla),
+    });
+    expect((await session.catalog(SESSION_ID)).ok).toBe(true);
+    const get = () => session.prepareDisplaySourceForPartPreview(SESSION_ID, {
+      shouldContinue: () => true, yieldToEventLoop: async () => {},
+    });
+    expect(await get()).toMatchObject({ ok: true, cacheHit: true });
+    session.cancel({ format: 'fla-static-snapshot-cancel', version: 1, sessionId: SESSION_ID });
+    expect(await get()).toMatchObject({ ok: true, cacheHit: false });
+    session.close();
+  });
+
   it('reuses the prepared source across authored frames until the inspection session is cancelled', async () => {
     const fla = await buildMinimalFla();
     const session = new FlaStaticSnapshotRenderSession({

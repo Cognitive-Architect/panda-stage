@@ -90,22 +90,34 @@ export class AssetPreviewAudioService {
   }
 
   async analyzeDialogueSilence(rawRequest: unknown): Promise<DialogueSilenceIntervals | null> {
-    const request = AssetDialogueSilenceRequestSchema.parse(rawRequest);
+    const { purpose, ...request } = AssetDialogueSilenceRequestSchema.parse(rawRequest);
     if (!this.audioTiming) return null;
     const snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
     const asset = snapshot?.project.assets.find(candidate => candidate.id === request.assetId);
     if (asset?.kind !== 'audio' || asset.sha256 !== request.sha256) return null;
     const key = JSON.stringify([request.projectRoot, request.assetId, request.sha256]);
-    const pending = this.silenceBySource.get(key);
-    if (pending) return pending;
-
-    const analysis = this.readDialogueSilence(request, asset.durationMs).catch(() => null);
-    this.silenceBySource.set(key, analysis);
-    if (this.silenceBySource.size > ASSET_PREVIEW_AUDIO_HASH_INDEX_MAX_ENTRIES) {
-      const oldest = this.silenceBySource.keys().next().value;
-      if (oldest !== undefined) this.silenceBySource.delete(oldest);
+    let pending = this.silenceBySource.get(key);
+    if (!pending) {
+      pending = this.readDialogueSilence(request, asset.durationMs).catch(() => null);
+      this.silenceBySource.set(key, pending);
+      if (this.silenceBySource.size > ASSET_PREVIEW_AUDIO_HASH_INDEX_MAX_ENTRIES) {
+        const oldest = this.silenceBySource.keys().next().value;
+        if (oldest !== undefined) this.silenceBySource.delete(oldest);
+      }
     }
-    return analysis;
+    const raw = await pending;
+    if (!raw) return null;
+    // Mouth animation bridges clicks and brief gaps. For a door hit, that
+    // click may be the entire cue. Never merge it into the adjacent silence.
+    const joined: DialogueSilenceIntervals = [];
+    for (const [start, end] of raw) {
+      const prior = joined.at(-1);
+      if (!purpose && prior && start - prior[1] <= MAX_BRIDGED_SOUND_MS) prior[1] = Math.max(prior[1], end);
+      else joined.push([start, end]);
+    }
+    const result = DialogueSilenceIntervalsSchema.safeParse(purpose ? joined :
+      joined.filter(([start, end]) => end - start >= MIN_DIALOGUE_PAUSE_MS));
+    return result.success ? result.data : null;
   }
 
   cancelMouthPoseAnalysis(requestId: string): void {
@@ -174,10 +186,9 @@ export class AssetPreviewAudioService {
         if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= end) return null;
         const prior = joined.at(-1);
         if (prior && start < prior[0]) return null;
-        if (prior && start - prior[1] <= MAX_BRIDGED_SOUND_MS) prior[1] = Math.max(prior[1], end);
-        else joined.push([start, end]);
+        joined.push([start, end]);
       }
-      return DialogueSilenceIntervalsSchema.parse(joined.filter(([start, end]) => end - start >= MIN_DIALOGUE_PAUSE_MS));
+      return joined;
     } finally {
       await unlink(file).catch(() => undefined);
       await rmdir(directory).catch(() => undefined);

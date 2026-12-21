@@ -27,8 +27,11 @@ export interface PngEncodeResult {
   workerEncodeMs: number;
 }
 
-const PNG_WIDTH = 1_920;
-const PNG_HEIGHT = 1_080;
+/** Keep the original single-HD-canvas memory budget for crops and portrait frames. */
+export function canEncodePngSnapshot(width: number, height: number): boolean {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 &&
+    width <= 8192 && height <= 8192 && width * height <= 1920 * 1080;
+}
 
 /** Creates one per-Worker encoder that reuses its fixed-size canvas and context. */
 export function createPngFrameEncoder(
@@ -43,8 +46,7 @@ export function createPngFrameEncoder(
     const startedAt = performance.now();
     try {
       if (
-        request.width !== PNG_WIDTH ||
-        request.height !== PNG_HEIGHT ||
+        !canEncodePngSnapshot(request.width, request.height) ||
         request.bitmap.width !== request.width ||
         request.bitmap.height !== request.height
       ) {

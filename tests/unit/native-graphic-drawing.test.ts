@@ -10,6 +10,7 @@ import { CharacterService } from '../../src/domain/services/CharacterService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { buildNativeBitmapOnlyProject, placeGraphicLayer } from '../helpers/nativeGraphicProject';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
@@ -51,6 +52,20 @@ it('draws a clean native eye and a pen arm on a blank Graphic, grouping and hold
   expect(changed.authoredFrameOrdinal).toBe(0);
   expect(definition(ProjectSchema.parse(JSON.parse(JSON.stringify(changed.project))), id).flaGraphicSharedShapeOverrides?.['0']?.[JSON.stringify(stablePath)]?.regions[0])
     .toMatchObject({ fill: { color: '#6633dd' }, strokes: [{ lineWidth: 4 }] });
+});
+
+it('renders a standalone native instance on a hold using its structured artwork without requiring a baked image', () => {
+  const { project, animationId } = buildNativeBitmapOnlyProject();
+  const extended = extendNativeGraphicExposure(project, { animationId, count: 3 });
+  const placed = placeGraphicLayer(extended.project, project.shots[0]!.id, animationId);
+  const shot = placed.project.shots[0]!;
+  const stage = buildStageRenderModel(placed.project, evaluateExportShotAtTime(placed.project, shot, 83),
+    Object.fromEntries(placed.project.assets.map(asset => [asset.id, 'blob:' + asset.id])));
+  const instance = stage.layers.find(layer => layer.id === placed.layerId)!;
+  expect(instance.visual?.flaGraphic?.structureFrame).toBeDefined();
+  expect(instance.sourceUrl).toBe('');
+  expect(instance.parts).toHaveLength(1);
+  expect(instance.resources?.map(row => row.asset.id)).toEqual(instance.visual?.flaGraphic?.resourceAssetIds);
 });
 
 it('assembles the same editable source as a live vector part and formal output follows undoable node changes', () => {

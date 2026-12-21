@@ -1,6 +1,7 @@
 appId: com.pandastage.desktop
 productName: Panda Stage
 asar: true
+afterPack: scripts/pack-volume-probe.cjs
 directories:
   output: release
 files:
@@ -8,6 +9,7 @@ files:
   - dist-electron/**/*
   - package.json
   - scripts/panda-stage-bootstrap.cjs
+  - scripts/windows-volume.cs
   - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*'
   - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
   - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*'

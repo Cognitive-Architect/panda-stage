@@ -48,7 +48,10 @@ Windows 接手时，从同一 PR 的确切提交构建并安装，选择本机 N
 
 For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <existing folder>` before the command. Inspect each returned `imagePath` and remove the generated subfolder when done. Unsupported formats retain Base64. Definition thumbnails do not prove stage rendering.
 
-- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans 和 deltaMs。核对实际帧吸附、共享音频 split/include 及 skipped，剔除跳过项再提交。
+- 用 `layer.copy.plan/apply` 预览并提交复制、阵列或平铺。复制属性键用 `timeline.keys.retime.plan/apply` 的 copy，指定 targetTimeMs，可选兼容的 targetLayerId。默认保护现有键，覆盖前核对 plan.replacedKeys。
+- 混合平移用 `timeline.shift.plan/apply`，指定 dialogueIds、eventIds、layerMotionSpans、audioClipIds 和 deltaMs。audioClipIds 只填要跟着动的独立音乐或音效，配音跟随对白。以 plan 的 deltaMs、audioMoves、共享音频 split/include 及 skipped 为准，剔除跳过项再提交。
+- 只挪转头时，layerMotionSpans 里填 `trackTarget: {kind:'character-node', layerId, nodeId:'face'}` 和选中的 keyTimesMs。要一起动的换表情点单列在 eventIds，身体走位留在原时间。
+- 在原脸位上加动作时，`character.face.keyframe` 的 upsert 指定 `space:'relative'`。位移 0、旋转 0、等比缩放 1 是原位，显式写入会定住起点。省略 space 则沿用五官在角色上的实际位置和尺寸。
 - 原子 batch 共用一次版本检查。素材、角色创建与定义、实例、骨骼、图层键按 help 的子集组合。创建角色用 as 命名，后续定义编辑或建骨用 characterId 的 {ref: 别名}。独立 sequence 用真实 ID，逐项核对结果。
 - `dialogue.schedule.plan/apply` 保留原编号，重名用 manualAudioAssetId 指定，静音用 null，确认延长镜头后再提交。查 dialogue-anchors 和 timeline-events 核对联动。共享样式用 subtitle.style.edit。
 - 查 assembly、vector-skins 后用 character.definition.edit 管理共享分件、绑定、蒙皮、talking 和 subtitle.preference。单实例用 character.part.instance.edit。asset.replacement.plan 区分 character-part、instance-part 和单独占用音轨的 dialogue-voice，嘴型集合图片按 mouth-pose 的 characterId 和 poseId 单独替换。具名角色皮肤也可用 asset.replacement.plan/apply：指定 characterId + skinId，按 kind 选择 skin-whole（整图）、skin-mouth（张嘴）、skin-part + partId、skin-expression + expressionId 或 skin-pose + poseId。直接复用计划返回的 target，不从扫描路径构造目标。它们是共享定义，不是单实例；整图保留取景框，等尺寸分件保留原映射，尺寸不同时若原映射已不匹配则使用全图裁切并提示检查对齐。
@@ -60,6 +63,10 @@ For visual reads listed in `capabilities.cliImageOutput`, put `--image-dir <exis
 - 运动预设先用 `motion-preset.plan` 核对目标图层的实际键、结束与还原时间，冲突时改选空闲时段，同修订调用 motion-preset.apply。
 - 用 layer-tracks 和 track-keys 取得镜头内分件、骨骼或节点的精确地址。`layer.keyframe` 的 easing 可传 trackTarget 编辑该属性的后续贝塞尔曲线或预设，省略时针对图层根。
 - 独立音乐和音效用 `audio.edit` 的 rename、reset-trim。audio.batch.plan/apply 支持分项 rename、move，检查 clampedCount 后再决定是否允许截限。
+- `audio.onset` 传当前 session、expectedRevision、shotId 和 clipId，读取裁剪后第一声在镜头里的 shotTimeMs。需要字幕跟着开口时，用 dialogue.edit 的 subtitle.window 改开始时间并保留原结束时间。嘈杂录音先回听，撞击声可用 audio.edit 微调。
+- 正式导出时看 `job.status` 的 drawing。用 `export.mode` 传当前 session、导出 jobId 和 mode，quiet、balanced、full 最多同时画 1、2、3 帧。切换后在原任务上继续，workers 给出实际路数。fps 和 remainingSeconds 只估画面，遇到复用跳跃时会暂停估算。
 - 查 assembly 后用 character.definition.edit 调整 default.transform、复合角色的 body.placement 和 head.set（null 解除），绑定头部后用 head.intensity。单换头图选 character-head，保留枢轴。
+- 正式保存后，`director.review` 传 `action: { kind: "list", savedShotId }` 按镜头查看本机的旧动作和表情。每条记录对应改动前后的差异，按 savedPerformance.savedAt 从新到旧排列。先用 reverse 和 preview 试取，遇到同一处的新修改先核对冲突。确认需要取回后再带 operationId 执行。普通 list 只看排练采纳记录。记录按本机工程位置隔离，另存副本不会带走。工作台入口在视图 → 排练 → 已存动作。
+- 作者圈画后，查询 `query` 的 `{ "kind": "review-marks", "shotId": "…" }`（可按 layerId、fromMs、toMs 和分页筛选）。每条批注有从 0 开始的 frame、timeMs、文字和画面坐标 points，camera 为真表示相机视角。target.position 是圈画当时的舞台坐标，current 是对象在该时刻的最新位置。按照批注意图保留作者手调的关键帧，只在前后试排衔接。missing 或 outside-shot 时先重新定位，不按同名图层猜测。批注不进入成片。
 - 跨镜头图层换源用 `c02.batch.plan` 预览 replace-layer-source，图片、视频、动画（含 Graphic）按同类目标替换。核对依赖、源范围、覆盖变化和 skipped，再用 c02.batch 提交。也支持批量变换、属性和 SHOT/SOURCE 键值。
 - **自动骨骼绑定与通用动作（Project AutoRig V1–V5）**：支持 PNG/JPG 及安全转换的 WebP/SVG 素材，随安装版内置本地 CPU ONNX 姿态模型（MoveNet SinglePose Lightning v4，Apache-2.0，自动回退 `silhouette-cv`）。使用 `character.autorig.prepare`（含 `asyncJob` 后台任务）/ `inspect` / `edit`（含多人物切换、子骨重算、`job-cancel`/`job-retry`、单部件重生成与恢复）/ `apply`（幂等 `operationId`、原子拆件、`supplement`/`rebind`、`part-replace` 单件换源）、`character.skin.mesh.generate` 与 `motion.universal.list` / `capture` / `retarget.plan` / `retarget.apply`（含精准范围关键帧化、支撑相落脚稳定、镜像映射、Part+Bone NLA 混合）/ `batch` / `delete`（全部随安装版 `panda-live.cmd` 与本地 CPU 运行，无需 Python/CUDA/外部 API），配合 `observe.frames` 真实视觉观察与五格式导出完成创作闭环。

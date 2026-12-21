@@ -7,7 +7,16 @@ import type {
   VisualLocalRect,
 } from '../../domain';
 import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects';
-import type { StageRenderPart, StageRenderResource } from '../../shared/stage/render-model';
+import type { StageRenderLayer, StageRenderPart, StageRenderResource } from '../../shared/stage/render-model';
+import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
+
+/** On the bitmap-only export path, opaque owners can project the original parts
+ * once. A translucent owner must still apply its opacity after combining parts. */
+export function needsCompositeRaster(kind: NonNullable<StageRenderLayer['visual']>['kind'],
+  opacity: number, output?: DirectExportViewport) {
+  return kind === 'adaptive-parts-character' || kind === 'composition' ||
+    (kind === 'composite-character' && (opacity !== 1 || !output?.fill));
+}
 
 export interface StageCompositeCacheSignatureInput {
   historical?: unknown;

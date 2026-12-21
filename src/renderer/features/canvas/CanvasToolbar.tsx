@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, type KeyboardEventHandler, type ReactNode } from 'react';
-import { ArrowLeft, Link2, LockKeyhole, LogIn, Maximize2, ScanLine } from 'lucide-react';
+import { ArrowLeft, Link2, LockKeyhole, LogIn, Maximize2, MessageSquareText, ScanLine } from 'lucide-react';
 import type {
   CanvasViewportMode,
   Point,
@@ -15,6 +15,7 @@ export interface CanvasToolbarProps {
   transform: ViewportTransform;
   showStatus?: boolean;
   cameraControl?: ReactNode;
+  review?: { open: boolean; count: number; toggle: () => void };
   parentControl?: ReactNode;
   flaGraphicEditAvailable?: boolean;
   flaGraphicSharedEditAvailable?: boolean;
@@ -42,6 +43,7 @@ export function CanvasToolbar({
   transform,
   showStatus = true,
   cameraControl,
+  review,
   parentControl,
   flaGraphicEditAvailable = false,
   flaGraphicSharedEditAvailable = true,
@@ -119,6 +121,10 @@ export function CanvasToolbar({
             aria-pressed={mode === 'actual' && !navigationCustomized} data-testid="canvas-mode-actual"
             icon={<DecorativeIcon icon={ScanLine} size={15} />} onClick={() => onViewModeChange('actual')} />
           <output data-testid="canvas-mode-feedback" aria-label="画布显示倍率">{(transform.scale * 100).toFixed(1)}%</output>
+          {review && <IconButton variant="secondary" aria-label="导演批注" data-testid="review-toggle"
+            title={review.count ? `导演批注（${review.count}）` : '导演批注'}
+            aria-pressed={review.open} data-has-marks={review.count > 0}
+            icon={<DecorativeIcon icon={MessageSquareText} size={15} />} onClick={review.toggle} />}
         </div>
       ) : null}
       {showStatus ? (

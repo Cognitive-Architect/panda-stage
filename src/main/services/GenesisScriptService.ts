@@ -237,14 +237,16 @@ export class GenesisScriptService {
   }
 
   readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
-    const active = this.options.getSnapshot(request.projectRoot);
-    if (!active) return;
     for (const prepared of this.plans.values()) {
       const source = prepared.request;
-      if (source.projectRoot !== request.projectRoot || source.project.id !== active.project.id ||
-        source.openInstanceId !== active.openInstanceId || source.baseRevision !== active.revision) continue;
+      if (source.projectRoot !== request.projectRoot) continue;
       const found = prepared.arts.get(request.assetId);
       if (!found || found.asset.sha256 !== request.sha256) continue;
+      // Ordinary canvas parts are not provisional artwork. Only a matching
+      // candidate needs a snapshot to check the current session and revision.
+      const active = this.options.getSnapshot(request.projectRoot);
+      if (!active || source.project.id !== active.project.id ||
+        source.openInstanceId !== active.openInstanceId || source.baseRevision !== active.revision) continue;
       return { ok: true, status: 'ready', assetId: found.asset.id, mimeType: 'image/png',
         width: found.asset.width, height: found.asset.height,
         byteLength: found.bytes.byteLength, bytes: new Uint8Array(found.bytes) };

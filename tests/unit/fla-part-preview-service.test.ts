@@ -86,7 +86,7 @@ function makePng(width: number, height: number, paint: number): Uint8Array {
       scanlines[offset] = paint;
       scanlines[offset + 1] = (paint * 3) % 256;
       scanlines[offset + 2] = (paint * 7) % 256;
-      scanlines[offset + 3] = 255;
+      scanlines[offset + 3] = paint ? 255 : 0;
     }
   }
   return new Uint8Array(Buffer.concat([
@@ -201,7 +201,7 @@ async function buildTwoInstanceNestedGraphicFla(
   return zip.generateAsync({ type: 'uint8array' });
 }
 
-async function buildOneFrameGroupedGraphicFla(): Promise<Uint8Array> {
+async function buildOneFrameGroupedGraphicFla(wrapped = false): Promise<Uint8Array> {
   const scene = `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument width="32" height="24" xmlns="http://ns.adobe.com/xfl/2008/">
   <timelines><DOMTimeline name="Scene"><layers><DOMLayer name="Parts"><frames>
@@ -237,7 +237,11 @@ async function buildOneFrameGroupedGraphicFla(): Promise<Uint8Array> {
 </DOMSymbolItem>`;
   const zip = new JSZip();
   zip.file('DOMDocument.xml', scene);
-  zip.file('LIBRARY/MyGraphic.xml', graphic);
+  const under = graphic.match(/<DOMShape>[^]*?<\/DOMShape>/u)?.[0] ?? '';
+  zip.file('LIBRARY/MyGraphic.xml', wrapped
+    ? graphic.replace('<elements>', '<elements><DOMGroup><members>')
+      .replace('</elements>', under.replace('222222', '119933') + '</members></DOMGroup></elements>')
+    : graphic);
   return zip.generateAsync({ type: 'uint8array' });
 }
 
@@ -447,6 +451,37 @@ function cancelRequest(
 }
 
 describe('F1-02 Main part preview service', () => {
+  it('lifts the picked member of a wrapped pose and keeps both sibling stacks in painter order', async () => {
+    const data = await fixture(true, 'parts', false, undefined, 'MyGraphic', undefined, false,
+      await buildOneFrameGroupedGraphicFla(true));
+    const { previewService, rasterizer, calls } = rasterizerFor(data);
+    const target = { renderTargetId: data.graphicTargetId!, selectedFrameIndex: 0 };
+    expect(await previewService.preview({ ...request(), target })).toMatchObject({
+      ok: true, capability: 'WHOLE_IMAGE_ONLY', canPickPart: true,
+    });
+    const draw = rasterizer.rasterize.bind(rasterizer);
+    rasterizer.rasterize = async input => {
+      if (input.width !== 1 || input.height !== 1) return draw(input);
+      // The chosen pixel lies on the arm behind a transparent area of the top layer.
+      return { pngBytes: makePng(1, 1, input.svg.includes('fill="#f03a55"') ? 1 : 0),
+        width: 1, height: 1, pixelCount: 1 };
+    };
+    const result = await previewService.preview({ ...request(2), target, pick: { x: 2, y: 2 } });
+    expect(result).toMatchObject({ ok: true, capability: 'EDITABLE_PARTS_READY' });
+    if (!result.ok || result.capability !== 'EDITABLE_PARTS_READY') throw Error('Expected editable stacks');
+    expect(result.partPreviews.map(part => part.drawOrder)).toEqual([0, 1, 2]);
+    expect(new Set(result.partPreviews.map(part => part.occurrenceId)).size).toBe(3);
+    const [below, arm, above] = calls.slice(-4);
+    expect(below?.svg).toContain('fill="#222222"');
+    expect(arm?.svg).toContain('fill="#f03a55"');
+    expect(arm?.svg).toContain('fill="#2555aa"');
+    expect(arm?.svg).not.toContain('fill="#119933"');
+    expect(above?.svg).toContain('fill="#119933"');
+    expect(above?.svg).not.toContain('fill="#f03a55"');
+    expect(await previewService.preview({ ...request(3), target, pick: { x: 500, y: 0 } }))
+      .toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canPickPart: true });
+    previewService.close();
+  });
   it('keeps a source-addressed plan in Main and reassembles from emitted PNG bytes', async () => {
     const data = await fixture();
     const { calls, outputs, previewService } = rasterizerFor(data);
@@ -562,6 +597,42 @@ describe('F1-02 Main part preview service', () => {
       previewService.close();
     },
   );
+
+  it('retains editable nested poses throughout an ordinary looping walk with one held parent frame', async () => {
+    const archive = await JSZip.loadAsync(await buildTwoInstanceNestedGraphicFla());
+    const inner = await archive.file('LIBRARY/MyGraphic.xml')!.async('string');
+    // The last foot pose uses the same art as the first one. It must
+    // still be separately addressable without another copy of the SVG.
+    archive.file('LIBRARY/Foot.xml', inner.replaceAll('MyGraphic', 'Foot').replace('#120008', '#120000'));
+    archive.file('LIBRARY/MyGraphic.xml', inner.replace(/<frames>[\s\S]*?<\/frames>/u,
+      '<frames><DOMFrame index="0" duration="9"><elements>' +
+      '<DOMSymbolInstance libraryItemName="Foot" symbolType="graphic" loop="loop" firstFrame="0"/>' +
+      '</elements></DOMFrame></frames>'));
+    const bytes = await archive.generateAsync({ type: 'uint8array' });
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false, bytes);
+    const { previewService } = rasterizerFor(data);
+    try {
+      const response = await previewService.preview({ ...request(1), purpose: 'graphic-instance',
+        target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } });
+      if (!response.ok || response.capability !== 'GRAPHIC_INSTANCES_READY') throw new Error('Expected walk');
+      const built = await previewService.buildGraphicDefinitionFrameBatch({
+        sessionId: SESSION_ID, planId: response.planId, generation: 1, poseIdentity: response.poseIdentity,
+        unitId: response.partPreviews[0]!.unitId,
+      });
+      if (!built.ok) throw new Error(built.message);
+      expect(built.batch.frames).toHaveLength(9);
+      const structure = built.batch.structure!;
+      expect(structure.frames).toHaveLength(9);
+      const poses = structure.frames.map(frame => {
+        const node = frame.layers[0]!.nodes[0]!;
+        if (node.type !== 'symbol' || !node.nestedDefinitionId) throw new Error('Missing editable foot');
+        expect(structure.symbolDefinitions?.[node.nestedDefinitionId]?.children).toHaveLength(1);
+        return node.nestedDefinitionId;
+      });
+      expect(new Set(poses).size).toBe(9);
+      expect(new Set(built.batch.fallbacks?.map(item => item.sha256)).size).toBe(8);
+    } finally { previewService.close(); }
+  });
 
   it('uses each explicit nested Graphic firstFrame in native, isolated, and PartPlan output', async () => {
     const sourceBytes = await buildTwoInstanceNestedGraphicFla();
@@ -1002,7 +1073,7 @@ describe('F1-02 Main part preview service', () => {
         const built = await previewService.buildGraphicDefinitionFrameBatch(plan);
         if (!built.ok) throw new Error(built.message);
         expect(built.batch.unit.occurrenceId).toBe(unit.occurrenceId);
-        expect(built.batch.structure?.frames).toHaveLength(1);
+        expect(built.batch.structure?.frames).toHaveLength(scenario === 'missing-loop' ? 2 : 1);
         expect(built.batch.frames).toHaveLength(scenario === 'missing-loop' ? 2 : 1);
         for (const { svg } of built.batch.frames) {
           expect(svg).toContain('#f03a55');

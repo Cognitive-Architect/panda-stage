@@ -20,6 +20,7 @@ import {
 import {
   characterFaceAndMouthPartIds,
   createCharacterPartAnimationClip,
+  recalibrateCharacterPartAnimationPivot,
 } from '../character-part-animation';
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import {
@@ -28,6 +29,7 @@ import {
   type AnimationInterpolation,
   type AnimationProperty,
   type CharacterPartTargetRef,
+  type TargetLocalPivot,
 } from '../models/animationCore';
 import type { Project } from '../models/project';
 import { CharacterService } from './CharacterService';
@@ -309,6 +311,18 @@ function instanceActionEditFor(
 
 /** Thin Property Track facade, adapted from #979 set-key semantics. */
 export class CharacterMotionService {
+  recalibratePivot(project: Project, input: Pick<CharacterMotionInput, 'shotId' | 'layerId' | 'partId'>,
+    pivot: TargetLocalPivot): Project {
+    const { shot, layer, character } = context(project, { ...input, timeMs: 0, autoKey: true });
+    if (layer.locked) throw new Error('角色图层已锁定。');
+    if (characterBoneProtectedPartIds(character).has(input.partId)) throw new Error('此部件由角色表情、口型或随头控制。');
+    const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
+    const basis = clip.adaptiveBasis.parts.find(b => b.target.partId === input.partId);
+    if (!basis?.visible) throw new Error('无法编辑此动画部件。');
+    if (basis.pivot.x === pivot.x && basis.pivot.y === pivot.y) return project;
+    return replaceLayerAnimation(project, shot.id, layer.id, recalibrateCharacterPartAnimationPivot(clip, basis.target, pivot));
+  }
+
   apply(project: Project, input: CharacterMotionInput, changes: Partial<TransformAnimationMotionValues>): Project {
     const { shot, layer, character } = context(project, input);
     if (layer.locked) throw new Error('角色图层已锁定。');

@@ -11,9 +11,21 @@ import { defaultLayerVisualEffects } from '../../src/domain/models/layerVisualEf
 import type { StageRenderPart } from '../../src/shared/stage/render-model';
 import {
   createStageCompositeCacheSignature,
+  needsCompositeRaster,
   shouldReuseStageCompositeCache,
   type StageCompositeCacheSignatureInput,
 } from '../../src/renderer/stage/compositeCacheSignature';
+
+it('projects opaque body and face directly only on an opaque bitmap delivery surface', () => {
+  const output = { width: 1280, height: 720, scale: 2 / 3, x: 0, y: 0, fill: 'black' };
+  expect(needsCompositeRaster('composite-character', 1, output)).toBe(false);
+  expect(needsCompositeRaster('composite-character', 0.9, output)).toBe(true);
+  expect(needsCompositeRaster('composite-character', 1)).toBe(true);
+  expect(needsCompositeRaster('composite-character', 1, { ...output, fill: null })).toBe(true);
+  expect(needsCompositeRaster('adaptive-parts-character', 1, output)).toBe(true);
+  expect(needsCompositeRaster('composition', 1, output)).toBe(true);
+  expect(needsCompositeRaster('ordinary-image', 1, output)).toBe(false);
+});
 
 function part(
   id: string,

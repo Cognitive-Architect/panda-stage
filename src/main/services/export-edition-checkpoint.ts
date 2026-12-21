@@ -20,13 +20,13 @@ export function soundtrackKey(plan: ExportAudioMixPlan,
     clips.push([source, clip.startMs, clip.endMs, clip.sourceOffsetMs, clip.volume, clip.role, clip.playbackRate, clip.reverse, clip.sourceEndMs, clip.gainEnvelope]);
   }
   if (!clips.length) return;
-  return digest(['mp4-mix-1', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
+  return digest(['mp4-mix-2', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
 }
 
 /** One private, expiring copy. Never open the user's previous delivery or
  * use its filename/overwrite permission. All restores still verify bytes. */
 export async function openEditionCheckpoint(cacheRoot: string, pictureKey: string, mixKey: string, owner: string,
-  writable: boolean) {
+  writable: boolean, writeLimit?: number) {
   const directory = path.join(cacheRoot, 'edition');
   const existing = async (folder: string) => {
     const stat = await lstat(folder).catch(() => undefined);
@@ -43,6 +43,7 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   // after successful delivery the complete edition replaces it.
   const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   return {
+    get verifiedDigest() { return entry.verifiedDigest; },
     restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
     async restoreSoundtrack(file: string, signal: AbortSignal) {
       if (await soundtrackEntry.restore(file, signal, true)) return true;
@@ -51,10 +52,10 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
       return new EncodedExportCheckpoint(directory, prior.key).restore(file, signal);
     },
     async retainSoundtrack(file: string, signal: AbortSignal) {
-      return writable && await soundtrackEntry.retain(file, signal, true);
+      return writable && await soundtrackEntry.retain(file, signal, true, writeLimit);
     },
     async retain(file: string, signal: AbortSignal) {
-      if (writable) await entry.retain(file, signal, true);
+      if (writable) await entry.retain(file, signal, true, writeLimit);
     },
   };
 }

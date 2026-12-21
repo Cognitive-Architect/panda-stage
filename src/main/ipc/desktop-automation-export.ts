@@ -41,7 +41,7 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
-    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache'>>,
+    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache' | 'setDrawingMode'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
@@ -74,6 +74,7 @@ export function createDesktopExportJobs(
       ...(job.nativeCopy && { copy: job.nativeCopy }),
       ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
       ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
+      ...(native?.drawing && { drawing: native.drawing }),
       ...(native && { completedFrames: native.completedFrames, totalFrames: native.totalFrames,
         durationMs: native.durationMs, error: native.error, originalError: native.originalError, cleanupError: native.cleanupError,
         diagnostics: native.diagnostics, deliveryWarnings: native.deliveryWarnings, recoveryPath: native.recoveryPath,
@@ -228,9 +229,13 @@ export function createDesktopExportJobs(
     },
     request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
-      if (command.name === 'export.start') {
+      if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.projectId !== command.session.projectId ||
           existing.instanceId !== command.session.instanceId) return missing();
+        if (command.name === 'export.mode') {
+          const accepted = !!existing.nativeJobId && !!exporter.setDrawingMode?.(existing.nativeJobId, command.mode);
+          return ok({ ...describe(existing), accepted });
+        }
         const receipt = describe(existing);
         if (!receipt.snapshotAvailable || (existing.phase !== 'prepared' && !(command.retry && receipt.status === 'failed'))) {
           return ok(receipt); // A repeated request never queues another export.

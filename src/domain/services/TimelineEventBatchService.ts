@@ -1,5 +1,6 @@
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
-import { applyTargetKeyMoves, planTargetKeySpanDuration } from '../animation-track-ops';
+import { applyTargetKeyMoves, compositeKeyTimesForTarget, planTargetKeysRetime, planTargetKeySpanDuration } from '../animation-track-ops';
+import { animationTargetIdentity, type AnimationTargetRef } from '../models/animationCore';
 import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
   ProjectSchema,
@@ -31,6 +32,8 @@ import {
 } from './DialogueService';
 import { LayerMotionService, layerCompositeKeyTimes } from './LayerMotionService';
 import { ShotService } from './ShotService';
+import { audioClipShiftBounds, shiftAudioClips } from '../audio-contract';
+import { CHARACTER_RETIME_POLICY } from './CharacterMotionService';
 
 /**
  * Official independently editable TimelineEvent interval types supported by
@@ -60,9 +63,8 @@ import { ShotService } from './ShotService';
  *   `playbackStartMs + deltaMs >= 0`). Unify-duration pins `startMs` and
  *   `playbackStartMs` and sets `endMs = startMs + durationMs`.
  *
- * Instantaneous switch events (`expression`, `flip`, `visibility`, `mouth-cue`,
- * `graphic-frame`) and dialogue-bound `mouth-pose` events are reported locally
- * in `skipped` without blocking valid selected items.
+ * Instantaneous switches such as expression and flip can shift but have
+ * no duration. Unsupported selections are reported locally in `skipped`.
  *
  * Real keyframe-based motion spans (`layerMotionSpans`) are edited through
  * `LayerMotionService.retimeKeys` (shift) and
@@ -210,6 +212,8 @@ export type BatchTimelineEdit =
 export interface BatchLayerMotionSpanRef {
   readonly id: string;
   readonly layerId: string;
+  /** Shift the composite keys of one target. Defaults to the whole layer's root. */
+  readonly trackTarget?: AnimationTargetRef;
   readonly startMs: number;
   readonly endMs: number;
   /** Explicit selected key times; when omitted, all layer keys inside the range participate. */
@@ -249,6 +253,7 @@ export interface BatchLayerMotionSpanEntry {
   readonly kind: 'layer-motion-span';
   readonly spanId: string;
   readonly layerId: string;
+  readonly trackTarget?: AnimationTargetRef;
   readonly layerName: string;
   readonly startMs: number;
   readonly endMs: number;
@@ -310,6 +315,8 @@ export interface BatchTimelineEditPlan {
 export interface CrossTypeBatchShiftInput {
   readonly shotId: string;
   readonly dialogueIds?: readonly string[];
+  /** Standalone music and effects. Voice travels with its dialogue. */
+  readonly audioClipIds?: readonly string[];
   readonly eventIds?: readonly string[];
   readonly layerMotionSpans?: readonly BatchLayerMotionSpanRef[];
   readonly deltaMs: number;
@@ -332,6 +339,14 @@ export interface CrossTypeBatchShiftPlan {
   };
   readonly dialoguePlan: DialogueBatchMovePlan | null;
   readonly actionPlan: BatchTimelineEditPlan | null;
+  readonly audioMoves?: readonly {
+    readonly clipId: string;
+    readonly role: 'bgm' | 'sfx';
+    readonly fromStartMs: number;
+    readonly fromEndMs: number;
+    readonly toStartMs: number;
+    readonly toEndMs: number;
+  }[];
   readonly skipped: readonly BatchTimelineSkippedEntry[];
   readonly earliestStartMs: number;
   readonly latestEndMs: number;
@@ -809,7 +824,10 @@ export class TimelineEventBatchService {
         });
         continue;
       }
-      const allKeyTimes = layerCompositeKeyTimes(layer);
+      const target = span.trackTarget;
+      const allKeyTimes = target && target.kind !== 'layer'
+        ? compositeKeyTimesForTarget(layer.shotMotion?.tracks ?? [], target)
+        : layerCompositeKeyTimes(layer);
       const requestedKeyTimes = span.keyTimesMs
         ? [...new Set(span.keyTimesMs)].sort((left, right) => left - right)
         : allKeyTimes.filter(
@@ -820,6 +838,7 @@ export class TimelineEventBatchService {
       );
       const minimumKeyCount = edit.action === 'shift' ? 1 : 2;
       if (
+        (target && (target.layerId !== layer.id || (target.kind !== 'layer' && edit.action !== 'shift'))) ||
         span.endMs < span.startMs ||
         keyTimesMs.length !== requestedKeyTimes.length ||
         keyTimesMs.length < minimumKeyCount
@@ -982,17 +1001,16 @@ export class TimelineEventBatchService {
           const deltaFrames =
             resolvedDeltaFrames ?? deltaMsToFrames(effectiveEdit.deltaMs);
           try {
-            const retimePlan = this.layerMotionService.planKeysRetime(project, {
-              shotId: shot.id,
-              layerId: layer.id,
-              fromTimesMs: keyTimesMs,
-              deltaFrames,
-            });
+            const retime = { fromTimesMs: keyTimesMs, deltaFrames };
+            const retimePlan = span.trackTarget && span.trackTarget.kind !== 'layer'
+              ? planTargetKeysRetime(layer.shotMotion!.tracks, span.trackTarget, shot.durationMs, retime, CHARACTER_RETIME_POLICY)
+              : this.layerMotionService.planKeysRetime(project, { shotId: shot.id, layerId: layer.id, ...retime });
             const nextTimes = retimePlan.moves.map((move) => move.toTimeMs);
             return {
               kind: 'layer-motion-span',
               spanId: span.id,
               layerId: layer.id,
+              ...(span.trackTarget && { trackTarget: span.trackTarget }),
               layerName: layer.name,
               startMs: keyTimesMs[0]!,
               endMs: keyTimesMs[keyTimesMs.length - 1]!,
@@ -1101,7 +1119,7 @@ export class TimelineEventBatchService {
       if (span.nextStartMs === span.startMs && span.nextEndMs === span.endMs) continue;
       const layer = layers.get(span.layerId)!;
       const motion = layer.shotMotion!;
-      const target = { kind: 'layer' as const, layerId: layer.id };
+      const target = span.trackTarget ?? { kind: 'layer' as const, layerId: layer.id };
       // A prior duration edit on this Layer can change the keys next to this
       // span. Re-plan only in that case, using the accumulated candidate.
       const moves = plan.edit.action === 'unify-duration' && changedLayers.has(layer.id)
@@ -1143,18 +1161,20 @@ export class TimelineEventBatchService {
     input: CrossTypeBatchShiftInput,
   ): CrossTypeBatchShiftPlan {
     const dialogueIds = [...new Set(input.dialogueIds ?? [])];
+    const audioClipIds = [...new Set(input.audioClipIds ?? [])];
     const eventIds = [...new Set(input.eventIds ?? [])];
     let layerMotionSpans = input.layerMotionSpans ?? [];
     const boundaryMode: BatchBoundaryMode = input.boundaryMode ?? 'reject';
 
     if (
       dialogueIds.length === 0 &&
+      audioClipIds.length === 0 &&
       eventIds.length === 0 &&
       layerMotionSpans.length === 0
     ) {
       throw new TimelineEventBatchError(
         'TIMELINE_EVENT_BATCH_TOO_SMALL',
-        '请至少选择一条对白或动作区间再进行整体平移。',
+        '请至少选择一条对白、动作或声音再进行整体平移。',
       );
     }
 
@@ -1180,7 +1200,19 @@ export class TimelineEventBatchService {
     let actionProbe: BatchTimelineEditPlan | null = null;
     const attachmentTimesMs: number[] = [];
     let skippedOnlyActionError: BatchTimelineSkippedEntry[] = [];
-    const shotDurationMs = this.shot(project, input.shotId).durationMs;
+    const sourceShot = this.shot(project, input.shotId);
+    const shotDurationMs = sourceShot.durationMs;
+    const audio = audioClipIds.map(clipId => {
+      const clip = sourceShot.audioClips.find(item => item.id === clipId);
+      if (!clip) throw new TimelineEventBatchError('TIMELINE_EVENT_NOT_FOUND', '找不到选中的声音。');
+      if (clip.role === 'dialogue' || sourceShot.dialogues.some(line => line.audioClipId === clipId)) {
+        throw new TimelineEventBatchError('TIMELINE_EVENT_UNSUPPORTED', '配音跟随对白，请选择对应的对白。');
+      }
+      const bounds = audioClipShiftBounds(clip, shotDurationMs);
+      minDeltaMs = Math.max(minDeltaMs, bounds.minDeltaMs);
+      maxDeltaMs = Math.min(maxDeltaMs, bounds.maxDeltaMs);
+      return { clipId, role: clip.role, fromStartMs: clip.startMs, fromEndMs: clip.endMs };
+    });
     if (eventIds.length > 0 || layerMotionSpans.length > 0) {
       try {
         actionProbe = this.plan(project, {
@@ -1205,12 +1237,11 @@ export class TimelineEventBatchService {
         }
       } catch (error) {
         if (
-          dialogueIds.length > 0 &&
+          (dialogueIds.length > 0 || audio.length > 0) &&
           error instanceof TimelineEventBatchError &&
           error.code === 'TIMELINE_EVENT_UNSUPPORTED'
         ) {
-          // Only unsupported actions were selected alongside valid dialogues:
-          // record them as skipped and still allow the dialogues to shift.
+          // Report unsupported actions alongside valid dialogue or audio.
           skippedOnlyActionError = this.collectUnsupportedAsSkipped(
             project,
             input.shotId,
@@ -1233,7 +1264,8 @@ export class TimelineEventBatchService {
         const target = anchor.target;
         if (target.kind !== 'motion' || !movingDialogues.has(anchor.dialogueId)) continue;
         const selectedTimes = new Set(actionProbe.motionSpanEntries
-          .filter(entry => entry.layerId === target.layerId).flatMap(entry => entry.keyTimesMs));
+          .filter(entry => entry.layerId === target.layerId && (!entry.trackTarget || entry.trackTarget.kind === 'layer'))
+          .flatMap(entry => entry.keyTimesMs));
         const times = [...new Set(dialogueAnchorTargetTimes(shot, anchor))];
         if (!times.some(time => selectedTimes.has(time)) || times.every(time => selectedTimes.has(time))) continue;
         const layer = shot.layers.find(item => item.id === target.layerId);
@@ -1285,6 +1317,12 @@ export class TimelineEventBatchService {
       clamped = effectiveDeltaMs !== input.deltaMs;
     }
 
+    if (audio.length && (effectiveDeltaMs < minDeltaMs || effectiveDeltaMs > maxDeltaMs)) {
+      throw new TimelineEventBatchError('TIMELINE_EVENT_BATCH_OUT_OF_RANGE', '整体平移会超出镜头范围。');
+    }
+    const audioMoves = audio.map(clip => ({ ...clip,
+      toStartMs: clip.fromStartMs + effectiveDeltaMs, toEndMs: clip.fromEndMs + effectiveDeltaMs,
+    }));
     const dialoguePlan =
       dialogueIds.length > 0
         ? this.dialogueService.planMoveMany(project, {
@@ -1306,8 +1344,8 @@ export class TimelineEventBatchService {
         })
       : null;
 
-    const starts: number[] = [];
-    const ends: number[] = [];
+    const starts = audioMoves.map(clip => clip.toStartMs);
+    const ends = audioMoves.map(clip => clip.toEndMs);
     if (dialoguePlan) {
       starts.push(dialoguePlan.earliestStartMs);
       ends.push(dialoguePlan.latestEndMs);
@@ -1320,7 +1358,7 @@ export class TimelineEventBatchService {
     const changedCount =
       (dialoguePlan && dialoguePlan.deltaMs !== 0
         ? dialoguePlan.entries.length
-        : 0) + (actionPlan?.changedCount ?? 0);
+        : 0) + (actionPlan?.changedCount ?? 0) + (effectiveDeltaMs === 0 ? 0 : audioMoves.length);
 
     return {
       shotId: input.shotId,
@@ -1332,6 +1370,7 @@ export class TimelineEventBatchService {
       allowedDeltaRange: resolvedAllowedRange,
       dialoguePlan,
       actionPlan,
+      ...(audioMoves.length ? { audioMoves } : {}),
       skipped: actionPlan ? actionPlan.skipped : skippedOnlyActionError,
       earliestStartMs: Math.min(...starts),
       latestEndMs: Math.max(...ends),
@@ -1365,7 +1404,7 @@ export class TimelineEventBatchService {
         : target.kind === 'motion' && (() => {
           const times = dialogueAnchorTargetTimes(shot, anchor);
           const movedTimes = new Set(action?.motionSpanEntries
-            .filter(entry => entry.layerId === target.layerId).flatMap(entry =>
+            .filter(entry => entry.layerId === target.layerId && (!entry.trackTarget || entry.trackTarget.kind === 'layer')).flatMap(entry =>
               entry.keyMoves.filter(move => move.fromTimeMs !== move.toTimeMs).map(move => move.fromTimeMs)));
           return times.length > 0 && times.every(time => movedTimes.has(time));
         })();
@@ -1380,6 +1419,13 @@ export class TimelineEventBatchService {
         sharedClipPolicy: input.sharedClipPolicy,
         boundaryMode: 'reject',
         alreadyMovedAnchorIds,
+      });
+    }
+    if (plan.audioMoves?.length && plan.deltaMs !== 0) {
+      const ids = new Set(plan.audioMoves.map(clip => clip.clipId));
+      candidate = ProjectSchema.parse({ ...candidate, updatedAt: this.now().toISOString(),
+        shots: candidate.shots.map(current => current.id === plan.shotId
+          ? { ...current, audioClips: shiftAudioClips(current.audioClips, ids, plan.deltaMs) } : current),
       });
     }
     return candidate;
@@ -1999,27 +2045,28 @@ export class TimelineEventBatchService {
     if (spans.length === 0) return { spans: [], skipped: [] };
 
     if (action === 'shift') {
-      const byLayer = new Map<
+      const byTarget = new Map<
         string,
         { span: BatchLayerMotionSpanRef; layer: Layer; keyTimes: Set<number> }
       >();
       const order: string[] = [];
       for (const entry of spans) {
-        const existing = byLayer.get(entry.layer.id);
+        const id = animationTargetIdentity(entry.span.trackTarget ?? { kind: 'layer', layerId: entry.layer.id });
+        const existing = byTarget.get(id);
         if (!existing) {
-          byLayer.set(entry.layer.id, {
+          byTarget.set(id, {
             span: entry.span,
             layer: entry.layer,
             keyTimes: new Set(entry.keyTimesMs),
           });
-          order.push(entry.layer.id);
+          order.push(id);
           continue;
         }
         for (const timeMs of entry.keyTimesMs) existing.keyTimes.add(timeMs);
       }
       return {
-        spans: order.map((layerId) => {
-          const merged = byLayer.get(layerId)!;
+        spans: order.map((id) => {
+          const merged = byTarget.get(id)!;
           const keyTimesMs = [...merged.keyTimes].sort(
             (left, right) => left - right,
           );

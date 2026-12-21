@@ -46,14 +46,14 @@ export function isSafeGeneratedFlaSvg(
   });
 }
 
-export interface AssetCanvasImageServiceOptions {
-  getCurrentProjectSnapshot: (
-    projectRoot: string,
-  ) => { project: Project } | null;
+export type AssetCanvasImageServiceOptions = {
   inspectionService?: MediaInspectionService;
   embeddedVideoService?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>;
   onSourceChanges?: (changes: AssetCanvasImageSourceChanges) => void;
-}
+} & (
+  | { getCurrentProjectSnapshot: (projectRoot: string) => { project: Project } | null }
+  | { borrowValidatedProject: (projectRoot: string) => Project | null }
+);
 
 /**
  * Reads the original imported image for the active editor canvas.
@@ -63,9 +63,7 @@ export interface AssetCanvasImageServiceOptions {
  * object URL ownership remains with a later renderer/UI issue.
  */
 export class AssetCanvasImageService {
-  private readonly getCurrentProjectSnapshot: (
-    projectRoot: string,
-  ) => { project: Project } | null;
+  private readonly currentProject: (projectRoot: string) => Project | null;
   private readonly inspectionService: MediaInspectionService;
   private readonly embeddedVideoService?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>;
   private readonly sourceWatch?: ReturnType<typeof createAssetCanvasSourceWatch>;
@@ -76,7 +74,12 @@ export class AssetCanvasImageService {
   >();
 
   constructor(options: AssetCanvasImageServiceOptions) {
-    this.getCurrentProjectSnapshot = options.getCurrentProjectSnapshot;
+    this.currentProject = 'borrowValidatedProject' in options
+      ? options.borrowValidatedProject
+      : root => {
+        const snapshot = options.getCurrentProjectSnapshot(root);
+        return snapshot ? ProjectSchema.parse(snapshot.project) : null;
+      };
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.embeddedVideoService = options.embeddedVideoService;
@@ -86,8 +89,8 @@ export class AssetCanvasImageService {
         const active = requests.filter(request => {
           this.activeReads.delete(canvasImageRequestKey(request));
           try {
-            const snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
-            return Boolean(snapshot?.project.assets.some(asset => asset.id === request.assetId &&
+            const project = this.currentProject(request.projectRoot);
+            return Boolean(project?.assets.some(asset => asset.id === request.assetId &&
               asset.sha256 === request.sha256));
           } catch { return false; }
         });
@@ -143,9 +146,9 @@ export class AssetCanvasImageService {
   private async readValidated(
     request: AssetCanvasImageReadRequest,
   ): Promise<AssetCanvasImageReadResponse> {
-    let snapshot: { project: Project } | null;
+    let project: Project | null;
     try {
-      snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
+      project = this.currentProject(request.projectRoot);
     } catch (error) {
       return this.failure(
         'ASSET_CANVAS_IMAGE_READ_FAILED',
@@ -153,22 +156,11 @@ export class AssetCanvasImageService {
         `Unable to read the current project snapshot: ${this.errorText(error)}`,
       );
     }
-    if (!snapshot) {
+    if (!project) {
       return this.failure(
         'ASSET_CANVAS_IMAGE_PROJECT_NOT_TRACKED',
         request.assetId,
         'The project is not currently tracked by the Main Process.',
-      );
-    }
-
-    let project: Project;
-    try {
-      project = ProjectSchema.parse(snapshot.project);
-    } catch (error) {
-      return this.failure(
-        'ASSET_CANVAS_IMAGE_READ_FAILED',
-        request.assetId,
-        `The current project snapshot is invalid: ${this.errorText(error)}`,
       );
     }
 

@@ -1,4 +1,5 @@
 import type { Project } from '../../domain';
+import { createCharacterPartAnimationClip } from '../../domain/character-part-animation';
 import { characterBoneCompositeKeyTimes, characterBonePoseValues } from '../../domain/services/CharacterBoneService';
 import { CharacterNodeMotionService, characterNodeCompositeKeyTimes, characterNodeMotionValues,
   characterNodeRelativeMotionValues } from '../../domain/services/CharacterNodeMotionService';
@@ -30,7 +31,7 @@ export function editFaceMotion(project: Project, { shotId, layerId, edit }: Extr
   const node = new CharacterNodeMotionService();
   const target = { shotId, layerId, nodeId: 'face' as const };
   switch (edit.kind) {
-    case 'upsert': return node.apply(project, { ...target, autoKey: true, timeMs: edit.timeMs }, edit.values);
+    case 'upsert': return node.apply(project, { ...target, autoKey: true, timeMs: edit.timeMs, keySpace: edit.space }, edit.values);
     case 'delete': return node.deleteCompositeKey(project, { ...target, timeMs: edit.timeMs });
     case 'move': return node.retimeCompositeKey(project, { ...target, fromTimeMs: edit.fromTimeMs, toTimeMs: edit.toTimeMs });
     case 'copy': {
@@ -49,13 +50,17 @@ export function readPartMotion(project: Project, input: Pick<PartKey, 'shotId' |
   const layer = shot?.layers.find(item => item.id === layerId);
   if (!layer || !shot || timeMs >= shot.durationMs) throw new Error('Choose an existing layer and a playable shot time.');
   const address = { shotId, layerId, partId, timeMs, actionEdit: null, autoKey: true };
+  const basis = createCharacterPartAnimationClip(project, shotId, layerId).adaptiveBasis;
   return { shotId, layerId, partId, timeMs, clock: 'shot', timesMs: characterCompositeKeyTimes(layer, partId),
+    pivot: basis.parts.find(part => part.target.partId === partId)?.pivot,
+    characterCenter: basis.fixedCharacterCenter,
     values: characterMotionValues(project, address), appearance: characterPartAppearanceValues(project, address) };
 }
 
 export function editPartMotion(project: Project, { shotId, layerId, partId, edit }: PartKey) {
   const address = { shotId, layerId, partId, actionEdit: null, editScope: 'instance' as const, autoKey: true };
   switch (edit.kind) {
+    case 'pivot': return motion.recalibratePivot(project, address, edit.pivot);
     case 'upsert': return motion.apply(project, { ...address, timeMs: edit.timeMs }, edit.values);
     case 'appearance': return motion.editPartAppearance(project, { ...address, timeMs: edit.timeMs,
       appearance: { visible: edit.visible, opacity: edit.opacity } });

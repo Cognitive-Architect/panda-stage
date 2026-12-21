@@ -26,6 +26,83 @@ function open(project: Project) {
 
 afterEach(() => editorProjectStore.clear());
 
+it('switches props exactly on their entry and exit frames without changing scale or base visibility', () => {
+  const base = buildProject();
+  const { edit } = open(base);
+  const change = (data: object, layerId: string = IDS.layerAsset) =>
+    edit({ name: 'layer.temporal.edit', shotId: IDS.shot, layerId, edit: data });
+  const set = (timeMs: number, visible: boolean) => change({ kind: 'visibility.set', timeMs, visible });
+  const read = (timeMs: number) => evaluateShotAtTime(projectNow().shots[0]!, timeMs, projectNow()).layers
+    .find(layer => layer.id === IDS.layerAsset)!.visible;
+  expect(change({ kind: 'visibility.set', timeMs: 0, visible: false }, IDS.layerBg)).toMatchObject({ ok: false });
+  expect(set(0, false)).toMatchObject({ ok: true, data: { visible: false } });
+  expect(set(375, true)).toMatchObject({ ok: true });
+  expect(set(625, false)).toMatchObject({ ok: true });
+  expect(set(625, false)).toMatchObject({ ok: true, data: { changed: false } });
+  expect([0, 333, 375, 583, 625].map(read)).toEqual([false, false, true, true, false]);
+  expect(layerNow(IDS.layerAsset)).toEqual(base.shots[0]!.layers.find(l => l.id === IDS.layerAsset));
+  const last = projectNow().shots[0]!.timelineEvents.find(e => e.layerId === IDS.layerAsset && e.type === 'visibility' && e.startMs === 625)!;
+  expect(change({ kind: 'visibility.remove', eventId: last.id }, IDS.layerChar)).toMatchObject({ ok: false });
+  expect(change({ kind: 'visibility.remove', eventId: last.id })).toMatchObject({ ok: true });
+  expect(read(625)).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(read(625)).toBe(false);
+});
+
+it.each([false, true])('pins different contact points through a rotating off-centre controller in one undo (mirror %s)', flipX => {
+  const service = new LayerService();
+  const actor = service.updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: flipX ? 1510 : 410, y: 600, scale: 1.2, rotationDeg: 0, opacity: 1, flipX });
+  const created = service.createControllerAndBindLayers(actor, IDS.shot, [IDS.layerChar], 0);
+  const before = service.updateTransform(created.project, IDS.shot, created.layer.id,
+    { x: 940, y: 520, scale: 0.94, rotationDeg: 5, opacity: 1, flipX: false });
+  const { edit } = open(before);
+  const keys = [
+    { timeMs: 250, localPoint: { x: 50, y: 275 }, stagePoint: { x: 550, y: 910 }, rotationDeg: -20, scaleX: 0.9, scaleY: 1.1 },
+    { timeMs: 500, localPoint: { x: 50, y: 275 }, stagePoint: { x: 550, y: 910 }, rotationDeg: 25 },
+    { timeMs: 750, localPoint: { x: 80, y: -130 }, stagePoint: { x: 932, y: 964 }, rotationDeg: 82 },
+  ];
+  const place = (anchorLayerId: string) => edit({ name: 'layer.keyframe', shotId: IDS.shot, layerId: created.layer.id,
+    edit: { kind: 'place-points', anchorLayerId, keys } });
+  expect(place(IDS.layerAsset)).toMatchObject({ ok: false });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(place(IDS.layerChar)).toMatchObject({ ok: true, data: { action: 'place-points', requestedKeyCount: 3 } });
+  for (const { timeMs, localPoint, stagePoint } of keys) {
+    const pose = evaluateShotAtTime(projectNow().shots[0]!, timeMs, projectNow()).layers.find(l => l.id === IDS.layerChar)!;
+    const m = evaluatedLayerWorldMatrix(pose);
+    expect(m.tx + m.a * localPoint.x + m.c * localPoint.y).toBeCloseTo(stagePoint.x, 7);
+    expect(m.ty + m.b * localPoint.x + m.d * localPoint.y).toBeCloseTo(stagePoint.y, 7);
+  }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow().shots).toEqual(before.shots);
+});
+
+it.each([false, true])('binds an off-centre support without moving the actor and reports the moving pivot (mirror %s)', flipX => {
+  const target = { x: flipX ? 1510 : 410, y: 930 };
+  const base = new LayerService().updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: target.x, y: 600, scale: 1.2, rotationDeg: 0, opacity: 1, flipX });
+  const { edit } = open(base);
+  const world = () => evaluatedLayerWorldMatrix(evaluateShotAtTime(projectNow().shots[0]!, 500, projectNow()).layers
+    .find(layer => layer.id === IDS.layerChar)!);
+  const before = world();
+  const created = edit({ name: 'layer.controller.create-and-bind', shotId: IDS.shot, timeMs: 500, pivot: target, childLayerIds: [IDS.layerChar] });
+  if (!created.ok) throw new Error(created.message);
+  const layerId = String(created.data.layerId);
+  expect(layerNow(layerId)).toMatchObject(target);
+  Object.values(world()).forEach((value, axis) => expect(value).toBeCloseTo(Object.values(before)[axis]!, 10));
+  expect(edit({ name: 'layer.keyframe', shotId: IDS.shot, layerId, edit: { kind: 'upsert', timeMs: 500,
+    values: { 'transform.offsetX': 17, 'transform.rotationDeg': 90 } } })).toMatchObject({ ok: true });
+  const inspect = () => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'actor-performance', shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 500,
+      localPoint: { x: 20, y: 275 } },
+  })), () => false);
+  const response = inspect();
+  if (!response.ok) throw new Error(response.message);
+  expect(response.data).toMatchObject({ motionTarget: { layerId, source: 'control', stagePivot: { x: target.x + 17, y: target.y },
+    shared: false, animated: true }, stagePoint: { x: expect.closeTo(target.x + 17), y: expect.closeTo(target.y + (flipX ? -24 : 24)) } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
+
 it('deletes only an explicitly confirmed Shot using the native neighbor fallback and one Undo', () => {
   let nextId = 3;
   const service = new ShotService({ createId: () => id(nextId++) });
@@ -112,6 +189,28 @@ it('changes base parenting at the given Shot time without moving pixels or overw
   expectPoseKept();
   expect(editorProjectStore.undo()).toBe(true);
   expect(layerNow(IDS.layerChar)).toMatchObject({ parentLayerId: IDS.layerAsset, parentKeys: keys });
+});
+
+it('identifies an unbound actor and reuses only its exact stable controller without adding undo steps', () => {
+  const { edit } = open(buildProject());
+  const inspect = () => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'actor-performance', shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 0 },
+  })), () => false);
+  const ensure = (childLayerIds: string[], x = 660) => edit({ name: 'layer.controller.create-and-bind',
+    shotId: IDS.shot, timeMs: 0, childLayerIds, reuseExisting: true, pivot: { x, y: 494 } });
+  expect(inspect()).toMatchObject({ ok: true, data: { motionTarget: { layerId: IDS.layerChar,
+    supportsRootKeys: false, needsController: true } } });
+  const initial = ensure([IDS.layerChar, IDS.layerAsset]);
+  if (!initial.ok) throw new Error(initial.message);
+  const stable = editorProjectStore.getSnapshot();
+  expect(inspect()).toMatchObject({ ok: true, data: { motionTarget: { layerId: initial.data.layerId,
+    supportsRootKeys: true, needsController: false, shared: true } } });
+  expect(ensure([IDS.layerAsset, IDS.layerChar])).toMatchObject({ ok: true, data: {
+    layerId: initial.data.layerId, changed: false, reused: true, pivot: { x: 660, y: 494 } } });
+  expect(ensure([IDS.layerChar])).toMatchObject({ ok: false });
+  expect(ensure([IDS.layerChar, IDS.layerAsset], 540)).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(stable);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });
 
 it('creates and binds a controller atomically, then manages handoff keys without changing base parenting', () => {

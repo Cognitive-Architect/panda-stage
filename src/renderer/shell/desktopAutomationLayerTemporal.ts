@@ -30,6 +30,12 @@ export function applyDesktopLayerTemporal(project: Project, { shotId, layerId, e
     case 'flip.set':
       updated = layers.setFlipAtTime(project, shotId, layerId, edit.timeMs, edit.flipped);
       break;
+    case 'visibility.set':
+      updated = layers.setVisibilityAtTime(project, shotId, layerId, edit.timeMs, edit.visible);
+      break;
+    case 'visibility.remove':
+      updated = layers.removeVisibilityEvent(project, shotId, layerId, edit.eventId);
+      break;
     case 'graphic-frame.set':
       updated = setGraphicFrameAtTime(project, shotId, layerId, edit.animationId, edit.sourceFrameIndex, edit.timeMs);
       break;
@@ -60,9 +66,12 @@ export function applyDesktopLayerTemporal(project: Project, { shotId, layerId, e
     .sort((a, b) => a.id.localeCompare(b.id)).at(-1) : undefined;
   const sync = edit.kind === 'graphic-playback.sync' ? resultShot.timelineEvents.find(item =>
     item.type === 'graphic-playback' && item.layerId === layerId && item.startMs === timeMs) : undefined;
-  const event = frame ?? expression ?? sync;
+  const visibility = edit.kind === 'visibility.set' ? resultShot.timelineEvents.find(item =>
+    item.type === 'visibility' && item.layerId === layerId && item.startMs === timeMs) : undefined;
+  const event = frame ?? expression ?? sync ?? visibility;
   const evaluated = edit.kind === 'expression.set' ? evaluateShotAtTime(resultShot, timeMs!, updated).layers.find(item => item.id === layerId) : undefined;
   return { project: updated, value: { ...address, ...(timeMs === undefined ? {} : { timeMs }),
+    ...(visibility?.type === 'visibility' && { visible: visibility.visible }),
     ...(event ? { event } : {}), ...(evaluated?.currentExpressionId ? { expressionId: evaluated.currentExpressionId } : {}),
     ...(current.source.kind === 'animation' ? { animationId: current.source.animationId, startTimeMs: current.startTimeMs,
       playback: current.animationPlayback, sourceRange: current.animationSourceRange ?? null, stoppedAt: stoppedAt ?? null } : {}) } };

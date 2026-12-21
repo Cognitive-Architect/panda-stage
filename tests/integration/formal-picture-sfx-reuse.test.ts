@@ -81,12 +81,14 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       },
       cancelJob: () => false,
     };
+    const createService = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+    const sameSession = createService();
     const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+      const service = kind === 'shot' && !vertical ? sameSession : createService();
       const result = await service.startFormalExport({ media, candidate: {
         project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
         mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
@@ -107,6 +109,7 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     const probeDelayMs = 50_000;
     let probeCount = 0;
     let attached = false;
+    const mix = vi.spyOn(adapter, 'renderFormalMp4Soundtrack');
     const first = await (async () => {
       vi.stubEnv('PANDA_STAGE_EXPORT_FRAME_TIMING', '1');
       if (kind !== 'shot') {
@@ -131,6 +134,8 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       finally { probe.mockRestore(); attach.mockRestore(); clock.mockRestore(); vi.unstubAllEnvs(); }
     })();
     const coldStats = first.result.exportStats!;
+    expect(mix.mock.invocationCallOrder[0]).toBeLessThan(capture.mock.invocationCallOrder[0]!);
+    mix.mockClear();
     expect(first.result.probe).toMatchObject({ hasAudio: true, audioCodecName: 'aac' });
     expect(coldStats).toMatchObject({ route: 'pipe', encodedReuseFrames: 0, soundtrack: 'mixed', avMux: 'performed',
       intervals: { prepareMs: expect.any(Number), mediaPreparationMs: expect.any(Number),
@@ -171,8 +176,23 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       expect(differentSilence.captures).toBeGreaterThan(0);
       return;
     }
+    const checks = vi.spyOn(adapter, 'probeVideo');
+    if (kind === 'shot') {
+      const duplicate = await deliver('same-edition', project, impact1);
+      expect(duplicate.result.exportStats?.route).toBe('edition');
+      expect(checks.mock.calls.map(args => args[2])).toEqual([30]);
+      checks.mockClear();
+    }
+    expect(mix).not.toHaveBeenCalled();
     const replacement = await deliver('changed-sfx', project, impact2);
+    expect(mix).toHaveBeenCalledTimes(1);
+    expect(mix.mock.invocationCallOrder[0]).toBeLessThan(checks.mock.invocationCallOrder[0]!);
+    mix.mockRestore();
     const total = kind === 'shot' ? 30 : 60;
+    // New sessions still decode the source. A fresh mux can reuse this
+    // count only after the actual timed video packets match the source.
+    expect(checks.mock.calls.map(args => args[2])).toEqual([kind === 'shot' ? 30 : undefined, total]);
+    checks.mockRestore();
     expect(first.result.probe).toMatchObject({ frameCount: total, hasAudio: true });
     expect(replacement).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {
       route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed',
@@ -207,6 +227,27 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     expect(verticalAdded).toMatchObject({ captures: 0, launches: 0, result: { probe: { hasAudio: true },
       exportStats: { route: 'track', encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed' } } });
     expect(await checkTrack(verticalAdded.outputPath, 'v:0')).toEqual(await checkTrack(vertical.outputPath, 'v:0'));
+    if (kind === 'shot') {
+      let drained = false;
+      const inFlight = vi.spyOn(adapter, 'renderFormalMp4Soundtrack').mockImplementation(async (_plan, _file, signal) => {
+        await new Promise<void>(resolve => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        drained = true;
+        signal.throwIfAborted();
+      });
+      const changed = structuredClone(project);
+      changed.shots[0]!.layers[1]!.x += 42;
+      const failed = vi.spyOn(renderer, 'renderFrame').mockRejectedValue(new Error('lost picture renderer'));
+      try {
+        await expect(deliver('lost-picture', changed, impact1)).rejects.toThrow();
+        expect(failed).toHaveBeenCalled();
+        expect(inFlight).toHaveBeenCalledTimes(1);
+        expect(drained).toBe(true);
+      } finally { inFlight.mockRestore(); failed.mockRestore(); }
+    }
     if (kind === 'sequence') {
       const recut = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences?.map(item => ({
         ...item, occurrences: item.occurrences.map((occurrence, index) => index

@@ -26,6 +26,22 @@ it('binds an ordered mix to verified media, clocks, gain and encoder, ignoring t
     .not.toBe(soundtrackKey({ ...plan, clips: [voice, clip] }, manifest, 'ffmpeg'));
 });
 
+it('still checks the short tail beyond a large read when restoring a movie', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-edition-tail-'));
+  try {
+    const source = path.join(dir, 'source.mp4');
+    const movie = Buffer.alloc(1024 * 1024 + 17);
+    await writeFile(source, movie);
+    const entry = (await openEditionCheckpoint(dir, 'picture', 'voice', cacheOwner(dir, 'pilot'), true))!;
+    const { signal } = new AbortController();
+    await entry.retain(source, signal);
+    expect(await entry.restore(path.join(dir, 'good.mp4'), signal)).toBe(true);
+    movie[movie.length - 1] = 1;
+    await writeFile(path.join(dir, 'edition', 'silent.track'), movie);
+    expect(await entry.restore(path.join(dir, 'bad.mp4'), signal)).toBe(false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 it('separates exact deliveries from reusable audio and evicts only private mixed bytes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-edition-'));
   try {

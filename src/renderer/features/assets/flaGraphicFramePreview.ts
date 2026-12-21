@@ -1,8 +1,51 @@
-import { evaluateFlaGraphicVisual, type Project, type ProjectAnimationDefinition } from '../../../domain';
+import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicVisual, type Project, type ProjectAnimationDefinition } from '../../../domain';
+import { CanvasImageResourceSession, type CanvasImageState } from '../canvas/canvasImageResources';
+import type { AssetCanvasImageSourceChanges } from '../../../shared/asset-canvas-image-api';
 import type { PandaStageBridge } from '../../../shared/ipc/panda-stage-bridge';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 import { createAnimationImageBlob } from './animationImageBytes';
 import type { PreviewRect } from './animationPreviewGeometry';
+
+/** A preview dialog draws the live parts directly. Keep only the current
+ * frame's sources, so a walk can reuse its shoes without encoding a PNG. */
+export class GraphicPlaybackImages {
+  private readonly session = new CanvasImageResourceSession();
+  private cancel?: () => void;
+  private sources = new Map<string, string>();
+
+  async draw(visual: EvaluatedFlaGraphicVisual, project: Project, projectRoot: string) {
+    this.cancel?.();
+    const assets = visual.resourceAssetIds.flatMap(id => {
+      const asset = project.assets.find(row => row.id === id && row.kind === 'image');
+      return asset?.sha256 ? [{ id, sha256: asset.sha256 }] : [];
+    });
+    this.sources = new Map(assets.map(asset => [asset.id, asset.sha256]));
+    const images = await new Promise<CanvasImageState['images']>((resolve, reject) => {
+      this.cancel = () => reject(new Error('Animation frame superseded.'));
+      const ready = (state: CanvasImageState) => {
+        if (!assets.every(({ id, sha256 }) => state.sourceKeys.get(id) === sha256 || state.missing.has(id))) return;
+        this.cancel = undefined;
+        resolve(state.images);
+      };
+      this.session.reconcile({ contextKey: projectRoot, projectRoot, assets }, ready);
+      ready(this.session.getSnapshot());
+    });
+    const surface = renderFlaGraphicCanvas(visual, images);
+    if (!surface) throw new Error('FLA Graphic structure could not be rendered.');
+    return surface;
+  }
+
+  invalidate(projectRoot: string, changes: AssetCanvasImageSourceChanges): boolean {
+    if (!changes.some(row => row.projectRoot === projectRoot && this.sources.get(row.assetId) === row.sha256)) return false;
+    this.session.invalidateSourceChanges(changes);
+    return true;
+  }
+
+  dispose(): void {
+    this.cancel?.();
+    this.session.dispose();
+  }
+}
 
 async function canvasPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   const blob = await new Promise<Blob>((resolve, reject) => {

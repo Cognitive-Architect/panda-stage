@@ -1,4 +1,5 @@
 import { ShotStoryboardSchema } from './shotStoryboard';
+import { ReviewMarkSchema } from './reviewMark';
 import { ShotDirectionSchema } from './directorStyle';
 import { EffectCueSchema, TimelineMarkerSchema, normalizeEffectCues } from './effectCue';
 import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
@@ -117,6 +118,7 @@ const ShotDataSchema = z
     projectedCompositionId: IdSchema.optional(),
     direction: ShotDirectionSchema.optional(),
     storyboard: ShotStoryboardSchema.optional(),
+    reviewMarks: z.array(ReviewMarkSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     defaultSubtitleStyleId: IdSchema,
     dialogues: z.array(DialogueSchema),
     dialogueAnchors: z.array(DialogueAnchorSchema).optional(),

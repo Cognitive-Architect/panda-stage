@@ -1,5 +1,6 @@
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
+import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ReviewWork } from '../../shared/export-review';
 import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -43,6 +44,12 @@ import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
+
+/** Kept only by the exporting session, after successful delivery. */
+export interface DecodedMp4Segments {
+  starts: number[];
+  rows: string[];
+}
 
 const HARDWARE_H264_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'] as const;
 type HardwareH264Encoder = typeof HARDWARE_H264_ENCODERS[number];
@@ -242,7 +249,7 @@ export class NodeProcessRunner implements ProcessRunner {
         });
       }
       child.stdout!.on('data', (chunk: Buffer) => {
-        // Only the joined-track CSV needs up to 46,080 short rows.
+        // Joined tracks and remux comparisons report one short row per packet.
         stdout = appendBounded(stdout, chunk, options.packetTable ? 2 * 1024 * 1024 : MAX_CAPTURED_OUTPUT_CHARS);
       });
       child.stderr!.on('data', (chunk: Buffer) => {
@@ -296,6 +303,29 @@ function createTemporaryOutputPath(outputPath: string): string {
   );
 }
 
+/** Pack separated takes into a few full-length inputs for amix. Keep a
+ * small gap for fractional samples produced by a resampler at a cut. */
+function planMixLanes(inputs: readonly { clip: { startMs: number; endMs: number }; channels: number }[], durationMs: number) {
+  if (inputs.length < 8 || inputs.some(input => input.channels !== inputs[0]!.channels || input.channels > 2)) return;
+  const order = inputs.map((_, i) => i).sort((a, b) => inputs[a]!.clip.startMs - inputs[b]!.clip.startMs);
+  const lanes: number[][] = [];
+  for (const index of order) {
+    const start = inputs[index]!.clip.startMs;
+    const available = lanes.find(lane => inputs[lane.at(-1)!]!.clip.endMs + 2 <= start);
+    if (available) available.push(index);
+    else if (lanes.length >= inputs.length / 2) return;
+    else lanes.push([index]);
+  }
+  const spans = new Map<number, { delay: number; samples: number }>();
+  for (const lane of lanes) lane.forEach((index, i) => {
+    const start = i === 0 ? 0 : inputs[index]!.clip.startMs;
+    const next = lane[i + 1];
+    const end = next === undefined ? durationMs : inputs[next]!.clip.startMs;
+    spans.set(index, { delay: inputs[index]!.clip.startMs - start, samples: (end - start) * 48 });
+  });
+  return { lanes, spans };
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -340,7 +370,7 @@ export class FFmpegAdapter {
     if (!path.isAbsolute(this.ffmpegPath)) return undefined;
     const executable = await stat(this.ffmpegPath, { bigint: true }).catch(() => undefined);
     if (!executable?.isFile()) return undefined;
-    return JSON.stringify(['software-encoder-v1', this.ffmpegPath, executable.dev.toString(),
+    return JSON.stringify(['software-encoder-v2', this.ffmpegPath, executable.dev.toString(),
       executable.ino.toString(), executable.size.toString(), executable.mtimeNs.toString(), executable.ctimeNs.toString()]);
   }
 
@@ -776,7 +806,7 @@ export class FFmpegAdapter {
       await this.assertReadableInput(sourcePath, 'audio');
       let probe = audioProbes.get(sourcePath);
       if (!probe) {
-        probe = await this.probeAudioFile(sourcePath, signal);
+        probe = await this.probeAudioFile(sourcePath, signal, 'mix');
         audioProbes.set(sourcePath, probe);
       }
       if (signal?.aborted) {
@@ -1123,19 +1153,92 @@ export class FFmpegAdapter {
     }
   }
 
+  /** Compressed samples, their clocks and decoder configuration. A truncated
+   * response or unfamiliar stream cannot qualify for a shortened check. */
+  private async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+      '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
+      'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
+      '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
+    const rows = result.stdout.trim().split(/\r?\n/u);
+    if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
+      !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
+    return rows;
+  }
+
+  async matchesMp4Picture(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
+    try {
+      const original = await this.mp4PictureTable(source, frames, signal);
+      if (!original) return false;
+      const copy = await this.mp4PictureTable(delivery, frames, signal);
+      return !!copy && original.every((row, i) => row === copy[i]);
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
+  }
+
+  /** Only called after the private, closed-IDR segments and joined packet
+   * clock passed inspection. Decode every changed group from the actual
+   * delivery. Require the exact seek position and all presentation slots. */
+  async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
+    previous: DecodedMp4Segments | undefined, signal: AbortSignal): Promise<{ decoded: boolean; candidate?: DecodedMp4Segments }> {
+    try {
+      const rows = await this.mp4PictureTable(file, frames, signal);
+      if (!rows || !rows[frames]!.includes('|1/' + fps * 1000 + '|') || starts[0] !== 0 ||
+          starts.some((s, i) => !Number.isInteger(s) || s >= frames || s <= (starts[i - 1] ?? -1) ||
+            !rows[s]!.startsWith('packet|' + s * 1000 + '|') || !rows[s]!.split('|')[5]?.startsWith('K'))) {
+        return { decoded: false };
+      }
+      const candidate = { starts, rows };
+      if (!previous || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames] ||
+          previous.starts.length !== starts.length || starts.some((s, i) => previous.starts[i] !== s)) {
+        return { decoded: false, candidate };
+      }
+      const changed = starts.flatMap((from, i) => {
+        const to = starts[i + 1] ?? frames;
+        return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
+      });
+      // For broad edits a single sequential pass is cheaper than many seeks.
+      if (changed.length > 8 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
+        return { decoded: false, candidate };
+      }
+      for (const { from, count } of changed) {
+        signal.throwIfAborted();
+        const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+          '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
+          '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
+          'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
+        signal.throwIfAborted();
+        if (result.code !== 0 || result.stderr.trim()) return { decoded: false };
+        const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
+        if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
+            decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) return { decoded: false };
+      }
+      return { decoded: true, candidate };
+    } catch {
+      signal.throwIfAborted();
+      return { decoded: false };
+    }
+  }
+
   async probeVideo(
     videoPath: string,
     signal?: AbortSignal,
+    previouslyDecodedFrames?: number,
   ): Promise<VideoProbeResult> {
     const resolvedVideoPath = path.resolve(videoPath);
     const args = [
       '-v',
       'error',
-      // Count decoded frames on both retained tracks and final outputs.
-      // Bound the decoder's parallelism instead of trusting container counts.
+      // Only a verified restore or a checked video stream copy can supply a previous count.
+      // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
       String(Math.min(4, availableParallelism())),
-      '-count_frames',
+      previouslyDecodedFrames === undefined ? '-count_frames' : '-count_packets',
       '-show_streams',
       '-show_format',
       '-of',
@@ -1193,6 +1296,9 @@ export class FFmpegAdapter {
       );
     }
     const audio = streams.find((stream) => stream.codec_type === 'audio');
+    if (previouslyDecodedFrames !== undefined && (video.codec_name !== 'h264' ||
+        Number(video.nb_read_packets) !== previouslyDecodedFrames || Number(video.nb_frames) !== previouslyDecodedFrames ||
+        result.stderr.trim())) return this.probeVideo(videoPath, signal);
     const durationSeconds = Number(
       video.duration ?? container.format?.duration ?? Number.NaN,
     );
@@ -1230,9 +1336,26 @@ export class FFmpegAdapter {
     if (result.code !== 0) throw new Error('The embedded MP3 stream could not be fully decoded.');
   }
 
+  private async readPcmMixSource(file: string): Promise<AudioProbeResult | undefined> {
+    // The chapter's voice takes are ordinary, two-chunk PCM files. Only
+    // need the exact sample clock and channel count, never the audio body.
+    const handle = await open(file, 'r');
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) return;
+      const header = Buffer.alloc(44);
+      if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length) return;
+      const wave = readCanonicalPcm16(header, stat.size);
+      if (!wave) return;
+      return { codecName: 'pcm_s16le', channels: wave.channels, sampleRate: wave.sampleRate,
+        durationSeconds: wave.durationSeconds, raw: wave };
+    } finally { await handle.close(); }
+  }
+
   async probeAudioFile(
     audioPath: string,
     signal?: AbortSignal,
+    purpose?: 'mix',
   ): Promise<AudioProbeResult> {
     const resolvedAudioPath = path.resolve(audioPath);
     await this.assertReadableInput(resolvedAudioPath, 'audio');
@@ -1247,6 +1370,11 @@ export class FFmpegAdapter {
     ];
     if (signal?.aborted) {
       throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+    }
+    if (purpose === 'mix' && path.extname(resolvedAudioPath).toLowerCase() === '.wav') {
+      const pcm = await this.readPcmMixSource(resolvedAudioPath).catch(() => undefined);
+      if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+      if (pcm) return pcm;
     }
     const result = await this.runProcess(this.ffprobePath, args, { signal });
     if (signal?.aborted) {
@@ -1629,9 +1757,12 @@ export class FFmpegAdapter {
   }, signal: AbortSignal): Promise<string> {
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;
+    // A short review fits comfortably in the same 256k response as its
+    // stream header. Keep long tracks on the bounded compact CSV path.
+    const inlinePackets = single || expected.frameCount <= 512;
     const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
       '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
-        (single ? ':packet=pts,dts,duration,flags' : ''),
+        (inlinePackets ? ':packet=pts,dts,duration,flags' : ''),
       '-of', 'json', file], { signal });
     signal.throwIfAborted();
     if (stream.code !== 0 || stream.stderr.trim()) throw new Error('Cannot inspect independent MP4 track.');
@@ -1645,10 +1776,8 @@ export class FFmpegAdapter {
         !/^SHA256:[\da-f]{64}$/iu.test(row.extradata_hash)) {
       throw new Error('Independent MP4 stream configuration or duration did not match.');
     }
-    // A short segment fits in one JSON response. Use compact CSV for the
-    // joined track so a long packet list stays within the process budget.
     let packets = parsed.packets;
-    if (!single) {
+    if (!inlinePackets) {
       const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
         '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
       signal.throwIfAborted();
@@ -1813,6 +1942,8 @@ export class FFmpegAdapter {
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
+      ...(request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined
+        ? ['-preset', 'faster'] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
@@ -1921,13 +2052,22 @@ export class FFmpegAdapter {
           0,
         );
     const durationSamples = mixDurationMs * 48;
+    const packed = planMixLanes(request.audioInputs, mixDurationMs);
     const filters = request.audioInputs.map(({ clip, channels }, index) => {
       const inputIndex = index + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
+      const span = packed?.spans.get(index);
+      const delay = span?.delay ?? clip.startMs;
+      // For long delays ffmpeg's millisecond conversion can round down by
+      // one sample. The S suffix puts the clip on the exact 48 kHz clock.
       const channelDelays = Array.from(
         { length: request.exactStereo ? 2 : channels },
-        () => clip.startMs,
+        () => delay >= 10000 ? String(delay * 48) + 'S' : delay,
       ).join('|');
+      const padding = span
+        ? `apad=whole_len=${span.samples},atrim=end_sample=${span.samples},asetpts=N/SR/TB`
+        : `apad=whole_len=${durationSamples}`;
+      const place = `adelay=${channelDelays},${padding}[clip_${index}]`;
       const stereo = request.exactStereo ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
       const points = clip.gainEnvelope;
       const gainExpression = points && points.length > 1 ? (() => {
@@ -1953,13 +2093,16 @@ export class FFmpegAdapter {
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
-          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},${place}`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
     });
-    const mixedInputs = request.audioInputs
-      .map((_, index) => `[clip_${index}]`)
-      .join('');
+    const mixedInputs = packed ? packed.lanes.map((lane, i) => {
+      const sources = lane.map(index => `[clip_${index}]`).join('');
+      if (lane.length === 1) return sources;
+      filters.push(`${sources}concat=n=${lane.length}:v=0:a=1[lane_${i}]`);
+      return `[lane_${i}]`;
+    }) : request.audioInputs.map((_, index) => `[clip_${index}]`);
     // The bundled FFmpeg predates amix's normalize option. Keep every input
     // alive through the selected mix end, then restore the linear sum after
     // amix's default N-way average.
@@ -1968,7 +2111,7 @@ export class FFmpegAdapter {
     // PCM. Rebase timed outputs on the contiguous mixed sample clock.
     const sampleClock = request.videoPath || aacOnly ? ',asetpts=N/SR/TB' : '';
     filters.push(
-      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
+      `${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=longest:dropout_transition=0,volume=${mixedInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
     );
     args.push(
       '-filter_complex',

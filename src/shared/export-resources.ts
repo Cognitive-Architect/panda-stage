@@ -7,6 +7,7 @@ const context = ExportPreparationRequestSchema.pick({
   projectRoot: true, projectId: true, openInstanceId: true, revision: true,
 });
 export const ExportResourceRequestSchema = z.discriminatedUnion('operation', [
+  z.strictObject({ operation: z.literal('drawing'), jobId: z.uuid(), mode: IdleModeSchema }),
   z.strictObject({ operation: z.literal('idle'), context, action: IdleRenderActionSchema }),
   z.strictObject({ operation: z.literal('cache'), context, action: ExportCacheActionSchema }),
 ]);
@@ -32,6 +33,7 @@ const cache = z.object({
   removedBytes: count, failed: count, availableBytes: count,
 });
 export const ExportResourceResponseSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('drawing'), accepted: z.boolean() }),
   z.strictObject({ kind: z.literal('idle'), data: idle }),
   z.strictObject({ kind: z.literal('cache'), data: cache }),
   z.strictObject({ kind: z.literal('error'), problem: z.enum(['BUSY', 'STALE', 'UNAVAILABLE']) }),

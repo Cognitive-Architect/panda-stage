@@ -1,4 +1,5 @@
 import { X } from 'lucide-react';
+import { posePixel } from './pose-pixel';
 import { DecorativeIcon } from '../../ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -291,6 +292,7 @@ export function FlaCharacterImportFlow({
   const [preview, setPreview] = useState<FlaPartPreviewResponse | null>(null);
   const [previewImages, setPreviewImages] = useState<ImportPreviewImages | null>(null);
   const [partsExpanded, setPartsExpanded] = useState(false);
+  const [pickedRequest, setPickedRequest] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [thumbnailUrls, setThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
   const thumbnailUrlsRef = useRef(new Map<string, string>());
@@ -380,6 +382,7 @@ export function FlaCharacterImportFlow({
     entry: FlaRenderableTargetCatalogEntry,
     frameIndex: number,
     ownedSessionId: string,
+    pick?: { x: number; y: number },
   ): Promise<void> => {
     if (
       invalidatedRef.current ||
@@ -413,6 +416,7 @@ export function FlaCharacterImportFlow({
 
     const generation = ++previewGenerationRef.current;
     const requestId = crypto.randomUUID();
+    setPickedRequest(pick ? requestId : null);
     activePartRequestRef.current = {
       requestId,
       sessionId: ownedSessionId,
@@ -424,6 +428,7 @@ export function FlaCharacterImportFlow({
       requestId,
       sessionId: ownedSessionId,
       generation,
+      ...(pick ? { pick } : {}),
       target: {
         renderTargetId: entry.target.renderTargetId,
         selectedFrameIndex: frameIndex,
@@ -823,7 +828,7 @@ export function FlaCharacterImportFlow({
       setPreviewImages(null);
       return undefined;
     }
-    setPartsExpanded(false);
+    setPartsExpanded(preview.capability === 'EDITABLE_PARTS_READY' && pickedRequest === preview.requestId);
     const source = pngObjectUrl(preview.nativePreview.bytes);
     const reassembled = preview.capability === 'EDITABLE_PARTS_READY'
       ? pngObjectUrl(preview.reassembledPreview.bytes)
@@ -840,7 +845,7 @@ export function FlaCharacterImportFlow({
       if (reassembled) URL.revokeObjectURL(reassembled);
       for (const part of parts) URL.revokeObjectURL(part.src);
     };
-  }, [preview]);
+  }, [preview, pickedRequest]);
 
   const selectedTarget = candidateEntries.find(
     (entry) => entry.target.renderTargetId === selectedTargetId,
@@ -1404,6 +1409,10 @@ export function FlaCharacterImportFlow({
     : null;
   const partCount = previewImages?.parts.length ?? editablePreview?.partPreviews.length ?? 0;
   const hasPendingOperation = Boolean(pendingCreateOperationRef.current);
+  const picked = editablePreview && pickedRequest === editablePreview.requestId;
+  const pickable = !hasPendingOperation && selectedTarget && preview?.ok &&
+    ((phase === 'whole-image-only' && preview.capability === 'WHOLE_IMAGE_ONLY' && preview.canPickPart) ||
+      (phase === 'preview-ready' && picked));
   const pendingCredential = pendingCreateOperationRef.current?.credential ?? null;
   const activeGraphicPreviewUrl = activeGraphicTarget
     ? graphicThumbnailUrls[activeGraphicTarget.unitId] ?? null
@@ -1581,6 +1590,12 @@ export function FlaCharacterImportFlow({
 
           <main className="fla-character-import-preview-area">
             <div className="fla-character-import-preview-toolbar">
+              {pickable && picked ? (
+                <button type="button" className="fla-character-import-change-file"
+                  onClick={() => void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current!)}>
+                  恢复整图
+                </button>
+              ) : null}
               {activeGraphicTarget ? (
                 <span className="fla-character-import-pose-control" data-testid="fla-character-import-graphic-badge">
                   Graphic 元件 · 创建时自动拆分为可编辑零件
@@ -1629,6 +1644,25 @@ export function FlaCharacterImportFlow({
                       className="fla-character-import-reassembled"
                       data-testid="fla-character-import-graphic-preview"
                       src={activeGraphicPreviewUrl}
+                    />
+                  ) : pickable && previewImages ? (
+                    <input
+                      type="image"
+                      alt="点取零件"
+                      title="点取零件"
+                      className="fla-character-import-reassembled"
+                      data-testid="fla-character-import-pick"
+                      src={previewImages.reassembled ?? previewImages.source}
+                      onClick={event => {
+                        event.preventDefault();
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        const point = event.detail === 0
+                          ? posePixel(rect, preview.stage, rect.left + rect.width / 2, rect.top + rect.height / 2)
+                          : posePixel(rect, preview.stage, event.clientX, event.clientY);
+                        if (point && sessionIdRef.current) {
+                          void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current, point);
+                        }
+                      }}
                     />
                   ) : previewImages && phase !== 'inspecting' && phase !== 'selecting' && phase !== 'preparing' ? (
                     <img

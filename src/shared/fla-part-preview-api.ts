@@ -20,6 +20,12 @@ export const FlaPartPreviewCapabilitySchema = z.enum([
   'UNSUPPORTED',
 ]);
 
+/** Pixel in the unscaled source PNG returned by this pose's preview. */
+export const FlaPartPickSchema = z.strictObject({
+  x: z.number().int().nonnegative().lt(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth),
+  y: z.number().int().nonnegative().lt(FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight),
+});
+
 export const FlaPartPreviewRequestSchema = z.object({
   format: z.literal('fla-part-preview'),
   version: z.literal(1),
@@ -27,6 +33,7 @@ export const FlaPartPreviewRequestSchema = z.object({
   sessionId: z.uuid(),
   generation: z.number().int().positive().max(2_147_483_647),
   purpose: z.literal('graphic-instance').optional(),
+  pick: FlaPartPickSchema.optional(),
   target: z.object({
     renderTargetId: FlaRenderTargetIdSchema,
     selectedFrameIndex: z.number().int().nonnegative().max(100_000),
@@ -317,6 +324,7 @@ const FlaPartPreviewWholeImageReadySchema = FlaPartPreviewBaseResponseSchema.ext
   capability: z.literal('WHOLE_IMAGE_ONLY'),
   reason: z.string().trim().min(1).max(1_000),
   canCreateWholeImageCharacter: z.literal(true).optional(),
+  canPickPart: z.literal(true).optional(),
   nativePreviewIncomplete: z.literal(true).optional(),
   planId: z.uuid(),
   poseIdentity: z.string().regex(/^[a-f0-9]{64}$/u),

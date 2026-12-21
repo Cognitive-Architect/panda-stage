@@ -122,6 +122,7 @@ export function applyExportJobUpdate(
   return {
     ...current,
     status: update.status,
+    drawing: update.drawing,
     phase: update.phase,
     completedFrames: update.completedFrames,
     totalFrames: update.totalFrames,

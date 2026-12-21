@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES } from './desktop-frame-observation';
 
 /** A one-way delivery for the one generated comparison page, never a file lookup. */
 const RehearsalPlaybackTailSchema = z.strictObject({
@@ -10,7 +10,7 @@ const RehearsalPlaybackTailSchema = z.strictObject({
       frameIndex: z.int().nonnegative(),
       src: z.string().min(1),
       region: ExportObservationRegionSchema.nullable(),
-    })).min(1).max(MAX_OBSERVATION_SAMPLES),
+    })).min(1).max(MAX_PROJECT_REHEARSAL_FRAMES - MAX_OBSERVATION_SAMPLES),
     audioSrc: z.string().min(1).nullable(),
     audioError: z.string().optional(),
   })).min(1).max(5),
