@@ -220,21 +220,26 @@ it.each([
   }
 });
 
-it.each(['visibility', 'flip'] as const)('protects later exported %s after moving a switch past its restoring key', type => {
+it.each(['visibility', 'flip', 'expression', 'expression-baked'] as const)('protects later exported %s after moving a switch past its restoring key', variant => {
+  const bake = variant === 'expression-baked' ? randomUUID() : undefined;
+  const type = variant === 'expression-baked' ? 'expression' : variant;
+  const firstRestoredFrame = bake ? 15 : 18;
   const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const firstMove = randomUUID(), secondMove = randomUUID(), hide = randomUUID(), shake = randomUUID();
   const switchValue = (normal: boolean) => type === 'visibility' ? { type, visible: normal }
-    : { type, axis: 'horizontal' as const, flipped: !normal };
+    : type === 'flip' ? { type, axis: 'horizontal' as const, flipped: !normal }
+      : { type, expressionId: normal ? IDS.expressionNormal : IDS.expressionAngry };
   const base = buildProject();
   const seed = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
-    shots: base.shots.map(shot => ({ ...shot, timelineEvents: [
+    shots: base.shots.map(shot => ({ ...shot, ...(bake && { layers: shot.layers.map(layer => layer.id === IDS.layerChar
+      ? { ...layer, controllerUnboundRanges: [{ controllerId: bake, startMs: 0, endMs: 620 }] } : layer) }), timelineEvents: [
       { id: firstMove, type: 'move', layerId: IDS.layerChar, startMs: 100, endMs: 200,
         from: { x: 0, y: 0 }, to: { x: 20, y: 0 } },
       { id: secondMove, type: 'move', layerId: IDS.layerChar, startMs: 950, endMs: 1000,
         from: { x: 20, y: 0 }, to: { x: 30, y: 0 } },
       { id: shake, type: 'shake', layerId: IDS.layerAsset, startMs: 960, endMs: 1000,
         amplitudeX: 20, amplitudeY: 0, frequencyHz: 5 },
-      { id: hide, layerId: IDS.layerChar, startMs: 100, endMs: 100, ...switchValue(false) },
+      { id: hide, layerId: IDS.layerChar, startMs: 100, endMs: 100, ...switchValue(false), ...(bake && { localControllerBakeId: bake }) },
       { id: randomUUID(), layerId: IDS.layerChar, startMs: 180, endMs: 180, ...switchValue(true) },
       { id: randomUUID(), layerId: IDS.layerChar, startMs: 750, endMs: 750, ...switchValue(true), ...(type === 'visibility' && { switchClock: 'frame' }) },
     ] })),
@@ -257,7 +262,7 @@ it.each(['visibility', 'flip'] as const)('protects later exported %s after movin
       const shot = editorialClock(project).spans[0]!.shot;
       const layer = evaluateFormalExportFrame(project, shot, exportFrameTimeMs(frame, project.fps), [])
         .evaluatedShot.layers.find(layer => layer.id === IDS.layerChar);
-      return type === 'visibility' ? !!layer : layer?.flipX === false;
+      return type === 'visibility' ? !!layer : type === 'flip' ? layer?.flipX === false : layer?.currentExpressionId === IDS.expressionNormal;
     };
     let previewProject: Project | undefined;
     const call = (kind: 'plan' | 'apply', frame: number) =>
@@ -270,7 +275,7 @@ it.each(['visibility', 'flip'] as const)('protects later exported %s after movin
     expect(visibleAt(before.project, 12)).toBe(true);
     expect(call('plan', 12)).toMatchObject({ ok: true, data: {
       status: 'blocked', previewed: false, changed: false,
-      conflict: { kind: 'protected-frame', step: 1, sweep: { kind: 'event', id: hide, endFrame: 18 },
+      conflict: { kind: 'protected-frame', step: 1, sweep: { kind: 'event', id: hide, endFrame: firstRestoredFrame },
         protectedFrame: { startFrame: 12, endFrame: 13 } },
     } });
     expect(previewProject).toBeUndefined();
@@ -278,10 +283,10 @@ it.each(['visibility', 'flip'] as const)('protects later exported %s after movin
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
-    expect(call('plan', 18)).toMatchObject({ ok: true, data: { status: 'ready', previewed: 'candidate' } });
+    expect(call('plan', firstRestoredFrame)).toMatchObject({ ok: true, data: { status: 'ready', previewed: 'candidate' } });
     expect(visibleAt(previewProject!, 12)).toBe(false);
-    expect(visibleAt(previewProject!, 18)).toBe(true);
-    expect(call('apply', 18)).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
+    expect(visibleAt(previewProject!, firstRestoredFrame)).toBe(true);
+    expect(call('apply', firstRestoredFrame)).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {
     editor.clear();

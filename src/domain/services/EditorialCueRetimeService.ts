@@ -1,7 +1,9 @@
-import { evaluateLayerPreTrackState } from '../evaluate-shot-at-time';
+import { evaluateLayerPreTrackState, evaluatePreparedShotAtTime } from '../evaluate-shot-at-time';
 import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effectCue';
 import { ProjectSchema, type Project } from '../models/project';
 import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch } from '../models/editorialCueRetimeBatch';
+import { prepareShot } from '../prepared-shot';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
@@ -99,7 +101,7 @@ type BatchConflict = { step: number; occurrenceId: string; cueId: string;
   sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
 const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
 
-function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpan, checkProtection: boolean) {
+function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpan, protectedFrames: NonNullable<EditorialCueRetimeBatch['protectedFrames']>) {
   const fps = project.fps;
   const time = (localMs: number) => editorialTimeForSource(span, localMs);
   const ceiling = (timeMs: number) => exportFrameIndexAtOrAfter(timeMs, fps);
@@ -144,11 +146,11 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
     ...timed('marker', span.shot.timelineMarkers ?? [], after.shot.timelineMarkers ?? [], row => [row.timeMs, row.timeMs + 1]),
   ];
   const persistentSwitches: Sweep[] = [];
-  if (checkProtection) {
-    const movedSwitches = new Map<string, { layerId: string; id: string; type: 'visibility' | 'flip' }>();
+  if (protectedFrames.length) {
+    const movedSwitches = new Map<string, { layerId: string; id: string; type: 'visibility' | 'flip' | 'expression' }>();
     const movedEventIds = new Set(moved.filter(row => row.kind === 'event').map(row => row.id));
     for (const event of span.shot.timelineEvents) {
-      if ((event.type === 'visibility' || event.type === 'flip') && movedEventIds.has(event.id)) {
+      if ((event.type === 'visibility' || event.type === 'flip' || event.type === 'expression') && movedEventIds.has(event.id)) {
         const channel = event.layerId + ':' + event.type;
         if (!movedSwitches.has(channel)) movedSwitches.set(channel, { layerId: event.layerId, id: event.id, type: event.type });
       }
@@ -159,18 +161,41 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
       const switches = (shot: EditorialSpan['shot']) =>
         shot.timelineEvents.filter(row => row.type === type && row.layerId === layerId);
       const before = switches(span.shot), updated = switches(after.shot);
+      const afterLayer = after.shot.layers.find(row => row.id === layerId) ?? layer;
+      const character = type === 'expression' ? resolveLayerCharacter(project, layer) : undefined;
+      if (character?.mode === 'adaptive-parts' && character.controllers?.some(row => row.samples.some(value => value.expressionId))) {
+        // A controller can take over exactly when an authored expression
+        // expires, even when the authored/base expression IDs are equal.
+        const prepared = prepareShot(project, span.shot), proposed = prepareShot(project, after.shot);
+        for (const range of protectedFrames) {
+          for (let frame = Math.max(firstFrame, range.startFrame); frame < Math.min(afterLastFrame, range.endFrame); frame++) {
+            const time = editorialSourceTime(span, sample(frame));
+            const options = { graphicFrameTimeMs: resolveExportFrameAuthoringTime(time, span.shot.durationMs) };
+            const expression = (shot: typeof prepared) => evaluatePreparedShotAtTime(shot, time, options)
+              .layers.find(row => row.id === layerId)?.currentExpressionId;
+            if (expression(prepared) === expression(proposed)) continue;
+            persistentSwitches.push({ kind: 'event', id, startFrame: frame, endFrame: frame + 1 });
+            break;
+          }
+        }
+        continue;
+      }
+      const bakeIds = new Set([...before, ...updated].flatMap(event =>
+        event.type === 'expression' && event.localControllerBakeId ? [event.localControllerBakeId] : []));
+      const bakeBoundaries = [...(layer.controllerUnboundRanges ?? []), ...(afterLayer.controllerUnboundRanges ?? [])]
+        .filter(range => bakeIds.has(range.controllerId)).flatMap(range => [range.startMs, range.endMs + 1]);
       // Layer switches persist after the key's nominal interval. Compare the native
       // channel at both clocks' breakpoints, including the remaining clip tail.
-      const boundaries = [...new Set([firstFrame, afterLastFrame, ...[...before, ...updated].flatMap(row =>
-        [firstSampleAtSource(row.startMs), firstSampleAtSource(row.startMs, true)])])].sort((a, b) => a - b);
+      const boundaries = [...new Set([firstFrame, afterLastFrame, ...[...[...before, ...updated].map(row => row.startMs), ...bakeBoundaries].flatMap(timeMs =>
+        [firstSampleAtSource(timeMs), firstSampleAtSource(timeMs, true)])])].sort((a, b) => a - b);
       for (let index = 0; index + 1 < boundaries.length; index++) {
         const startFrame = boundaries[index]!, endFrame = boundaries[index + 1]!;
         const time = editorialSourceTime(span, sample(startFrame));
         const graphicTime = resolveExportFrameAuthoringTime(time, span.shot.durationMs);
         // Compare the rendered state: the current native layer evaluator exposes its flip via flipX.
-        const field = type === 'visibility' ? 'visible' : 'flipX';
+        const field = type === 'visibility' ? 'visible' : type === 'flip' ? 'flipX' : 'currentExpressionId';
         if (evaluateLayerPreTrackState(span.shot, layer, time, project, before, graphicTime)[field] !==
-            evaluateLayerPreTrackState(after.shot, layer, time, project, updated, graphicTime)[field]) {
+            evaluateLayerPreTrackState(after.shot, afterLayer, time, project, updated, graphicTime)[field]) {
           const previous = persistentSwitches.at(-1);
           if (previous?.id === id && previous.endFrame === startFrame) previous.endFrame = endFrame;
           else persistentSwitches.push({ kind: 'event', id, startFrame, endFrame });
@@ -214,7 +239,7 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
       if (stableReceiptJson(current.shot.dialogues) !== stableReceiptJson(after.shot.dialogues) ||
           stableReceiptJson(current.shot.dialogueAnchors) !== stableReceiptJson(after.shot.dialogueAnchors))
         throw new Error('正式对白或锚点会变化；未移动。');
-      const { moved: sweeps, persistentSwitches } = retimeSweeps(draft, current, after, protectedFrames.length > 0);
+      const { moved: sweeps, persistentSwitches } = retimeSweeps(draft, current, after, protectedFrames);
       if (!sweeps.length) throw new Error('未核对到正式接点内容的移动。');
       const protectionSweeps = [...sweeps, ...persistentSwitches];
       for (const protectedFrame of protectedFrames) {
