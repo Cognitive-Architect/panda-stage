@@ -13,6 +13,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
+import { hasVisibleMappedPalm } from './prop-contact-visuals';
 
 export type { PropReboundInput } from '../models/propRebound';
 type Reference = PropReboundInput['plate'];
@@ -209,8 +210,10 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
     const character = next.characters.find(row => row.id === characterId);
     const grip = prop.contactMarks?.find(row => row.id === miss.gripMarkId && row.kind === 'grip');
     const authoredProp = authoredShot.layers.find(row => row.id === prop.id)!;
-    if (!receiver || receiver.locked || character?.mode !== 'adaptive-parts' || !grip || activeRiglessAppearance(character, receiver) ||
-        !contactHandBones(resolveEffectiveRig(character, receiver)).some(row => row.id === miss.handId)) {
+    const handBone = receiver && character?.mode === 'adaptive-parts'
+      ? contactHandBones(resolveEffectiveRig(character, receiver)).find(row => row.id === miss.handId) : undefined;
+    if (!receiver || receiver.locked || character?.mode !== 'adaptive-parts' || !grip ||
+        activeRiglessAppearance(character, receiver) || !handBone) {
       throw new Error('请指定真实接手手骨与道具握点。');
     }
     if (authored.some(({ timeMs }) => resolveLayerParentBindingAtTime(authoredProp, timeMs).parentLayerId)) {
@@ -227,6 +230,10 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
       if (!world || handActor.opacity <= minimumMissOpacity || held.opacity <= minimumMissOpacity || handActor.parentAttachmentFallback || held.parentAttachmentFallback ||
           !sameDepth(handActor.effectiveDepth ?? 0, held.effectiveDepth ?? 0)) {
         throw new Error('漏接拍缺手姿，或不在同一有效深度；仅有位置不能证明擦过。');
+      }
+      // Legacy bone-only rigs do not have a mapped visual palm to check.
+      if (handBone.partId && !hasVisibleMappedPalm(next, authoredShot, handActor, handBone.partId, frameTimeMs(frame))) {
+        throw new Error(`第 ${frame} 帧的已标定手掌不可见；请核对漏接动作，原演法未改动。`);
       }
       const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(handActor, center), { x: world.tx, y: world.ty });
       const handle = pointThroughContactMatrix(evaluatedLayerWorldMatrix(held), grip.start);

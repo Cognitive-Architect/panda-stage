@@ -134,7 +134,7 @@ describe('formal staged prop rebound', () => {
 
 describe('explicitly authored missed hand in the native rebound path', () => {
   function setup() {
-    const { project, shotId, input } = handoffFixture();
+    const { project, shotId, input, handPart } = handoffFixture();
     const shot = project.shots.find(row => row.id === shotId)!;
     const prop = shot.layers.find(row => row.id === input.propId)!;
     const receiver = shot.layers.find(row => row.id === input.second.actorId)!;
@@ -158,7 +158,7 @@ describe('explicitly authored missed hand in the native rebound path', () => {
       reaction: 'pass-through' as const, weight: 0.5, elasticity: 0.5, friction: 0.2, holdFrames: 0,
       intentionalMiss: { receiverLayerId: receiver.id, handId: input.second.handId, gripMarkId: grip.id, passFrame: 12,
         clearancePx: 8, maxApproachPx: 48, releaseFromActorId: donor.id, liftPx: 0 } };
-    return { initial, command, donor, receiver, anchor };
+    return { initial, command, donor, receiver, anchor, handPart };
   }
 
   it('detaches at the chosen beat, measures an actual pass and writes editable keys on just the named prop', () => {
@@ -251,6 +251,24 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     expect(shot.layers.find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
     expect(planPropRebound(withFade(0.5), command)).toMatchObject({ status: 'planned',
       missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } });
+  });
+
+  it('does not certify a miss across a hidden mapped palm while preserving legacy bone-only play', () => {
+    const { initial, command, receiver, handPart } = setup();
+    const hidden = ProjectSchema.parse({ ...initial, shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : {
+      ...shot, layers: shot.layers.map(layer => layer.id !== receiver.id ? layer : {
+        ...layer, characterPartOverrides: { ...layer.characterPartOverrides, [handPart]: { visible: false } },
+      }),
+    }) });
+    const boneAt = (project: Project) => evaluateShotAtTime(project.shots.find(row => row.id === command.shotId)!,
+      frameTimeMs(command.intentionalMiss.passFrame), project).layers.find(row => row.id === receiver.id)?.characterBonePose
+      ?.find(row => row.boneId === command.intentionalMiss.handId)?.world;
+    expect(boneAt(hidden)).toEqual(boneAt(initial));
+    expect(() => planPropRebound(hidden, command)).toThrow('第 11 帧的已标定手掌不可见');
+    const legacy = ProjectSchema.parse({ ...initial, characters: initial.characters.map(character => character.mode !== 'adaptive-parts' ? character : {
+      ...character, bones: character.bones?.map(bone => bone.id === command.intentionalMiss.handId ? { ...bone, partId: undefined } : bone),
+    }) });
+    expect(planPropRebound(legacy, command)).toMatchObject({ status: 'planned', missEvidence: { outcome: 'intentional-miss' } });
   });
 
   it('checks missed props on the late flight and the frame following landing', () => {

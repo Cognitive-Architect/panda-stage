@@ -11,7 +11,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { resolveLayerVisualParts } from '../selectors/visualParts';
+import { hasVisibleMappedPalm } from './prop-contact-visuals';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
@@ -105,11 +105,7 @@ function handDefinition(project: Project, actor: Layer, handId: string, allowExi
 function assertVisibleMappedPalm(project: Project, shot: Shot, actor: Layer,
   performer: EvaluatedLayer, partId: string | undefined, timeMs: number) {
   // Previously supported hand-leaf-only rigs have no mapped palm to inspect.
-  if (!partId) return;
-  const visuals = resolveLayerVisualParts(project, shot, performer, timeMs, undefined,
-    { collectCandidates: false, omitTemporalEffects: true });
-  if (!visuals.parts.some(part => 'characterPartId' in part.source && part.source.characterPartId === partId &&
-      part.visible !== false && (part.opacity ?? 1) > 0)) {
+  if (partId && !hasVisibleMappedPalm(project, shot, performer, partId, timeMs)) {
     throw new Error(actor.name + '在第 ' + frameIndexForTimeMs(timeMs) + ' 帧的已标定手掌不可见；请调整手势或显隐，原演法未改动。');
   }
 }
