@@ -1162,7 +1162,7 @@ it('checks numbered narration selected by the final plan against frozen bytes wi
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it.each(['current', 'legacy'] as const)(
+it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
   'treats retained delivery artwork as required and only recovers the uncreated missing-input episode (%s journal)', async format => {
   const root = await mkdtemp(path.join(tmpdir(), 'series-required-presentation-'));
   try {
@@ -1194,9 +1194,13 @@ it.each(['current', 'legacy'] as const)(
       input: { script: '镜头：本集内容\n时长：2s', allowPartial: true },
     }));
     const value = { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes };
+    const wrongBadge = Buffer.from(badge.toString().replace('fill="red"', 'fill="tan"'));
     const create = projects.createAt.bind(projects);
     const removeBeforeCopy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
-      if (args[1] === episodes[1]!.name) await rm(templateAsset);
+      if (args[1] === episodes[1]!.name) {
+        if (format === 'legacy-wrong') await writeFile(templateAsset, wrongBadge);
+        else await rm(templateAsset);
+      }
       return create(...args);
     });
     try {
@@ -1207,15 +1211,16 @@ it.each(['current', 'legacy'] as const)(
     expect(initial).toMatchObject([{ state: 'completed' },
       { state: 'failed', notices: [expect.stringContaining(asset.relativePath)] }, { state: 'failed' }]);
     expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
-    if (format === 'legacy') {
+    if (format !== 'current') {
       const recordPath = path.join(journal, batchId + '.json');
       const oldRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+      if (format === 'legacy-wrong') expect(oldRecord.episodes[1].notices[0]).toContain('固定素材与登记内容不一致');
       delete oldRecord.episodes[1].retryMissingPinnedAsset;
       await writeFile(recordPath, JSON.stringify(oldRecord));
     }
     const completeProject = path.join(initial[0]!.projectRoot!, 'project.json');
     const completedBytes = await readFile(completeProject);
-    await writeFile(templateAsset, Buffer.from(badge.toString().replace('fill="red"', 'fill="tan"')));
+    await writeFile(templateAsset, wrongBadge);
     const wrongRecovery = new SeriesProductionService(journal, projects);
     await wrongRecovery.command({ kind: 'recover', batchId });
     await wrongRecovery.settled(batchId);
@@ -1225,11 +1230,22 @@ it.each(['current', 'legacy'] as const)(
     expect(wrong[1]).toMatchObject({ state: 'failed', notices: [expect.stringContaining('固定素材与登记内容不一致')] });
     expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
 
+    // A recognized failure must remain eligible across a separate retry
+    // while the exact template is temporarily inaccessible.
+    const heldTemplate = template.projectRoot + '.offline';
+    await rename(template.projectRoot, heldTemplate);
+    try {
+      await wrongRecovery.command({ kind: 'recover', batchId });
+      await wrongRecovery.settled(batchId);
+    } finally { await rename(heldTemplate, template.projectRoot); }
+    const offline = (await wrongRecovery.command({ kind: 'status', batchId })).episodes;
+    expect(offline[1]).toMatchObject({ state: 'failed', notices: [expect.stringContaining('无法读取模板')] });
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
     await writeFile(templateAsset, badge);
     const restarted = new SeriesProductionService(journal, projects);
     await restarted.command({ kind: 'submit', value });
     await restarted.settled(batchId);
-    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(wrong);
+    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(offline);
     const recreated = vi.spyOn(projects, 'createAt');
     try {
       await restarted.command({ kind: 'recover', batchId });

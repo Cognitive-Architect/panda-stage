@@ -587,17 +587,18 @@ export class SeriesProductionService {
       const uncreated = journal.episodes.filter(row => row.state === 'failed' &&
         !row.projectRoot && !row.projectId && !row.sourceId && !row.pendingToken);
       const retryable = uncreated.filter(row => row.retryMissingPinnedAsset);
-      // Older journals had only the copy failure diagnostic. Recognize just
-      // that exact failure for an actual pinned path in the same frozen template.
-      const copyFailure = (row: Receipt) => {
-        const root = path.resolve(journal.parentDirectory.trim(), row.name.trim() + PROJECT_ROOT_EXTENSION);
-        return { root, prefix: `Cannot create project at ${root}: Cannot copy required Project asset: ` };
-      };
+      // Legacy journals only recorded prepublication diagnostics. Match
+      // the exact root, frozen template, and an actual required dependency.
+      const destination = (row: Receipt) => path.resolve(journal.parentDirectory.trim(), row.name.trim() + PROJECT_ROOT_EXTENSION);
+      const pinnedFailure = (root: string, diagnostic: string, assetPath: string) =>
+        [`Cannot copy required Project asset: ${assetPath}`,
+          `固定素材与登记内容不一致：${assetPath}`, `找不到固定素材：${assetPath}`]
+          .some(expected => diagnostic === `Cannot create project at ${root}: ${expected}`);
       const legacy = uncreated.filter(row => !row.retryMissingPinnedAsset && row.notices?.length === 1 &&
-        row.notices[0]?.startsWith(copyFailure(row).prefix));
+        row.notices[0]?.startsWith(`Cannot create project at ${destination(row)}: `));
       const template = legacy.length ? await this.projects.readSeriesTemplate(journal.templateRoot).catch(() => null) : null;
       if (template && digest(template) === journal.templateSignature) for (const row of legacy) {
-        const { root, prefix } = copyFailure(row);
+        const root = destination(row);
         const absent = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
         if (!absent) continue;
         try {
@@ -605,10 +606,13 @@ export class SeriesProductionService {
             templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId },
           { deferUnboundVoice: row.attempt.input.allowPartial });
           if (planned.project && pinnedEpisodeAssets(planned, row.attempt.input).some(asset =>
-            row.notices![0] === prefix + asset.relativePath)) retryable.push(row);
+            pinnedFailure(root, row.notices![0]!, asset.relativePath))) retryable.push(row);
         } catch { /* unreadable old evidence cannot authorize a retry */ }
       }
-      for (const row of retryable) row.state = 'pending';
+      for (const row of retryable) {
+        row.state = 'pending';
+        row.retryMissingPinnedAsset = true;
+      }
       if (retryable.length) await this.write(journal);
       return { receipt: publicReceipt(journal), admitted: true };
     });
@@ -926,7 +930,9 @@ export class SeriesProductionService {
       row.pinnedMediaUnverified = unverifiedCatalog.size ? { count: unverifiedCatalog.size,
         paths: [...unverifiedCatalog].slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
     };
-    let needsProof = needsSaveProof(row), retryPinnedInput = false;
+    // Once recognized, a precreation missing/incorrect input stays eligible
+    // even when a subsequent explicit retry finds the template unavailable.
+    let needsProof = needsSaveProof(row), retryPinnedInput = row.retryMissingPinnedAsset === true;
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (needsProof && (!row.projectRoot || !row.projectId))
