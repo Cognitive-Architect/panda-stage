@@ -74,7 +74,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       action: 'query', episodeId: 'e1', recommendResources: true, recommendationStyle,
     });
     expect(await suggestions()).toMatchObject({ recommendations: [], counterexamples: [] });
-    const performance = { ...selection, reasonAuthor: 'Agent draft', conditions: '普通戏不要僵直',
+    const performance = { ...selection, reasonAuthor: 'Agent draft', conditions: '开门表演；普通戏不要僵直',
       comparisonId: 'compare-ab', usage: 'example' as const };
     const approval = { director: 'Director', scope: { kind: 'work' as const, episodeId: 'e1' }, performance, note: '后脚先抬跟' };
     const otherRoot = path.join(folder, 'other.pandastage');
@@ -290,7 +290,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await series(mainSearch, { ...targetScope, episodeId: 'e1' })).toMatchObject({ ok: false });
     expect(await series({ ...mainSearch, episodeId: 'unlinked-episode' })).toMatchObject({ ok: false });
     const results = cliSearch.data.rows as SeriesPerformanceSearchRow[];
-    expect(results).toMatchObject([{ projectId: staged.id, resourceRecordId: resource.id, purpose: '开门表演',
+    expect(results).toMatchObject([{ projectId: staged.id, resourceRecordId: resource.id, purpose: '开门表演；普通戏不要僵直',
       status: 'verified', source: { characterId: actor.id, identities: [{ identityId: 'shared-actor', label: '原演员' }],
         context: { occurrence: { sourceEpisodeId: 'e1', ...selection } } } }]);
     const [preparedChoice] = await series.prepareSearchRanges(otherProject, otherRoot);
@@ -594,7 +594,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       const checked = await data({ action: 'review-performance', resourceRecordId: episodeId });
       await data({ action: 'approve-resource', resourceRecordId: episodeId,
         expectedDefinitionHash: checked.definitionHash as string, expectedPerformanceHash: checked.performanceHash as string,
-        approval: { scope: { kind: 'series' }, director: 'Director', note: '停步', performance: { ...performance, ...chosen } } });
+        approval: { scope: { kind: 'series' }, director: 'Director', note: '停步', performance: { ...performance, ...chosen, conditions: '普通驻足' } } });
     }
     const beyond = { ...mainSearch, terms: ['开门表演'] };
     expect(await series(beyond)).toMatchObject({ ok: true, data: { rows: [], nextOffset: null, sourceOffset: 0, nextSourceOffset: 24 } });
@@ -606,23 +606,46 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
 
     const rangeRecordId = 'exact-range-approved-action';
     const recordedSelection = { ...chosen, comparisonId: '旧区间对照备注' };
-    const updateRange = (selection: typeof recordedSelection) =>
-      data({ action: 'save-resource', resource: { ...resource, id: rangeRecordId, selection, suitability: '只用于已核对的表演' } });
-    const approveRange = async (selection: typeof recordedSelection, note: string) => {
+    const updateRange = (selection: typeof recordedSelection, suitability = '未发布的评审条件') =>
+      data({ action: 'save-resource', resource: { ...resource, id: rangeRecordId, selection, suitability } });
+    const approveRange = async (selection: typeof recordedSelection, note: string,
+      scope: { kind: 'series' } | { kind: 'work'; episodeId: string } = { kind: 'series' },
+      conditions = '系列公开条件') => {
       const proof = await data({ action: 'review-performance', resourceRecordId: rangeRecordId });
       return data({ action: 'approve-resource', resourceRecordId: rangeRecordId,
         expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
-        approval: { director: 'Director', scope: { kind: 'series' }, note,
-          performance: { ...performance, ...selection } } });
+        approval: { director: 'Director', scope, note,
+          performance: { ...performance, ...selection, conditions } } });
     };
-    const rangeRecord = async () => ((await data({ action: 'query', resourceRecordId: rangeRecordId })).resources as
+    const rangeRecord = async (episodeId = 'e2') => ((await data({ action: 'query', episodeId, resourceRecordId: rangeRecordId })).resources as
       { selection: typeof recordedSelection; approvalHistory?: { note?: string; outcome: string }[] }[])[0]!;
     await updateRange(recordedSelection);
     await approveRange(recordedSelection, '长区间首条理由');
     await approveRange(recordedSelection, '长区间现用理由');
-    expect(await rangeRecord()).toMatchObject({ suitability: '只用于已核对的表演',
-      selection: { comparisonId: recordedSelection.comparisonId },
-      approvalHistory: [{ note: '长区间首条理由', outcome: 'superseded' }] });
+    const published = { suitability: '系列公开条件', selection: { comparisonId: recordedSelection.comparisonId },
+      approvalHistory: [{ note: '长区间首条理由', outcome: 'superseded' }] };
+    expect(await rangeRecord()).toMatchObject(published);
+    const workDraft = { ...recordedSelection, comparisonId: '本集对照' };
+    await updateRange(workDraft, '本集评审私稿');
+    expect(await rangeRecord()).toMatchObject(published);
+    expect(JSON.stringify(await rangeRecord())).not.toContain('本集评审私稿');
+    const { comparisonId: _localComparison, ...lookup } = recordedSelection;
+    void _localComparison;
+    const approvedUse = await series.searchApprovedRange({ ...lookup, seriesId: 'series', resourceRecordId: rangeRecordId },
+      otherProject, otherRoot);
+    expect(approvedUse?.labels).toContain('系列公开条件');
+    expect(approvedUse?.labels).not.toContain('本集评审私稿');
+    expect(await series({ ...mainSearch, terms: ['本集评审私稿'] })).toMatchObject({ ok: true, data: { rows: [] } });
+    await approveRange(workDraft, '本集认可理由', { kind: 'work', episodeId: 'e1' }, '本集正式条件');
+    expect(await rangeRecord('e1')).toMatchObject({ suitability: '本集正式条件', selection: { comparisonId: '本集对照' } });
+    expect(await rangeRecord()).toMatchObject(published);
+    await data({ action: 'withdraw-approval', resourceRecordId: rangeRecordId,
+      approvalScope: { kind: 'work', episodeId: 'e1' }, performanceUsage: 'example' });
+    const otherWork = await rangeRecord();
+    expect(otherWork).toMatchObject({ suitability: '系列公开条件', selection: { comparisonId: recordedSelection.comparisonId } });
+    expect(JSON.stringify(otherWork)).not.toContain('本集正式条件');
+    expect(JSON.stringify(otherWork)).not.toContain('本集认可理由');
+    expect(await series({ ...mainSearch, terms: ['本集正式条件'] })).toMatchObject({ ok: true, data: { rows: [] } });
 
     const shorterSelection = { ...recordedSelection, startMs: recordedSelection.startMs + 1, comparisonId: '短区间对照备注' };
     await updateRange(shorterSelection);
@@ -630,7 +653,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     const shorterRecord = await rangeRecord();
     expect(shorterRecord).toMatchObject({ selection: shorterSelection,
       approval: { note: '短区间当前理由' },
-      approvalHistory: [{ outcome: 'superseded' }, { outcome: 'source-replaced' }] });
+      approvalHistory: [{ outcome: 'superseded' }, { outcome: 'withdrawn' }, { outcome: 'source-replaced' }] });
     expect(shorterRecord.approvalHistory?.[0]).not.toHaveProperty('note');
     expect(shorterRecord.approvalHistory?.[1]).not.toHaveProperty('note');
 

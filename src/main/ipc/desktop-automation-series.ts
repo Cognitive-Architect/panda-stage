@@ -360,8 +360,10 @@ function samePerformance(left: Resource['selection'], right: Resource['selection
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
 }
 /** The draft's loose description belongs to its exact reviewed selection, not every range on the Action. */
-function reviewedSuitability(resource: Resource, approval: Approval) {
-  return samePerformance(resource.selection, approval.performance) ? resource.suitability : '';
+// Suitability on the resource is a mutable review draft. Only the wording
+// captured in this exact approval may travel with its saved performance.
+function reviewedSuitability(approval: Approval) {
+  return approval.performance?.conditions ?? '';
 }
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
@@ -528,7 +530,7 @@ export function createDesktopAutomationSeries(options: {
       }));
       for (const { episode, resource, approved, root, version } of checked.flat()) {
         const { shotId, layerId, eventId, startMs, endMs } = approved.range;
-        choices.push({ label: episode.label + ' · ' + (reviewedSuitability(resource, approved.approval) || approved.approval.note || '已认可表演'),
+        choices.push({ label: episode.label + ' · ' + (reviewedSuitability(approved.approval) || approved.approval.note || '已认可表演'),
           range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs },
           presentation: { seriesId: entry.id, work, episode, resource, saved: { root, version } } });
       }
@@ -587,7 +589,7 @@ export function createDesktopAutomationSeries(options: {
     return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
       series, work, version: checked.version,
       presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
-      resourceId: resource.resourceId, labels: [reviewedSuitability(resource, confirmed.approval), confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
+      resourceId: resource.resourceId, labels: [confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
   }
 
   function historicalScopeUnchanged(series: Series, work: Episode, source: Episode, resource: Resource) {
@@ -1362,7 +1364,7 @@ export function createDesktopAutomationSeries(options: {
         }
         // A failed occurrence may only contribute the explicitly retained
         // method text, never the old source's purpose, conditions or locators.
-        const purpose = status === 'verified' ? reviewedSuitability(resource, approval) : '';
+        const purpose = status === 'verified' ? reviewedSuitability(approval) : '';
         const conditions = status === 'verified' ? range.conditions : '';
         const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
         if (status !== 'verified' && !reason) continue;
@@ -1660,15 +1662,17 @@ export function createDesktopAutomationSeries(options: {
           return { ...record, ...(allowedText && { note: allowedText }), performance: { ...review, conditions: '',
             ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
         };
-        const approval = resource.approval ?? resource.scopedApprovals?.[0];
         const performanceResource = resource.kind === 'character-action';
         if (performanceResource) visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
-        const { comparisonId, ...position } = resource.selection ?? {};
+        const { comparisonId: _draftComparison, ...position } = resource.selection ?? {};
+        void _draftComparison;
         const selectedApprovals = activeApprovals.filter(row => samePerformance(row.performance, resource.selection));
-        const authorizedComparison = comparisonId && selectedApprovals.some(row => row.performance?.comparisonId === comparisonId);
+        const published = selectedApprovals.find(row => row.scope.kind === 'work') ?? selectedApprovals[0];
+        const approval = published ?? activeApprovals[0] ?? resource.approval ?? resource.scopedApprovals?.[0];
+        const comparisonId = published?.performance?.comparisonId;
         resources.push({ ...resource,
-          ...(performanceResource && { suitability: selectedApprovals.length ? resource.suitability : '',
-            ...(resource.selection && { selection: { ...position, ...(authorizedComparison && { comparisonId }) } }) }),
+          ...(performanceResource && { suitability: published ? reviewedSuitability(published) : '',
+            ...(resource.selection && { selection: { ...position, ...(comparisonId && { comparisonId }) } }) }),
           approval: approval && displayApproval(approval),
           ...(resource.scopedApprovals && { scopedApprovals: resource.scopedApprovals.map(row => displayApproval(row)) }),
           ...(resource.approvalHistory && { approvalHistory: resource.approvalHistory.map(row =>
