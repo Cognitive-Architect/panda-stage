@@ -29,7 +29,7 @@ afterEach(() => editorProjectStore.clear());
 it('switches props exactly on their entry and exit frames without changing scale or base visibility', () => {
   const base = buildProject();
   const { edit } = open(base);
-  const change = (data: object, layerId = IDS.layerAsset) =>
+  const change = (data: object, layerId: string = IDS.layerAsset) =>
     edit({ name: 'layer.temporal.edit', shotId: IDS.shot, layerId, edit: data });
   const set = (timeMs: number, visible: boolean) => change({ kind: 'visibility.set', timeMs, visible });
   const read = (timeMs: number) => evaluateShotAtTime(projectNow().shots[0]!, timeMs, projectNow()).layers
