@@ -176,7 +176,7 @@ async function verifyPinnedEpisodeAssets(root: string, assets: readonly Asset[])
     }
     if (actual !== asset.sha256) throw new Error(`固定素材与登记内容不一致：${asset.relativePath}`);
   }
-  return unsupported.length ? { count: unsupported.length, paths: unsupported.slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
+  return unsupported;
 }
 
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
@@ -860,6 +860,15 @@ export class SeriesProductionService {
   private async perform(journal: Journal, row: Receipt) {
     const priorPickups = row.voicePickups;
     const missingCatalog = new Set<string>();
+    const checkedCatalogIds = new Set<string>();
+    const unverifiedCatalog = new Set<string>();
+    const verifyCatalog = async (root: string, assets: readonly Asset[]) => {
+      const unchecked = assets.filter(asset => !checkedCatalogIds.has(asset.id));
+      for (const assetPath of await verifyPinnedEpisodeAssets(root, unchecked)) unverifiedCatalog.add(assetPath);
+      for (const asset of unchecked) checkedCatalogIds.add(asset.id);
+      row.pinnedMediaUnverified = unverifiedCatalog.size ? { count: unverifiedCatalog.size,
+        paths: [...unverifiedCatalog].slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
+    };
     let needsProof = needsSaveProof(row);
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
@@ -892,7 +901,7 @@ export class SeriesProductionService {
                   missingCatalog.add(relativePath);
                   return true;
                 },
-                verifyCopy: async () => { row.pinnedMediaUnverified = await verifyPinnedEpisodeAssets(copiedRoot, pinnedAssets); },
+                verifyCopy: () => verifyCatalog(copiedRoot, pinnedAssets),
               };
             },
           })).project;
@@ -953,19 +962,19 @@ export class SeriesProductionService {
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
       const projected = planned.plan.candidateProject;
-      if (projected && (missingCatalog.size || (existing && !row.sourceId))) {
-        // Genesis can bind an additional resource by name. After a crash
-        // the copied base may already exist, so recheck actual selected
-        // catalog files then as well. Generated stand-ins are not copied.
-        const catalogIds = new Set(project.assets.map(asset => asset.id));
+      if (projected && !row.sourceId) {
+        // The final Genesis plan can select copied media (such as numbered
+        // narration) that the scene/slot preflight could not see. Verify
+        // those exact used bytes before committing the generated scenes.
+        // The same check also covers a resumed, already copied base.
+        const catalog = new Map(project.assets.map(asset => [asset.id, asset]));
         const selected = episodeDependencyAssets(projected, planned.plan.createdShotIds.map(id => ({
           kind: 'whole-shot', id,
-        })));
-        for (const asset of selected) {
-          if (catalogIds.has(asset.id) && (missingCatalog.has(asset.relativePath) ||
-            (existing && !await resolveProjectAssetPath(root, asset.relativePath))))
-            throw new Error(`找不到固定素材：${asset.relativePath}`);
-        }
+        }))).flatMap(asset => {
+          const expected = catalog.get(asset.id);
+          return expected ? [expected] : []; // stand-ins are generated, not copied
+        });
+        await verifyCatalog(root, selected);
       }
       const voicePickups = input.update ? (priorPickups ?? []).map(pickup => {
         if (pickup.shotId && pickup.dialogueId) return pickup;

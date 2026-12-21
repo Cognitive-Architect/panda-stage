@@ -1021,3 +1021,61 @@ it.each(['changed', 'missing', 'missing-video'] as const)('checks staged backgro
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('checks numbered narration selected by the final plan against frozen bytes without blocking other episodes', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-pinned-narration-'));
+  const pcm = (amplitude: number) => {
+    const samples = 8000, bytes = Buffer.alloc(44 + samples * 2);
+    bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34);
+    bytes.write('data', 36); bytes.writeUInt32LE(samples * 2, 40);
+    for (let n = 0; n < samples; n++) bytes.writeInt16LE(Math.round(amplitude * Math.sin(n * Math.PI / 10)), 44 + n * 2);
+    return bytes;
+  };
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '旁白样片', { name: '旁白样片' });
+    const original = pcm(1200);
+    const voice = { id: randomUUID(), kind: 'audio' as const, name: '1_旁白', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav' as const, durationMs: 1000, sha256: createHash('sha256').update(original).digest('hex') };
+    await writeFile(path.join(pilot.projectRoot, voice.relativePath), original);
+    const saved = await projects.save(pilot.projectRoot, { ...pilot.project, assets: [...pilot.project.assets, voice] });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '无指定配音槽', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const batchId = randomUUID();
+    const episodes = ['原旁白通过', '旁白已换版', '独立无旁白'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { allowPartial: true, script: '镜头：本集正片\n时长：2s' + (index === 2 ? '' : '\n对白：\n旁白：开场。') },
+    }));
+    const create = projects.createAt.bind(projects);
+    const replaceBeforeCopy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) await writeFile(path.join(template.projectRoot, voice.relativePath), pcm(2400));
+      return create(...args);
+    });
+    const worker = new SeriesProductionService(path.join(root, 'journal'), projects);
+    try {
+      await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes } });
+      await worker.settled(batchId);
+    } finally { replaceBeforeCopy.mockRestore(); }
+    const { episodes: result } = await worker.command({ kind: 'status', batchId });
+    expect(result).toMatchObject([{ state: 'completed' },
+      { state: 'failed', notices: ['固定素材与登记内容不一致：' + voice.relativePath] }, { state: 'completed' }]);
+
+    const first = await projects.openReadOnly(result[0]!.projectRoot!);
+    const audible = first.project.shots.find(row => row.name === '本集正片');
+    expect(audible?.audioClips).toContainEqual(expect.objectContaining({ assetId: voice.id }));
+    expect(await readFile(path.join(first.projectRoot, voice.relativePath))).toEqual(original);
+    // The failed episode can retain its initial template shell, but no
+    // generated Scene or provenance can claim that unchecked voice as saved.
+    const failed = await projects.openReadOnly(result[1]!.projectRoot!);
+    expect(failed.project.shots.some(row => row.name === '本集正片')).toBe(false);
+    expect(failed.project.genesisScriptSources ?? []).toHaveLength(0);
+    const independent = await projects.openReadOnly(result[2]!.projectRoot!);
+    expect(independent.project.shots.find(row => row.name === '本集正片')?.audioClips).toEqual([]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
