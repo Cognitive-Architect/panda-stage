@@ -18,6 +18,7 @@ import { GenesisScriptService } from '../../src/main/services/GenesisScriptServi
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { projectEditorialPresentation } from '../../src/domain/services/EditorialPresentationService';
 import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
@@ -1077,5 +1078,83 @@ it('checks numbered narration selected by the final plan against frozen bytes wi
     expect(failed.project.genesisScriptSources ?? []).toHaveLength(0);
     const independent = await projects.openReadOnly(result[2]!.projectRoot!);
     expect(independent.project.shots.find(row => row.name === '本集正片')?.audioClips).toEqual([]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['current', 'legacy'] as const)(
+  'treats retained delivery artwork as required and only recovers the uncreated missing-input episode (%s journal)', async format => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-required-presentation-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '包装样片', { name: '包装样片' });
+    const badge = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>');
+    const asset = { id: randomUUID(), kind: 'image' as const, name: '角标', relativePath: 'assets/badge.svg',
+      mimeType: 'image/svg+xml' as const, width: 2, height: 2, sha256: createHash('sha256').update(badge).digest('hex'),
+      usage: 'prop' as const, keywords: [] };
+    const cutId = randomUUID(), presentationId = randomUUID();
+    await writeFile(path.join(pilot.projectRoot, asset.relativePath), badge);
+    const saved = await projects.save(pilot.projectRoot, saveEditorialSequence({
+      ...pilot.project, assets: [...pilot.project.assets, asset],
+    }, { id: cutId, name: '有角标的正片', occurrences: [],
+      presentations: [{ id: presentationId, name: '横屏包装', width: 1920, height: 1080, fit: 'contain',
+        watermark: { assetId: asset.id, opacity: 1, scale: 0.1 } }] }));
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '交付包装模板', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const templateAsset = path.join(template.projectRoot, asset.relativePath);
+    const batchId = randomUUID(), journal = path.join(root, 'journal');
+    const worker = new SeriesProductionService(journal, projects);
+    const episodes = ['保留已有分集', '缺必要角标的分集', '旧模板号不应重试'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const,
+        ...(index === 2 ? { templateVersionId: randomUUID() } : {}) },
+      input: { script: '镜头：本集内容\n时长：2s', allowPartial: true },
+    }));
+    const value = { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes };
+    const create = projects.createAt.bind(projects);
+    const removeBeforeCopy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) await rm(templateAsset);
+      return create(...args);
+    });
+    try {
+      await worker.command({ kind: 'submit', value });
+      await worker.settled(batchId);
+    } finally { removeBeforeCopy.mockRestore(); }
+    const initial = (await worker.command({ kind: 'status', batchId })).episodes;
+    expect(initial).toMatchObject([{ state: 'completed' },
+      { state: 'failed', notices: [expect.stringContaining(asset.relativePath)] }, { state: 'failed' }]);
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+    if (format === 'legacy') {
+      const recordPath = path.join(journal, batchId + '.json');
+      const oldRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+      delete oldRecord.episodes[1].retryMissingPinnedAsset;
+      await writeFile(recordPath, JSON.stringify(oldRecord));
+    }
+    const completeProject = path.join(initial[0]!.projectRoot!, 'project.json');
+    const completedBytes = await readFile(completeProject);
+    await writeFile(templateAsset, badge);
+
+    const restarted = new SeriesProductionService(journal, projects);
+    await restarted.command({ kind: 'submit', value });
+    await restarted.settled(batchId);
+    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(initial);
+    const recreated = vi.spyOn(projects, 'createAt');
+    try {
+      await restarted.command({ kind: 'recover', batchId });
+      await restarted.settled(batchId);
+      expect(recreated.mock.calls.map(call => call[1])).toEqual([episodes[1]!.name]);
+    } finally { recreated.mockRestore(); }
+
+    const recovered = (await restarted.command({ kind: 'status', batchId })).episodes;
+    expect(recovered[0]).toEqual(initial[0]);
+    expect(await readFile(completeProject)).toEqual(completedBytes);
+    expect(recovered[2]).toEqual(initial[2]);
+    expect(recovered[1]).toMatchObject({ state: 'completed', operationId: episodes[1]!.episode.operationId });
+    const project = await projects.openReadOnly(recovered[1]!.projectRoot!);
+    expect(await readFile(path.join(project.projectRoot, asset.relativePath))).toEqual(badge);
+    expect(projectEditorialPresentation(project.project, cutId, presentationId).project.shots.flatMap(shot => shot.layers))
+      .toContainEqual(expect.objectContaining({ name: '交付水印', source: { kind: 'asset', assetId: asset.id } }));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

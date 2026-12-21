@@ -708,7 +708,7 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 ### 批量分集生产
 
-`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 只重查没有结算的分集。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
+`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 重查没有结算的分集，也可在补回缺件后重试因缺少必要素材而尚未建档的分集；已生成的分集不重做。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
 
 新建排队分集核对实际使用的版本化模板，校验显式绑定、依赖以及最终排镜选用的已登记素材（包括按名匹配配音）的复制结果；不匹配只阻止相关集。没有登记摘要的选中素材不会冒充已核验，回执 `pinnedMediaUnverified` 提供数量和最多 16 个相对路径。模板中本次未选用的目录条目不在这项字节校验之内；回执没有该字段不等于全部验证通过（例如由中断后恢复的旧工作）。
 

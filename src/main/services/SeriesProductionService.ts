@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { seriesEpisodeScriptDefaults, type planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
+import { seriesEpisodeScriptDefaults, planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
 import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
 import { HashService } from './HashService';
 import { selectedSourceVersion } from './selected-source-version';
@@ -55,6 +55,7 @@ const Receipt = z.strictObject({
   attempt: Work,
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string(), result: SettledOperation.optional() })).max(32),
   pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
+  retryMissingPinnedAsset: z.literal(true).optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
   savedManifest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), canonicalRootSignature: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
@@ -132,10 +133,18 @@ function episodeDependencyAssets(project: Project, selections: readonly ProjectR
   return [...observed.values()];
 }
 
+function presentationSelections(project: Project): ProjectResourceImportSelection[] {
+  return project.editorialSequences?.flatMap(sequence => sequence.presentations?.flatMap(profile => [
+    ...(profile.introShotId ? [{ kind: 'whole-shot' as const, id: profile.introShotId }] : []),
+    ...(profile.outroShotId ? [{ kind: 'whole-shot' as const, id: profile.outroShotId }] : []),
+    ...(profile.watermark ? [{ kind: 'image' as const, id: profile.watermark.assetId }] : []),
+  ]) ?? []) ?? [];
+}
+
 function pinnedEpisodeAssets({ project, resolved }: ReturnType<typeof planSeriesEpisode>,
   input: Receipt['input']) {
   if (!project?.seriesTemplate) throw new Error('无法核对本集固定素材。');
-  const selections: ProjectResourceImportSelection[] = [];
+  const selections = presentationSelections(project);
   for (const slot of project.seriesTemplate.spec.slots) {
     const id = resolved[slot.id];
     if (!id || slot.kind === 'director' || slot.kind === 'recipe' || slot.kind === 'voice') continue;
@@ -553,8 +562,36 @@ export class SeriesProductionService {
         return { receipt: publicReceipt(journal), admitted: true };
       });
     }
-    if (action.kind === 'recover') return this.admitBatch(action.batchId, async () =>
-      ({ receipt: publicReceipt(await this.require(action.batchId)), admitted: true }));
+    if (action.kind === 'recover') return this.admitBatch(action.batchId, async () => {
+      const journal = await this.require(action.batchId);
+      const uncreated = journal.episodes.filter(row => row.state === 'failed' &&
+        !row.projectRoot && !row.projectId && !row.sourceId && !row.pendingToken);
+      const retryable = uncreated.filter(row => row.retryMissingPinnedAsset);
+      // Older journals had only the copy failure diagnostic. Recognize just
+      // that exact failure for an actual pinned path in the same frozen template.
+      const copyFailure = (row: Receipt) => {
+        const root = path.resolve(journal.parentDirectory.trim(), row.name.trim() + PROJECT_ROOT_EXTENSION);
+        return { root, prefix: `Cannot create project at ${root}: Cannot copy required Project asset: ` };
+      };
+      const legacy = uncreated.filter(row => !row.retryMissingPinnedAsset && row.notices?.length === 1 &&
+        row.notices[0]?.startsWith(copyFailure(row).prefix));
+      const template = legacy.length ? await this.projects.readSeriesTemplate(journal.templateRoot).catch(() => null) : null;
+      if (template && digest(template) === journal.templateSignature) for (const row of legacy) {
+        const { root, prefix } = copyFailure(row);
+        const absent = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+        if (!absent) continue;
+        try {
+          const planned = planSeriesEpisode(template, { ...row.episode,
+            templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId },
+          { deferUnboundVoice: row.attempt.input.allowPartial });
+          if (planned.project && pinnedEpisodeAssets(planned, row.attempt.input).some(asset =>
+            row.notices![0] === prefix + asset.relativePath)) retryable.push(row);
+        } catch { /* unreadable old evidence cannot authorize a retry */ }
+      }
+      for (const row of retryable) row.state = 'pending';
+      if (retryable.length) await this.write(journal);
+      return { receipt: publicReceipt(journal), admitted: true };
+    });
     const journal = await this.require(action.batchId);
     if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
     if (action.kind === 'prepare-portable-episode-check') return this.preparePortableEpisode(journal, action);
@@ -869,7 +906,7 @@ export class SeriesProductionService {
       row.pinnedMediaUnverified = unverifiedCatalog.size ? { count: unverifiedCatalog.size,
         paths: [...unverifiedCatalog].slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
     };
-    let needsProof = needsSaveProof(row);
+    let needsProof = needsSaveProof(row), missingPinnedAsset = false;
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (needsProof && (!row.projectRoot || !row.projectId))
@@ -897,7 +934,10 @@ export class SeriesProductionService {
               const pinnedPaths = new Set(pinnedAssets.map(asset => asset.relativePath));
               return {
                 allowMissingAsset: relativePath => {
-                  if (pinnedPaths.has(relativePath)) return false;
+                  if (pinnedPaths.has(relativePath)) {
+                    missingPinnedAsset = true;
+                    return false;
+                  }
                   missingCatalog.add(relativePath);
                   return true;
                 },
@@ -935,6 +975,7 @@ export class SeriesProductionService {
       row.canonicalRootSignature ??= realRootSignature;
       row.savedManifest = undefined;
       row.state = 'running';
+      row.retryMissingPinnedAsset = undefined;
       await this.write(journal);
 
       if (row.priorSignature && row.priorSignature !== digest(project))
@@ -968,9 +1009,10 @@ export class SeriesProductionService {
         // those exact used bytes before committing the generated scenes.
         // The same check also covers a resumed, already copied base.
         const catalog = new Map(project.assets.map(asset => [asset.id, asset]));
-        const selected = episodeDependencyAssets(projected, planned.plan.createdShotIds.map(id => ({
-          kind: 'whole-shot', id,
-        }))).flatMap(asset => {
+        const selected = episodeDependencyAssets(projected, [
+          ...presentationSelections(project),
+          ...planned.plan.createdShotIds.map(id => ({ kind: 'whole-shot' as const, id })),
+        ]).flatMap(asset => {
           const expected = catalog.get(asset.id);
           return expected ? [expected] : []; // stand-ins are generated, not copied
         });
@@ -1035,6 +1077,7 @@ export class SeriesProductionService {
       await this.write(journal);
     } catch (error) {
       row.state = needsProof ? 'uncertain' : row.sourceId ? 'partial' : 'failed';
+      row.retryMissingPinnedAsset = missingPinnedAsset && !row.projectRoot && !row.projectId ? true : undefined;
       if (needsProof) row.uncertainty = message(error);
       else {
         if (row.attempt.input.update) row.voicePickups = priorPickups;
