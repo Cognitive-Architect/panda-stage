@@ -427,7 +427,10 @@ it('keeps durable repeated-motion evidence after display renames while retaining
     const fingerprint = first.curveFingerprint as string;
     const renameShot = new ShotService().rename(base, shot.id, '只是镜头改名');
     const renameActor = { ...base, characters: base.characters.map(actor => actor.id === actorId ? { ...actor, name: '只是演员改名' } : actor) };
-    for (const variant of [base, renameShot, renameActor]) {
+    const renameLayer = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id === scope.layerId ? { ...layer, name: '只是图层标签改名' } : layer),
+    }) };
+    for (const variant of [base, renameShot, renameActor, renameLayer]) {
       expect(run(await saveAndReopenProject(variant), fingerprint)).toMatchObject({
         status: 'repair-stopped', reason: 'oscillation', attempts: 2,
       });

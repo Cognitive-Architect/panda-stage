@@ -85,7 +85,7 @@ type Set = {
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
-  repair?: { scope: RepairScope; started: number; attempts: number; curveBases?: readonly [normalized: string, legacy: string]; observedCurves: Map<string, true>;
+  repair?: { scope: RepairScope; started: number; attempts: number; curveBases?: readonly string[]; observedCurves: Map<string, true>;
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
@@ -668,11 +668,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const scopeClock = [action.scope.sourceEventId, action.scope.footBoneId, set.base.fps, set.base.width, set.base.height];
         const basis = (shot: unknown, character: unknown) =>
           bytesToHex(sha256(stableReceiptJson([shot, character, ...scopeClock])));
-        // Names on the Shot and character are labels, not pose evidence.
-        // Keep all concrete inputs and retain exact matches to older receipts
-        // when their originally recorded (name-sensitive) basis still exists.
-        set.repair!.curveBases = [basis({ ...context.shot, name: undefined }, actor ? { ...actor, name: undefined } : actor),
-          basis(context.shot, actor)];
+        // Display labels do not change the staged pose or support. Keep both
+        // exact legacy forms when their old recorded values still match.
+        const shotWithoutName = { ...context.shot, name: undefined };
+        const actorWithoutName = actor ? { ...actor, name: undefined } : undefined;
+        set.repair!.curveBases = [basis({ ...shotWithoutName, layers: context.shot.layers.map(layer =>
+          layer.id === context.layer.id ? { ...layer, name: undefined } : layer) }, actorWithoutName),
+          basis(shotWithoutName, actorWithoutName), basis(context.shot, actor)];
       }
       const original = makeCandidate(set, '原版 · 不改动', set.base, []);
       sets.set(set.id, set);
