@@ -383,6 +383,44 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       input: { script: script(3, false, true), allowPartial: true, audioByOrdinal: { '1': { audioAssetId: replacementAudio } }, update: { sourceId: three!.sourceId!,
         blocks: { '1': original.id }, dialogues: { '1': original.dialogues[0]!.id },
         scope: { shotIds: [original.id], dialogueIds: [original.dialogues[0]!.id], properties: ['dialogue'], operationId } } } };
+    const audioPath = path.join(three!.projectRoot!, pathToVoice);
+    const originalEpisodeBytes = await readFile(path.join(three!.projectRoot!, 'project.json'));
+    const wrongVoice = Buffer.from(pcm);
+    wrongVoice[44] = wrongVoice[44]! ^ 1; // another valid WAV with the same name and duration
+    await writeFile(audioPath, wrongVoice);
+    const unavailable = { ...continuation, operationId: randomUUID(), input: {
+      ...continuation.input, script: script(3), update: { ...continuation.input.update,
+        scope: { ...continuation.input.update.scope, operationId: undefined } },
+    } };
+    expect((await recovery.command({ kind: 'preview-continue', value: unavailable })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: original.dialogues[0]!.id, status: 'conflict', details: [expect.stringContaining('补录文件不可用')] }),
+      ]) });
+    await recovery.command({ kind: 'continue', value: unavailable });
+    await recovery.settled(batchId);
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(originalEpisodeBytes);
+    expect((await projects.openReadOnly(three!.projectRoot!)).project.shots[0]?.dialogues[0]?.audioClipId).toBeUndefined();
+
+    // The preview may be followed by an external replacement; recheck at the formal write.
+    await writeFile(audioPath, pcm);
+    const beforeWrite = { ...unavailable, operationId: randomUUID() };
+    expect((await recovery.command({ kind: 'preview-continue', value: beforeWrite })).continuation)
+      .toMatchObject({ changed: true, hasConflicts: false });
+    const swapBeforeCommit = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(
+      async function (this: GenesisScriptService, request) {
+        await writeFile(audioPath, wrongVoice);
+        return commit.call(this, request);
+      });
+    try {
+      await recovery.command({ kind: 'continue', value: beforeWrite });
+      await recovery.settled(batchId);
+    } finally { swapBeforeCommit.mockRestore(); }
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: [expect.stringContaining('确认前已变化')] });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(originalEpisodeBytes);
+    await writeFile(audioPath, pcm);
     await recovery.command({ kind: 'continue', value: continuation });
     await recovery.settled(batchId);
     const completed = await recovery.command({ kind: 'status', batchId });

@@ -37,6 +37,7 @@ type Options = {
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
+  verifyContinuationRecordings?: true;
 };
 
 /** Re-parsing a draft must not orphan the same speaker's manual duration
@@ -88,7 +89,8 @@ export class GenesisScriptService {
 
   constructor(private readonly options: Options) {}
 
-  plan(request: GenesisScriptPlanRequest, missingRecording?: MissingDialogueRecording): GenesisScriptPlanResponse {
+  plan(request: GenesisScriptPlanRequest, missingRecording?: MissingDialogueRecording,
+    unavailableRecordings?: ReadonlySet<string>): GenesisScriptPlanResponse {
     const active = this.options.getSnapshot(request.projectRoot);
     if (!active || active.openInstanceId !== request.openInstanceId || active.project.id !== request.project.id) {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
@@ -215,7 +217,7 @@ export class GenesisScriptService {
           : request.recipeByName
           ? JSON.stringify([request.script, request.direction, request.recipeByName])
           : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
-      }, missingRecording) : undefined;
+      }, missingRecording, unavailableRecordings) : undefined;
       this.plans.set(token, { request, plan, arts, update, missingRecording, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
       // reconciled. Each plan is valid only for the original formal revision.
@@ -318,6 +320,17 @@ export class GenesisScriptService {
     const shotIds = new Set(update ? [...update.createdShotIds, ...update.changedShotIds] : plan.createdShotIds);
     const authored = candidate;
     const createdShots = authored.shots.filter(shot => shotIds.has(shot.id));
+    const newRecordings = new Set<string>();
+    if (update && this.options.verifyContinuationRecordings) for (const shot of createdShots) {
+      const before = request.project.shots.find(row => row.id === shot.id);
+      for (const line of shot.dialogues) {
+        const clip = shot.audioClips.find(row => row.id === line.audioClipId);
+        if (!clip) continue;
+        const oldLine = before?.dialogues.find(row => row.id === line.id);
+        const oldClip = before?.audioClips.find(row => row.id === oldLine?.audioClipId);
+        if (!oldClip || oldClip.assetId !== clip.assetId) newRecordings.add(clip.assetId);
+      }
+    }
     const actors = new Set(createdShots.flatMap(shot => [
       ...shot.layers.flatMap(layer => layer.source.kind === 'character' ? [layer.source.characterId] : []),
       ...shot.dialogues.flatMap(line => line.characterId ? [line.characterId] : []),
@@ -345,12 +358,17 @@ export class GenesisScriptService {
           : createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
         imageHashes: new Set(art.map(item => item.asset.sha256!)), settleRecoveredSave: settle,
         async apply(project, imports) {
+          for (const id of newRecordings) {
+            const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
+            if (!recording || await inspectGenesisAsset(request.projectRoot, recording) !== 'ready')
+              throw new Error('所选补录文件在确认前已变化，未更改原对白。');
+          }
           if (missingRecording) {
             const original = project.assets.find(asset => asset.id === missingRecording.assetId);
             if (!original || !await roughCutVoiceFileMissing(request.projectRoot, original.relativePath))
               throw new Error('原录音状态已经变化，未覆盖，请重新核对。');
             const replacement = project.assets.find(asset => asset.id === missingRecording.replacementAssetId);
-            if (!replacement || await inspectGenesisAsset(request.projectRoot, replacement) !== 'ready')
+            if (!replacement || !newRecordings.has(replacement.id) && await inspectGenesisAsset(request.projectRoot, replacement) !== 'ready')
               throw new Error('所选补录文件不可用，未更改原对白。');
           }
           const assetIds = new Map<string, string>();

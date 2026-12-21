@@ -242,6 +242,11 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   let missingRecording: MissingDialogueRecording | undefined;
   const scope = input.update?.scope;
   const selectedRecordings = Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
+  const unavailableRecordings = new Set<string>();
+  if (input.update) for (const id of new Set(Object.values(audioByOrdinal).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []))) {
+    const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
+    if (!recording || await inspectGenesisAsset(capture.projectRoot, recording) !== 'ready') unavailableRecordings.add(id);
+  }
   if (source && scope?.shotIds?.length === 1 && scope.dialogueIds?.length === 1 && selectedRecordings.length === 1) {
     const shot = project.shots.find(row => row.id === scope.shotIds![0]);
     const line = shot?.dialogues.find(row => row.id === scope.dialogueIds![0]);
@@ -249,10 +254,9 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
       const hasMedia = await roughCutMedia(capture.projectRoot, project, new Set([shot.id]));
       const { state, clip } = roughCutVoiceEvidence(project, shot, line, hasMedia);
       if (state === 'repairable' && clip) {
-        const replacement = project.assets.find(asset => asset.id === selectedRecordings[0] && asset.kind === 'audio');
-        if (!replacement || await inspectGenesisAsset(capture.projectRoot, replacement) !== 'ready')
-          throw new Error('所选补录文件不可用，未更改原对白。');
-        missingRecording = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, assetId: clip.assetId, replacementAssetId: replacement.id };
+        const replacementAssetId = selectedRecordings[0]!;
+        if (!unavailableRecordings.has(replacementAssetId))
+          missingRecording = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, assetId: clip.assetId, replacementAssetId };
       }
     }
   }
@@ -262,7 +266,7 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
     ? { ...input.update, scope: { ...scope, operationId } } : input.update;
   const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
     direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
-    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording);
+    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording, unavailableRecordings);
   if (!planned.ok) throw new Error(planned.message);
   return { planned, slotInputs, unboundSlots };
 }
@@ -994,6 +998,7 @@ export class SeriesProductionService {
       } });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
       const scripts = new GenesisScriptService({ projects: local, importer, getSnapshot: snapshot, getSavedProject: () => formal,
+        verifyContinuationRecordings: true,
         settleRecoveredSave: (_root, saved) => { formal = saved; active = { ...active, project: saved, revision: active.revision + 1 }; return true; },
       });
       const input = row.attempt.input;
