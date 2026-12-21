@@ -1250,7 +1250,8 @@ export function ProductPreviewOverlay({
                   )
                 ) : assets.status === 'ready' && renderedShot && !previewDegraded ? (
                   showAngleGrid ? <div className="product-preview-angle-grid" aria-label="同一画格的可用机位"
-                    style={{ gridTemplateColumns: `repeat(${lenses.length}, minmax(0, 1fr))` }}>
+                    style={{ gridTemplateColumns: `repeat(${lenses.length === 4 ? 2 : lenses.length}, minmax(0, 1fr))`,
+                      gridAutoRows: 'minmax(0, 1fr)' }}>
                     {lenses.map(({ angle, cameraAt }) => <section key={angle} aria-label={SCENE_ANGLE_LABELS[angle]}>
                       <div className="product-preview-angle-stage">
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}

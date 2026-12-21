@@ -17,7 +17,7 @@ import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 
 export const SCENE_EDIT_LABELS = { comedy: '喜剧', suspense: '悬疑', action: '热血' };
-export const SCENE_ANGLE_LABELS = { wide: '全景', reaction: '反应', hand: '手部特写' };
+export const SCENE_ANGLE_LABELS = { wide: '全景', reaction: '反应', hand: '手部特写', prop: '道具特写' };
 const fingerprint = (value: unknown) => bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 export function sceneCutPlanDigest(revision: number, input: SceneCutRequest, session: { sessionId: string; projectId: string; instanceId: number }) {
@@ -53,7 +53,7 @@ function angleSamplers(project: Project, source: Shot, performance: Shot, angles
       throw new Error('所选机位包含不同的表演、录音、台词或对象；不能作为同表演切镜。');
     }
     if (angle.angle !== 'wide' && (!shot.camera?.keys.length || (shot.camera.mode !== 'manual' && shot.camera.mode !== 'hybrid'))) {
-      throw new Error('反应或手部没有可用的已存机位；请选实有机位或列为补拍，不假造画面。');
+      throw new Error(SCENE_ANGLE_LABELS[angle.angle] + '没有可用的已存机位，请选择已拍机位或补拍。');
     }
     lenses.push({ angle: angle.angle, camera: shot.camera });
     const effectiveKeys = shotWithRetainedInterpolation(shot).camera?.keys ?? [];
