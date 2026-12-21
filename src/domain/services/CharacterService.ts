@@ -951,11 +951,19 @@ export class CharacterService {
         `Adaptive Part not found: ${partId}`,
       );
     }
-    const parts = character.parts.map((candidate) =>
+    let parts = character.parts.map((candidate) =>
       candidate.partId === partId
         ? { ...candidate, ...update, partId: candidate.partId }
         : candidate,
     );
+    // A draw-order edit moves one item. The parts it passes keep their
+    // relative order, and the definition remains a contiguous painter stack.
+    if (update.drawOrder !== undefined && update.drawOrder !== part.drawOrder &&
+        Number.isInteger(update.drawOrder) && update.drawOrder >= 0 && update.drawOrder < parts.length) {
+      const [moved] = parts.splice(part.drawOrder, 1);
+      parts.splice(update.drawOrder, 0, moved!);
+      parts = parts.map((item, drawOrder) => item.drawOrder === drawOrder ? item : { ...item, drawOrder });
+    }
     return this.applyAdaptivePartsDefinition(project, characterId, {
       sourceRootTransform: character.sourceRootTransform,
       parts,

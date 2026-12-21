@@ -488,6 +488,23 @@ it('captures authored part tracks and places the returned shared action as a rea
   expect(apply({ kind: 'remove', eventId: placed.data.eventId })).toMatchObject({ ok: true, data: { changed: true } });
 });
 
+it('brings a hand in front of the face in one edit, shifting its neighbors and undoing together', () => {
+  const { project, characterId } = buildBoneFixture(4);
+  const session = open(project);
+  const parts = () => adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).parts;
+  const original = parts();
+  const move = (drawOrder: number) => run({ name: 'character.definition.edit', session, characterId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    edit: { kind: 'part.edit', partId: original[1]!.partId, changes: { drawOrder, displayName: '手' } } });
+  expect(move(3)).toMatchObject({ ok: true });
+  expect(parts().map(p => p.partId)).toEqual([0, 2, 3, 1].map(i => original[i]!.partId));
+  expect(parts().map(p => p.drawOrder)).toEqual([0, 1, 2, 3]);
+  expect(parts().at(-1)?.displayName).toBe('手');
+  expect(move(4)).toMatchObject({ ok: false });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(parts()).toEqual(original);
+});
+
 it('uses a source-local elbow for one actor without changing the library or silently moving animated keys', () => {
   const { project, shotId, layerId, partIds } = buildBoneFixture(2);
   const session = open(project);
