@@ -447,6 +447,11 @@ function completeRootMoveOrigins(changes: readonly AttributedChange[], origin: r
   return exact;
 }
 
+function survivingDirectRootMoves(changes: readonly AttributedChange[], moves: readonly AttributedChange[]) {
+  const complete = completeRootMoveOrigins(changes, moves);
+  return moves.filter(move => complete.has(move.retimeBundle!));
+}
+
 /** Retain only immutable source + native delta, not the materialized Project.
  * This helper must not receive the expanded Project in its getter closure. */
 function compactCandidate(base: Project, options: RehearsalScopeOptions, fields: Omit<Candidate, 'project'>): Candidate {
@@ -627,8 +632,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, followed,
         artworkVersions, compactId, batchArtwork, { shotId: explicitRetime.shotId, digest });
     }
-    const complete = moves.length ? completeRootMoveOrigins(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), moves) : new Set<string>();
-    const origin = [...parent?.changes ?? [], ...moves.filter(move => complete.has(move.retimeBundle!))];
+    const exactMoves = moves.length ? survivingDirectRootMoves(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), moves) : [];
+    const origin = [...parent?.changes ?? [], ...exactMoves];
     if (project === direct && !parent?.followingPaths.length) {
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }
@@ -963,6 +968,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.expectedBaseline && action.expectedBaseline !== baseline)
         return { ok: false, code: 'REVISION_CONFLICT', message: '留存计划的工程基准已改变；对照后显式重新排练，不回放旧计划。' };
       let draft = base;
+      // Prefix reuse currently proves only native root upserts, never a move.
+      // Keep both halves of direct moves as the live sequence progresses.
+      let moves: AttributedChange[] = [];
       const prefix = editor.stagedPrefix;
       if (prefix) {
         // Durable JSON omits missing values; native changes explicitly carry
@@ -1007,12 +1015,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         let phase: 'edit' | 'checkpoint' | 'finalize' = 'edit';
         try {
           while (sequence.completed < end) {
-            draft = editor.edit(draft, variant.operations[sequence.completed]!);
+            const operation = variant.operations[sequence.completed]!;
+            const updated = editor.edit(draft, operation);
+            moves.push(...directRootMove(draft, updated, operation));
+            draft = updated;
             sequence.completed++;
           }
           phase = 'checkpoint';
           const direct = rehearsalChanges(base, draft, shotIds);
-          sequence.cost = inputCost + JSON.stringify(direct).length * 2;
+          if (moves.length) moves = survivingDirectRootMoves(direct, moves);
+          sequence.cost = inputCost + JSON.stringify(direct).length * 2 + (moves.length ? JSON.stringify(moves).length * 2 : 0);
           if (totalUse() > CHANGE_BUDGET) throw new Error('试算结果超出排练容量。');
           if (sequence.completed !== sequence.total) return;
           phase = 'finalize';
@@ -1026,7 +1038,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           // and use the same candidate ID for stills, playback and confirmation.
           let candidateId = crypto.randomUUID();
           while (candidateId === set.id) candidateId = crypto.randomUUID();
-          makeCandidate(set, variant.label, project, [], [], false, changeKeys(following), [], candidateId);
+          if (moves.length && project !== draft) moves = survivingDirectRootMoves(rehearsalChanges(base, project, shotIds), moves);
+          makeCandidate(set, variant.label, project, [], moves, false, changeKeys(following), [], candidateId);
           sequence.candidateId = candidateId;
           sequence.status = 'ready';
         } catch (error) {

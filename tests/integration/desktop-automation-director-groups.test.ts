@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { LayerService, ProjectSchema, ShotService } from '../../src/domain';
 import { followEffectCues } from '../../src/domain/services/EffectCueService';
 import { createDirectorReviewStore, directorReviewLocators } from '../../src/main/ipc/desktop-automation-director';
@@ -350,7 +350,7 @@ it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
     expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
   });
 
-it('finds an exactly adopted ordinary key and withdraws it after reopening without overwriting Wuhu or the other Shot', async () => {
+it.each([1, 49])('withdraws exact native keys after reopening, including a move at step %s', async stepCount => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-native-key-'));
   const root = path.join(directory, '同名演出.pandastage');
   const sessionId = randomUUID();
@@ -436,11 +436,30 @@ it('finds an exactly adopted ordinary key and withdraws it after reopening witho
     expect(editor.history.getSnapshot().undoCount).toBe(1);
 
     const beforeMove = editor.getSnapshot()!;
-    const moving = rehearsal({ kind: 'start', goal: '收腿延后', expectedRevision: beforeMove.revision, shotIds: [IDS.shot],
-      variants: [{ label: '挪动旧键', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
-        edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } }] }] });
-    const moved = rehearsal({ kind: 'confirm', setId: moving.setId, candidateId: (moving.candidates as Array<{ id: string }>)[0]!.id,
-      expectedRevision: beforeMove.revision });
+    const plan = { goal: '收腿延后', expectedRevision: beforeMove.revision, shotIds: [IDS.shot] };
+    const move = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } };
+    let movingSetId: unknown, movingCandidateId: string;
+    if (stepCount === 49) {
+      movingSetId = randomUUID();
+      rehearsal({ kind: 'start-sequence', ...plan, planId: movingSetId,
+        variant: { label: '挪动旧键', operations: [
+          ...Array.from({ length: 48 }, (_, index) => ({ name: 'camera.edit', shotId: IDS.shot,
+            edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.3 + index / 100 } } })), move,
+        ] } });
+      movingCandidateId = await vi.waitFor(() => {
+        const status = rehearsal({ kind: 'sequence-status', setId: movingSetId });
+        expect(status).toMatchObject({ status: 'ready', completed: 49 });
+        return (status.candidate as { id: string }).id;
+      });
+    } else {
+      const started = rehearsal({ kind: 'start', ...plan, variants: [{ label: '挪动旧键', operations: [move] }] });
+      movingSetId = started.setId;
+      movingCandidateId = (started.candidates as Array<{ id: string }>)[0]!.id;
+    }
+    const moved = rehearsal({ kind: 'confirm', setId: movingSetId, candidateId: movingCandidateId, expectedRevision: beforeMove.revision });
+    const movedCamera = editor.getSnapshot()!.project.shots[0]!.camera;
+    if (stepCount === 49) expect(movedCamera).not.toEqual(beforeMove.project.shots[0]!.camera);
     const movedReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(moved.directorReceipt)!;
     expect(movedReceipt.title).toBe('排练采纳 · 挪动旧键');
     await reviewStore.save(project.id, root, movedReceipt);
@@ -448,7 +467,8 @@ it('finds an exactly adopted ordinary key and withdraws it after reopening witho
     editor.clear();
     editor.open(root, (await projects.openReadOnly(root)).project);
     const persistedMove = await createDirectorReviewStore(directory).get(project.id, root, movedReceipt.id);
-    expect(directorReviewLocators(persistedMove).map(locator => locator.timeMs).sort()).toEqual([500, 750]);
+    expect(directorReviewLocators(persistedMove).filter(locator => locator.layerId === IDS.layerAsset)
+      .map(locator => locator.timeMs).sort()).toEqual([500, 750]);
     const picks = directorSelections(persistedMove);
     expect(picks).toHaveLength(1);
     expect(picks[0]?.rootKeys?.map(key => key.timeMs).sort()).toEqual([500, 750]);
@@ -470,6 +490,7 @@ it('finds an exactly adopted ordinary key and withdraws it after reopening witho
     expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: true });
     const locallyReverted = editor.getSnapshot()!.project;
     expect(locallyReverted.shots[1]).toEqual(beforeMove.project.shots[1]);
+    expect(locallyReverted.shots[0]!.camera).toEqual(movedCamera);
     expect(locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerChar))
       .toMatchObject({ source: { expressionId: IDS.expressionAngry } });
     const nativeKeys = locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks
