@@ -16,19 +16,23 @@ export function ensembleExchangeFixture() {
   const prop = shot.layers.find(row => row.id === ref.propId)!;
   const table = { layerId: id(), markId: id() }, plate = { layerId: id(), markId: id() }, reactionId = id();
   const oldSfx = id(), newSfx = id(), paperId = id();
+  const tableImage = id(), plateImage = id(), reactionImage = id();
   if (prop.source.kind !== 'asset') throw new Error('fixture prop image missing');
   const propAssetId = prop.source.assetId;
   const propAsset = base.project.assets.find(row => row.id === propAssetId)!;
   let project = ProjectSchema.parse({ ...base.project, assets: [
     ...base.project.assets, { ...propAsset, id: paperId, name: '工资条', relativePath: 'assets/payroll.png' },
+    { ...propAsset, id: tableImage, name: '桌面', relativePath: 'assets/table.png' },
+    { ...propAsset, id: plateImage, name: '盘子', relativePath: 'assets/plate.png' },
+    { ...propAsset, id: reactionImage, name: '反应', relativePath: 'assets/reaction.png' },
     ...[oldSfx, newSfx].map((assetId, index) => ({ id: assetId, name: index ? '纸落桌' : '鸡腿落桌', kind: 'audio',
       mimeType: 'audio/wav', relativePath: 'assets/clip' + index + '.wav', durationMs: 1500, sha256: '0'.repeat(64) })),
   ], shots: base.project.shots.map(row => row.id !== shot.id ? row : { ...row, layers: [...row.layers,
-    { ...prop, id: table.layerId, name: '桌面', x: prop.x + 130, y: prop.y + 100, zIndex: 20,
+    { ...prop, id: table.layerId, source: { kind: 'asset', assetId: tableImage }, name: '桌面', x: prop.x + 130, y: prop.y + 100, zIndex: 20,
       contactMarks: [{ id: table.markId, kind: 'ground', name: '桌触线', start: { x: -20, y: 0 }, end: { x: 80, y: 0 } }] },
-    { ...prop, id: plate.layerId, name: '盘子', x: prop.x + 220, y: prop.y + 60, zIndex: 21,
+    { ...prop, id: plate.layerId, source: { kind: 'asset', assetId: plateImage }, name: '盘子', x: prop.x + 220, y: prop.y + 60, zIndex: 21,
       contactMarks: [{ id: plate.markId, kind: 'grip', name: '盘点', start: { x: 0, y: 0 } }] },
-    { ...prop, id: reactionId, name: '反应', x: prop.x + 140, zIndex: 22, visible: false, contactMarks: undefined },
+    { ...prop, id: reactionId, source: { kind: 'asset', assetId: reactionImage }, name: '反应', x: prop.x + 140, zIndex: 22, visible: false, contactMarks: undefined },
   ] }) });
   project = new ShotService().duplicate(project, base.shotId);
   const target = project.shots[project.shots.findIndex(row => row.id === base.shotId) + 1]!;
