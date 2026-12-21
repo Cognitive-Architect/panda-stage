@@ -272,9 +272,10 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
 }
 
 export async function runIndependentMp4<T>(options: {
+  idle?: boolean;
   cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
   layout: Layout[]; directory: string; cacheRoot: string; outputPath: string; profile: Profile;
-  adapter: Adapter; fs: FrameFileSystem; signal: AbortSignal; verifyRoute: () => boolean;
+  adapter: Adapter; fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>; signal: AbortSignal; verifyRoute: () => boolean;
   render: (io: {
     skip: (index: number) => Promise<boolean>;
     write: (index: number, bytes: Uint8Array) => Promise<void>;
@@ -291,7 +292,8 @@ export async function runIndependentMp4<T>(options: {
   let currentIndex = 0;
   let stream: PassThrough | undefined;
   let running: Promise<void> | undefined;
-  let encodeError: unknown;
+  let finishing: Promise<void> | undefined;
+  let finishFailure: { stage: FailureStage; error: unknown } | undefined;
   let restored = false;
   let cache: EncodedExportCheckpoint | undefined;
   let signature: string | undefined;
@@ -302,6 +304,17 @@ export async function runIndependentMp4<T>(options: {
   const assertRoute = () => { signal.throwIfAborted(); if (!verifyRoute()) throw new Error('Raster route changed before segment commit.'); };
   async function validate(segmentPath: string, chunk: Layout) {
     return adapter.inspectIndependentMp4(segmentPath, { ...profile, reordered, frameCount: chunk.count, keyFrames: [0] }, signal);
+  }
+  // One closed input can drain while we draw the next fresh segment.
+  // Accept decoder signatures, publish slots and handle hits in order.
+  async function drainPrevious() {
+    await finishing;
+    finishing = undefined;
+    if (finishFailure) {
+      stage = finishFailure.stage;
+      throw finishFailure.error;
+    }
+    assertRoute();
   }
   // Every hit still has to pass the digest, decoder, IDR and clock checks.
   // Probe a handful together, but accept their signatures in timeline order.
@@ -336,10 +349,14 @@ export async function runIndependentMp4<T>(options: {
     const renderResult = await render({
       skip: async index => {
         assertRoute();
+        if (finishFailure) await drainPrevious();
         const chunk = layout[currentIndex]!;
         if (index === chunk.from) {
           restored = false;
           const { key, slot: slotIndex, repeatOf, hit } = matches[currentIndex]!;
+          // Idle preparation can be preempted on the very first frame of
+          // the next shot. Preserve the completed work before taking it.
+          if (finishing && (options.idle || hit || repeatOf !== undefined)) await drainPrevious();
           const file = path.join(directory, chunk.name);
           if (repeatOf !== undefined) {
             // Identical closed GOP, already validated inside this private job.
@@ -381,29 +398,32 @@ export async function runIndependentMp4<T>(options: {
           const input = new PassThrough({ highWaterMark: 64 * 1024 });
           input.on('error', () => {});
           stream = input;
-          encodeError = undefined;
           running = adapter.encodeIndependentMp4Segment({
             outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, videoBitrateKbps: profile.videoBitrateKbps, reordered,
             ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
-          }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
+          }, input, signal);
+          void running.catch(error => input.destroy(error instanceof Error ? error : new Error(String(error))));
         }
         await writeEncoderFrame(stream, bytes, signal);
         if (index + 1 !== chunk.from + chunk.count) return;
+        if (finishing) await drainPrevious();
+        const destination = cache;
+        let pendingStage: FailureStage = '分段渲染与编码';
         stream.end();
-        await running;
+        finishing = running!.then(async () => {
+          pendingStage = '片段校验';
+          const found = await validate(file, chunk);
+          if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
+          signature ??= found;
+          assertRoute();
+          if (writes > 0 && destination) { writes--; await destination.retain(file, signal); }
+        }).catch(error => { finishFailure = { stage: pendingStage, error }; });
         stream = undefined;
         running = undefined;
-        if (encodeError) throw encodeError;
-        stage = '片段校验';
-        const found = await validate(file, chunk);
-        if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
-        signature ??= found;
-        assertRoute();
-        if (writes > 0 && cache) { writes--; await cache.retain(file, signal); }
         currentIndex++;
-        stage = '分段渲染与编码';
       },
     });
+    await drainPrevious();
     if (currentIndex !== layout.length) throw new Error('Independent MP4 segment count mismatch.');
     assertRoute();
     stage = '片段拼接';
@@ -422,6 +442,6 @@ export async function runIndependentMp4<T>(options: {
     throw new IndependentMp4Error(stage, error);
   } finally {
     stream?.destroy();
-    await running;
+    await Promise.allSettled([running, finishing]);
   }
 }

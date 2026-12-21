@@ -1893,7 +1893,7 @@ export class ExportService {
           try {
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
-              layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath,
+              layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba' },
               adapter: {
