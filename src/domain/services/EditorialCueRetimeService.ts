@@ -1,3 +1,4 @@
+import { evaluateLayerPreTrackState } from '../evaluate-shot-at-time';
 import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effectCue';
 import { ProjectSchema, type Project } from '../models/project';
 import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch } from '../models/editorialCueRetimeBatch';
@@ -5,7 +6,7 @@ import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
-import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { shotTakeOverrides } from './RehearsalChanges';
@@ -98,18 +99,20 @@ type BatchConflict = { step: number; occurrenceId: string; cueId: string;
   sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
 const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
 
-function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): Sweep[] {
+function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpan, checkProtection: boolean) {
+  const fps = project.fps;
   const time = (localMs: number) => editorialTimeForSource(span, localMs);
   const ceiling = (timeMs: number) => exportFrameIndexAtOrAfter(timeMs, fps);
   const sample = (frame: number) => exportFrameTimeMs(frame, fps);
   const firstFrame = ceiling(span.startMs), afterLastFrame = ceiling(span.endMs);
   // Forward takes have a monotonic source clock. Search actual output samples
   // rather than rounding a source boundary back to an editorial millisecond.
-  const firstSampleAtSource = (sourceMs: number) => {
+  const firstSampleAtSource = (sourceMs: number, authoringClock = false) => {
     let lo = firstFrame, hi = afterLastFrame;
     while (lo < hi) {
       const frame = lo + Math.floor((hi - lo) / 2);
-      if (editorialSourceTime(span, sample(frame)) < sourceMs) lo = frame + 1;
+      const source = editorialSourceTime(span, sample(frame));
+      if ((authoringClock ? resolveExportFrameAuthoringTime(source, span.shot.durationMs) : source) < sourceMs) lo = frame + 1;
       else hi = frame;
     }
     return lo;
@@ -132,7 +135,7 @@ function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): S
       return [{ kind, id: row.id, startFrame, endFrame: Math.max(startFrame + 1, endFrame) }];
     });
   };
-  return [
+  const moved = [
     // A shake is still evaluated at its authored end; convert it to an
     // exclusive upper bound for searching integer source samples.
     ...timed('event', span.shot.timelineEvents, after.shot.timelineEvents,
@@ -140,6 +143,38 @@ function retimeSweeps(span: EditorialSpan, after: EditorialSpan, fps: number): S
     ...timed('audio', span.shot.audioClips, after.shot.audioClips, row => [row.startMs, row.endMs]),
     ...timed('marker', span.shot.timelineMarkers ?? [], after.shot.timelineMarkers ?? [], row => [row.timeMs, row.timeMs + 1]),
   ];
+  const visibility: Sweep[] = [];
+  if (checkProtection) {
+    const movedVisibility = new Map<string, string>();
+    const movedEventIds = new Set(moved.filter(row => row.kind === 'event').map(row => row.id));
+    for (const event of span.shot.timelineEvents) {
+      if (event.type === 'visibility' && movedEventIds.has(event.id) && !movedVisibility.has(event.layerId))
+        movedVisibility.set(event.layerId, event.id);
+    }
+    for (const [layerId, id] of movedVisibility) {
+      const layer = span.shot.layers.find(row => row.id === layerId);
+      if (!layer) continue;
+      const switches = (shot: EditorialSpan['shot']) =>
+        shot.timelineEvents.filter(row => row.type === 'visibility' && row.layerId === layerId);
+      const before = switches(span.shot), updated = switches(after.shot);
+      // Visibility persists after the key's nominal interval. Compare the native
+      // channel at both clocks' breakpoints, including the remaining clip tail.
+      const boundaries = [...new Set([firstFrame, afterLastFrame, ...[...before, ...updated].flatMap(row =>
+        [firstSampleAtSource(row.startMs), firstSampleAtSource(row.startMs, true)])])].sort((a, b) => a - b);
+      for (let index = 0; index + 1 < boundaries.length; index++) {
+        const startFrame = boundaries[index]!, endFrame = boundaries[index + 1]!;
+        const time = editorialSourceTime(span, sample(startFrame));
+        const graphicTime = resolveExportFrameAuthoringTime(time, span.shot.durationMs);
+        if (evaluateLayerPreTrackState(span.shot, layer, time, project, before, graphicTime).visible !==
+            evaluateLayerPreTrackState(after.shot, layer, time, project, updated, graphicTime).visible) {
+          const previous = visibility.at(-1);
+          if (previous?.id === id && previous.endFrame === startFrame) previous.endFrame = endFrame;
+          else visibility.push({ kind: 'event', id, startFrame, endFrame });
+        }
+      }
+    }
+  }
+  return { moved, visibility };
 }
 
 /** Rehearse explicit native moves in order, publish exactly one complete candidate, or keep the original. */
@@ -175,10 +210,11 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
       if (stableReceiptJson(current.shot.dialogues) !== stableReceiptJson(after.shot.dialogues) ||
           stableReceiptJson(current.shot.dialogueAnchors) !== stableReceiptJson(after.shot.dialogueAnchors))
         throw new Error('正式对白或锚点会变化；未移动。');
-      const sweeps = retimeSweeps(current, after, project.fps);
+      const { moved: sweeps, visibility } = retimeSweeps(draft, current, after, protectedFrames.length > 0);
       if (!sweeps.length) throw new Error('未核对到正式接点内容的移动。');
+      const protectionSweeps = [...sweeps, ...visibility];
       for (const protectedFrame of protectedFrames) {
-        const sweep = sweeps.find(row => row.startFrame < protectedFrame.endFrame && protectedFrame.startFrame < row.endFrame);
+        const sweep = protectionSweeps.find(row => row.startFrame < protectedFrame.endFrame && protectedFrame.startFrame < row.endFrame);
         if (sweep) return blocked({ ...at, kind: 'protected-frame', sweep, protectedFrame,
           message: '移动会经过导演声明的保护区，原版和未采纳动作均保留。' });
       }

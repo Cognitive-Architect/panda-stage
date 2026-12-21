@@ -6,6 +6,8 @@ import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, ShotService, type Project } from '../../src/domain';
 import type { EditorialCueRetimeBatch } from '../../src/domain/models/editorialCueRetimeBatch';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { exportFrameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { planEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -212,6 +214,71 @@ it.each([
     expect(call('plan', scoped(protectedFrame + 1))).toMatchObject({ ok: true, data: { status: 'ready', changed: false, previewed: 'candidate',
       steps: [{ occurrenceId, cueId: first.cue.id, fromFrame: firstFromFrame, toFrame: firstToFrame }, { occurrenceId, cueId: second.cue.id }] } });
     expect(call('apply', scoped(protectedFrame + 1))).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    editor.clear();
+  }
+});
+
+it('protects later exported visibility after moving a hide key past its restoring show key', () => {
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const firstMove = randomUUID(), secondMove = randomUUID(), hide = randomUUID(), shake = randomUUID();
+  const base = buildProject();
+  const seed = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    shots: base.shots.map(shot => ({ ...shot, timelineEvents: [
+      { id: firstMove, type: 'move', layerId: IDS.layerChar, startMs: 100, endMs: 200,
+        from: { x: 0, y: 0 }, to: { x: 20, y: 0 } },
+      { id: secondMove, type: 'move', layerId: IDS.layerChar, startMs: 950, endMs: 1000,
+        from: { x: 20, y: 0 }, to: { x: 30, y: 0 } },
+      { id: shake, type: 'shake', layerId: IDS.layerAsset, startMs: 960, endMs: 1000,
+        amplitudeX: 20, amplitudeY: 0, frequencyHz: 5 },
+      { id: hide, type: 'visibility', layerId: IDS.layerChar, startMs: 100, endMs: 100, visible: false },
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerChar, startMs: 180, endMs: 180, visible: true },
+      { id: randomUUID(), type: 'visibility', layerId: IDS.layerChar, startMs: 750, endMs: 750, visible: true, switchClock: 'frame' },
+    ] })),
+    editorialSequences: [{ id: sequenceId, name: '显隐保护', occurrences: [
+      { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1500 },
+    ] }],
+  });
+  const first = bindEffectCue(seed, IDS.shot, { name: '掩藏', driver: { kind: 'event', id: firstMove, edge: 'start' },
+    layerIds: [], eventIds: [hide], audioClipIds: [] });
+  const second = bindEffectCue(first.project, IDS.shot, { name: '转场步', driver: { kind: 'event', id: secondMove, edge: 'start' },
+    layerIds: [], eventIds: [shake], audioClipIds: [] });
+  try {
+    editor.open('C:/tmp/visibility-retime.pandastage', second.project);
+    const before = editor.getSnapshot()!;
+    const sessionId = randomUUID();
+    const scoped = (frame: number): EditorialCueRetimeBatch => ({ sequenceId, steps: [
+      { occurrenceId, cueId: first.cue.id, deltaFrames: 2 }, { occurrenceId, cueId: second.cue.id, deltaFrames: 1 },
+    ], protectedFrames: [{ startFrame: frame, endFrame: frame + 1, reason: 'manual-edit' }] });
+    const visibleAt = (project: Project, frame: number) => {
+      const shot = editorialClock(project).spans[0]!.shot;
+      return evaluateFormalExportFrame(project, shot, exportFrameTimeMs(frame, project.fps), [])
+        .evaluatedShot.layers.some(layer => layer.id === IDS.layerChar);
+    };
+    let previewProject: Project | undefined;
+    const call = (kind: 'plan' | 'apply', frame: number) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(),
+        deadlineMs: Date.now() + 5000, sessionId,
+        command: { name: 'editorial.cue-retime-batch.' + kind, expectedRevision: before.revision, input: scoped(frame),
+          ...(kind === 'plan' && { preview: 'candidate' }),
+          session: { sessionId, projectId: second.project.id, instanceId: editor.getProjectInstanceId() } },
+      }), project => { previewProject = project; return true; });
+    expect(visibleAt(before.project, 12)).toBe(true);
+    expect(call('plan', 12)).toMatchObject({ ok: true, data: {
+      status: 'blocked', previewed: false, changed: false,
+      conflict: { kind: 'protected-frame', step: 1, sweep: { kind: 'event', id: hide, endFrame: 18 },
+        protectedFrame: { startFrame: 12, endFrame: 13 } },
+    } });
+    expect(previewProject).toBeUndefined();
+    expect(call('apply', 12)).toMatchObject({ ok: true, data: { status: 'blocked', changed: false } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    expect(call('plan', 18)).toMatchObject({ ok: true, data: { status: 'ready', previewed: 'candidate' } });
+    expect(visibleAt(previewProject!, 12)).toBe(false);
+    expect(visibleAt(previewProject!, 18)).toBe(true);
+    expect(call('apply', 18)).toMatchObject({ ok: true, data: { status: 'ready', changed: true } });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {
     editor.clear();
