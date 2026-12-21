@@ -1,5 +1,5 @@
 import { ProjectSchema, isNarratorDialogue, type Project } from '../../domain';
-import { occurrenceId, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
+import { occurrenceId, trimCompositionAudioOccurrence, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { resolveEditorialAudioMix, type EditorialMixClip } from '../../domain/selectors/editorialMix';
@@ -16,10 +16,15 @@ const overlaps = (a: Window, b: Window) => a.startMs < b.endMs && b.startMs < a.
 
 type RecordedWindow = { dialogueId: string; clipId: string; assetId: string; sourceStartMs: number; before: Window; after: Window };
 
-function mixCovers(clips: EditorialMixClip[], expected: Window) {
+function mixCovers(clips: EditorialMixClip[], expected: CompositionAudioOccurrence) {
   let end = expected.startMs;
   for (const clip of clips) {
-    if (clip.volume <= 0) continue;
+    if (clip.volume <= 0 || clip.role !== 'dialogue' || clip.bus !== 'dialogue' ||
+        clip.assetId !== expected.assetId || (clip.playbackRate ?? 1) !== (expected.playbackRate ?? 1) ||
+        !!clip.reverse !== !!expected.reverse || clip.startMs < expected.startMs || clip.endMs > expected.endMs) continue;
+    const slice = trimCompositionAudioOccurrence(expected, clip.startMs, clip.endMs);
+    if (slice.offsetMs !== clip.offsetMs || (slice.sourceEndMs ?? slice.offsetMs + slice.endMs - slice.startMs) !==
+        (clip.sourceEndMs ?? clip.offsetMs + clip.endMs - clip.startMs)) continue;
     const bounds = clip.gainEnvelope;
     // A fade endpoint may be silent. A positive-length silent span is not
     // audible coverage, even if the clip's container covers that interval.
@@ -48,37 +53,44 @@ function incompleteEditorialRecordings(project: Project, shotId: string, recordi
   for (const sequence of project.editorialSequences ?? []) {
     if (!sequence.occurrences.some(occurrence => occurrence.shotId === shotId)) continue;
     const view = editorialView(project, sequence.id);
-    const expected = new Map<string, Array<Window & { dialogueId: string; occurrenceId: string }>>();
+    const expected = new Map<string, Array<{ dialogueId: string; occurrenceId: string; clip: CompositionAudioOccurrence }>>();
     for (const span of editorialClock(view).spans) {
       if (!span.occurrence || span.shot.id !== shotId) continue;
       const occurrence = span.occurrence;
       const source = { startMs: span.sourceInMs, endMs: span.sourceOutMs };
       const lines = new Map(span.shot.dialogues.map(line => [line.id, line]));
-      const relevant = recordings.filter(recording => {
+      const native = new Map(span.shot.audioClips.map(clip => [clip.id, clip]));
+      const relevant = recordings.flatMap(recording => {
         const line = lines.get(recording.dialogueId);
-        return line && (line.audioClipId === recording.clipId
-          ? overlaps(source, recording.before) || overlaps(source, recording.after)
-          : overlaps(source, line));
+        if (!line) return [];
+        const parts = resolveDialogueVoiceParts(span.shot, line, id => assets.get(id));
+        const expectedCount = line.voiceSplice?.clips.length ?? (line.audioClipId ? 1 : 0);
+        // Existing alternate takes can intentionally place their native audio
+        // before/after the authored subtitle. Respect that actual placement
+        // and its gaps, but keep legacy estimates for unbound/broken audio.
+        const visible = parts.filter(part => overlaps(part.clip, source));
+        const raw = native.get(recording.clipId);
+        const matchesNew = line.audioClipId === recording.clipId && !line.voiceSplice && raw?.assetId === recording.assetId &&
+          raw.offsetMs === recording.sourceStartMs && raw.startMs === recording.after.startMs && raw.endMs === recording.after.endMs;
+        const intersects = matchesNew ? overlaps(source, recording.before) || overlaps(source, recording.after)
+          : visible.length > 0 || (!expectedCount || parts.length !== expectedCount) && overlaps(source, line);
+        return intersects ? [{ recording, matchesNew, visible, validParts: parts.length === expectedCount }] : [];
       });
       if (!relevant.length) continue;
       const projected = new Map(editorialAudioForSpan(view, span).map(clip => [clip.id, clip]));
-      const native = new Map(span.shot.audioClips.map(clip => [clip.id, clip]));
       // A delay may carry a complete recording into the next picture. Verify
       // coverage in the final sequence mix, not against the picture boundary.
       const shift = span.startMs + (occurrence.dialogueOffsetMs ?? 0);
       const expectClip = (dialogueId: string, clip: CompositionAudioOccurrence) => {
-        const requirement = { dialogueId, occurrenceId: occurrence.id, startMs: clip.startMs + shift, endMs: clip.endMs + shift };
+        const requirement = { dialogueId, occurrenceId: occurrence.id,
+          clip: { ...clip, startMs: clip.startMs + shift, endMs: clip.endMs + shift } };
         const requirements = expected.get(clip.id);
         if (requirements) requirements.push(requirement);
         else expected.set(clip.id, [requirement]);
       };
-      for (const { dialogueId, clipId, after, assetId, sourceStartMs } of relevant) {
-        const id = occurrenceId(occurrence.id, [], clipId);
-        const clip = projected.get(id);
-        const line = lines.get(dialogueId)!;
-        const raw = native.get(clipId);
-        const matchesNew = line.audioClipId === clipId && !line.voiceSplice && raw?.assetId === assetId &&
-          raw.offsetMs === sourceStartMs && raw.startMs === after.startMs && raw.endMs === after.endMs;
+      for (const { recording, matchesNew, visible, validParts } of relevant) {
+        const { dialogueId, clipId, after } = recording;
+        const clip = projected.get(occurrenceId(occurrence.id, [], clipId));
         if (matchesNew && clip && source.startMs <= after.startMs && after.endMs <= source.endMs) {
           expectClip(dialogueId, clip);
           continue;
@@ -87,10 +99,7 @@ function incompleteEditorialRecordings(project: Project, shotId: string, recordi
           // An inactive take can already own its own audible version. Do
           // not require it to pick up the active take's replacement. Prove
           // each visible part in the same mix, including a spliced recording.
-          const parts = resolveDialogueVoiceParts(span.shot, line, id => assets.get(id));
-          const expectedCount = line.voiceSplice?.clips.length ?? (line.audioClipId ? 1 : 0);
-          const visible = parts.filter(part => overlaps(part.clip, source));
-          if (parts.length === expectedCount && visible.length) {
+          if (validParts && visible.length) {
             const clips = visible.map(part => part.asset.metadata?.status !== 'error' && !part.clip.muted &&
               part.clip.volume > 0 && part.endMs >= Math.min(part.clip.endMs, source.endMs)
               ? projected.get(occurrenceId(occurrence.id, [], part.clip.id)) : undefined);
@@ -114,7 +123,7 @@ function incompleteEditorialRecordings(project: Project, shotId: string, recordi
     }
     for (const [id, ranges] of expected) {
       for (const range of ranges) {
-        if (!mixCovers(byId.get(id) ?? [], range)) block(range.dialogueId, range.occurrenceId);
+        if (!mixCovers(byId.get(id) ?? [], range.clip)) block(range.dialogueId, range.occurrenceId);
       }
     }
   }
